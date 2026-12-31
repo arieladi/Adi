@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "temp_directory.hpp"
 #include "midi_destinations_fixture.hpp"
+#include "adi/check.hpp"
 #include "adi/digest.hpp"
 #include "adi/engine/plan.hpp"
 #include "adi/engine/automation.hpp"
@@ -127,6 +128,112 @@ void mainCannotBeDeleted() {
     check(!group.ok && group.error.find("Main track cannot be deleted") != std::string::npos &&
               digestProject(store).text == grouped && journal.headSeq() == head,
           "SC-01: Main is protected as a descendant in an existing project's track tree");
+}
+void pasteDropsCrossGroupReturnSend() {
+    test::TempDirectory folder{"track_delete", "grouped-return-paste"};
+    StoreError error{};
+    auto store = Store::create(folder.path() / "song.adi", error);
+    if (!store) throw std::runtime_error(toString(error));
+    auto &db = store->db();
+    db.exec("INSERT INTO tracks(id,kind,name,parent_id,index_in_parent) VALUES"
+            "(10,'group','Group A',NULL,0),(20,'group','Group B',NULL,1),"
+            "(11,'audio','In A',10,0),(30,'audio','Top',NULL,2),"
+            "(50,'return','A Return',NULL,3),(60,'return','Shared Return',NULL,4),(90,'master','Main',NULL,5);"
+            "INSERT INTO mixer_strip(track_id) SELECT id FROM tracks;"
+            "INSERT INTO clips(id,track_id,lane_id,kind,name,pos_ticks,length_ticks) VALUES(101,11,NULL,'audio','Clip',0,960);"
+            "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,gain_db) "
+            "VALUES(1,'track',30,'track',50,'send',-6.0);"
+            "INSERT INTO routing_send_taps(routing_id,tap) VALUES(1,'post_fx');"
+            "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref) VALUES(1,'routing',1,'gain');"
+            "INSERT INTO controller_maps(id,target_kind,target_id,target_param) VALUES(1,'routing',1,'gain');");
+    check(checkProject(*store).clean() && engine::planGraph(rows::readModel(*store)).problems.empty(),
+          "baseline project with a top-level send is valid");
+
+    const auto capturedTop = detail::captureTrackForCopy(db, 30);
+    check(OpJournal(*store).commit(op("track.setParent", {{"id", 50}, {"parent", 10}})).ok,
+          "move the return into Group A after copying the top-level sender");
+    const auto pastedTop = detail::copyTrackContents(db, capturedTop, 0, 6);
+    const auto pastedTopId = pastedTop.at("root").get<std::int64_t>();
+    const auto createdTop = OpJournal(*store).commit(
+        op("track.create", {{"id", pastedTopId}, {"kind", "audio"}, {"contents", pastedTop}}));
+    check(createdTop.ok &&
+              db.execAndGet("SELECT count(*) FROM routing WHERE kind='send' AND src_id=" + std::to_string(pastedTopId)).getInt() == 0 &&
+              db.execAndGet("SELECT count(*) FROM routing_send_taps").getInt() == 0 &&
+              db.execAndGet("SELECT count(*) FROM automation_lanes WHERE owner_kind='routing'").getInt() == 0 &&
+              db.execAndGet("SELECT count(*) FROM controller_maps WHERE target_kind='routing'").getInt() == 0 &&
+              checkProject(*store).clean() && engine::planGraph(rows::readModel(*store)).problems.empty(),
+          "pasting a top-level track drops sends whose return moved into a group: " + createdTop.error);
+
+    check(OpJournal(*store).commit(op("routing.connect",
+              {{"id", 1000}, {"srcKind", "track"}, {"src", 11}, {"dstKind", "track"}, {"dst", 50}, {"kind", "send"}})).ok,
+          "connect a valid send inside Group A");
+    const auto capturedInGroup = detail::captureTrackForCopy(db, 11);
+    const auto sameGroupCopy = detail::copyTrackContents(db, capturedInGroup, 10, 1);
+    const auto sameGroupId = sameGroupCopy.at("root").get<std::int64_t>();
+    const auto createdSame = OpJournal(*store).commit(
+        op("track.create", {{"id", sameGroupId}, {"kind", "audio"}, {"contents", sameGroupCopy}}));
+    check(createdSame.ok &&
+              db.execAndGet("SELECT count(*) FROM routing WHERE kind='send' AND src_id=" + std::to_string(sameGroupId) +
+                            " AND dst_id=50").getInt() == 1 &&
+              checkProject(*store).clean() && engine::planGraph(rows::readModel(*store)).problems.empty(),
+          "pasting inside the same group keeps the valid grouped-return send");
+
+    const auto dropCopy = detail::copyTrackForClipDrop(db, 11, 101, true, 0, 7);
+    const auto createdDropCopy = OpJournal(*store).commit(
+        op("track.create", {{"id", dropCopy.id}, {"kind", "audio"}, {"contents", dropCopy.contents}}));
+    check(createdDropCopy.ok &&
+              db.execAndGet("SELECT count(*) FROM routing WHERE kind='send' AND src_id=" + std::to_string(dropCopy.id)).getInt() == 0 &&
+              checkProject(*store).clean() && engine::planGraph(rows::readModel(*store)).problems.empty(),
+          "clip-copy drop to a new top-level track drops the source group's return send: " + createdDropCopy.error);
+    const auto dropMove = detail::copyTrackForClipDrop(db, 11, 101, false, 0, 8);
+    const auto createdDropMove = OpJournal(*store).commit(
+        op("track.create", {{"id", dropMove.id}, {"kind", "audio"}, {"contents", dropMove.contents}}));
+    check(createdDropMove.ok &&
+              db.execAndGet("SELECT count(*) FROM routing WHERE kind='send' AND src_id=" + std::to_string(dropMove.id)).getInt() == 0 &&
+              checkProject(*store).clean() && engine::planGraph(rows::readModel(*store)).problems.empty(),
+          "clip-move drop to a new top-level track drops the source group's return send: " + createdDropMove.error);
+
+    check(OpJournal(*store).commit(op("routing.connect",
+              {{"id", 2000}, {"srcKind", "track"}, {"src", 11}, {"dstKind", "track"}, {"dst", 60}, {"kind", "send"}})).ok,
+          "connect Group A's child to top-level Return 60 before copying Group A");
+    const auto capturedGroupBefore = detail::captureTrackForCopy(db, 10);
+    check(OpJournal(*store).commit(op("track.setParent", {{"id", 60}, {"parent", 10}})).ok,
+          "move Return 60 into Group A after copying Group A");
+    const auto pastedSiblingGroup = detail::copyTrackContents(db, capturedGroupBefore, 0, 9);
+    const auto siblingGroupId = pastedSiblingGroup.at("root").get<std::int64_t>();
+    const auto createdSiblingGroup = OpJournal(*store).commit(
+        op("track.create", {{"id", siblingGroupId}, {"kind", "group"}, {"contents", pastedSiblingGroup}}));
+    check(createdSiblingGroup.ok &&
+              db.execAndGet("SELECT count(*) FROM routing WHERE kind='send' AND dst_id=60 AND src_id IN "
+                            "(SELECT id FROM tracks WHERE parent_id=" + std::to_string(siblingGroupId) + ")").getInt() == 0 &&
+              checkProject(*store).clean() && engine::planGraph(rows::readModel(*store)).problems.empty(),
+          "pasting a copied group as a sibling drops sends to a return later moved into the original group: " + createdSiblingGroup.error);
+
+    const auto capturedGroupWithReturn = detail::captureTrackForCopy(db, 10);
+    const auto duplicatedGroup = detail::copyTrackContents(db, capturedGroupWithReturn, 0, 10);
+    const auto duplicatedGroupId = duplicatedGroup.at("root").get<std::int64_t>();
+    const auto createdDupGroup = OpJournal(*store).commit(
+        op("track.create", {{"id", duplicatedGroupId}, {"kind", "group"}, {"contents", duplicatedGroup}}));
+    check(createdDupGroup.ok &&
+              db.execAndGet("SELECT count(*) FROM routing r JOIN tracks s ON s.id=r.src_id JOIN tracks d ON d.id=r.dst_id "
+                            "WHERE r.kind='send' AND s.parent_id=" + std::to_string(duplicatedGroupId) +
+                            " AND d.parent_id=" + std::to_string(duplicatedGroupId) + " AND d.kind='return'").getInt() >= 2 &&
+              checkProject(*store).clean() && engine::planGraph(rows::readModel(*store)).problems.empty(),
+          "duplicating a group that owns its returns preserves internal sends to the cloned returns");
+
+    check(OpJournal(*store).commit(op("track.setParent", {{"id", 50}, {"parent", 20}})).ok,
+          "move the grouped return from Group A to Group B");
+    const auto crossGroupCopy = detail::copyTrackContents(db, capturedInGroup, 10, 2);
+    const auto crossGroupId = crossGroupCopy.at("root").get<std::int64_t>();
+    const auto beforeCross = digestProject(*store).text;
+    const auto createdCross = OpJournal(*store).commit(
+        op("track.create", {{"id", crossGroupId}, {"kind", "audio"}, {"contents", crossGroupCopy}}));
+    check(createdCross.ok &&
+              db.execAndGet("SELECT count(*) FROM routing WHERE kind='send' AND src_id=" + std::to_string(crossGroupId)).getInt() == 0 &&
+              checkProject(*store).clean() && engine::planGraph(rows::readModel(*store)).problems.empty(),
+          "pasting inside Group A drops sends whose grouped return moved to Group B: " + createdCross.error);
+    check(History(*store).undo().ok && checkProject(*store).clean() && digestProject(*store).text == beforeCross,
+          "Undo after grouped-return paste restores the entire project");
 }
 void copyAGroup() {
     Project project;
@@ -1194,4 +1301,4 @@ void slotsStayInTheirSong() {
 }
 
 }
-int main(){try{fullInverse();libraryClipTransfer();mainCannotBeDeleted();copyAGroup();batchAndConflicts();ungroupAndGuards();legacyAndReplay();transferPanelAxes();transferRackAutoSelect();outputModeFollowsTrackLifecycle();instrumentClearsMidiTo();instrumentMoveClearsMidiTo();midiOutputFollowsTrackLifecycle();audioInputFollowsReceiverLifecycle();slotsStayInTheirSong();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{fullInverse();libraryClipTransfer();mainCannotBeDeleted();copyAGroup();pasteDropsCrossGroupReturnSend();batchAndConflicts();ungroupAndGuards();legacyAndReplay();transferPanelAxes();transferRackAutoSelect();outputModeFollowsTrackLifecycle();instrumentClearsMidiTo();instrumentMoveClearsMidiTo();midiOutputFollowsTrackLifecycle();audioInputFollowsReceiverLifecycle();slotsStayInTheirSong();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
