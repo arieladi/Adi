@@ -46028,6 +46028,10 @@ void mixerMonitorControls(AppCommands &commands, const std::filesystem::path &di
         frame();
         check(placed && latencyMenu(*otherStrip), "SC-1723: prepare a track with Keep Latency on before freezing");
         frame();
+        selection.track = selection.toTrack = other;
+        check(root.setMonitor(other, Monitor::Auto), "SC-1727: enable the third strip's monitor before freezing");
+        frame();
+        check(otherStrip->keepLatency.isEnabled(), "SC-1727: the latency button starts enabled");
         document->prepare(48000, 128);
         document->configureTrackRenderDispatch([](std::function<void()>) {});
         const bool froze = document->freezeTrack(other);
@@ -46040,6 +46044,15 @@ void mixerMonitorControls(AppCommands &commands, const std::filesystem::path &di
         check(froze && waited.finished && frozenTrack && frozenTrack->frozen && keeps(other),
               "SC-1723: freeze the third track in the selection");
         if (frozenTrack && frozenTrack->frozen) {
+            otherStrip = stripOf(root.mixerView, other);
+            const auto lockedMenu = otherStrip ? otherStrip->monitorMenu() : juce::PopupMenu{};
+            bool locked = false;
+            for (juce::PopupMenu::MenuItemIterator item(lockedMenu); item.next();)
+                if (item.getItem().text == "Keep Monitoring Latency in Recorded Audio")
+                    locked = !item.getItem().isEnabled && item.getItem().isTicked;
+            check(locked && otherStrip && !otherStrip->keepLatency.isEnabled() && otherStrip->keepLatency.getToggleState(),
+                  "SC-1727: a frozen strip shows the saved latency setting with both controls disabled");
+            captureLatency("adi-latency-frozen.png");
             selection.track = midi;
             selection.toTrack = other;
             strip->keepLatency.onClick();

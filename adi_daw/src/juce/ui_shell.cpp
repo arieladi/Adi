@@ -8479,6 +8479,8 @@ bool AdiRootComponent::setKeepMonitoringLatency(std::int64_t track, bool on) {
     const auto *t = current ? current->findTrack(track) : nullptr;
     if (t == nullptr)
         return fail("That track is gone.");
+    if (t->frozen || t->frozenByGroup != 0)
+        return false; // The track may have frozen while the monitor menu was open.
     // SC-766: the Track Options button and In/Auto menu share one undo step.
     auto edit = ::adi::ui::setKeepMonitoringLatency(*t, on);
     const auto selected = arrangement.geometry.selectedTracks(reader());

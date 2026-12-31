@@ -731,7 +731,8 @@ void MixerStrip::frame(bool changed, MixerPeakFrame *peaks) noexcept {
         arm.setToggleState(record.armed, juce::dontSendNotification);
         monitor_.repaint();
     }
-    keepLatency.setEnabled(record_.monitor != Monitor::Off); // SC-610: keep the stored toggle while greyed.
+    // Keep the stored toggle visible while monitoring is off or the source is frozen.
+    keepLatency.setEnabled(t && !t->frozen && t->frozenByGroup == 0 && record_.monitor != Monitor::Off);
     // The selected tracks' controls are lighter, as Live's, a selection across tracks lighting each.
     const bool selected = track_ != 0 && panel_.root.arrangement.geometry.inSelection(panel_.root.reader(), track_);
     if (selected != selected_) {
@@ -1996,7 +1997,7 @@ juce::PopupMenu MixerStrip::monitorMenu() {
     if (t == nullptr)
         return menu;
     const bool on = t->recording.keepMonitoringLatency;
-    menu.addItem("Keep Monitoring Latency in Recorded Audio", true, on,
+    menu.addItem("Keep Monitoring Latency in Recorded Audio", !t->frozen && t->frozenByGroup == 0, on,
                  [safe = SafePointer<MixerStrip>(this), id = track_, on] {
                      if (safe && safe->track_ == id)
                          safe->panel_.root.setKeepMonitoringLatency(id, !on);
