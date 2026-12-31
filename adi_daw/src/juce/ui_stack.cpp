@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ui_stack.hpp"
+#include "adi/ui/automation_mode.hpp"
 #include "adi/ui/track_edits.hpp"
 #include "ui_stack_picker.hpp"
 #include "adi/builtin_catalog.hpp"
@@ -56,7 +57,8 @@ bool sameStructure(const ParameterPublication *a, const ParameterPublication *b)
         const auto &x = (*a)[i], &y = (*b)[i];
         if (x.id != y.id || x.track != y.track || x.chain != y.chain || x.instance != y.instance ||
             x.name != y.name || x.uid != y.uid || x.plugin != y.plugin ||
-            x.available != y.available || x.enabled != y.enabled || x.instrument != y.instrument)
+            x.available != y.available || x.enabled != y.enabled ||
+            x.playingEnabled != y.playingEnabled || x.instrument != y.instrument)
             return false;
     }
     return true;
@@ -307,7 +309,8 @@ void StackRow::present(const stack::RowGeo &input) {
     if (std::exchange(state_->levelPixels, levels) != levels)
         repaint(0, 0, look::gap, getHeight());
     const int buttonY = juce::roundToInt(chip.chip.y - geo.top + chip.chip.h) + look::border;
-    const auto *track = stack_.root.reader().findTrack(track_);
+    const auto &trackReader = stack_.root.reader();
+    const auto *track = trackReader.findTrack(track_);
     const auto small = look::fieldHeight;
     const bool switches = track && track->kind != "master" && track->kind != "main" && buttonY + small <= getHeight();
     state_->mute.setVisible(switches);
@@ -316,7 +319,9 @@ void StackRow::present(const stack::RowGeo &input) {
         const auto x = juce::roundToInt(chip.chip.x);
         state_->mute.setBounds(x, buttonY, small, small);
         state_->solo.setBounds(x + small + look::border, buttonY, small, small);
-        state_->mute.setToggleState(track->muted, juce::dontSendNotification);
+        const auto muteLane = followedLane(*trackReader.get(), "track", track_, "mute", stack_.root.timelineTick());
+        state_->mute.setToggleState(muteLane.value ? (*muteLane.value >= 0.5) : track->muted,
+                                    juce::dontSendNotification);
         state_->solo.setToggleState(track->soloed, juce::dontSendNotification);
     }
     state_->presentedLane = lane;
@@ -590,7 +595,7 @@ void StackTab::refreshRows(const SnapshotReader &reader, stack::TimeMs time) {
         if (state_->publication)
             for (const auto &d : *state_->publication)
                 state_->chain.push_back({d.track, d.id, d.instance,
-                    d.plugin ? stack::ItemClass::Plugin : stack::ItemClass::View, d.name, d.available, d.enabled,
+                    d.plugin ? stack::ItemClass::Plugin : stack::ItemClass::View, d.name, d.available, d.enabledNow(),
                     !d.plugin && mix::functionForUid(d.uid) != nullptr, d.plugin || folded.contains(d.id)});
         stack::tracksFromSnapshot(reader, root.arrangement.geometry, provider(), state_->chain, state_->input);
         effects(model().setRows(state_->input.input(generation, state_->revision), time), false);
@@ -1090,12 +1095,8 @@ void StackTab::mouseDown(const juce::MouseEvent &e) {
         }
         const auto activator = pillActivator(fx.hit.rect);
         if (button == stack::Button::Left && p.getDistanceFrom(activator.getCentre()) <= activator.getWidth() * .5f) {
-            if (const auto *data = device(target.device); data && data->available) {
-                if (!data->plugin && mix::functionForUid(data->uid) && data->enabled)
-                    root.devices.action("device.remove", {{"id", target.device}});
-                else
-                    root.devices.action("device.setEnabled", {{"id", target.device}, {"enabled", !data->enabled}});
-            }
+            if (const auto *data = device(target.device); data && data->available)
+                root.devices.setEnabledExpected(*data, !data->enabledNow());
             if (alive) layoutRows();
             return;
         }
@@ -1362,7 +1363,7 @@ bool StackTab::beginInteraction(const stack::ItemRef &target, stack::CaptureKind
     state_->interaction = capture.ref;
     return true;
 }
-bool StackTab::endInteraction(engine::ParameterPairEvent pairEnd) {
+bool StackTab::endInteraction(engine::ParameterPairEvent pairEnd, engine::ParamEventKind singleEnd) {
     if (state_->ending) return false;
     state_->ending = true;
     const juce::Component::SafePointer<StackTab> alive(this);
@@ -1379,7 +1380,7 @@ bool StackTab::endInteraction(engine::ParameterPairEvent pairEnd) {
             return false;
         }
     } else if (state_->began && state_->editData && !state_->parameter.empty()) {
-        root.devices.editExpected(*state_->editData, state_->parameter, engine::ParamEventKind::End, state_->lastValue);
+        root.devices.editExpected(*state_->editData, state_->parameter, singleEnd, state_->lastValue);
     }
     if (!alive) return accepted;
     state_->pairEdit.reset();
@@ -1443,7 +1444,7 @@ bool StackTab::editParameter(const stack::ItemRef &target, const std::string &pa
     if (state_->ending) return false;
     if (kind == engine::ParamEventKind::Begin) {
         // A reset/new control gesture during a held drag is a new gesture, not a new
-        // owner installed over an unclosed old one. End the exact original target first.
+        // owner installed over an unclosed old one. Cancel the exact original target first.
         if (state_->editData) endInteraction();
         if (!alive || state_->editData) return false;
         if (!beginInteraction(target, stack::CaptureKind::Drag)) return false;
@@ -1455,8 +1456,8 @@ bool StackTab::editParameter(const stack::ItemRef &target, const std::string &pa
     }
     if (!state_->interaction || state_->interaction->target != target ||
         state_->parameter != parameter || !state_->editData) return false;
-    if (kind == engine::ParamEventKind::End) {
-        endInteraction();
+    if (kind == engine::ParamEventKind::End || kind == engine::ParamEventKind::Cancel) {
+        endInteraction(engine::ParameterPairEvent::Cancel, kind);
         return true;
     }
     if (!validTarget(target) || model().captureStatus(*state_->interaction) != stack::CaptureStatus::Live) {
@@ -1464,26 +1465,39 @@ bool StackTab::editParameter(const stack::ItemRef &target, const std::string &pa
         return false;
     }
     const auto interaction = state_->interaction;
-    const bool accepted = root.devices.editExpected(*state_->editData, parameter, kind, value);
-    if (!alive || state_->interaction != interaction) return accepted;
+    const auto publication = state_->editPublication;
+    (void)publication; // Keep the target alive if Begin synchronously removes this row.
+    const auto *expected = state_->editData;
+    const juce::Component::SafePointer<AdiRootComponent> rootAlive(&root);
+    const bool accepted = root.devices.editExpected(*expected, parameter, kind, value);
+    if (!alive || state_->interaction != interaction) {
+        if (accepted && kind == engine::ParamEventKind::Begin && rootAlive)
+            rootAlive->devices.editExpected(*expected, parameter, engine::ParamEventKind::Cancel, value);
+        return false;
+    }
     if (accepted) state_->lastValue = value;
     if (kind == engine::ParamEventKind::Begin) state_->began = accepted;
     if (!accepted) endInteraction();
     return accepted;
 }
-void StackTab::cancelInteractions() {
+void StackTab::cancelInteractions(engine::ParamEventKind singleEnd) {
     if (!state_) return;
     ++state_->addMenuEpoch;
     if (state_->ending) return;
     const juce::Component::SafePointer<StackTab> alive(this);
     endRename(false);
     if (!alive) return;
-    endInteraction();
+    endInteraction(engine::ParameterPairEvent::Cancel, singleEnd);
     if (!alive) return;
     const auto layout = state_->layout;
     for (std::size_t r = 0; r < rows_.size(); ++r)
         for (std::size_t t = 0; t < rows_[r]->state_->tiles.size(); ++t) {
             const juce::Component::SafePointer<DevicePanelView> panel(rows_[r]->state_->tiles[t].view.get());
+            if (singleEnd == engine::ParamEventKind::Cancel) {
+                for (auto &control : panel->controls)
+                    if (control->slider.cancelValueDrag()) break;
+                if (!alive || state_->layout != layout || !panel) return;
+            }
             panel->cancelInteractions();
             if (!alive || state_->layout != layout) return;
         }

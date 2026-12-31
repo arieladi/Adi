@@ -50,7 +50,7 @@ bool isGestureCommittedRefresh(const std::shared_ptr<GestureRuntime>&) noexcept;
 bool gestureHoldsExternalTempo(const std::shared_ptr<GestureRuntime>&) noexcept;
 std::optional<bool> refreshGestureRuntime(const std::shared_ptr<GestureRuntime>&,const Store&);
 void pumpGestureCoordinator(Session&,std::int64_t nowMs);
-std::optional<bool> rebuildGestureRuntime(const std::shared_ptr<GestureRuntime>&);
+std::optional<bool> rebuildGestureRuntime(const std::shared_ptr<GestureRuntime>&, bool restoreFormat = false);
 ClipPlayback* gestureClips(const std::shared_ptr<GestureRuntime>&) noexcept;
 MidiClips* gestureMidi(const std::shared_ptr<GestureRuntime>&) noexcept;
 } // namespace adi::engine

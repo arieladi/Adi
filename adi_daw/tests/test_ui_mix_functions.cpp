@@ -2,6 +2,7 @@
 // Retained function controls and prepared drag targets, with a software peer only.
 // No native host, OS window, desktop input, capture or audio device is involved.
 #include "../src/juce/ui_shell.hpp"
+#include "ui_escape_drag.hpp"
 #include "../src/juce/ui_look.hpp"
 #include "../src/juce/ui_stack_picker.hpp"
 #include "adi/ui/project_document.hpp"
@@ -804,6 +805,21 @@ void functions(AppCommands &commands, const std::filesystem::path &directory) {
           "expanded activation recovers an already-disabled native function");
     publication = std::make_shared<ParameterPublication>(*publication);
     publication->back().enabled = true;
+    publication->back().playingEnabled = false;
+    strip.frame(2); native = strip.panels[1].get(); ordinary = strip.panels[0].get();
+    native->enabled.onClick();
+    check(op == "device.setEnabled" && payload.at("enabled").get<bool>() &&
+              payload.at("id").get<std::int64_t>() == 20,
+          "clicking an automated-off native function activates and overrides instead of removing it");
+    publication = std::make_shared<ParameterPublication>(*publication);
+    publication->back().playingEnabled = true;
+    strip.frame(2); native = strip.panels[1].get();
+    native->enabled.onClick();
+    check(op == "device.setEnabled" && !payload.at("enabled").get<bool>() &&
+              payload.at("id").get<std::int64_t>() == 20,
+          "clicking an automated-on native function overrides it off instead of removing it");
+    publication = std::make_shared<ParameterPublication>(*publication);
+    publication->back().playingEnabled.reset();
     strip.frame(2); native = strip.panels[1].get(); ordinary = strip.panels[0].get();
     ordinary->enabled.onClick();
     check(op == "device.setEnabled" && payload.at("id").get<std::int64_t>() == 21,
@@ -894,24 +910,24 @@ void functions(AppCommands &commands, const std::filesystem::path &directory) {
     events.clear();
     control->slider.onDragStart(); control->slider.setValue(.5, juce::sendNotificationSync);
     strip.cancelFunctionInteractions(); control->slider.onDragEnd();
-    check(events.size() == 3 && events.back().kind == engine::ParamEventKind::End && events.back().value == .5,
+    check(events.size() == 3 && events.back().kind == engine::ParamEventKind::Cancel && events.back().value == .5,
           "owner cancellation closes its gesture once; a late release cannot close another owner");
     events.clear();
     control->slider.onDragStart(); rejectValue = true;
     control->slider.setValue(.6, juce::sendNotificationSync); control->slider.onDragEnd();
-    check(events.size() == 3 && events.back().kind == engine::ParamEventKind::End && events.back().value == .5,
-          "rejected parameter move closes at its last accepted value");
+    check(events.size() == 3 && events.back().kind == engine::ParamEventKind::Cancel && events.back().value == .5,
+          "rejected parameter move cancels the last accepted preview");
     rejectValue = false;
     events.clear();
     control->slider.onDragStart();
     publication = std::make_shared<ParameterPublication>(*publication); publication->back().instance = 73;
     strip.cancelFunctionInteractions(); control->slider.onDragEnd();
-    check(events.size() == 2 && events.back().kind == engine::ParamEventKind::End && events.back().instance == 72,
+    check(events.size() == 2 && events.back().kind == engine::ParamEventKind::Cancel && events.back().instance == 72,
           "stale cancellation reaches the retained old owner rather than the replacement runtime");
     strip.frame(2); native = strip.panels[1].get(); control = native->controls.front().get();
     events.clear();
     control->slider.onDragStart(); peer.setVisible(false);
-    check(events.size() == 2 && events.back().kind == engine::ParamEventKind::End,
+    check(events.size() == 2 && events.back().kind == engine::ParamEventKind::Cancel,
           "ancestor hiding ends a native gesture without a frame or native input");
     bool foreignLive = true;
     const auto beforeForeign = additions;
@@ -1097,15 +1113,15 @@ void parameterPages(AppCommands &commands, const std::filesystem::path &director
     panel->chooseParameterPage("clip");
     events.clear(); clip->slider.onDragStart(); clip->slider.setValue(.6, juce::sendNotificationSync);
     panel->chooseParameterPage("limiter"); clip->slider.onDragEnd(); clip->slider.setValue(.7, juce::sendNotificationSync);
-    check(events.size() == 3 && events.back().kind == engine::ParamEventKind::End && events.back().parameter == "cgain" &&
-              events.back().value == .6, "page change ends the exact held gesture; hidden late callbacks cannot resume it");
+    check(events.size() == 3 && events.back().kind == engine::ParamEventKind::Cancel && events.back().parameter == "cgain" &&
+              events.back().value == .6, "page change cancels the held gesture and hidden callbacks cannot resume it");
     events.clear(); limiter->slider.onDragStart(); panel->chooseParameterPage("clip"); clip->slider.onDragStart();
     limiter->slider.onDragEnd(); clip->slider.setValue(.65, juce::sendNotificationSync); clip->slider.onDragEnd();
-    check(events.size() == 5 && events[1].parameter == "lgain" && events[1].kind == engine::ParamEventKind::End &&
+    check(events.size() == 5 && events[1].parameter == "lgain" && events[1].kind == engine::ParamEventKind::Cancel &&
               events.back().parameter == "cgain" && events.back().kind == engine::ParamEventKind::End,
           "late release from a hidden page cannot end the new page's gesture");
     events.clear(); reject = true; panel->setParameterPageEnabled("limiter", true); reject = false;
-    check(events.size() == 3 && events.back().kind == engine::ParamEventKind::End && events.back().value == 0,
+    check(events.size() == 3 && events.back().kind == engine::ParamEventKind::Cancel && events.back().value == 0,
           "rejected page-enable value closes at its last accepted state");
     auto stalePageEnable = panel->parameterPages[0].enabled->onClick;
     publication = std::make_shared<ParameterPublication>(*publication);
@@ -1113,11 +1129,11 @@ void parameterPages(AppCommands &commands, const std::filesystem::path &director
     strip.frame(2); events.clear(); stalePageEnable();
     check(events.empty() && panel->parameterPages[0].name == "Clip revised", "superseded page metadata invalidates retained header actions");
     events.clear(); clip->slider.onDragStart(); panel->setVisible(false); clip->slider.onDragEnd();
-    check(events.size() == 2 && events.back().kind == engine::ParamEventKind::End,
+    check(events.size() == 2 && events.back().kind == engine::ParamEventKind::Cancel,
           "hiding a page panel closes its exact held parameter owner");
     panel->setVisible(true);
     events.clear(); clip->slider.onDragStart(); strip.fold(panel->id); clip->slider.onDragEnd();
-    check(events.size() == 2 && events.back().kind == engine::ParamEventKind::End,
+    check(events.size() == 2 && events.back().kind == engine::ParamEventKind::Cancel,
           "folding the function closes a held page gesture without waiting for native input");
     strip.fold(panel->id);
     stalePageEnable = panel->parameterPages[0].enabled->onClick;
@@ -1848,6 +1864,29 @@ void focusWorkspace(AppCommands &commands, const std::filesystem::path &director
     root.frame();
     check(focus.channelIds() == std::vector{first, added, second} && mix.stack.model().shownIndex(added),
           "manual membership is retained without writing a solo");
+    {
+        focus.select(first);
+        const auto muteTarget = activatorTarget(first);
+        check(root.addAutomationPoint(first, muteTarget, 0, 0.0, true) &&
+                  root.addAutomationPoint(first, muteTarget, textproj::kPPQ, 1.0, true) &&
+                  doc->synchronise(),
+              "seed track mute automation for Mix View Focus");
+        driver.locate(0);
+        doc->mailbox().publish(driver);
+        root.frame();
+        check(!focus.mute.getToggleState(),
+              "Mix View Focus shows Active before the mute automation step");
+        driver.locate(static_cast<std::int64_t>(std::max(48000.0, doc->mailbox().sampleRate())));
+        doc->mailbox().publish(driver);
+        root.frame();
+        check(focus.mute.getToggleState(),
+              "Mix View Focus follows Track Activator mute automation as the playhead crosses it");
+        check(doc->ops().undo().ok && doc->ops().undo().ok && doc->synchronise(),
+              "restore Mix View Focus fixture before solo test");
+        driver.locate(0);
+        doc->mailbox().publish(driver);
+        root.frame();
+    }
     focus.toggleMemberSolo(first);
     root.frame();
     check(!solo(first) && solo(second) && !solo(added) &&
@@ -2238,6 +2277,32 @@ void cleanCompressor(AppCommands &commands, const std::filesystem::path &directo
         if (!query.executeStep()) return {};
         return query.getColumn(0).getInt() != 0;
     };
+    {
+        const auto previousFeed = strip.publication;
+        const auto previousSubmit = strip.submit;
+        for (const bool playing : {false, true}) {
+            auto automated = std::make_shared<ParameterPublication>(*previousFeed());
+            for (auto &entry : *automated)
+                if (entry.id == found->id) entry.playingEnabled = playing;
+            strip.publication = [automated] { return automated; };
+            bool toggled = false;
+            strip.submit = [&](const std::string &op, Payload p) {
+                toggled = op == "device.setEnabled" && p.at("id") == found->id && p.at("enabled") == !playing;
+                return toggled;
+            };
+            refresh();
+            std::optional<bool> shown;
+            stack.model().forEachVisibleRow([&](const auto &row) {
+                stack.model().forEachChainItem(row.shown, [&](const auto &item) {
+                    if (item.ref.device == found->id && item.pill) shown = item.enabled;
+                });
+            });
+            check(shown == playing, "SC-820: folded dot shows the automated state");
+            check(clickDot(found->id) && toggled, "SC-820: folded dot toggles the sound without deleting the function");
+        }
+        strip.submit = previousSubmit;
+        strip.publication = previousFeed;
+    }
     const bool disabled = doc->deviceAction("device.setEnabled", {{"id", found->id}, {"enabled", false}});
     refresh();
     check(disabled && clickDot(found->id) && enabledInStore(found->id) == true,
@@ -2251,6 +2316,30 @@ void cleanCompressor(AppCommands &commands, const std::filesystem::path &directo
               std::any_of(restoredParams->begin(), restoredParams->end(), [&](const auto &d) {
                   return d.id == found->id && d.uid == "org.adidaw.mix.compressor";
               }), "one Undo recovers the active function removed by the actual folded dot");
+    const auto cleanId = found->id;
+    const auto activator = deviceActivatorTarget(*found);
+    check(root.addAutomationPoint(2, activator, 0, 0.0, true) && doc->synchronise(),
+          "SC-1607: add a Device Activator lane to Clean before the first audio block");
+    refresh();
+    const auto automated = doc->parameterFeed().current();
+    const auto clean = std::find_if(automated->begin(), automated->end(),
+                                    [cleanId](const auto &entry) { return entry.id == cleanId; });
+    const auto beforeClick = root.current();
+    const auto *authored = envelopeOf(*beforeClick, activator).lane;
+    check(authored && authored->enabled && clean != automated->end() && clean->enabled && !clean->playingEnabled.has_value(),
+          "SC-1607: Clean is enabled and has an active lane but no published playback value");
+    if (authored && clean != automated->end()) {
+        const auto kept = [&](bool on) {
+            refresh();
+            return enabledInStore(cleanId) == on && root.current()->findAutomationLane(authored->id);
+        };
+        const bool bypassed = strip.setEnabledExpected(*clean, false) && kept(false);
+        check(bypassed, "SC-1607: the first bypass before playback keeps Clean and its lane");
+        if (bypassed) {
+            check(clickDot(cleanId) && kept(true), "SC-1607: reactivating Clean keeps its lane");
+            check(clickDot(cleanId) && kept(false), "SC-1607: bypassing the overridden Clean keeps its lane");
+        }
+    }
     peer.removeChildComponent(&root);
     peer.removeFromDesktop();
 }
@@ -3063,6 +3152,9 @@ void externalPluginSidechainControls(AppCommands &commands, const std::filesyste
               listenBtn && listenBtn->isEnabled(),
           "SC-302: connecting sidechain enables Tap, S/C Gain, and S/C Listen on the external plug-in");
 
+    test::escapeSliders(document->store(), document.get(), check, {{"Sidechain gain", gainSlider, gainSlider}});
+    check(document->store().db().execAndGet("SELECT gain_db FROM routing WHERE kind='sidechain' AND dst_id=30")
+              .getDouble() == 0., "Escape leaves sidechain routing at unity");
     // Render at 0 dB: plug-in receives key = 0.50, outputs wet = 0.10.
     const float out0 = renderTrackPeak();
     const float key0 = liveProbe->lastKeyPeak.load();
