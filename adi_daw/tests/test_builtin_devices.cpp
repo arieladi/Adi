@@ -1423,6 +1423,34 @@ void moveDeviceRange() {
     check(OpJournal(store).commit(lock).ok && commitDeviceMove(store, emptyTrack).stale &&
               !prepareDeviceMove(store, effects, 3, {}).ok && order(1) == original && order(3).empty(),
           "SC-288 a changed head or a locked destination refuses the entire move");
+
+    // Moving a Rack that holds a native Mix View function to another track must enforce
+    // the one-function-per-channel invariant recursively.
+    db.exec("UPDATE tracks SET locked=0 WHERE id=3;"
+            "INSERT INTO tracks(id,kind,name) VALUES(5,'audio','Clean');"
+            "INSERT INTO plugin_refs(id,format,uid,vendor,name,version,subtype) VALUES"
+            "(9,'internal','org.adidaw.mix.eq','ADI','EQ','1','effect');"
+            "INSERT INTO devices(id,chain_id,ord,name,is_rack,rack_kind) VALUES(50,10,5,'FX Rack',1,'audio_effect');"
+            "INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES(51,50,0,'Chain 1');"
+            "INSERT INTO devices(id,chain_id,ord,name,is_rack,rack_kind) VALUES(53,51,0,'Nested Rack',1,'audio_effect');"
+            "INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES(54,53,0,'Nested Chain');"
+            "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(52,54,0,9,'EQ');"
+            "INSERT INTO device_chains(id,track_id,ord,name) VALUES(30,3,0,'Devices');"
+            "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(60,30,0,9,'EQ');");
+    const auto duplicate = prepareDeviceMove(store, DeviceMoveSource{50, 1, 10}, 3, {});
+    check(!duplicate.ok && order(3) == std::vector<std::int64_t>{60} &&
+              db.execAndGet("SELECT chain_id FROM devices WHERE id=50").getInt64() == 10,
+          "moving a Rack containing a native Mix View function onto a track that already has that function is refused");
+    const auto cleanMove = prepareDeviceMove(store, DeviceMoveSource{50, 1, 10}, 5, {});
+    check(cleanMove.ok && commitDeviceMove(store, cleanMove).ok && order(5) == std::vector<std::int64_t>{50} &&
+              history.undo().ok && order(5).empty() &&
+              db.execAndGet("SELECT chain_id FROM devices WHERE id=50").getInt64() == 10,
+          "moving a Rack containing a native Mix View function onto a channel without it succeeds and undoes cleanly");
+    db.exec("INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(70,10,6,9,'Second EQ')");
+    const std::array pair{DeviceMoveSource{50, 1, 10}, DeviceMoveSource{70, 1, 10}};
+    const auto head = OpJournal(store).headSeq();
+    check(!prepareDeviceMove(store, pair, 5, {}).ok && order(5).empty() && OpJournal(store).headSeq() == head,
+          "SC-1325: a range containing two copies of the same function cannot move onto a clean channel");
 }
 // DF-E50: automation on a built-in device is applied, at its frame. Utility's
 // Gain is "11", -120..35 dB on a linear curve, so 0 dB is 120/155 and +6 dB

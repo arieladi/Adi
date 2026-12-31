@@ -783,6 +783,26 @@ PreparedDeviceMove prepareDeviceMove(Store& store, std::span<const DeviceMoveSou
         if (source.track != track && targetKind != "midi" && targetKind != "instrument" &&
             std::ranges::any_of(moved, [](const auto& device) { return device.role != detail::DeviceRole::AudioEffect; }))
             throw std::runtime_error("MIDI effects and instruments need a MIDI track.");
+        if (source.track != track) {
+            std::set<mix::Function> functions;
+            SQLite::Statement descendants(db,
+                "WITH RECURSIVE tree(id,plugin_ref_id) AS ("
+                " SELECT id,plugin_ref_id FROM devices WHERE id=?"
+                " UNION SELECT d.id,d.plugin_ref_id FROM devices d"
+                " JOIN device_chains c ON c.id=d.chain_id JOIN tree t ON t.id=c.parent_device_id)"
+                " SELECT p.uid FROM tree t JOIN plugin_refs p ON p.id=t.plugin_ref_id WHERE p.format='internal'");
+            for (const auto& member : moved) {
+                descendants.bind(1, member.id);
+                while (descendants.executeStep()) {
+                    const auto* function = mix::functionForUid(descendants.getColumn(0).getString());
+                    if (!function) continue;
+                    if (!functions.insert(function->kind).second)
+                        throw std::runtime_error("A channel can hold only one copy of each native mix function.");
+                    requireFunctionAbsent(db, track, function->uid);
+                }
+                descendants.reset();
+            }
+        }
 
         std::optional<std::int64_t> destination;
         if (before) {
