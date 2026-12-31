@@ -9336,6 +9336,73 @@ void grooveSidebar(const std::filesystem::path &dir) {
               std::ranges::count(all, swing->first, &BrowserPanel::Row::grooveId) == 1 &&
               std::ranges::count_if(all, [](const auto &r) { return r.file && r.file->name == "Rhythm.agr"; }) == 1,
           "SC-763: All includes built-in Grooves and Groove files once each in a staged song");
+    {
+        LibraryListing withSample;
+        withSample.places = {{"User Library", dir, "user", true}};
+        withSample.files = {{"Rhythm.agr", dir / "Rhythm.agr", "user", LibraryFile::Kind::Groove},
+                            {"Kick.wav", dir / "Kick.wav", "user", LibraryFile::Kind::Audio}};
+        browser.setListing(std::move(withSample));
+        std::filesystem::path previewed;
+        int previewClears = 0;
+        root.selectSamplePreview = [&](std::filesystem::path path) {
+            if (path.empty()) ++previewClears;
+            previewed = std::move(path);
+        };
+        const auto kickIt = std::ranges::find_if(all, [](const auto &r) { return r.file && r.file->name == "Kick.wav"; });
+        check(kickIt != all.end(), "SC-2020: sample row visible in All");
+        if (kickIt != all.end()) {
+            browser.list.selectRow(static_cast<int>(kickIt - all.begin()));
+            auto first = swing->second, second = swing->second;
+            first.name = "Pool One";
+            second.name = "Pool Two";
+            check(root.grooves.write(1, first) && root.grooves.write(2, second) &&
+                      root.submitEdit("clip.create", {{"id", 50}, {"track", 2}, {"kind", "midi"},
+                                                      {"pos", 0}, {"length", textproj::kWhole}}, "Add MIDI Clip") &&
+                      root.submitEdit("clip.setGroove", {{"id", 50}, {"groove", 1}}, "Set Clip Groove"),
+                  "SC-2020: add two pool grooves and assign the first to a clip");
+            root.frame();
+            const int chosen = browser.list.getSelectedRow();
+            check(chosen >= 0 && chosen < static_cast<int>(all.size()) && all[static_cast<std::size_t>(chosen)].file &&
+                      all[static_cast<std::size_t>(chosen)].file->name == "Kick.wav" &&
+                      previewed == dir / "Kick.wav" && previewClears == 0,
+                  "SC-2020: project edits keep the selected sample and preview alive in All");
+            const auto grooveRow = [&](std::int64_t id) {
+                const auto it = std::ranges::find(all, id, &BrowserPanel::Row::grooveId);
+                return it == all.end() ? -1 : static_cast<int>(it - all.begin());
+            };
+            const int secondRow = grooveRow(2);
+            check(root.grooves.forClip(50) && grooveRow(1) >= 0 && secondRow >= 0,
+                  "SC-2020: both pool grooves appear in All while groove 1 is in use");
+            if (secondRow >= 0) {
+                browser.list.selectRow(secondRow);
+                check(root.submitEdit("groove.set", {{"id", 1}, {"pattern", Payload::object()}}, "Remove Groove"),
+                      "SC-2020: delete a groove while it is used by a clip");
+                root.frame();
+                const int kept = browser.list.getSelectedRow();
+                check(!root.grooves.forClip(50) && grooveRow(1) < 0 && kept >= 0 && kept < static_cast<int>(all.size()) &&
+                          all[static_cast<std::size_t>(kept)].grooveId == 2,
+                      "SC-2020: deleting a used groove removes it from All while keeping another selected groove");
+                check(root.submitEdit("groove.set", {{"id", 2}, {"pattern", Payload::object()}}, "Remove Groove"),
+                      "SC-2020: delete the selected pool groove");
+                root.frame();
+                check(grooveRow(2) < 0 && browser.list.getSelectedRow() < 0,
+                      "SC-2020: deleting the selected groove removes and deselects it cleanly");
+            }
+            browser.setHotSwap(BrowserPanel::HotSwapFilter{{}, "OneShot", true});
+            const auto swapPick = std::ranges::find_if(browser.rows(), [](const auto &r) { return r.selectable(); });
+            check(swapPick != browser.rows().end(), "SC-2020: Hot-Swap has a selectable sample row");
+            if (swapPick != browser.rows().end()) {
+                const int swapRow = static_cast<int>(swapPick - browser.rows().begin());
+                browser.list.selectRow(swapRow);
+                check(root.grooves.setAmount(80.), "SC-2020: edit while Hot-Swap is open over All");
+                root.frame();
+                check(browser.hotSwapActive() && browser.list.getSelectedRow() == swapRow,
+                      "SC-2020: song edits do not clear Hot-Swap selection when All sits behind it");
+            }
+            browser.setHotSwap(std::nullopt);
+        }
+        root.selectSamplePreview = nullptr;
+    }
     browser.showGrooves();
     click(categories);
     click(grooves, true);
@@ -9357,6 +9424,22 @@ void grooveSidebar(const std::filesystem::path &dir) {
     browser.restoreLabel(reopened.emplace(appdata::App::Daw, file));
     check(row("My rhythms") == grooves && browser.sidebarRowBounds(grooves).isEmpty(),
           "SC-762: the name and visibility survive a settings reload");
+    std::string settingError;
+    check(reopened->set("browser.lastLabel", "label:Grooves", {}, settingError),
+          "SC-2021: point browser.lastLabel at hidden Grooves");
+    browser.restoreLabel(*reopened);
+    check(browser.selected() == row("All") && !browser.sidebarRowBounds(browser.selected()).isEmpty(),
+          "SC-2021: restoreLabel never selects a hidden label");
+    browser.search.setText("swing", false);
+    browser.search.onTextChange();
+    browser.setHotSwap(BrowserPanel::HotSwapFilter{{}, "OneShot", true});
+    browser.showGrooves();
+    check(!browser.hotSwapActive() && browser.selected() == grooves &&
+              !browser.sidebarRowBounds(grooves).isEmpty() && browser.search.isEmpty(),
+          "SC-2021: showGrooves exits Hot-Swap, unhides Grooves, selects it and clears search");
+    browser.restoreLabel(reopened.emplace(appdata::App::Daw, file));
+    check(browser.selected() == grooves && !browser.sidebarRowBounds(grooves).isEmpty(),
+          "SC-2021: unhiding Grooves via showGrooves persists across reload");
 }
 void browserSidebarResize(const std::filesystem::path &dir) {
     const auto settingsFile = dir / "browser-sidebar-width.json";
