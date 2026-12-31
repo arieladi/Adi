@@ -465,9 +465,12 @@ void MidiToolPanel::movePoint(juce::Point<int> p) {
     const auto i = *dragging_;
     const auto area = graph();
     auto& points = shaper_.points;
-    if (i != 0 && i + 1 < points.size())
-        points[i].time = std::clamp(static_cast<double>(p.x - area.getX()) / area.getWidth(),
-                                    points[i - 1].time + kPointSpacing, points[i + 1].time - kPointSpacing);
+    if (i != 0 && i + 1 < points.size()) {
+        const double low = points[i - 1].time + kPointSpacing;
+        const double high = points[i + 1].time - kPointSpacing;
+        if (low <= high)
+            points[i].time = std::clamp(static_cast<double>(p.x - area.getX()) / area.getWidth(), low, high);
+    }
     points[i].value = std::clamp(static_cast<double>(area.getBottom() - p.y) / area.getHeight(), 0., 1.);
     change();
 }
