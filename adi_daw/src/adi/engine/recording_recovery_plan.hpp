@@ -7,6 +7,11 @@
 #include <vector>
 
 namespace adi::engine::recording_recovery {
+// Recovery currently rejects every reparse point, regardless of its tag.
+[[nodiscard]] constexpr bool rejectWindowsReparse(bool reparse, std::uint32_t /*tag*/) noexcept {
+    return reparse;
+}
+
 // Versioned, immutable pre-capture intent. Target i owns only take-i.wav; no
 // serialized path is ever resolved. First accepted placement is separate from
 // this prepared phase because count-in can finish after begin() returns.

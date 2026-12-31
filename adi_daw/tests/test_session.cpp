@@ -29,7 +29,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
+#include <stdexcept>
 #include <map>
 #include <SQLiteCpp/SQLiteCpp.h>
 
@@ -82,12 +84,16 @@ public:
     [[nodiscard]] std::int64_t tailSamples() const noexcept override { return 0; }
 
     void prepare(double sampleRate, std::int32_t maxFrames) override {
+        if (failPrepare) throw std::runtime_error("device prepare refused");
         if (std::exchange(failNextPrepare, false))
             throw std::runtime_error("transient prepare failure");
         ++prepares;
         lastRate = sampleRate;
         lastFrames = maxFrames;
         prepared = true;
+    }
+    [[nodiscard]] std::uint64_t shapeEpoch() const noexcept override {
+        return shape.load(std::memory_order_relaxed);
     }
     void release() override {
         ++releases;
@@ -145,6 +151,8 @@ public:
     std::vector<engine::RouteChoice> routes;
     bool acceptRoutes = true;
     bool failNextPrepare = false;
+    bool failPrepare = false;
+    std::atomic<std::uint64_t> shape{0};
     bool wantsClock = false, sawPlaying = false, sawRecording = false; // SC-333
 
 private:
@@ -1617,6 +1625,63 @@ void testTrackAudioOutputModes() {
           "staged Audio From preflight refuses a feedback loop");
 }
 
+void testFailedRebuildRestoresOwnerBindings() {
+    section("failed rebuild restores owner bindings and DeviceHost rebuild spec");
+    const adi::test::TempDirectory scratch("session", "rebuild_rollback");
+    StoreError error{};
+    auto store = Store::createEmpty(scratch.path() / "rollback.adi", error);
+    check(store != nullptr, "created rollback project");
+    if (!store) return;
+    store->db().exec(
+        "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'audio','Audio',0),(9,'master','Main',1);"
+        "INSERT INTO tempo_map(id,pos_ticks,bpm) VALUES(1,0,120);"
+        "INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(1,'vst3','adi.test.half','Half','effect');"
+        "INSERT INTO device_chains(id,track_id) VALUES(10,1);"
+        "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(20,10,0,1,'Half');");
+
+    ToneNode tone(0.5f);
+    Loader loader;
+    Session session;
+    session.setSourcesFor([&](std::int64_t id) {
+        return id == 1 ? std::vector<Node*>{&tone} : std::vector<Node*>{};
+    });
+    check(session.load(*store, loader.fn(), SessionSpec{2, 48000, 128}),
+          "load project for rebuild rollback check: " + session.error());
+    check(loader.made.size() == 1, "one HalfDevice loaded");
+    if (loader.made.empty()) return;
+    HalfDevice* device = loader.made.front();
+
+    Out output(128);
+    auto io = makeIo(output, 128);
+    session.process(io);
+    const auto* clipsBefore = session.clips();
+    const auto* midiBefore = session.midiClips();
+    check(std::abs(session.beginRender().bpmAtTick(0) - 120.0) < 1e-9,
+          "initial live graph runs at authored 120 BPM");
+
+    // Refuse the candidate rebuild during setExternalTempo(140 BPM).
+    device->failPrepare = true;
+    check(!session.setExternalTempo(*store, 140.0, {}, 0),
+          "setExternalTempo returns false when device prepare refuses");
+    check(session.clips() == clipsBefore,
+          "failed rebuild restores the active ClipPlayback handle");
+    check(session.midiClips() == midiBefore,
+          "failed rebuild restores the active MidiClips handle");
+
+    // Re-allow prepare and trigger a DeviceHost shape rebuild: DeviceHost must
+    // still hold the 120 BPM RebuildSpec, not the refused 140 BPM TimingView.
+    device->failPrepare = false;
+    const int preparesBefore = device->prepares;
+    device->shape.fetch_add(1, std::memory_order_relaxed);
+    (void)session.tick(0);
+    (void)session.tick(1000);
+    check(device->prepares > preparesBefore,
+          "shape report runs a DeviceHost rebuild after prepare succeeds again");
+    session.process(io);
+    check(std::abs(session.beginRender().bpmAtTick(0) - 120.0) < 1e-9,
+          "subsequent DeviceHost rebuild preserves 120 BPM instead of publishing refused 140 BPM");
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("adi_session_tests -- a project, live (ADR-0122)\n\n");
@@ -1640,6 +1705,7 @@ int main() {
     testTempoRampTransport();
     testLegacyTrackOutputs();
     testTrackAudioOutputModes();
+    testFailedRebuildRestoresOwnerBindings();
     std::printf("\n%s -- %d checks, %d failure(s)\n",
                 g_failures ? "FAILED" : "PASS", g_checks, g_failures);
     return g_failures ? 1 : 0;

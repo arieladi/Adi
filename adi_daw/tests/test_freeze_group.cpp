@@ -370,6 +370,57 @@ void mediaFallbackAndIndependentCapture() {
     check(other.ready() && next.loads == 0 && next.children.loads == 0,
           "new capture ignores missing originals and parked plug-ins beneath an already frozen group");
 }
+void failedRefreshPreservesFrozenState() {
+    GroupProject p;
+    BusCounts counts;
+    auto captured = render::captureFreezeAudio(*p.store, p.groupSpec(), p.loader(counts));
+    auto prepared = freeze::prepareFreeze(*p.store, captured, 0, 100);
+    check(prepared.ready() && freeze::commitFreeze(*p.store, prepared, 0).ok,
+          "failed-refresh fixture freezes group 10");
+
+    engine::Session session;
+    const bool loaded = session.load(*p.store, {}, p.groupSpec().session);
+    check(loaded, session.error().c_str());
+    if (!loaded) return;
+
+    session.transport().play();
+    session.clips()->prime();
+    std::array<float, 64> left{}, right{};
+    float *output[]{left.data(), right.data()};
+    session.process({output, nullptr, 2, 0, 64, 0});
+    check(tap(session, engine::Tap::PostFx, 0.625f),
+          "frozen group plays cached PCM before failed refresh");
+
+    // Temporarily move frozen cache files away so readPlayback throws after clearing state.
+    std::vector<std::pair<fs::path, fs::path>> moved;
+    {
+        SQLite::Statement files(p.store->db(),
+                                "SELECT m.rel_path FROM media_files m JOIN frozen_renders f ON "
+                                "m.id=f.pre_media_id OR m.id=f.post_media_id WHERE f.track_id=10");
+        while (files.executeStep()) {
+            const auto original = p.root.path() / media::pathFromUtf8(files.getColumn(0).getString());
+            const auto hidden = original.parent_path() / (original.filename().string() + ".offline");
+            fs::rename(original, hidden);
+            moved.emplace_back(original, hidden);
+        }
+    }
+    check(!session.refresh(*p.store),
+          "refresh fails when frozen cache media is temporarily unavailable");
+
+    for (const auto &[original, hidden] : moved) fs::rename(hidden, original);
+
+    // Trigger a rebuild without another refresh (e.g. toggling delay compensation).
+    // Without strong exception safety in readPlayback, frozenSources_ was wiped
+    // and the frozen group goes silent on this rebuild.
+    check(session.setDelayCompensation(false),
+          "rebuild after failed refresh succeeds");
+    session.transport().locate(0);
+    session.transport().play();
+    session.clips()->prime();
+    session.process({output, nullptr, 2, 0, 64, 0});
+    check(tap(session, engine::Tap::PostFx, 0.625f),
+          "frozen group still plays cached PCM after a failed refresh and rebuild");
+}
 } // namespace
 int main() {
     try {
@@ -378,6 +429,7 @@ int main() {
         ownershipSharingAndRecovery();
         analogBus();
         mediaFallbackAndIndependentCapture();
+        failedRefreshPreservesFrozenState();
     } catch (const std::exception &error) {
         check(false, error.what());
     }

@@ -14,6 +14,7 @@
 
 #include "adi/engine/graph.hpp"
 #include "adi/engine/latency.hpp"
+#include "adi/engine/transport.hpp"
 
 #include <atomic>
 #include <cstdio>
@@ -2278,6 +2279,123 @@ void testALoopsWriterIsNeverCompensated() {
     eqi(static_cast<long long>(left.ringless), 0, "and the writer's is not found wanting a ring");
 }
 
+void testGlideSpansFullBlockAcrossSubBlockSplits() {
+    section("DelayLine glide and grow span the whole block across sub-block splits");
+
+    // Silent node whose reported latency switches from 16 to 80, driving a
+    // 16 -> 80 PDC glide on the parallel RampNode input of a clock-split mix.
+    class SilentLatent final : public Node {
+    public:
+        explicit SilentLatent(std::int32_t d) : latency_(d) {}
+        void set(std::int32_t d) noexcept { latency_.store(d, std::memory_order_relaxed); }
+        [[nodiscard]] std::int32_t latencySamples() const noexcept override {
+            return latency_.load(std::memory_order_relaxed);
+        }
+        [[nodiscard]] std::int64_t tailSamples() const noexcept override { return kInfiniteTail; }
+        void process(const NodeIo& io) noexcept override {
+            for (std::int32_t c = 0; c < io.channels; ++c)
+                std::memset(io.out[c] + io.blockOffset, 0,
+                            static_cast<std::size_t>(io.frames) * sizeof(float));
+        }
+    private:
+        std::atomic<std::int32_t> latency_{0};
+    };
+
+    class ClockedMix final : public Node {
+    public:
+        int segments = 0;
+        [[nodiscard]] bool alwaysProcess() const noexcept override { return true; }
+        [[nodiscard]] bool wantsDeviceTransport() const noexcept override { return true; }
+        void process(const NodeIo& io) noexcept override {
+            ++segments;
+            for (std::int32_t c = 0; c < io.channels; ++c) {
+                float* o = io.out[c] + io.blockOffset;
+                const float* i = (io.in && io.in[c]) ? io.in[c] + io.blockOffset : nullptr;
+                for (std::int32_t k = 0; k < io.frames; ++k) o[k] = i ? i[k] : 0.0f;
+            }
+        }
+    };
+
+    SilentLatent latent(16);
+    RampNode ramp;
+    ClockedMix mix;
+    Graph g;
+    const NodeId nl = g.addNode(latent);
+    const NodeId nr = g.addNode(ramp);
+    const NodeId nm = g.addNode(mix);
+    g.connect(nl, nm);
+    g.connect(nr, nm);
+    g.setOutput(nm);
+    g.setLatencyHeadroom(256);
+    g.prepare(48000.0, 256);
+    check(g.ok(), "split-glide graph prepares: " + g.error());
+
+    Transport transport;
+    transport.locate(1000);
+    transport.play(true);
+    struct SplitState {
+        mutable bool splitAtOne = false;
+    } splitState;
+    TransportInfo info;
+    info.playing = true;
+    info.deviceClock = &transport;
+    info.deviceClockContext = &splitState;
+    info.devicePosition = [](const void* ctx, std::int64_t sample) noexcept {
+        const auto* state = static_cast<const SplitState*>(ctx);
+        DeviceTransport pos;
+        pos.sample = sample;
+        pos.playing = true;
+        if (state && state->splitAtOne) {
+            state->splitAtOne = false;
+            pos.nextChange = sample + 1;
+        }
+        return pos;
+    };
+
+    Out out(256);
+    AudioIo io = makeIo(out, 256);
+    io.transport = &info;
+
+    // Block 1: fill the delay line with 256 samples of real ramp history at delay 16.
+    info.timelineSample = transport.sampleAt(0);
+    info.transportRevision = transport.revision();
+    g.process(io);
+    transport.advance(256);
+    ramp.advance();
+
+    // Switch latency 16 -> 80 and retap before Block 2.
+    latent.set(80);
+    check(g.retapLatency(), "retap 16 -> 80 fits in headroom");
+
+    // Block 2: devicePosition splits into [0, 1) and [1, 256).
+    mix.segments = 0;
+    splitState.splitAtOne = true;
+    info.timelineSample = transport.sampleAt(0);
+    info.transportRevision = transport.revision();
+    g_allocs.store(0, std::memory_order_relaxed);
+    g_counting.store(true, std::memory_order_relaxed);
+    g.process(io);
+    g_counting.store(false, std::memory_order_relaxed);
+    eqi(g_allocs.load(std::memory_order_relaxed), 0, "split glide allocates nothing on the audio thread");
+    eqi(mix.segments, 2, "block 2 splits into [0, 1) and [1, 256)");
+
+    // Every sample i in [0, 256) must match the full 256-frame linear crossfade
+    // from delay 16 (240 + i) to delay 80 (176 + i), NOT jump to 176 at i = 0.
+    bool smooth = true;
+    for (std::int32_t i = 0; i < 256; ++i) {
+        const float expected = static_cast<float>(240 + i) -
+                               64.0f * static_cast<float>(i + 1) / 256.0f;
+        if (std::fabs(out.l[static_cast<std::size_t>(i)] - expected) > 1e-4f) {
+            smooth = false;
+            break;
+        }
+    }
+    check(smooth, "glide across frame-1 split crossfades over all 256 samples instead of stepping at sample 0");
+    eqi(g.compensationFor(nr, nm), 80, "glide settles to 80 at block end");
+    check(g.edgeLine(nr, nm, Bus::Main) != nullptr && g.edgeLine(nr, nm, Bus::Main)->delay() == 80,
+          "delay line tap lands at 80 after the split block finishes");
+}
+
 }  // namespace
 
 int main() {
@@ -2326,6 +2444,7 @@ int main() {
     testAHandoverCarriesOnlyWhatTheOldRingHolds();
     testAGlideAskedForWhileItsConsumerSleepsSparesTheOnset();
     testAGlideUpWhileAMixDrainsPlaysWhatIsStillDue();
+    testGlideSpansFullBlockAcrossSubBlockSplits();
     std::printf("\n%s -- %d checks, %d failure(s)\n",
                 g_failures ? "FAILED" : "PASS", g_checks, g_failures);
     return g_failures ? 1 : 0;

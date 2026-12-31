@@ -66,7 +66,7 @@ void ordinary(const fs::path& path, bool directory) {
         refuse("expected an ordinary " + std::string(directory ? "directory" : "file"));
 #if defined(_WIN32)
     const DWORD attributes = GetFileAttributesW(path.c_str());
-    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+    if (attributes == INVALID_FILE_ATTRIBUTES || rejectWindowsReparse((attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0, 0))
         refuse("reparse points and inaccessible paths are not recovery inputs");
 #endif
 }
