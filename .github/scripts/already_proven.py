@@ -41,7 +41,9 @@ gives an empty mode, which is a full run.
              2. the newest run of THIS workflow file on that second parent is
                 in this repository (not a fork's), was started by the pull
                 request or by hand, has ended, and succeeded. An older green
-                run behind a newer red one proves nothing.
+                run behind a newer red one proves nothing. Ignore completed
+                all-skipped pull request runs with a skipped plan and gate
+                or UI matrix, such as the run on closing the pull request.
              3. every leg of it passed (land_checks.not_everything). A leg
                 skipped, for want of the label full-ci for example, is not
                 passed, though the gate is green. The Pd leg alone may be
@@ -193,11 +195,26 @@ def whole(api, run: dict, wf_name: str) -> dict:
             "status": run.get("status"), "conclusion": run.get("conclusion"), "jobs": api.jobs(run)}
 
 
-def newest_before(runs: list[dict], wf_file: str, own_run: int) -> dict | None:
-    """The newest run of this workflow file, by id, that is older than ours."""
+def runs_before(runs: list[dict], wf_file: str, own_run: int) -> list[dict]:
+    """Runs of this workflow file, newest first, that are older than ours."""
     mine = [r for r in runs if r["id"] < own_run
             and (r.get("path") or "").split("@")[0] == f".github/workflows/{wf_file}"]
-    return max(mine, key=lambda r: r["id"], default=None)
+    return sorted(mine, key=lambda r: r["id"], reverse=True)
+
+
+def newest_before(runs: list[dict], wf_file: str, own_run: int) -> dict | None:
+    """The newest run of this workflow file, by id, that is older than ours."""
+    older = runs_before(runs, wf_file, own_run)
+    return older[0] if older else None
+
+
+def skipped_pr_run(api, run: dict, workflow: str) -> bool:
+    """A pull_request run whose first job never ran (closed or draft)."""
+    if (run.get("event") != "pull_request"
+            or (run.get("status") or "").lower() != "completed"
+            or (run.get("conclusion") or "").lower() != "skipped"):
+        return False
+    return lc.skipped_pr_jobs(workflow, api.jobs(run))
 
 
 def one_merge(event: dict, git, sha: str) -> tuple[str, str]:
@@ -220,7 +237,14 @@ def same_tree(wf_file: str, repo: str, own_run: int, git, api, sha: str, head: s
     tree = git.tree(sha)
     if tree != git.tree(head):
         raise Full(f"main's tree is not the tree of the pull request's head {head[:9]}")
-    run = newest_before(api.runs(wf_file, head_sha=head), wf_file, own_run)
+    run = None
+    for cand in runs_before(api.runs(wf_file, head_sha=head), wf_file, own_run):
+        if (cand.get("head_sha") == head
+                and (cand.get("head_repository") or {}).get("full_name") == repo
+                and skipped_pr_run(api, cand, wf_name)):
+            continue
+        run = cand
+        break
     if run is None or run.get("head_sha") != head:
         raise Full(f"no {wf_name} run on {head[:9]}")
     says = f"run {run['id']} on {head[:9]}"

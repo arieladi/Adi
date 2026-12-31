@@ -14,7 +14,7 @@ namespace adi::gesture::detail { class ProducerFence; }
 
 namespace adi::engine {
 
-enum class ParamEventKind : std::uint8_t { Begin, Value, End };
+enum class ParamEventKind : std::uint8_t { Begin, Value, End, Cancel };
 struct ParamEvent {
     std::int64_t deviceId = 0;
     std::int32_t paramIndex = 0;

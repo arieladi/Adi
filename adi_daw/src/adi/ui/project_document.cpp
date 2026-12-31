@@ -41,6 +41,7 @@
 #include "adi/edit_time.hpp"
 #include "adi/device_param_ref.hpp"
 #include "adi/gesture_presentation.hpp"
+#include "adi/ui/automation_mode.hpp"
 #include "adi/library/index.hpp"
 #include "adi/sample_defaults.hpp"
 #include "juce/builtin_samples.hpp"
@@ -193,15 +194,9 @@ struct ProjectDocument::MidiRecording {
         return next - seconds < seconds - tempo->ticksToSeconds(tick) ? tick + 1 : tick;
     }
 
-    bool monitorsAt(const Track &track, std::int64_t sample) const noexcept {
-        if (!track.monitor)
-            return false;
-        if (overdub)
-            return true;
-        const auto &ranges = track.monitor->blockedRanges;
-        const auto range = std::upper_bound(ranges.begin(), ranges.end(), sample,
-            [](std::int64_t at, const engine::MidiMonitorRange &span) { return at < span.end; });
-        return range == ranges.end() || sample < range->start;
+    bool monitorsAt(const Track &track) const noexcept {
+        // SC-245: armed Monitor Auto hears live input over existing clips during both overdub and replace.
+        return track.monitor.has_value();
     }
 
     // A key held across the loop end stays with the pass that recorded its onset and keeps its whole length.
@@ -318,6 +313,8 @@ struct ProjectDocument::MidiRecording {
             const auto end = loop && lastSample == loop->endSample ? loopEndTick
                 : punchWindow.out && lastSample == punchWindow.out->sample ? punchWindow.out->tick
                 : tickAt(lastSample);
+            if (!started && loop && start >= loopEndTick)
+                loop.reset();
             if (!started || wrapped)
                 capturedStart = start;
             capturedEnd = std::max(capturedStart + 1, end);
@@ -354,7 +351,7 @@ struct ProjectDocument::MidiRecording {
             const auto held = track.held.find(event.noteId);
             // Latch the onset's clock for its release and expression, even if the note spans a clip edge.
             const bool monitored = control || event.type == engine::EventType::NoteOn
-                ? monitorsAt(track, packet.timelineSample)
+                ? monitorsAt(track)
                 : held != track.held.end() && held->second.monitored;
             // Live input goes directly to the instrument. A replayed clip passes through the upstream nodes first.
             const auto sample = monitored ? packet.timelineSample - track.monitor->instrumentArrival : playedSample;
@@ -491,6 +488,7 @@ struct ProjectDocument::MidiRecording {
                 }
                 break;
             case Kind::Wrap:
+                midi->closeHeldNotes();
                 for (std::size_t i = 0; i < midi->tracks.size(); ++i) {
                     auto &track = midi->tracks[i];
                     midi->quantizePass(track, midi->preview[i].start);
@@ -604,6 +602,23 @@ struct ProjectDocument::MidiRecording {
             return passes.empty() ? std::span<const recording::MidiLinearTake>{} : passes.front().takes;
         }
     };
+    bool canTryCapture(const engine::Session &session) const {
+        // Capture is a separate, bounded live history. A recovered journal
+        // or an empty armed track cannot tell us that the performance is in it.
+        if (recoveredTake)
+            return false;
+        const auto played = [](const Track::Pass &part) {
+            return !part.notes.empty() || !part.controllerPoints.empty();
+        };
+        for (std::size_t i = 0; i < tracks.size(); ++i) {
+            const auto &track = tracks[i];
+            if ((played(track.capture) || std::ranges::any_of(track.completed, played)) &&
+                session.midiHistoryAvailable(preview[i].track))
+                return true;
+        }
+        return false;
+    }
+
     Placement placements(RowIds &rows, const SnapshotReader &current) {
         Placement placement;
         const auto passCount = loop ? tracks.front().completed.size() + 1 : 1;
@@ -922,18 +937,25 @@ void ProjectDocument::watchProjectWrites() {
     });
 }
 
-void ProjectDocument::pollProjectWrites() {
+bool ProjectDocument::pollProjectWrites() {
     auto &db = store_->db();
-    if (!windowHistory_ || !sqlite3_get_autocommit(db.getHandle())) return;
+    if (!windowHistory_ || !sqlite3_get_autocommit(db.getHandle())) return true;
     try {
         // SQLite increments this connection's value only for other connections.
         const auto version = db.execAndGet("PRAGMA main.data_version").getInt64();
-        if (version == windowHistory_->version) return;
-        view_.refresh(*store_, session_.overriddenLanes());
-        windowHistory_->observeHead(History(*store_).head());
-        windowHistory_->version = version;
+        const bool changed = version != windowHistory_->version;
+        if (!changed && !parameterOps_.hasReadyOutsideRetry()) return true;
+        const auto clone = [this](std::int64_t id, std::string &reason) { return clonePluginEditorDevice(id, reason); };
+        parameterOps_.followOutsideEdits(*store_, captureNowMs(), clone);
+        if (changed) {
+            view_.refresh(*store_, session_.overriddenLanes());
+            windowHistory_->observeHead(History(*store_).head());
+            windowHistory_->version = version;
+        }
+        return true;
     } catch (const std::exception &e) {
         error_ = e.what(); // Keep the old version and retry after contention clears.
+        return false;
     }
 }
 
@@ -1076,6 +1098,7 @@ ProjectDocument::ProjectDocument(std::unique_ptr<Store> s, std::string name)
         reason = error_;
         return false;
     });
+    ops_.validateRouting([this](std::string &reason) { return validateNoSidechainCycle(reason); });
     const auto lifetime = session_.lifetimeToken();
     analysis_ = std::make_shared<SharedAnalysis>(
         [this, lifetime](engine::ScopeSource source, double seconds) -> std::shared_ptr<const engine::ScopeTap> {
@@ -1101,12 +1124,12 @@ ProjectDocument::ProjectDocument(std::unique_ptr<Store> s, std::string name)
 void ProjectDocument::AutomationPass::append(std::int64_t sample,double nextValue) {
     AutomationPoint point{};point.time=sample;point.value=nextValue;
     point.curve=static_cast<std::uint8_t>(stepped ? engine::CurveShape::Hold : engine::CurveShape::Linear);
-    auto &span=spans.back();
+    auto &span=spans.back().points;
     if(!span.empty() && span.back().time==sample)span.back()=point;
     else span.push_back(point);
 }
 void ProjectDocument::AutomationPass::hold(std::int64_t sample,double held) {
-    auto &span=spans.back();
+    auto &span=spans.back().points;
     if(span.empty() || sample<=span.back().time)return;
     if(span.size()>=2 && span[span.size()-2].value==held && span.back().value==held)
         span.back().time=sample;
@@ -1115,25 +1138,46 @@ void ProjectDocument::AutomationPass::hold(std::int64_t sample,double held) {
 }
 void ProjectDocument::AutomationPass::advance(const engine::Session::DriverClock &clock,bool fromTick) {
     if(spans.empty() || !last.playing)return;
-    const double held=spans.back().back().value;
-    if(clock.revision!=last.revision || !clock.playing) {
+    const double held=spans.back().points.back().value;
+    const auto streamedDelta=clock.streamedFrames-last.streamedFrames;
+    const auto sampleDelta=clock.sample-last.sample;
+    if(clock.revision!=last.revision || clock.sampleRate!=last.sampleRate || !clock.playing) {
         append(last.sample,held);
         if(clock.playing) {
-            spans.emplace_back();
-            append(clock.sample,held);
+            spans.push_back({clock.sampleRate,{}});
+            // A rate change relocates the transport and clears its streamed
+            // frame count. If it continued at the same song time, cover the
+            // first block too, even when the owner observed it after render.
+            auto first=clock.sample;
+            if(clock.sampleRate!=last.sampleRate && last.sampleRate>0 && clock.sampleRate>0 &&
+               clock.sample>=clock.streamedFrames) {
+                const auto start=clock.sample-clock.streamedFrames;
+                const auto scaled=static_cast<long double>(last.sample)/last.sampleRate*clock.sampleRate;
+                if(std::abs(scaled-static_cast<long double>(start))<=0.5L)first=start;
+            }
+            append(first,held);
         }
         movedSinceTick=false;
-    } else if(clock.loopEnd>clock.loopBegin &&
-              clock.streamedFrames-last.streamedFrames>clock.sample-last.sample) {
-        append(clock.loopEnd,held);
-        const auto remaining=clock.streamedFrames-last.streamedFrames-(clock.loopEnd-last.sample);
-        if(remaining>=clock.loopEnd-clock.loopBegin) {
-            spans.emplace_back();
-            append(clock.loopBegin,held);
-            append(clock.loopEnd,held);
+    } else if(streamedDelta>sampleDelta || clock.sample<last.sample) {
+        // Finish only a loop the previous playhead could have reached.
+        // A shorter loop may already have folded the playhead behind the last point.
+        const auto wrapBegin=last.loopBegin;
+        const auto wrapEnd=last.loopEnd;
+        if(wrapEnd>wrapBegin && last.sample<=wrapEnd && streamedDelta>=wrapEnd-last.sample) {
+            append(wrapEnd,held);
+            const auto remaining=streamedDelta-(wrapEnd-last.sample);
+            if(remaining>=wrapEnd-wrapBegin) {
+                spans.push_back({clock.sampleRate,{}});
+                append(wrapBegin,held);
+                append(wrapEnd,held);
+            }
+            spans.push_back({clock.sampleRate,{}});
+            append(std::min(wrapBegin,clock.sample),held);
+        } else {
+            append(last.sample,held);
+            spans.push_back({clock.sampleRate,{}});
+            append(clock.sample,held);
         }
-        spans.emplace_back();
-        append(clock.loopBegin,held);
         movedSinceTick=false;
     } else if(fromTick && clock.sample>last.sample) {
         if(!stepped && !movedSinceTick)
@@ -1145,8 +1189,8 @@ void ProjectDocument::AutomationPass::advance(const engine::Session::DriverClock
 void ProjectDocument::AutomationPass::value(const engine::Session::DriverClock &clock,double nextValue) {
     advance(clock,false);
     if(!clock.playing)return;
-    if(spans.empty() || !last.playing)spans.emplace_back();
-    auto &span=spans.back();
+    if(spans.empty() || !last.playing)spans.push_back({clock.sampleRate,{}});
+    auto &span=spans.back().points;
     const bool changed=span.empty() || span.back().value!=nextValue;
     if(!stepped && span.size()>=2 && span[span.size()-2].value==span.back().value &&
        span.back().time==clock.sample && span.back().value!=nextValue) {
@@ -1163,8 +1207,8 @@ void ProjectDocument::AutomationPass::value(const engine::Session::DriverClock &
 void ProjectDocument::AutomationPass::close(const engine::Session::DriverClock &clock) {
     advance(clock,false);
     if(!spans.empty() && last.playing) {
-        if(!stepped)hold(last.sample,spans.back().back().value);
-        else append(last.sample,spans.back().back().value);
+        if(!stepped)hold(last.sample,spans.back().points.back().value);
+        else append(last.sample,spans.back().points.back().value);
     }
 }
 
@@ -1204,10 +1248,98 @@ std::int64_t matchingLane(Store &store,const automation::LaneSpec &lane) {
     lookup.bind(1,lane.ownerKind);lookup.bind(2,lane.ownerId);lookup.bind(3,lane.paramRef);lookup.bind(4,lane.valueDomain);
     return lookup.executeStep()?lookup.getColumn(0).getInt64():0;
 }
+std::optional<std::int64_t> activeDeviceAutomationLane(Store &store, engine::Session &session,
+                                                       std::int64_t id, const std::string &param) {
+    const auto *instance = session.instanceFor(id);
+    if (!instance) return std::nullopt;
+    const auto ref = engine::automationParamRef(instance->identity().format, param);
+    if (!ref) return std::nullopt;
+    automation::LaneSpec target;
+    target.ownerKind = "device";
+    target.ownerId = id;
+    target.paramRef = *ref;
+    const auto lane = matchingLane(store, target);
+    if (lane <= 0 || session.overriddenLanes().contains(lane) ||
+        session.writingAutomationLanes().contains(lane))
+        return std::nullopt;
+    return lane;
+}
 bool sameLane(const automation::LaneSpec &a,const automation::LaneSpec &b) {
     return a.ownerKind==b.ownerKind && a.ownerId==b.ownerId && a.paramRef==b.paramRef;
 }
+std::pair<std::string_view,std::string_view> automationEndpoint(gesture::ScalarKind kind) noexcept {
+    switch(kind) {
+        case gesture::ScalarKind::TrackVolume: return {"track","volume"};
+        case gesture::ScalarKind::TrackPan: return {"track","pan"};
+        case gesture::ScalarKind::TrackPanLeft: return {"track","panLeft"};
+        case gesture::ScalarKind::TrackPanRight: return {"track","panRight"};
+        case gesture::ScalarKind::RoutingGain: return {"routing","gain_db"};
+        default: return {{},{}};
+    }
+}
+const char *driverOpType(gesture::ScalarKind kind) noexcept {
+    switch(kind) {
+        case gesture::ScalarKind::TrackVolume: return "mixer.setVolume";
+        case gesture::ScalarKind::TrackPan: return "mixer.setPan";
+        case gesture::ScalarKind::TrackPanLeft: return "mixer.setPanLeft";
+        case gesture::ScalarKind::TrackPanRight: return "mixer.setPanRight";
+        case gesture::ScalarKind::RoutingGain: return "routing.setGain";
+        default: return nullptr;
+    }
+}
+bool isParkedSilencePeer(const gesture::RelativeScalarSelection &selection,std::int64_t id,double savedNative) noexcept {
+    if(id==selection.driver || !selection.domain.silence)return false;
+    const auto started=std::find_if(selection.startCoordinates.begin(),selection.startCoordinates.end(),
+                                    [id](const auto &pair){return pair.first==id;});
+    return started!=selection.startCoordinates.end() ? started->second<=selection.domain.minimum
+                                                     : savedNative<=selection.domain.minimum;
+}
+bool hasAuthoredPoints(const engine::AutomationLaneNode &lane) noexcept {
+    return std::any_of(lane.envelopes.begin(),lane.envelopes.end(),
+                       [](const auto &env){return env && !env->points.empty();});
+}
+std::int64_t currentDocumentTick(const engine::Snapshot &snapshot,const engine::Session &session,
+                                 const TransportMailbox &mailbox) noexcept {
+    if(!snapshot.tempo)return 0;
+    engine::Session::DriverClock clock;
+    const auto sample=session.readDriverClock(clock)?clock.sample:mailbox.position();
+    const auto mailboxRate=mailbox.sampleRate();
+    const double rate=mailboxRate>0?mailboxRate:snapshot.sampleRate;
+    return rate>0?snapshot.tempo->secondsToTicks(static_cast<double>(std::max<std::int64_t>(0,sample))/rate):0;
+}
+void populateAutomatedOrigins(gesture::RelativeScalarSelection &selection,const engine::Snapshot *snapshot,
+                              const engine::Session &session,const TransportMailbox &mailbox) {
+    if(!snapshot || !selection.startCoordinates.empty())return;
+    const auto [ownerKind,paramRef]=automationEndpoint(selection.kind);
+    if(ownerKind.empty())return;
+    const auto tick=currentDocumentTick(*snapshot,session,mailbox);
+    const auto captureOrPark=[&](std::int64_t id) {
+        if(const auto played=followedLane(*snapshot,ownerKind,id,paramRef,tick);played.value) {
+            // A silent peer must keep following its own envelope. Exclude it
+            // from the live preview as well as the final write.
+            if(id!=selection.driver && selection.domain.silence && *played.value<=selection.domain.minimum)
+                return true;
+            selection.startCoordinates.emplace_back(id,*played.value);
+        }
+        return false;
+    };
+    if(std::find(selection.selected.begin(),selection.selected.end(),selection.driver)!=selection.selected.end()) {
+        std::erase_if(selection.selected,captureOrPark);
+    } else {
+        captureOrPark(selection.driver);
+    }
+}
 } // namespace
+
+std::string ProjectDocument::close(std::unique_ptr<ProjectDocument> document) {
+    if (!document) return {};
+    document->flushDailyHistory();
+    auto store = document->store_;
+    document.reset();
+    if (store->close()) return {};
+    return "ADI could not finish saving \"" + media::pathUtf8(store->path().filename()) +
+           "\" as one file. Keep the -wal and -shm files beside it. Reopen and close the song before moving it.";
+}
 
 ProjectDocument::~ProjectDocument() {
     if (store_) store_->setTransportActiveCheck({});
@@ -1360,6 +1492,11 @@ ProjectDocument::HistoryReload ProjectDocument::reopenAtStoredHistory(HistoryRes
     else
         out.error += " Reopen the project to return to the previous version: " + reloadError;
     return out;
+}
+
+void ProjectDocument::HistoryReload::closeAfterFailure(std::unique_ptr<ProjectDocument> previous) {
+    if (const auto warning = ProjectDocument::close(std::move(previous)); !warning.empty())
+        error += " " + warning;
 }
 
 std::unique_ptr<ProjectDocument> ProjectDocument::OpenJob::takeDocument() {
@@ -2150,6 +2287,7 @@ bool ProjectDocument::overrideAutomationLane(std::int64_t laneId) {
     if (refuseDuringExport()) return false;
     const bool ok = session_.overrideAutomationLane(laneId);
     followOverrides();
+    feed_.publish(session_, realisedGeneration_);
     error_ = ok ? std::string{} : (session_.error().empty() ? "That automation lane is unavailable." : session_.error());
     return ok;
 }
@@ -2493,7 +2631,7 @@ bool ProjectDocument::capturePluginStateImpl(std::optional<std::int64_t> deviceI
     pluginStateWarning_.clear();
     if (store_->readOnly())
         return true;
-    if (!synchronise())
+    if (!pollProjectWrites() || !synchronise())
         return false;
     if (deviceId) {
         const auto *entry = session_.entryFor(*deviceId);
@@ -2953,8 +3091,7 @@ bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track,
         job.project = store_->path();
         job.session.sampleRate = engineRate_;
         job.session.maxFrames = std::clamp(engineFrames_, 1, 4096);
-        job.session.precision = session_.graph().precision();
-        job.session.delayCompensation = session_.graph().delayCompensation();
+        session_.copyRenderSettingsTo(job.session);
         job.encoding.format = audio::WavFormat::Float32;
 
         // SC-697: a refusal names each track as its header shows it, not its stored template.
@@ -4006,6 +4143,11 @@ void ProjectDocument::appendDevicePreset(PreparedBuiltinInsert &prepared, preset
         add("device.setParam", std::move(payload));
     };
     if (inPlace) {
+        // Old mix presets can carry audition controls absent from today's baseline.
+        if (const auto *instance = session_.instanceFor(device))
+            std::erase_if(presetValue.parameters, [&](const auto &entry) {
+                return instance->listeningOnlyParam(entry.first);
+            });
         auto baseline = parameterOps_.readDevicePresetState(device, error_);
         if (!baseline)
             throw std::runtime_error(error_);
@@ -4357,6 +4499,12 @@ bool ProjectDocument::setDeviceKey(const DevicePanelData& target,std::optional<s
     const auto result=ops_.commitPrepared(std::move(prepared),[](Store& store,PreparedDeviceKey& p,Actor actor){return commitDeviceKey(store,p,actor);});
     error_=result.error;if(!result.ok || !synchronise())return false;
     feed_.publish(session_,realisedGeneration_);return true;
+}
+bool ProjectDocument::validateNoSidechainCycle(std::string &error) {
+    // No model read or topology probe for songs without device keys.
+    SQLite::Statement keys(store_->db(), "SELECT 1 FROM routing WHERE enabled=1 AND kind='sidechain' "
+                                        "AND dst_kind='device' LIMIT 1");
+    return !keys.executeStep() || session_.validateRouting(rows::readModel(*store_), error, true);
 }
 bool ProjectDocument::setDeviceKeyGain(const DevicePanelData& target,double gainDb) {
     if(!deviceTargetCurrent(target.id,target.runtime,target.instance)) {
@@ -4819,7 +4967,7 @@ bool ProjectDocument::loadDrumSamples(std::int64_t track, std::int64_t rack, int
                                       std::span<const std::filesystem::path> files, std::int64_t nowUtc, bool layer) {
     if (refuseDuringExport()) return false;
     return finishSampleInstrument(prepareDrumSamples(*store_, track, rack, key, files, engineRate_, nowUtc,
-                                                     &audio::defaultDecodeCache(), retainedDeviceId(), layer));
+                                                     &audio::defaultDecodeCache(), retainedDeviceId(), layer, copyImportedMedia()));
 }
 bool ProjectDocument::loadSampleInstrument(std::int64_t track, const std::filesystem::path &file,
                                            std::int64_t nowUtc) {
@@ -4832,7 +4980,8 @@ bool ProjectDocument::loadSampleInstrument(std::int64_t track, const std::filesy
         return false;
     }
     auto prepared = prepareSampleInstrument(*store_, track, file, engineRate_, nowUtc, &audio::defaultDecodeCache(),
-                                            retainedDeviceId(), drop ? drop->device.uid : "org.adidaw.builtin.oneshot");
+                                            retainedDeviceId(), drop ? drop->device.uid : "org.adidaw.builtin.oneshot",
+                                            copyImportedMedia());
     if (!prepared.ok) {
         error_ = prepared.error.empty() ? "The sample instrument could not be loaded." : prepared.error;
         return false;
@@ -4879,7 +5028,7 @@ ProjectDocument::SampleAssignmentResult ProjectDocument::assignSampleWithIdentit
     std::string_view expectedHash) {
     // The decode cache takes every format the browser lists (AIFF, FLAC, MP3...), not WAV alone.
     auto prepared = prepareSampleAssignment(*store_, device, slot, file, engineRate_, nowUtc,
-                                            &audio::defaultDecodeCache(), expectedHash);
+                                            &audio::defaultDecodeCache(), expectedHash, copyImportedMedia());
     const bool sourceChanged = prepared.sourceChanged;
     if (commitSampleEdit(std::move(prepared)))
         return SampleAssignmentResult::Applied;
@@ -4890,7 +5039,7 @@ bool ProjectDocument::clearSample(std::int64_t device, std::int32_t slot) {
 }
 ProjectDocument::SampleEditJob ProjectDocument::sampleEditJob(std::int64_t device, std::int32_t slot,
                                                               const std::filesystem::path &file, std::int64_t nowUtc) const {
-    return {store_->path(), file, device, slot, nowUtc, engineRate_, OpJournal(*store_).headSeq(), {}};
+    return {store_->path(), file, device, slot, nowUtc, engineRate_, OpJournal(*store_).headSeq(), {}, copyImportedMedia()};
 }
 ProjectDocument::SampleEditJob ProjectDocument::colorCabDesignJob(std::int64_t device, dsp::ColorCabOptions options) const {
     auto job = sampleEditJob(device, 1, {}, 0);
@@ -4911,7 +5060,7 @@ PreparedSampleAssignment ProjectDocument::captureSampleEdit(const SampleEditJob 
     }
     auto prepared = job.colorCabOptions ? prepareColorCabDesign(*store, job.device, *job.colorCabOptions, job.rate)
                                      : prepareSampleAssignment(*store, job.device, job.slot, job.file, job.rate,
-                                                               job.importedUtc, &audio::defaultDecodeCache());
+                                                               job.importedUtc, &audio::defaultDecodeCache(), {}, job.copyIn);
     if (prepared.ok && (!prepared.options.expectHead || *prepared.options.expectHead != job.head)) {
         refused.error = "The project changed while the sample edit was starting.";
         return refused;
@@ -5410,14 +5559,18 @@ bool ProjectDocument::parameterGestureExpected(std::int64_t id, const std::strin
             // End the exact common owner issued to this surface. Sending a numeric-ID End to
             // a replacement would be unsafe; cancellation can retire a detached presentation
             // without invoking that obsolete SDK. A newer surface's owner is never cancelled.
-            const auto cancelled = parameterOps_.cancelPending(*held->second.owner, captureNowMs());
-            if (cancelled.status.ok()) surfaceGestures_.erase(held);
+            (void)parameterGesture(id, param, engine::ParamEventKind::Cancel, value);
         }
         error_ = "That device changed while it was being edited. Start a new edit.";
         return false;
     }
     const auto key = std::make_pair(id, param);
-    if (kind == engine::ParamEventKind::Begin && !surfaceGestures_.contains(key)) {
+    const auto held = surfaceGestures_.find(key);
+    if (kind == engine::ParamEventKind::Cancel &&
+        (held == surfaceGestures_.end() || held->second.instance != stamp))
+        return false;
+    if (kind == engine::ParamEventKind::Begin &&
+        (held == surfaceGestures_.end() || held->second.instance != stamp)) {
         for (const auto &pending : parameterOps_.pendingGestures())
             if (pending.deviceId == id && (pending.parameterId == param || pending.pairedParameterId == param)) {
                 error_ = "Another editor is still editing that parameter.";
@@ -5425,14 +5578,9 @@ bool ProjectDocument::parameterGestureExpected(std::int64_t id, const std::strin
             }
     }
     const bool taken = parameterGesture(id, param, kind, value);
-    if (taken && kind == engine::ParamEventKind::Begin) {
-        for (const auto &pending : parameterOps_.pendingGestures())
-            if (pending.deviceId == id && pending.parameterId == param && pending.owner) {
-                surfaceGestures_[key] = {stamp, pending.owner};
-                break;
-            }
-    }
-    if (taken && kind == engine::ParamEventKind::End) surfaceGestures_.erase(key);
+    if (taken && kind == engine::ParamEventKind::Begin)
+        if (auto opened = surfaceGestures_.find(key); opened != surfaceGestures_.end())
+            opened->second.instance = stamp;
     return taken;
 }
 bool ProjectDocument::parameterGesture(std::int64_t id, const std::string &param,
@@ -5454,10 +5602,35 @@ bool ProjectDocument::parameterGesture(std::int64_t id, const std::string &param
     const auto before = kind == engine::ParamEventKind::Begin
                             ? parameterOps_.pendingGestures()
                             : std::vector<engine::PendingParameterGesture>{};
+    if (kind == engine::ParamEventKind::Begin) {
+        if (const auto held = surfaceGestures_.find({id, param}); held != surfaceGestures_.end()) {
+            const bool stillPending = std::any_of(before.begin(), before.end(), [&](const auto &pending) {
+                return pending.owner && held->second.owner && pending.owner->sameOwner(*held->second.owner);
+            });
+            if (stillPending) {
+                error_ = "Another editor is still editing that parameter.";
+                return false;
+            }
+            surfaceGestures_.erase(held);
+        }
+    }
     // Explicit configuration uses this same owner, transaction and exact-runtime
     // path without treating the setting as automatable. Other non-automatable
     // parameters remain read-only.
-    const auto *instance = session_.instanceFor(id);
+    auto *instance = session_.instanceFor(id);
+    if (instance && instance->listeningOnlyParam(param)) {
+        if (kind == engine::ParamEventKind::Begin || kind == engine::ParamEventKind::End) {
+            error_.clear();
+            return true;
+        }
+        if (kind != engine::ParamEventKind::Value || !std::isfinite(normalized) || normalized < 0 || normalized > 1)
+            return false;
+        if (!instance->setParam(param, device::ParamValue::fromNormalized(normalized)))
+            return false;
+        feed_.publish(session_, realisedGeneration_);
+        error_.clear();
+        return true;
+    }
     bool configuration = false;
     if (instance)
         for (std::int32_t i = 0; i < instance->paramCount(); ++i)
@@ -5466,8 +5639,35 @@ bool ProjectDocument::parameterGesture(std::int64_t id, const std::string &param
                 break;
             }
     const auto key=std::make_pair(id,param);
-    if(kind==engine::ParamEventKind::End && parameterWrites_.contains(key))
-        return commitParameterAutomation(id,param);
+    if (kind == engine::ParamEventKind::Cancel) {
+        // Cancel only the owner issued on Begin, even if a different edit now has this ID.
+        const auto held = surfaceGestures_.find(key);
+        if (held == surfaceGestures_.end()) return false;
+        const auto owner = held->second.owner;
+        // Stop and Save close every remaining write. Discard this one even
+        // if the device needs another frame to accept its original value.
+        const auto restoreLane = std::exchange(held->second.unoverriddenLane, std::nullopt);
+        const bool cancelled = releaseParameterPreview(owner);
+        if (cancelled) surfaceGestures_.erase(held);
+        if (const auto pass = parameterWrites_.find(key); pass != parameterWrites_.end() &&
+            pass->second.owner && owner->sameOwner(*pass->second.owner)) {
+            if (const auto lane = pass->second.suspendedLane)
+                session_.finishAutomationWrite(*lane, !pass->second.wasOverridden);
+            parameterWrites_.erase(pass);
+        }
+        if (restoreLane && session_.overriddenLanes().contains(*restoreLane))
+            (void)session_.reenableAutomation(*restoreLane);
+        followOverrides();
+        if (!cancelled) return false;
+        feed_.publish(session_, realisedGeneration_);
+        error_.clear();
+        return true;
+    }
+    if(kind==engine::ParamEventKind::End && parameterWrites_.contains(key)) {
+        const bool committed = commitParameterAutomation(id,param);
+        if (committed) surfaceGestures_.erase(key);
+        return committed;
+    }
     AutomationPass *write=nullptr;
     bool created=false;
     engine::Session::DriverClock clock;
@@ -5503,7 +5703,8 @@ bool ProjectDocument::parameterGesture(std::int64_t id, const std::string &param
             pass.value(clock,std::clamp(normalized,0.0,1.0));
             pass.touched=true;
         } else if(found!=parameterWrites_.end() && created) {
-            if(const auto lane=found->second.suspendedLane)session_.finishAutomationWrite(*lane,false);
+            if(const auto lane=found->second.suspendedLane)
+                session_.finishAutomationWrite(*lane,!found->second.wasOverridden);
             parameterWrites_.erase(found);
         }
     }
@@ -5525,6 +5726,11 @@ bool ProjectDocument::parameterGesture(std::int64_t id, const std::string &param
         // untouched, and never send an End to an authored id's replacement.
         (void)parameterOps_.cancelPending(*newOwner, captureNowMs());
     }
+    if (committed && newOwner) {
+        const auto lane = configuration ? std::nullopt : activeDeviceAutomationLane(*store_, session_, id, param);
+        surfaceGestures_[key] = {0, newOwner, lane};
+    }
+    if (committed && taken && kind == engine::ParamEventKind::End) surfaceGestures_.erase(key);
     // A value taken overrode its lane with no op (ADR-0162): the snapshot says so before any
     // frame, so Re-Enable Automation lights with the knob's move.
     followOverrides();
@@ -5550,16 +5756,35 @@ bool ProjectDocument::parameterPairGestureExpected(std::int64_t id, const engine
     const auto owns = [&](const AutomationPass &pass) {
         return owner && pass.owner && owner->sameOwner(*pass.owner);
     };
+    const auto forgetPair = [&] {
+        std::erase_if(pairAutomation_, [&](const PairAutomation &entry) {
+            const auto locked = entry.owner.lock();
+            return !locked || (owner && owner->sameOwner(*locked));
+        });
+    };
     const auto cancel = [&] {
         if (!owner) return true;
-        // Cancel can clear the token. Discard only the passes opened by this drag.
+        const auto heldOwner = owner;
+        const bool cancelled = parameterOps_.uiParameterPairEvent(id, values, Event::Cancel, now, owner, requests);
+        // A busy preview remains owned for retry. Its two recording passes
+        // must already be gone when Stop or Save next closes the writes.
         std::erase_if(parameterWrites_, [&](const auto &entry) {
-            if (!owns(entry.second)) return false;
+            if (!entry.second.owner || !heldOwner->sameOwner(*entry.second.owner)) return false;
             if (const auto lane = entry.second.suspendedLane)
-                session_.finishAutomationWrite(*lane, false);
+                session_.finishAutomationWrite(*lane, !entry.second.wasOverridden);
             return true;
         });
-        return parameterOps_.uiParameterPairEvent(id, values, Event::Cancel, now, owner, requests);
+        std::erase_if(pairAutomation_, [&](const PairAutomation &entry) {
+            const auto locked = entry.owner.lock();
+            if (!locked) return true;
+            if (!heldOwner->sameOwner(*locked)) return false;
+            for (const auto lane : {entry.firstLane, entry.secondLane})
+                if (lane && session_.overriddenLanes().contains(*lane))
+                    (void)session_.reenableAutomation(*lane);
+            return true;
+        });
+        followOverrides();
+        return cancelled;
     };
     if (event == Event::Cancel) {
         const bool cancelled = cancel();
@@ -5614,6 +5839,11 @@ bool ProjectDocument::parameterPairGestureExpected(std::int64_t id, const engine
             }
         }
     }
+    std::optional<std::int64_t> firstLane, secondLane;
+    if (event == Event::Begin || resume) {
+        firstLane = activeDeviceAutomationLane(*store_, session_, id, values[0].first);
+        secondLane = activeDeviceAutomationLane(*store_, session_, id, values[1].first);
+    }
     const bool taken = (!resume || parameterOps_.uiParameterPairEvent(id, values, Event::Begin, now, owner, requests)) &&
                        parameterOps_.uiParameterPairEvent(id, values, event, now, owner, requests);
     const bool committed = commitCaptured(requests);
@@ -5623,6 +5853,10 @@ bool ProjectDocument::parameterPairGestureExpected(std::int64_t id, const engine
         feed_.publish(session_, realisedGeneration_);
         if (committed) error_ = "The plug-in did not take the paired edit.";
         return false;
+    }
+    if ((event == Event::Begin || resume) && owner) {
+        std::erase_if(pairAutomation_, [](const PairAutomation &entry) { return entry.owner.expired(); });
+        pairAutomation_.push_back({owner, firstLane, secondLane});
     }
     if (writing) {
         for (std::size_t axis = 0; axis < values.size(); ++axis) {
@@ -5645,6 +5879,7 @@ bool ProjectDocument::parameterPairGestureExpected(std::int64_t id, const engine
             const auto found = parameterWrites_.find({id, axis.first});
             if (found == parameterWrites_.end() || !owns(found->second)) continue;
             if (!commitParameterAutomation(id, axis.first)) return false;
+            forgetPair();
             owner.reset();
             return true;
         }
@@ -5661,6 +5896,7 @@ bool ProjectDocument::parameterPairGestureExpected(std::int64_t id, const engine
             error_ = result.error;
             return false;
         }
+        forgetPair();
         owner.reset();
         if (!synchronise()) return false;
         feed_.publish(session_, realisedGeneration_);
@@ -5683,7 +5919,7 @@ std::string ProjectDocument::refusalReason(std::int64_t id, const std::string &p
         return "The plug-in has no parameter \"" + param + "\".";
     if (descriptor->missing)
         return "The plug-in no longer has the parameter \"" + descriptor->name + "\".";
-    if (!descriptor->automatable && !descriptor->configurable)
+    if (!descriptor->automatable && !descriptor->configurable && !instance->listeningOnlyParam(param))
         return "The plug-in does not let \"" + descriptor->name + "\" be edited from here.";
     return "The plug-in did not take the value.";
 }
@@ -5694,20 +5930,32 @@ void ProjectDocument::configureGraphWorkers(std::function<std::uint32_t(std::int
 }
 void ProjectDocument::prepare(double rate, std::int32_t frames) {
     deviceStopped_.store(false, std::memory_order_release);
-    engineRate_ = rate;
-    engineFrames_ = frames;
+    const bool wasSelection = session_.transport().playing() && session_.transport().playbackRemaining() > 0;
     if (graphWorkerCount_)
         session_.prepareWithGraphWorkers(rate, frames, graphWorkerCount_(frames), graphWorkerMinimumFrames_);
     else
         session_.prepare(rate, frames);
+    if (session_.deviceFormatReady()) {
+        engineRate_ = rate;
+        engineFrames_ = frames;
+        if (mailbox_.sampleRate() != rate) {
+            mailbox_.setSampleRate(rate);
+            mailbox_.publish(session_.transport(), {}, wasSelection && !session_.transport().playing());
+        }
+    }
     // SC-384: the engine refuses a format outside 44.1 to 768 kHz or above 4096 frames (ADR-0157), and the
     // reason stayed inside the session while the window showed nothing. It is said in plain words.
     std::string problem;
-    const auto hz = static_cast<long long>(std::llround(rate));
-    if (!(rate >= 44100.0) || rate > 768000.0)
-        problem = "ADI cannot run at " + std::to_string(hz) + " Hz: it needs 44.1 kHz to 768 kHz. Choose another "
-                  "sample rate in Settings > Audio.";
-    else if (frames > 4096)
+    if (!std::isfinite(rate) || rate < 0. || rate > std::numeric_limits<int>::max())
+        problem = "Choose a sample rate between 44.1 kHz and 768 kHz in Settings > Audio.";
+    else if (rate < 44100.0 || rate > 768000.0)
+        problem = "ADI cannot run at " + std::to_string(std::llround(rate)) + " Hz: it needs 44.1 kHz to 768 kHz. "
+                  "Choose another sample rate in Settings > Audio.";
+    else if (!engine::supportedDeviceRate(rate))
+        problem = "Choose a whole-number sample rate in Settings > Audio.";
+    else if (frames <= 0)
+        problem = "Choose a Buffer Size between 1 and 4096 samples in Settings > Audio.";
+    else if (!engine::supportedDeviceBuffer(frames))
         problem = "ADI cannot run with a buffer of " + std::to_string(frames) + " samples: 4096 at most. Choose a "
                   "smaller Buffer Size in Settings > Audio.";
     {
@@ -5717,7 +5965,6 @@ void ProjectDocument::prepare(double rate, std::int32_t frames) {
             formatPending_ = problem;
         }
     }
-    mailbox_.setSampleRate(rate);
     refreshLimiterReductionSources();
     analysis_->refreshSources(true);
 }
@@ -5731,6 +5978,12 @@ void ProjectDocument::release() {
     mailbox_.publish(session_.transport(), {});
     playbackActivity_.release();
     deviceStopped_.store(true, std::memory_order_release);
+}
+void ProjectDocument::stopDetachedTransport() noexcept {
+    if (!deviceStopped_.load(std::memory_order_acquire))
+        return;
+    mailbox_.stopDetached(session_.transport());
+    playbackActivity_.release();
 }
 bool ProjectDocument::landTakeHere() {
     return waitForTake(false);
@@ -5754,7 +6007,8 @@ bool ProjectDocument::waitForTake(bool forceDetached) {
     }
     return true;
 }
-void ProjectDocument::recordMixerValues(std::vector<AutomationPass> &mixerWrites,std::span<const OpRequest> requests) {
+void ProjectDocument::recordMixerValues(std::vector<AutomationPass> &mixerWrites,std::span<const OpRequest> requests,
+                                        const gesture::RelativeScalarSelection &selection,double coordinate) {
     engine::Session::DriverClock clock;
     if(!session_.automationArmed() || !recording_ || !session_.readDriverClock(clock) || !clock.playing)return;
     // A relative preview omits values on their exact origin. Existing write
@@ -5779,6 +6033,54 @@ void ProjectDocument::recordMixerValues(std::vector<AutomationPass> &mixerWrites
         found->value(clock,request.payload.at(request.payload.contains("db")?"db":"pan").get<double>());
         // Preview already established that the native value differs.
         found->touched=true;
+    }
+    // If the first touch on an actively automated control (driver or co-selected)
+    // lands directly on its saved baseline, preview emitted no SQL op; record
+    // that baseline value into the active lane anyway.
+    const auto *opType=driverOpType(selection.kind);
+    const auto [ownerKind,paramRef]=automationEndpoint(selection.kind);
+    const auto snapshot=view_.committed();
+    if(!opType || ownerKind.empty() || !snapshot)return;
+    const bool grouped=std::find(selection.selected.begin(),selection.selected.end(),selection.driver)!=
+                       selection.selected.end();
+    const auto findStart=[&](std::int64_t id) -> std::optional<double> {
+        const auto it=std::find_if(selection.startCoordinates.begin(),selection.startCoordinates.end(),
+                                   [id](const auto &pair){return pair.first==id;});
+        if(it==selection.startCoordinates.end())return std::nullopt;
+        return std::clamp(it->second,selection.domain.minimum,selection.domain.maximum);
+    };
+    double driverStart=coordinate;
+    if(const auto started=findStart(selection.driver)) {
+        driverStart=*started;
+    } else {
+        OpRequest driverReq;
+        driverReq.opType=opType;
+        driverReq.payload={{"id",selection.driver}};
+        if(const auto driverLane=mixerLane(*store_,driverReq))
+            driverStart=std::clamp(driverLane->defaultValue,selection.domain.minimum,selection.domain.maximum);
+    }
+    const double change=coordinate-driverStart;
+    const auto recordBaselineIfActive=[&](std::int64_t id) {
+        const auto *active=laneOf(*snapshot,ownerKind,id,paramRef);
+        if(!active || session_.overriddenLanes().contains(active->id) || !hasAuthoredPoints(*active))return;
+        OpRequest synthetic;
+        synthetic.opType=opType;
+        synthetic.payload={{"id",id}};
+        const auto lane=mixerLane(*store_,synthetic);
+        if(!lane)return;
+        const bool tracked=std::any_of(mixerWrites.begin(),mixerWrites.end(),
+                                       [&](const auto &pass){return sameLane(pass.target,*lane);});
+        if(tracked || isParkedSilencePeer(selection,id,lane->defaultValue))return;
+        if(id!=selection.driver && !findStart(id) && change==0.0)return;
+        auto &pass=mixerWrites.emplace_back();
+        pass.target=*lane;
+        pass.value(clock,lane->defaultValue);
+        pass.touched=true;
+    };
+    if(grouped) {
+        for(const auto id:selection.selected)recordBaselineIfActive(id);
+    } else {
+        recordBaselineIfActive(selection.driver);
     }
 }
 
@@ -5849,7 +6151,7 @@ bool ProjectDocument::commitAutomation(std::vector<AutomationPass> passes,std::v
                 !filter_scale::expanded(store_->db(), laneId, &rows)) {
                 // Decide once for the whole take, including earlier loop passes.
                 const bool dual = std::ranges::any_of(pass.spans, [](const auto& span) {
-                    return std::ranges::any_of(span, [](const auto& point) { return point.value >= .95; });
+                    return std::ranges::any_of(span.points, [](const auto& point) { return point.value >= .95; });
                 });
                 if (dual || (!previous && pass.target.defaultValue >= .95)) {
                     if (previous) filter_scale::promote(store_->db(), rows, laneId, ids.next("extensions"));
@@ -5860,21 +6162,22 @@ bool ProjectDocument::commitAutomation(std::vector<AutomationPass> passes,std::v
                         rows.set("automation_lanes", laneId, *lane);
                     }
                     for (auto& span : pass.spans)
-                        for (auto& point : span) point.value = filter_scale::previous(point.value);
+                        for (auto& point : span.points) point.value = filter_scale::previous(point.value);
                 }
             }
             const int base=lane->at("time_base");
-            auto native=[&](std::int64_t sample) {
-                const auto nanos=edit::nanosFromSeconds(static_cast<double>(sample)/engineRate_);
-                return base==0?time.ticks(nanos):nanos;
-            };
             for(auto &span:pass.spans) {
-                if(span.empty())continue;
+                if(span.points.empty())continue;
+                const double rate = span.sampleRate > 0 ? span.sampleRate : engineRate_;
+                auto native=[&](std::int64_t sample) {
+                    const auto nanos=edit::nanosFromSeconds(static_cast<double>(sample)/rate);
+                    return base==0?time.ticks(nanos):nanos;
+                };
                 std::vector<automation::NativeSpliceKnot> replacement;
-                const auto first=native(span.front().time);
-                const auto last=native(std::max(span.back().time,edit::addTime(span.front().time,1)));
+                const auto first=native(span.points.front().time);
+                const auto last=native(std::max(span.points.back().time,edit::addTime(span.points.front().time,1)));
                 if(first>=last)continue;
-                for(auto point:span) {
+                for(auto point:span.points) {
                     point.time=native(point.time);
                     if(!replacement.empty() && replacement.back().point.time==point.time)replacement.back().point=point;
                     else replacement.push_back({point,{}});
@@ -5882,7 +6185,7 @@ bool ProjectDocument::commitAutomation(std::vector<AutomationPass> passes,std::v
                 if(replacement.back().point.time<last) {
                     auto end=replacement.back();end.point.time=last;replacement.push_back(end);
                 }
-                automation::stageEnvelopeSplice(*store_,rows,ids,time,laneId,first,last,replacement,engineRate_);
+                automation::stageEnvelopeSplice(*store_,rows,ids,time,laneId,first,last,replacement,rate);
             }
         }
         auto changes=rows.changes();
@@ -5926,8 +6229,12 @@ std::optional<ProjectDocument::AutomationPass> ProjectDocument::prepareParameter
 void ProjectDocument::suspendParameterAutomation(AutomationPass &pass) {
     if(pass.suspendedLane)return;
     if(const auto lane=matchingLane(*store_,pass.target);lane>0) {
+        const bool wasOverridden = session_.overriddenLanes().contains(lane);
         (void)session_.beginAutomationWrite(lane);
-        if(session_.writingAutomationLanes().contains(lane))pass.suspendedLane=lane;
+        if(session_.writingAutomationLanes().contains(lane)) {
+            pass.suspendedLane=lane;
+            pass.wasOverridden=wasOverridden;
+        }
     }
 }
 
@@ -6046,12 +6353,17 @@ bool ProjectDocument::beginMixerDrag(const gesture::RelativeScalarSelection &sel
     gesture::Spec spec;
     spec.strategy = gesture::Strategy::LiveValues;
     spec.label = label;
-    auto begun = coordinator_->begin(spec, gesture::relativeScalarProducer(selection));
+    auto resolvedSelection = selection;
+    populateAutomatedOrigins(resolvedSelection, view_.current().get(), session_, mailbox_);
+    auto begun = coordinator_->begin(spec, gesture::relativeScalarProducer(resolvedSelection));
     if (!begun.status.ok() || !begun.session) {
         error_ = begun.status.message.empty() ? "The drag could not begin." : begun.status.message;
         return false;
     }
-    mixerDrags_[binding].session = std::move(begun.session);
+    auto &slot = mixerDrags_[binding];
+    slot.session = std::move(begun.session);
+    slot.selection = std::move(resolvedSelection);
+    slot.moved = false;
     if (realised && realisedGeneration_ != view_.generation() && session_.realisedAppliedSequence() == sequence &&
         appliedSource(*store_).sequence() == sequence) {
         // Beginning may have adopted a newer committed image for the preview.
@@ -6084,8 +6396,9 @@ bool ProjectDocument::mixerDrag(double coordinate, std::optional<std::int64_t> b
     }
     if (realised && committed == view_.committedGeneration())
         realisedGeneration_ = view_.generation();
+    open->second.moved = true;
     if (updated.preview)
-        recordMixerValues(open->second.writes, updated.preview->requests());
+        recordMixerValues(open->second.writes, updated.preview->requests(), open->second.selection, coordinate);
     error_.clear();
     return true;
 }
@@ -6104,6 +6417,8 @@ bool ProjectDocument::endMixerDrag(std::optional<std::int64_t> binding) {
         return false;
     auto drag = std::move(open->second.session);
     auto mixerWrites = std::move(open->second.writes);
+    const auto selection = std::move(open->second.selection);
+    const bool moved = open->second.moved;
     mixerDrags_.erase(open);
     if(!mixerWrites.empty()) {
         std::vector<OpRequest> other;
@@ -6128,15 +6443,79 @@ bool ProjectDocument::endMixerDrag(std::optional<std::int64_t> binding) {
     const bool realised = realisedGeneration_ == view_.generation();
     const auto sequence = session_.realisedAppliedSequence();
     const auto graph = session_.graph().stats().published;
+    // Override any moved automated lane landing on its saved baseline before
+    // drag->commit() clears preview so audio never reverts between clear and rebuild.
+    const auto overrideSavedLanes = [&](const std::shared_ptr<const gesture::Preview> &preview,
+                                        std::vector<std::int64_t> &newlyOverridden) {
+        const auto [ownerKind, paramRef] = automationEndpoint(selection.kind);
+        const auto snapshot = view_.committed();
+        if (!snapshot || ownerKind.empty())
+            return;
+        const auto *opType = driverOpType(selection.kind);
+        const bool grouped = std::find(selection.selected.begin(), selection.selected.end(), selection.driver) !=
+                             selection.selected.end();
+        const auto hasPendingOp = [&](std::int64_t id) {
+            if (!preview || !opType)
+                return false;
+            return std::any_of(preview->requests().begin(), preview->requests().end(), [&](const OpRequest &req) {
+                return req.opType == opType && req.payload.contains("id") &&
+                       req.payload.at("id").is_number_integer() &&
+                       req.payload.at("id").get<std::int64_t>() == id;
+            });
+        };
+        const auto overrideIfActive = [&](std::int64_t id) {
+            if (hasPendingOp(id))
+                return;
+            const auto *lane = laneOf(*snapshot, ownerKind, id, paramRef);
+            if (!lane || !hasAuthoredPoints(*lane) || session_.overriddenLanes().contains(lane->id))
+                return;
+            if (id != selection.driver && selection.domain.silence) {
+                double savedNative = selection.domain.minimum;
+                if (ownerKind == "track") {
+                    const auto *track = snapshot->findTrack(id);
+                    if (!track)
+                        return;
+                    savedNative = track->volumeDb;
+                } else if (ownerKind == "routing") {
+                    const auto route = std::find_if(snapshot->sends.begin(), snapshot->sends.end(),
+                                                    [id](const auto &s) { return s && s->id == id; });
+                    if (route == snapshot->sends.end())
+                        return;
+                    savedNative = (*route)->gainDb;
+                }
+                if (isParkedSilencePeer(selection, id, savedNative))
+                    return;
+            }
+            if (session_.overrideAutomationLane(lane->id))
+                newlyOverridden.push_back(lane->id);
+        };
+        if (grouped) {
+            for (const auto id : selection.selected)
+                overrideIfActive(id);
+        } else {
+            overrideIfActive(selection.driver);
+        }
+    };
+    std::vector<std::int64_t> preOverridden;
+    if (moved)
+        overrideSavedLanes(drag->preview(), preOverridden);
     const auto outcome = drag->commit();
     if (!outcome.status.ok()) {
         error_ = outcome.status.message;
         (void)drag->cancel(); // nothing written: the values go back
+        for (const auto laneId : preOverridden)
+            (void)session_.reenableAutomation(laneId);
         synchronise();
+        republishMixerDrags();
         return false;
     }
+    std::vector<std::int64_t> postOverridden;
+    if (moved)
+        overrideSavedLanes(nullptr, postOverridden);
+    const bool overrodeSaved = !preOverridden.empty() || !postOverridden.empty();
     const auto currentSequence = session_.realisedAppliedSequence();
-    const bool direct = outcome.semanticNoOp ? currentSequence == sequence : currentSequence == sequence + 1;
+    const bool direct = !overrodeSaved && (outcome.semanticNoOp ? currentSequence == sequence
+                                                                : currentSequence == sequence + 1);
     if (realised && direct && outcome.presentation.state == gesture::PresentationState::Current &&
         currentSequence == appliedSource(*store_).sequence() && session_.graph().stats().published == graph) {
         // Native promotion already installed the committed rows and view.
@@ -6144,6 +6523,7 @@ bool ProjectDocument::endMixerDrag(std::optional<std::int64_t> binding) {
     } else {
         view_.refresh(*store_, session_.overriddenLanes());
         synchronise();
+        republishMixerDrags();
     }
     error_.clear();
     return true;
@@ -6170,6 +6550,7 @@ void ProjectDocument::cancelMixerDrag(std::optional<std::int64_t> binding) {
     mixerDrags_.erase(open);
     (void)drag->cancel();
     synchronise();
+    republishMixerDrags();
 }
 void ProjectDocument::process(const engine::AudioIo &io) noexcept {
     externalInputMeter_->measure(io);
@@ -6217,7 +6598,7 @@ bool ProjectDocument::setPhaseNudge(int direction) {
             return true;
         phaseNudgeDirection_ = 0;
         if (mailbox_.playing()) {
-            const auto tick = std::max<std::int64_t>(0, session_.beginRender().tickAtSample(mailbox_.position()));
+            const auto tick = std::max<std::int64_t>(0, session_.tickAtSample(mailbox_.position()));
             return session_.setExternalTempoAt(*store_, std::nullopt, tick);
         }
         if (performedTempoActive_) {
@@ -6228,7 +6609,7 @@ bool ProjectDocument::setPhaseNudge(int direction) {
     }
     if (exporting() || recording_ || landing_ || !mailbox_.playing())
         return false;
-    const auto tick = std::max<std::int64_t>(0, session_.beginRender().tickAtSample(mailbox_.position()));
+    const auto tick = std::max<std::int64_t>(0, session_.tickAtSample(mailbox_.position()));
     const auto shown = view_.current();
     const double baseBpm = (shown && shown->tempo) ? shown->tempo->bpmAt(tick) : 120.0;
     const double nudged = std::clamp(baseBpm * (dir < 0 ? 0.96 : 1.04), 20.0, 999.0);
@@ -6244,6 +6625,10 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
     if (refuseDuringExport()) return false;
     if (recording_ || landing_) {
         error_ = recording_ ? "Recording is already running." : "The last take is still being saved.";
+        return false;
+    }
+    if (!session_.deviceFormatReady()) {
+        error_ = "Choose a supported sample rate and Buffer Size in Settings > Audio before recording.";
         return false;
     }
     if (performedTempoActive_) {
@@ -6272,7 +6657,7 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
             error_ = "Arm a track to record into it.";
             return false;
         }
-        if (deviceStopped_.load(std::memory_order_acquire)) {
+        if (deviceStopped_.load(std::memory_order_acquire) || !session_.live()) {
             error_ = "Recording needs an active audio device.";
             return false;
         }
@@ -6302,12 +6687,17 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
         error_ = "The audio device has no inputs to record from. Choose an input device in the Settings' Audio page.";
         return false;
     }
-    if (deviceStopped_.load(std::memory_order_acquire)) {
+    if (deviceStopped_.load(std::memory_order_acquire) || !session_.live()) {
         error_ = "Recording needs an active audio device.";
         return false;
     }
     engine::AudioRecordingSpec spec;
-    const auto playingSample = playing ? std::optional{mailbox_.position()} : std::nullopt;
+    // Scrub and Continue prepare the writer before the driver gets Play.
+    // While stopped use the actual target, independent of the song start override.
+    std::optional<std::int64_t> playingSample;
+    if (playing)
+        playingSample = mailbox_.desiredPlaying() || !current->tempo ? mailbox_.position()
+            : TransportMailbox::locateSample(*current->tempo, insertTick, engineRate_);
     if (current->transport.loopEnabled && !session_.recordingStartsAfterLoop(insertTick, playingSample) &&
         !session_.configureArrangementLoopRecording(spec, error_))
         return false;
@@ -6339,6 +6729,11 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
             timing.monitor = session_.midiRecordMonitor(track);
         }
     }
+    if ((!armed.audio.empty() || (midi && recordingRecoveryEnabled_ && recordFolder.empty())) &&
+        store_->projectFileMoved()) {
+        error_ = kProjectMoved;
+        return false;
+    }
     spec.workFolder = media::projectFolder(*store_);
     if ((!armed.audio.empty() || recordingRecoveryEnabled_) && !recordFolder.empty()) {
         if (recordFolder.find('\0') != std::string::npos) {
@@ -6355,6 +6750,7 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
     // A loop pass is corrected too: it reads the shared file the round trip later (loopPassPlacement).
     // Delay compensation sends Main out the song's delay late (a slow device anywhere), and the player
     // plays to what they hear: the input arrives that much later too (SC-694).
+    const auto *realized = session_.graph().current();
     const auto *graph = session_.graph().currentGraph();
     const std::int64_t songDelay = (graph && graph->delayCompensation()) ? graph->latencySamples() : 0;
     spec.placementOffsetSamples = deviceLatencySamples + songDelay;
@@ -6366,7 +6762,10 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
     spec.ringFrames = std::max<std::uint32_t>(spec.sampleRate * 2, spec.maxFrames * 8);
     for (const auto id : armed.audio) {
         if (const auto* input = stagedAudioInput(id)) {
-            spec.targets.push_back({id, {0, 1}, 0, engine::RecordingSource::TrackTap, *input});
+            const auto tap = realized ? realized->recordingTapFor(id, *input) : engine::kInvalidNode;
+            const std::int64_t tapDelay = (graph && graph->delayCompensation() && tap != engine::kInvalidNode)
+                ? graph->outputLatencyOf(tap).value_or(std::int64_t{0}) : 0;
+            spec.targets.push_back({id, {0, 1}, tapDelay, engine::RecordingSource::TrackTap, *input});
             continue;
         }
         const auto *track = current->findTrack(id);
@@ -6581,7 +6980,12 @@ void ProjectDocument::pollRecording(bool deviceStopped) {
         audioTake_ = session_.recording().poll(deviceStopped);
     const bool midiDone = !midiRecording_ || midiRecording_->finished();
     const bool audioDone = !recordingAudio_ || audioTake_.has_value();
-    if ((midiRecording_ && midiDone) || (recordingAudio_ && audioDone))
+    // MIDI completes at Punch Out. Delayed input may still belong to the
+    // punch, so let an active audio take collect its own compensated tail.
+    const bool collectingTail = !deviceStopped && recordingAudio_ && !audioDone && midiRecording_ &&
+        midiRecording_->state == engine::MidiCaptureState::Complete && midiRecording_->punchWindow.out &&
+        session_.recording().acceptedFrames() > 0;
+    if ((midiRecording_ && midiDone && !collectingTail) || (recordingAudio_ && audioDone))
         stopRecording();
     if (midiDone && audioDone) {
         captureReady_.store(false, std::memory_order_release);
@@ -6713,6 +7117,7 @@ std::string recordedTakeMessage(std::size_t clips, const std::string &audioProbl
         message += (hasMidi ? " MIDI recording ended: " : " MIDI was not kept: ") + midiProblem + ".";
     return message;
 }
+constexpr auto captureMidiHint = " Try Capture MIDI for recent input. With playback stopped, it starts at the cursor.";
 std::string attachmentFailure(const engine::AudioRecordingResult &recorded, const std::string &error) {
     return "Could not add the recorded take. " + error + "." + recordingGapNotice(recorded) +
            recordingGaps(recorded) + retainedCaptureLocation(recorded);
@@ -6776,9 +7181,18 @@ void ProjectDocument::finishMidiTake(const MidiRecording &midi, const recording:
         outcome.message += " Record Quantize could not be applied: " + problem + ".";
 }
 ProjectDocument::TakeLanded ProjectDocument::commitMidiTake(MidiRecording &midi, const std::string &audioProblem,
-                                                            const std::string &audioLocation) {
+                                                            const std::string &audioLocation,
+                                                            std::string *midiRefusal) {
     const auto fail = [&](const std::string &why) -> TakeLanded {
-        return {false, {}, "Could not add the recorded take. " + why + "." + audioLocation, false};
+        if (midiRefusal)
+            *midiRefusal = why;
+        auto message = "Could not add the recorded take. " + why + ".";
+        if (!audioProblem.empty())
+            message += " Audio recording ended: " + audioProblem + ".";
+        message += audioLocation;
+        if (!audioProblem.empty() && !store_->readOnly() && midi.canTryCapture(session_))
+            message += captureMidiHint;
+        return {false, {}, std::move(message), false};
     };
     TakeLanded outcome;
     try {
@@ -6828,13 +7242,24 @@ ProjectDocument::TakeLanded ProjectDocument::commitMidiTake(MidiRecording &midi,
 }
 ProjectDocument::TakeLanded ProjectDocument::keepMidiWithoutAudio(MidiRecording &midi,
                                                                   const engine::AudioRecordingResult &recorded,
-                                                                  const std::string &reason) {
+                                                                  const std::string &reason, bool outsideRange) {
     const auto location = retainedCaptureLocation(recorded);
-    auto outcome = commitMidiTake(midi, {}, location);
-    if (!outcome.ok)
-        return {false, {}, attachmentFailure(recorded, reason), false};
-    outcome.message += " The MIDI was added. The audio could not be added: " + reason + "." +
-                       recordingGapNotice(recorded) + recordingGaps(recorded) + location;
+    std::string midiRefusal;
+    auto outcome = commitMidiTake(midi, {}, location, &midiRefusal);
+    if (!outcome.ok) {
+        outcome.message = attachmentFailure(recorded, reason);
+        if (!midiRefusal.empty()) {
+            outcome.message += " The MIDI could not be added. " + midiRefusal + ".";
+            if (!store_->readOnly() && midi.canTryCapture(session_))
+                outcome.message += captureMidiHint;
+        }
+        return outcome;
+    }
+    if (outsideRange)
+        outcome.message += " Audio stayed in the recording folder because " + reason + "." + location;
+    else
+        outcome.message += " The MIDI was added. The audio could not be added: " + reason + "." +
+                           recordingGapNotice(recorded) + recordingGaps(recorded) + location;
     outcome.audioRefused = true;
     return outcome;
 }
@@ -6852,8 +7277,7 @@ ProjectDocument::TakeLanded ProjectDocument::captureRecentMidi(std::int64_t posi
     if (!session_.readMidiHistories(histories, outcome.message)) return outcome;
     std::erase_if(histories, [this](const auto& history) {
         if (std::any_of(history.events.begin(), history.events.end(), [](const auto& event) {
-                return event.event.type == engine::EventType::NoteOn || event.event.type == engine::EventType::Controller ||
-                       capture::isChannelPitchWheel(event.event);
+                return capture::canStartCapture(event.event);
             })) return false;
         session_.consumeMidiHistories(std::span(&history, 1));
         return true;
@@ -7088,6 +7512,7 @@ void ProjectDocument::landTake() {
             if (hasMidi)
                 take.midi = std::move(midi);
             take.midiProblem = std::move(midiProblem);
+            if (store_->projectFileMoved()) throw std::runtime_error(kProjectMoved);
             take.startStaging(media::projectFolder(*store_));
         } catch (const std::exception &error) {
             const auto publication = std::move(takePublication_);
@@ -7128,13 +7553,7 @@ void ProjectDocument::pollTakePublication() {
                          : TakeLanded{false, {}, attachmentFailure(take.recorded, error), false});
     };
     const auto keepPlaceableMidi = [&](const std::string &reason) {
-        const auto location = retainedCaptureLocation(take.recorded);
-        auto outcome = commitMidiTake(*take.midi, {}, location);
-        if (outcome.ok) {
-            outcome.message += " Audio stayed in the recording folder because " + reason + "." + location;
-            outcome.audioRefused = true;
-        }
-        finish(std::move(outcome));
+        finish(keepMidiWithoutAudio(*take.midi, take.recorded, reason, true));
     };
     const auto ready = [](auto &task) { return task.wait_for(std::chrono::seconds(0)) == std::future_status::ready; };
     const auto preparePlacement = [&] {
@@ -7188,6 +7607,7 @@ void ProjectDocument::pollTakePublication() {
             const auto refreshed = recording::refreshStagedCommit(*store_, take.staged, edit, take.ids, midi.linear(),
                                                                   take.recorded.placementOffsetSamples, recordEdgeFades_);
             if (refreshed == recording::StagedRefresh::restage && !take.retried) {
+                if (store_->projectFileMoved()) throw std::runtime_error(kProjectMoved);
                 take.retried = true;
                 take.startStaging(media::projectFolder(*store_));
                 return;

@@ -41,6 +41,47 @@ struct ExportTrack {
     bool frozen = false;
     bool hardwareMidi = false; // plays through a hardware MIDI output: admitted to a batch by name
 };
+// A tick on the project's tempo map as a sample at `rate`.
+inline std::int64_t exportSample(const engine::TempoMap &tempo, std::int64_t ticks, double rate) noexcept {
+    const double s = tempo.ticksToSeconds(ticks) * rate;
+    if (!std::isfinite(s) || s < 0)
+        return 0;
+    return s >= static_cast<double>(std::numeric_limits<std::int64_t>::max()) ? std::numeric_limits<std::int64_t>::max()
+                                                                             : static_cast<std::int64_t>(std::llround(s));
+}
+// Keep the two clocks until the format card chooses its rate. Locators and
+// beat-based clips end on ticks, linear audio on exact nanoseconds.
+struct SongEnd {
+    std::int64_t ticks = 0, ns = 0;
+    bool operator==(const SongEnd &) const = default;
+    void include(const engine::ClipNode &clip) noexcept {
+        if (clip.timeBase == 1 && clip.posNs && clip.lengthNs && *clip.posNs >= 0 && *clip.lengthNs > 0 &&
+            *clip.lengthNs <= std::numeric_limits<std::int64_t>::max() - *clip.posNs)
+            ns = std::max(ns, *clip.posNs + *clip.lengthNs);
+        else
+            ticks = std::max(ticks, clip.posTicks + clip.lengthTicks);
+    }
+    std::int64_t sample(const engine::TempoMap &tempo, std::int64_t endTick, int rate) const noexcept {
+        if (ns == 0 || rate <= 0 || rate > 768000)
+            return exportSample(tempo, endTick, rate);
+        // As in ClipPlayback, keep exact half-sample ties even for long songs.
+        constexpr std::int64_t second = 1000000000;
+        const auto linear = (ns / second) * rate + ((ns % second) * rate + second / 2) / second;
+        return std::max(linear, exportSample(tempo, ticks, rate));
+    }
+    std::int64_t position(const engine::TempoMap &tempo, int rate) const noexcept {
+        if (ns == 0)
+            return ticks;
+        auto end = tempo.storedNanosecondsToTicks(ns);
+        const auto want = sample(tempo, end, rate);
+        const auto got = exportSample(tempo, end, rate);
+        if (got < want && end < std::numeric_limits<std::int64_t>::max())
+            ++end;
+        else if (got > want && end > 0)
+            --end;
+        return std::max(ticks, end);
+    }
+};
 // --- The advanced side (sheet 2, collab/window/design/proposals/export-2) ------------------------------------
 // Many sources, many parts of the song and many formats in one run: one file for each ticked source, part
 // and format, named by a pattern. Each file is one render of the song (the renderer has no shared pass).
@@ -48,6 +89,7 @@ struct ExportPart {
     std::string name; // "Whole song", "The loop", "The time selection", or a locator's name
     std::int64_t start = 0, length = 0;
     bool on = false;
+    SongEnd songEnd{};
     bool operator==(const ExportPart &) const = default;
 };
 struct ExportFormat {
@@ -150,6 +192,7 @@ struct ExportChoices {
     // target uses it.
     render::Normalization normalization{render::NormalizeMode::Peak, -14, -1};
     ExportBatch batch; // the advanced side's (sheet 2)
+    SongEnd songEnd{};
 };
 // The loudness targets the page offers besides Off and Live's Normalize (peak at 0 dB). READING: Live 12 has
 // no loudness target; these are the streaming services' (-14), the podcasts' (-16) and EBU R128's (-23).
@@ -158,6 +201,7 @@ inline constexpr std::array<double, 3> kExportLoudnessTargets{-14, -16, -23};
 // the loop and the time selection where the song has them.
 struct ExportRange {
     std::int64_t start = 0, length = 0;
+    SongEnd songEnd{};
     bool operator==(const ExportRange &) const = default;
 };
 struct ExportRanges {
@@ -182,10 +226,12 @@ inline std::string encoderRefusal(const std::string &type, int hz, int bits, boo
         if (normalize) return "Turn normalization off for MP3.";
     } else if (type == "FLAC") {
         if (!render::flacExportAvailable()) return "This build has no FLAC encoder.";
-        if (hz < 44100) return "FLAC needs a render rate of at least 44100 Hz.";
+        if (hz < 44100 || hz > 655350) return "FLAC needs a render rate from 44100 to 655350 Hz.";
         if (bits != 16 && bits != 24) return "FLAC needs 16 or 24 bit audio.";
     } else if (type != "WAV" && type != "AIFF") {
         return type + " export is unavailable. Choose WAV or AIFF.";
+    } else if (hz < 44100 || hz > 768000) {
+        return type + " needs a render rate from 44100 to 768000 Hz.";
     }
     return {};
 }
@@ -270,14 +316,6 @@ inline std::optional<std::int64_t> parseExportLength(std::string_view text, std:
     const auto beatTicks = textproj::kWhole / static_cast<std::int64_t>(m.denominator);
     return parts[0] * m.barTicks() + parts[1] * beatTicks + parts[2] * (textproj::kWhole / 16);
 }
-// A tick on the project's tempo map as a sample at `rate`.
-inline std::int64_t exportSample(const engine::TempoMap &tempo, std::int64_t ticks, double rate) {
-    const double s = tempo.ticksToSeconds(ticks) * rate;
-    if (!std::isfinite(s) || s < 0)
-        return 0;
-    return s >= static_cast<double>(std::numeric_limits<std::int64_t>::max()) ? std::numeric_limits<std::int64_t>::max()
-                                                                             : static_cast<std::int64_t>(std::llround(s));
-}
 // A file name as the renderer's name template: its stem with the template's braces doubled, so the
 // name is taken as written.
 inline std::string literalTemplate(const std::string &stem) {
@@ -305,7 +343,7 @@ inline render::Job exportJob(const ExportChoices &c, const std::filesystem::path
     job.session.offline = true;
     job.session.performanceState = false;
     job.beginSample = exportSample(tempo, c.startTicks, job.session.sampleRate);
-    job.endSample = exportSample(tempo, c.startTicks + c.lengthTicks, job.session.sampleRate);
+    job.endSample = c.songEnd.sample(tempo, c.startTicks + c.lengthTicks, c.sampleRate);
     job.source.trackId = c.track;
     job.source.tap = engine::OfflineTap::PostFader;
     job.encoding.format = c.bitDepth == 16 ? audio::WavFormat::Pcm16
@@ -348,7 +386,7 @@ inline std::vector<render::Job> exportJobs(const ExportChoices &c, const std::fi
 // `locators` in time order, as (name, position); time before the first is no part, and a part of no length is
 // left out. An unnamed locator is named by its number among them.
 inline std::vector<ExportPart> partsBetweenLocators(const std::vector<std::pair<std::string, std::int64_t>> &locators,
-                                                    std::int64_t songEnd) {
+                                                    std::int64_t songEnd, SongEnd exact = {}) {
     std::vector<ExportPart> parts;
     for (std::size_t i = 0; i < locators.size(); ++i) {
         const auto start = locators[i].second;
@@ -357,6 +395,8 @@ inline std::vector<ExportPart> partsBetweenLocators(const std::vector<std::pair<
             continue;
         auto name = locators[i].first.empty() ? "Locator " + std::to_string(i + 1) : locators[i].first;
         parts.push_back({std::move(name), start, end - start, false});
+        if (i + 1 == locators.size())
+            parts.back().songEnd = exact;
     }
     return parts;
 }
@@ -607,6 +647,7 @@ inline std::vector<render::Job> exportBatchJobs(const ExportChoices &c, const st
                 one.track = source;
                 one.startTicks = part->start;
                 one.lengthTicks = part->length;
+                one.songEnd = part->songEnd;
                 one.fileType = format->container;
                 one.encodeMp3 = format->container == "MP3";
                 one.encodePcm = !one.encodeMp3;

@@ -44,6 +44,8 @@ struct RelativeScalarSelection {
     std::int64_t driver;
     std::vector<std::int64_t> selected;
     ScalarControlDomain domain;
+    // Playing coordinates sampled once for automated targets at Begin.
+    std::vector<std::pair<std::int64_t, double>> startCoordinates{};
 };
 class RelativeScalarInput final : public Input {
   public:
@@ -54,8 +56,8 @@ class RelativeScalarInput final : public Input {
 /// MX23: one fixed driver/selection, one origin-derived relative scalar batch.
 /// If driver is selected, affect the complete selection; otherwise driver only.
 /// IDs are tracks for track/group kinds and existing send-route IDs for routing
-/// kinds. The caller supplies control metadata and latest absolute coordinate,
-/// never per-target values, SQL, live selection or incremental preview deltas.
+/// kinds. Begin captures automated origins once. Updates supply only the
+/// latest absolute driver coordinate, never SQL or incremental preview deltas.
 /// Reuses scalarProducer's exact capture/admission/operations and the common
 /// gesture lifecycle. TrackDelay uses the structural strategy for the batch.
 std::unique_ptr<Producer> relativeScalarProducer(RelativeScalarSelection);

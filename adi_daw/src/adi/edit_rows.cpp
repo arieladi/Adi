@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/edit_rows.hpp"
+#include "adi/edit_capture_schema.hpp"
 #include "adi/json_reader.hpp"
 #include "adi/auto_filter_scale.hpp"
 #include "adi/clip_fade_shapes.hpp"
@@ -124,7 +125,40 @@ std::vector<Change> decode(SQLite::Database& db,const Payload& changes) {
     }
     return result;
 }
-void guardReferences(SQLite::Database& db,const std::vector<Change>& changes) {
+}
+
+CaptureSchema::CaptureSchema(SQLite::Database& db) {
+    SQLite::Statement names(db, "SELECT name FROM sqlite_master WHERE type IN ('table','view') "
+                                "UNION ALL SELECT name FROM sqlite_temp_master WHERE type IN ('table','view')");
+    while (names.executeStep()) present.emplace(names.getColumn(0).getString());
+    SQLite::Statement list(db,"SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name");
+    SQLite::Statement keys(db,"SELECT id,\"table\",\"from\",\"to\",on_delete FROM pragma_foreign_key_list(?) ORDER BY id,seq");
+    while (list.executeStep()) {
+        const auto table = list.getColumn(0).getString();
+        keys.reset();
+        keys.bind(1,table);
+        int previous = -1;
+        while (keys.executeStep()) {
+            const auto action = keys.getColumn(4).getString();
+            if (action!="CASCADE" && action!="SET NULL" && action!="SET DEFAULT") continue;
+            auto& group = effects[lower(keys.getColumn(1).getString())];
+            const auto number = keys.getColumn(0).getInt();
+            if (number != previous) group.push_back({table,{},{}});
+            previous = number;
+            group.back().from.push_back(keys.getColumn(2).getString());
+            group.back().to.push_back(keys.getColumn(3).isNull() ? "" : keys.getColumn(3).getString());
+        }
+    }
+}
+
+void CaptureSchema::checkClipLinks(SQLite::Database& db) {
+    noAliases = db.execAndGet("SELECT NOT EXISTS(SELECT 1 FROM clips WHERE alias_of IS NOT NULL)").getInt()!=0;
+    noClipData = present.contains("automation_data") &&
+        db.execAndGet("SELECT NOT EXISTS(SELECT 1 FROM automation_data WHERE clip_id IS NOT NULL)").getInt()!=0;
+}
+
+namespace {
+void guardReferences(SQLite::Database& db,const std::vector<Change>& changes,const CaptureSchema* schema=nullptr) {
     std::map<Key,const Change*> byKey;
     for(const auto& change:changes)byKey[{change.spec->table,change.key.dump()}]=&change;
     for (const auto& change : changes) {
@@ -144,10 +178,9 @@ void guardReferences(SQLite::Database& db,const std::vector<Change>& changes) {
         if(owner==byKey.end() ? !detail::captureRowKey(db,"clips",key) : owner->second->after.is_null())
             throw std::runtime_error("remembered scale needs its owner clip");
     }
-    std::vector<std::string> tables;
-    SQLite::Statement list(db,"SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name");
-    while(list.executeStep())tables.push_back(list.getColumn(0).getString());
-    struct Foreign {std::string parent,action;std::vector<std::string> from,to;};
+    if (std::none_of(changes.begin(), changes.end(), [](const Change& c){return c.after.is_null();})) return;
+    std::optional<CaptureSchema> local;
+    if (!schema) schema = &local.emplace(db);
     for(const auto& removed:changes) {
         if(!removed.after.is_null())continue;
         if(std::string_view(removed.spec->table)=="clips") {
@@ -158,38 +191,38 @@ void guardReferences(SQLite::Database& db,const std::vector<Change>& changes) {
                     throw std::runtime_error("clip deletion has an uncaptured remembered scale");
             }
         }
-        for(const auto& table:tables) {
-            std::map<int,Foreign> foreign;
-            SQLite::Statement keys(db,"SELECT id,\"table\",\"from\",\"to\",on_delete FROM pragma_foreign_key_list(?) ORDER BY id,seq");keys.bind(1,table);
-            while(keys.executeStep()) {
-                auto& key=foreign[keys.getColumn(0).getInt()];key.parent=lower(keys.getColumn(1).getString());key.action=keys.getColumn(4).getString();
-                key.from.push_back(keys.getColumn(2).getString());key.to.push_back(keys.getColumn(3).isNull()?"":keys.getColumn(3).getString());
+        const auto group = schema->effects.find(removed.spec->table);
+        if (group == schema->effects.end()) continue;
+        for (const auto& key : group->second) {
+            const auto& table = key.table;
+            // NULL child keys can never participate in a cascade. Only omit
+            // the exact fields checked in this transaction, even on a newer schema.
+            if (key.from.size()==1 &&
+                ((schema->noAliases && table=="clips" && key.from.front()=="alias_of") ||
+                 (schema->noClipData && table=="automation_data" && key.from.front()=="clip_id"))) continue;
+            auto target = key.to;
+            if(std::all_of(target.begin(),target.end(),[](const auto& column){return column.empty();})) {
+                target={removed.spec->key};if(removed.spec->key2)target.push_back(removed.spec->key2);
             }
-            for(auto& [number,key]:foreign) {
-                (void)number;if(key.parent!=removed.spec->table || (key.action!="CASCADE" && key.action!="SET NULL" && key.action!="SET DEFAULT"))continue;
-                if(std::all_of(key.to.begin(),key.to.end(),[](const auto& column){return column.empty();})) {
-                    key.to={removed.spec->key};if(removed.spec->key2)key.to.push_back(removed.spec->key2);
-                }
-                if(key.from.size()!=key.to.size())throw std::runtime_error("foreign key arity differs from captured parent");
-                std::string where;Payload values=Payload::array();bool nullable=false;
-                for(std::size_t field=0;field<key.from.size();++field) {
-                    const auto& value=removed.before.at(key.to[field]);if(value.is_null()){nullable=true;break;}
-                    if(!where.empty())where+=" AND ";
-                    where+=sqlName(key.from[field])+"=?";values.push_back(value);
-                }
-                if(nullable)continue;
-                SQLite::Statement references(db,"SELECT count(*) FROM "+sqlName(table)+" WHERE "+where);int index=0;for(const auto& value:values)bind(references,++index,value);
-                if(!references.executeStep() || references.getColumn(0).getInt64()==0)continue;
-                const auto normalized=lower(table);const auto& child=rowSpec(normalized); // Unknown effects refuse before a cascade.
-                const auto columns=sqlName(child.key)+(child.key2?","+sqlName(child.key2):"");
-                SQLite::Statement ids(db,"SELECT "+columns+" FROM "+sqlName(table)+" WHERE "+where);index=0;for(const auto& value:values)bind(ids,++index,value);
-                while(ids.executeStep()) {
-                    Payload childKey={{child.key,ids.getColumn(0).getInt64()}};if(child.key2)childKey[child.key2]=ids.getColumn(1).getInt64();
-                    const auto found=byKey.find({child.table,childKey.dump()});bool stillReferences=true;
-                    if(found!=byKey.end() && !found->second->after.is_null())for(std::size_t field=0;field<key.from.size();++field)
-                        if(found->second->after.at(key.from[field])!=values[field])stillReferences=false;
-                    if(found==byKey.end() || (!found->second->after.is_null() && stillReferences))throw std::runtime_error(table+" has an uncaptured foreign-key effect");
-                }
+            if(key.from.size()!=target.size())throw std::runtime_error("foreign key arity differs from captured parent");
+            std::string where;Payload values=Payload::array();bool nullable=false;
+            for(std::size_t field=0;field<key.from.size();++field) {
+                const auto& value=removed.before.at(target[field]);if(value.is_null()){nullable=true;break;}
+                if(!where.empty())where+=" AND ";
+                where+=sqlName(key.from[field])+"=?";values.push_back(value);
+            }
+            if(nullable)continue;
+            SQLite::Statement references(db,"SELECT count(*) FROM "+sqlName(table)+" WHERE "+where);int index=0;for(const auto& value:values)bind(references,++index,value);
+            if(!references.executeStep() || references.getColumn(0).getInt64()==0)continue;
+            const auto normalized=lower(table);const auto& child=rowSpec(normalized); // Unknown effects refuse before a cascade.
+            const auto columns=sqlName(child.key)+(child.key2?","+sqlName(child.key2):"");
+            SQLite::Statement ids(db,"SELECT "+columns+" FROM "+sqlName(table)+" WHERE "+where);index=0;for(const auto& value:values)bind(ids,++index,value);
+            while(ids.executeStep()) {
+                Payload childKey={{child.key,ids.getColumn(0).getInt64()}};if(child.key2)childKey[child.key2]=ids.getColumn(1).getInt64();
+                const auto found=byKey.find({child.table,childKey.dump()});bool stillReferences=true;
+                if(found!=byKey.end() && !found->second->after.is_null())for(std::size_t field=0;field<key.from.size();++field)
+                    if(found->second->after.at(key.from[field])!=values[field])stillReferences=false;
+                if(found==byKey.end() || (!found->second->after.is_null() && stillReferences))throw std::runtime_error(table+" has an uncaptured foreign-key effect");
             }
         }
     }
@@ -225,7 +258,10 @@ Payload defaultRow(SQLite::Database& db,const std::string& table,const Payload& 
     storedRow(db,spec,result);return result;
 }
 bool validateRows(OpContext& context,const Payload& payload,std::string& error) {
-    try {const auto changes=decode(context.db,payload.at("changes"));guardReferences(context.db,changes);return true;}
+    return validateCapture(context,payload,error,nullptr);
+}
+bool validateCapture(OpContext& context,const Payload& payload,std::string& error,const CaptureSchema* schema) {
+    try {const auto changes=decode(context.db,payload.at("changes"));guardReferences(context.db,changes,schema);return true;}
     catch(const std::exception& exception){error=exception.what();return false;}
 }
 bool applyRows(OpContext& context,const Payload& payload,std::string& error) {

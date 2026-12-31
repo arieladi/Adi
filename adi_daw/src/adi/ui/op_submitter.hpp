@@ -163,8 +163,12 @@ public:
         if (store_.exportInProgress()) return exportRefusal<SubmitResult>();
         if (const auto refused = landHeld({&request, 1})) return *refused;
         stamp(request);
-        const auto edit = view_.prepareLocalEdit(store_, request);
-        return run(OpJournal(store_).commit(request), edit);
+        CommitOptions options;
+        const bool validates = attachRoutingValidation({&request, 1}, options);
+        const auto edit = validates ? std::optional<engine::ProjectView::LocalEdit>{}
+                                    : view_.prepareLocalEdit(store_, request);
+        return run(validates ? OpJournal(store_).commit(std::span<const OpRequest>(&request, 1), options)
+                             : OpJournal(store_).commit(request), edit);
     }
 
     /// Undo the last transaction and rebuild the view (ADR-0201).
@@ -197,6 +201,9 @@ public:
     /// held on a device lands first. Undo then brings the device back as it was heard, and no gesture stays open
     /// on a device that is gone, which would refuse every Undo after it.
     void landHeldEdits(std::function<bool(std::string&)> land) { landHeld_ = std::move(land); }
+    /// Runs inside the commit transaction when a batch modifies routing, track grouping or device
+    /// placement, rolling back any edit that would close a sidechain feedback cycle.
+    void validateRouting(std::function<bool(std::string&)> validate) { validateRouting_ = std::move(validate); }
 
     History::Result redo() {
         if (store_.exportInProgress()) return exportRefusal<History::Result>();
@@ -372,8 +379,13 @@ public:
         if (store_.exportInProgress()) return exportRefusal<SubmitResult>();
         if (const auto refused = landHeld(requests)) return *refused;
         for (auto& r : requests) stamp(r);
-        if (auto gesture = notes::commitScalarGesture(store_, requests)) return run(std::move(*gesture));
-        return run(OpJournal(store_).commit(std::span<const OpRequest>(requests)));
+        CommitOptions options;
+        const bool validates = attachRoutingValidation(requests, options);
+        if (!validates) {
+            if (auto gesture = notes::commitScalarGesture(store_, requests)) return run(std::move(*gesture));
+        }
+        return run(validates ? OpJournal(store_).commit(std::span<const OpRequest>(requests), options)
+                             : OpJournal(store_).commit(std::span<const OpRequest>(requests)));
     }
 
     /// A PREPARED batch, through the engine's own commit helper (ADR-0153).
@@ -411,6 +423,7 @@ public:
         CommitOptions* options = nullptr;
         if constexpr (requires { { prepared.options } -> std::same_as<CommitOptions&>; }) options = &prepared.options;
         if (const auto refused = landHeld(prepared.requests, options)) return *refused;
+        if (options) (void)attachRoutingValidation(prepared.requests, *options);
         std::optional<engine::ProjectView::LocalEdit> edit;
         if constexpr (requires { prepared.options.beforeCommit; }) {
             if (prepared.requests.size() == 1 && prepared.requests.front().opType == "arranger.splice" &&
@@ -439,6 +452,7 @@ public:
     SubmitResult commitPrepared(std::vector<OpRequest>& requests, Helper helper, CommitOptions* options = nullptr) {
         if (store_.exportInProgress()) return exportRefusal<SubmitResult>();
         if (const auto refused = landHeld(requests, options)) return *refused;
+        if (options) (void)attachRoutingValidation(requests, *options);
         for (auto& r : requests) stamp(r);
         return run(helper(store_, actor_));
     }
@@ -495,6 +509,28 @@ private:
         return std::nullopt;
     }
 
+    bool attachRoutingValidation(std::span<const OpRequest> batch, CommitOptions& options) const {
+        const auto changesRouting = [](const OpRequest& r) {
+            return r.opType == "device.move" || r.opType == "device.setEnabled" ||
+                   r.opType == "routing.connect" || r.opType == "routing.disconnect" ||
+                   r.opType == "routing.setEnabled" || r.opType == "routing.setSendTap" ||
+                   r.opType == "routing.setTrackAudioInput" || r.opType == "routing.setTrackAudioOutputMode" ||
+                   r.opType == "routing.setKeyTap" || r.opType == "chain.setDrumSend" ||
+                   r.opType == "return.setSendTap" || r.opType == "track.setParent";
+        };
+        if (!validateRouting_ || std::none_of(batch.begin(), batch.end(), changesRouting)) return false;
+        // A sealed batch cannot accept an extra hook. The document checks
+        // the candidate of a prepared device key before submitting it.
+        if (batch.front().capturedTransaction) return false;
+        auto previous = std::move(options.beforeCommit);
+        options.beforeCommit = [previous = std::move(previous), validate = validateRouting_](
+                                   SQLite::Database& db, std::int64_t txnId, std::string& err) {
+            if (previous && !previous(db, txnId, err)) return false;
+            return validate(err);
+        };
+        return true;
+    }
+
     SubmitResult run(CommitResult c, std::optional<engine::ProjectView::LocalEdit> edit = {}) {
         SubmitResult s;
         s.ok = c.ok;
@@ -532,6 +568,7 @@ private:
     std::string root_;
     std::function<bool(std::string&)> prepareUndo_, prepareRedo_;
     std::function<bool(std::string&)> landHeld_;
+    std::function<bool(std::string&)> validateRouting_;
     std::function<bool(std::optional<std::int64_t>, std::optional<std::int64_t>, std::string&)> prepareHistoryJump_;
     std::function<bool(std::int64_t)> allowUndo_;
     const std::set<std::int64_t>* overridden_ = nullptr;

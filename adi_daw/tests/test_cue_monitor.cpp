@@ -675,6 +675,41 @@ void offline() {
     Block b;f.process(b);
     check(near(b.wide[0][511],0.0025) && b.wide[2][511]==0,"offline rendering excludes reference and ignores Cue audition/mode solo gates");
 }
+void offlineCueModeIgnoresHiddenSolo() {
+    Fixture f;
+    f.store->db().exec("INSERT INTO tracks(id,kind,name) VALUES(10,'group','Bus');"
+                       "INSERT INTO mixer_strip(track_id,volume_db) VALUES(10,0);"
+                       "UPDATE tracks SET parent_id=10 WHERE id IN (1,2)");
+    check(f.op("track.setSolo",{{"id",1},{"soloed",true}}),
+          "solo track 1 before switching to Cue Switches");
+    check(f.op("cue.setOutput",{{"first",2}}) && f.op("cue.setMode",{{"on",true}}) &&
+              f.op("cue.setTrack",{{"id",1},{"on",true}}),
+          "switch to Cue Switches while leaving hidden solo flag in project");
+    check(f.store->db().execAndGet("SELECT soloed FROM tracks WHERE id=1").getInt()==1,
+          "hidden track solo bit stays stored behind Cue Switches");
+    check(f.load(Precision::Float64,true,false),"live Cue session loads");
+    Block liveBlock;f.process(liveBlock);
+    check(near(liveBlock.wide[0][511],0.075) && near(liveBlock.wide[2][511],0.25),
+          "live Cue mode sums both group members on Main and sends track 1 to Cue Out");
+    auto runOffline=[&](Block& block) {
+        Session off;
+        off.setSourcesFor([&](std::int64_t id){
+            return id==1?std::vector<Node*>{&f.main}:id==2?std::vector<Node*>{&f.reference}:std::vector<Node*>{};
+        });
+        SessionSpec spec;spec.maxFrames=512;spec.precision=Precision::Float64;
+        spec.performanceState=false;spec.exporting=true;spec.offline=true;
+        if(!off.load(*f.store,{},spec))return false;
+        off.process(block.io);
+        return true;
+    };
+    Block exportBlock;
+    check(runOffline(exportBlock) && near(exportBlock.wide[0][511],0.075) && exportBlock.wide[2][511]==0,
+          "offline export/group render ignores hidden track Solo while Cue Switches is active and keeps Cue Out silent");
+    check(f.op("cue.setMode",{{"on",false}}),"switch back to Solo Switches");
+    Block soloBlock;
+    check(runOffline(soloBlock) && near(soloBlock.wide[0][511],0.025) && soloBlock.wide[2][511]==0,
+          "switching back to Solo Switches restores the saved track Solo in offline renders");
+}
 void selectionAndRole() {
     Fixture f;f.op("cue.setReference",{{"on",false},{"id",2}});check(f.load(),"generic audition fixture loads");Block b;f.process(b);
     check(near(b.wide[0][511],0.075),"performance audition designation alone does not alter the project mix");
@@ -1097,5 +1132,5 @@ void allocation() {
 }
 
 }
-int main(){try{settings();for (const bool mono : {false,true}) {trackExternalOutput(Precision::Float32, mono);trackExternalOutput(Precision::Float64, mono);}referenceSwap(Precision::Float32);referenceSwap(Precision::Float64);soloAndCue();compensatedAndClick();metronomeLevel();samplePreview();sparseCueOutput();metronomeOptions();automationOnlyRecordingClick();compensatedPunchClick();locateOutsideMidiPunchSilencesClick();formatChangeClearsPendingRecordingClick();offline();selectionAndRole();defaultRole();for(auto precision:{Precision::Float32,Precision::Float64}) { mainListening(precision,false); mainListening(precision,true); }filterListenLifecycle();automationLifetime();automationPlays();monitorDestinations();hardwareMainOut();inactiveBits();coldReference();allocation();}
+int main(){try{settings();for (const bool mono : {false,true}) {trackExternalOutput(Precision::Float32, mono);trackExternalOutput(Precision::Float64, mono);}referenceSwap(Precision::Float32);referenceSwap(Precision::Float64);soloAndCue();compensatedAndClick();metronomeLevel();samplePreview();sparseCueOutput();metronomeOptions();automationOnlyRecordingClick();compensatedPunchClick();locateOutsideMidiPunchSilencesClick();formatChangeClearsPendingRecordingClick();offline();offlineCueModeIgnoresHiddenSolo();selectionAndRole();defaultRole();for(auto precision:{Precision::Float32,Precision::Float64}) { mainListening(precision,false); mainListening(precision,true); }filterListenLifecycle();automationLifetime();automationPlays();monitorDestinations();hardwareMainOut();inactiveBits();coldReference();allocation();}
     catch(const std::exception& e){check(false,e.what());}std::printf("%s -- %d checks, %d failure(s)\n",failures?"FAIL":"PASS",checks,failures);return failures?1:0;}
