@@ -297,6 +297,26 @@ void validSplit(const Payload& payload,bool joining) {
     for(auto it=sourceBefore->begin();it!=sourceBefore->end();++it)
         if(!changedCore.contains(it.key()) && sourceAfter->at(it.key())!=it.value())
             throw std::runtime_error("split cannot change unrelated clip fields");
+    // A pinned offset can leave the clock row unchanged when a tick fade
+    // is removed. A retained ramp instead has only a source clock.
+    const auto clearsOut=[&] {
+        const auto& whole=joining?*sourceAfter:*sourceBefore;
+        const auto& left=joining?*sourceBefore:*sourceAfter;
+        if(detail::signedInteger(left.at("fade_out_ticks"))!=0)return false;
+        bool hadFade=detail::signedInteger(whole.at("fade_out_ticks"))>0;
+        for(const auto& item:payload.at("changes")) {
+            const bool warp=item.at("table")=="clip_warp_fade_domains";
+            if(!warp && item.at("table")!="clip_playback_details")continue;
+            if(detail::signedInteger(item.at("id"))!=id)continue;
+            const auto& original=item.at(joining?"after":"before");
+            const auto& shortened=item.at(joining?"before":"after");
+            const char* begin=warp?"out_begin_ticks":"out_begin_ns";
+            if(original.is_object() && !original.at(begin).is_null())hadFade=true;
+            if(!shortened.is_object() || !shortened.at(begin).is_null() ||
+               !shortened.at(warp?"out_end_ticks":"out_end_ns").is_null())return false;
+        }
+        return hadFade;
+    };
     const std::set<std::string> clocks={"content_offset_ns","loop_begin_ns","loop_end_ns","source_end_ns","in_begin_ns","in_end_ns","out_begin_ns","out_end_ns","in_begin_ticks","in_end_ticks","out_begin_ticks","out_end_ticks"};
     for(const auto& change:payload.at("changes")) {
         const auto table=change.at("table").get<std::string>();
@@ -313,10 +333,20 @@ void validSplit(const Payload& payload,bool joining) {
         for(const auto* row:{&change.at("before"),&change.at("after")})if(!row->is_null()) {
             const auto owner=detail::signedInteger(row->at(table=="extensions"?"scope_id":"clip_id"));
             if(owner!=id && !createdOwner(owner))throw std::runtime_error("split child belongs to another clip");
-            if(owner==id && table!="clip_playback_details" && table!="clip_warp_fade_domains" && table!=clip_volume::kTable)
+            if(owner==id && table!="clip_playback_details" && table!="clip_warp_fade_domains" && table!=clip_volume::kTable && table!=clip_fade_shapes::kTable)
                 throw std::runtime_error("split cannot rewrite the original material");
         }
         const auto& before=change.at("before");const auto& after=change.at("after");
+        if(table==clip_fade_shapes::kTable && detail::signedInteger(change.at("id"))==id) {
+            auto expected=joining?after:before;
+            if(!clearsOut() || !expected.is_object() || expected.at("out_shape").is_null())
+                throw std::runtime_error("split cannot rewrite the original fade shape");
+            expected["out_shape"]=nullptr;
+            if(expected.at("in_shape").is_null())expected=nullptr;
+            if((joining?before:after)!=expected)
+                throw std::runtime_error("split must preserve the original fade-in");
+            continue;
+        }
         if(table==clip_volume::kTable) {
             if(sourceBefore->at("kind")!="audio")
                 throw std::runtime_error("volume envelope ownership requires an audio clip");
@@ -328,7 +358,9 @@ void validSplit(const Payload& payload,bool joining) {
         }
         if(before.is_object() && after.is_object() && detail::signedInteger(before.at(table=="extensions"?"scope_id":"clip_id"))==id)
             for(auto it=before.begin();it!=before.end();++it)
-                if(!clocks.contains(it.key()) && after.at(it.key())!=it.value())
+                if(!clocks.contains(it.key()) && after.at(it.key())!=it.value() &&
+                   !(table=="clip_playback_details" && it.key()=="out_tension" && clearsOut() &&
+                     (joining?before:after).at(it.key()).is_null()))
                     throw std::runtime_error("split cannot rewrite unrelated playback details");
     }
 }

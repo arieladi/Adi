@@ -398,11 +398,17 @@ PreparedEdit applyFades(Store &store, std::span<const std::int64_t> ids, const F
                 if (!(*sideEdit)->shape->empty() && !tablePresent(store.db(), clip_fade_shapes::kTable))
                     throw std::runtime_error("this project schema does not support manual fade shape points");
             }
+        const auto hasActiveFade = [](const Clip &target) {
+            const auto span = target.placement[target.sourceBase].length();
+            const auto end = edit::addTime(target.sourceOffset, span);
+            const auto &in = target.fades[fadeIn];
+            const auto &out = target.fades[fadeOut];
+            return in.ticks > 0 || (in.source && in.source->end > target.sourceOffset) ||
+                   out.ticks > 0 || (out.source && out.source->begin < end);
+        };
         Starts following;
         for (const auto &clip : clips) {
-            if (change.onlyWithoutFades && std::ranges::any_of(clip.fades, [](const StoredFade &fade) {
-                    return fade.ticks > 0 || fade.source.has_value();
-                }))
+            if (change.onlyWithoutFades && hasActiveFade(clip))
                 continue;
             const auto fraction = fadeGrade(clip.placement[linear].begin, first, last, starts.size(), change.gradeReversed);
             const auto next = relation == FadeRelation::ToNextClip ? nextStart(store, time, clip, following) : std::nullopt;

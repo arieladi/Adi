@@ -2343,8 +2343,8 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                     clip->offset = 0;
             }
             configureClipFades(*clip, row, a->warpEnabled, tempo, origin, endTicks, sourceDuration);
-            clip->authoredIn = row.fadeInTicks > 0 || clip->fadeClock[0].has_value();
-            clip->authoredOut = row.fadeOutTicks > 0 || clip->fadeClock[2].has_value();
+            clip->authoredIn = row.fadeInTicks > 0 || (clip->fadeClock[1] && *clip->fadeClock[1] > clip->offset);
+            clip->authoredOut = row.fadeOutTicks > 0 || (clip->fadeClock[2] && *clip->fadeClock[2] - clip->offset < clip->end - clip->start);
             if (stream) {
                 const auto tail = map.markers.back().tick;
                 const auto end = row.loopEnabled ? tail : std::min(tail,row.endMarkerTicks.value_or(tail));

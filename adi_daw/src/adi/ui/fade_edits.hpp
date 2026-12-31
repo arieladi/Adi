@@ -190,12 +190,18 @@ inline FadeEdit createFades(const SnapshotTracks &tracks, const std::vector<std:
 // Create Fades on Clip Edges stays off (ADR-0132 d6), so a fade goes to nothing, not to 4 ms.
 inline FadeEdit deleteFades(const SnapshotTracks &tracks, const std::vector<std::int64_t> &clips) {
     FadeEdit edit;
+    const auto hasFade = [](const engine::ClipNode &clip) {
+        return clip.fadeInTicks != 0 || clip.fadeOutTicks != 0 ||
+               clip.fadeInHandles.peakTicks > 0 || clip.fadeOutHandles.peakTicks > 0 ||
+               clip.fadeClockNs[0].has_value() || clip.fadeClockNs[2].has_value() ||
+               clip.fadeClockTicks[0].has_value() || clip.fadeClockTicks[2].has_value();
+    };
     for (const auto &t : tracks)
         if (t)
             for (const auto &c : t->clips)
                 if (c && fade_edits_detail::isAudio(*c) &&
                     std::find(clips.begin(), clips.end(), c->id) != clips.end() &&
-                    (c->fadeInTicks != 0 || c->fadeOutTicks != 0))
+                    hasFade(*c))
                     edit.ops.push_back(fade_edits_detail::setFades(c->id, 0, 0, "Delete Fades"));
     if (edit.ops.empty())
         edit.refusal = "The selected clips have no fades to delete.";

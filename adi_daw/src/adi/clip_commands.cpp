@@ -126,6 +126,14 @@ void retainDetails(edit::RowEdits& plan,const Payload& image) {
     for(const char* table:{"clip_playback_details","clip_warp_fade_domains","clip_properties",clip_volume::kTable})
         if(image.at("children").contains(table))
             for(const auto& row:image.at("children").at(table))plan.set(table,id,row);
+    if(image.at("children").contains("clip_fade_shapes")) {
+        const auto& shapes=image.at("children").at("clip_fade_shapes");
+        if(shapes.empty()) {
+            if(plan.current("clip_fade_shapes",id))plan.set("clip_fade_shapes",id,std::nullopt);
+        } else {
+            plan.set("clip_fade_shapes",id,shapes.front());
+        }
+    }
 }
 void freezeWarpFades(Store& store,Payload& image,const edit::TimeMap& time) {
     const auto& row=image.at("row");
@@ -300,10 +308,43 @@ ImageCut prepareImageCut(Store& store,Payload& image,TimePoint point,
     freezeAudio(store,image,time,referenceRate);
     return calculateImageCut(image,point,time,referenceRate);
 }
+void clearExpiredFadeSide(Payload& image,const char* side) {
+    auto& children=image["children"];
+    if(const auto found=children.find("clip_fade_shapes");found!=children.end() && !found->empty()) {
+        auto& shapes=(*found)[0];
+        shapes[std::string(side)+"_shape"]=nullptr;
+        if(shapes.at("in_shape").is_null() && shapes.at("out_shape").is_null())
+            *found=Payload::array();
+    }
+}
+void pruneSplitFade(Payload& image,const ImageCut& cut,bool incoming) {
+    if(image.at("row").at("kind")!="audio")return;
+    auto& children=image["children"];
+    const auto& sources=children.at("audio_clips");
+    if(sources.empty())return;
+    const bool warp=sources.front().at("warp_enabled")!=0;
+    if(!warp && !cut.rightOffsetNs)return;
+    const auto edge=warp?cut.rightOffsetTicks:*cut.rightOffsetNs;
+    const auto side=incoming?"in":"out";
+    const auto prefix=std::string(side);
+    const auto suffix=warp?"_ticks":"_ns";
+    const auto begin=prefix+"_begin"+suffix,end=prefix+"_end"+suffix;
+    const auto found=children.find(warp?"clip_warp_fade_domains":"clip_playback_details");
+    if(found==children.end() || found->empty())return;
+    auto& domain=found->front();
+    if(domain.at(begin).is_null() || domain.at(end).is_null())return;
+    // Preserve the pinned clock on an exact boundary for round trips.
+    if(incoming ? detail::signedInteger(domain.at(end))>=edge : detail::signedInteger(domain.at(begin))<=edge)return;
+    domain[begin]=nullptr;
+    domain[end]=nullptr;
+    if(auto* details=playback(image))(*details)[prefix+"_tension"]=nullptr;
+    clearExpiredFadeSide(image,side);
+}
 void keepLeft(Payload& image,const ImageCut& cut) {
     auto& row=image["row"];
     row[cut.length]=cut.cut-cut.first;row["fade_out_ticks"]=0;
     row["fade_in_ticks"]=std::min(cut.fadeIn,cut.beforeTicks);
+    pruneSplitFade(image,cut,false);
 }
 void keepRight(Payload& image,const ImageCut& cut) {
     if (!cut.rightBeforeEnd) throw std::runtime_error("right clip must start before its source End");
@@ -321,6 +362,7 @@ void keepRight(Payload& image,const ImageCut& cut) {
         if(!clock)throw std::runtime_error("right clip lost its captured source clock");
         (*clock)["content_offset_ns"]=*cut.rightOffsetNs;
     }
+    pruneSplitFade(image,cut,true);
 }
 std::int64_t sourceSampleRate(Store& store,std::int64_t id);
 std::optional<double> volumeCutFrame(Store& store, Payload& image, const ImageCut& cut) {
@@ -2483,6 +2525,9 @@ void resizeFrozenEnd(Payload& image,std::int64_t end,const edit::TimeMap& time,d
     if(end<=first)throw std::runtime_error("end resize must follow the anchored start");
     const auto origin=clip_edit::originTicks(row,time),lastTick=base==0?end:time.ticks(end);
     if(lastTick<origin)throw std::runtime_error("end resize has an invalid musical span");
+    const auto oldLast=edit::addTime(first,adi::detail::signedInteger(row.at(length)));
+    const auto oldTicks=(base==0?oldLast:time.ticks(oldLast))-origin;
+    const auto oldSamples=clip_edit::sample(clip_edit::endSeconds(row,time),rate)-clip_edit::sample(clip_edit::startSeconds(row,time),rate);
     const auto ticks=lastTick-origin;
     const bool activeIn=adi::detail::signedInteger(row.at("fade_in_ticks"))>0;
     const bool activeOut=adi::detail::signedInteger(row.at("fade_out_ticks"))>0;
@@ -2498,13 +2543,20 @@ void resizeFrozenEnd(Payload& image,std::int64_t end,const edit::TimeMap& time,d
         if(samples<0)throw std::runtime_error("end resize has an invalid source span");
         for(const auto& pair:{std::pair{"in_begin_ns","in_end_ns"},std::pair{"out_begin_ns","out_end_ns"}}) {
             const bool outgoing=std::string_view(pair.first)=="out_begin_ns";
-            // Split survivors retain source domains with zero visible handles.
-            // An anchored resize must not turn those into newly authored fades.
-            if(outgoing?!activeOut:!activeIn)continue;
             if(clock->at(pair.first).is_null() || clock->at(pair.second).is_null())continue;
             const auto a=clip_edit::sample(static_cast<double>(adi::detail::signedInteger(clock->at(pair.first)))*1e-9,rate);
             const auto b=clip_edit::sample(static_cast<double>(adi::detail::signedInteger(clock->at(pair.second)))*1e-9,rate);
             if(b<a)throw std::runtime_error("end resize needs ordered fade domains");
+            // Split survivors retain source domains with zero visible handles.
+            // Clear an expired dormant fade-out so extending cannot resurrect it,
+            // while leaving an active mid-fade split untouched.
+            if(outgoing?!activeOut:!activeIn) {
+                if(outgoing && a>=edit::addTime(offset,oldSamples)) {
+                    (*clock)[pair.first]=nullptr;(*clock)[pair.second]=nullptr;(*clock)["out_tension"]=nullptr;
+                    clip_edit::clearExpiredFadeSide(image,"out");
+                }
+                continue;
+            }
             const auto available=outgoing?samples:std::max<std::int64_t>(0,edit::addTime(offset,samples)-a);
             const auto count=std::min(b-a,available);
             const auto finish=outgoing?edit::addTime(offset,samples):edit::addTime(a,count);
@@ -2513,15 +2565,20 @@ void resizeFrozenEnd(Payload& image,std::int64_t end,const edit::TimeMap& time,d
             (*clock)[pair.second]=clip_edit::sampleNanos(finish,rate);
         }
     }
-    auto& warped=image["children"]["clip_warp_fade_domains"];
-    if(!warped.empty()) {
-        auto& domain=warped[0];const auto offset=adi::detail::signedInteger(row.at("content_offset_ticks"));
+    if(const auto warped=image["children"].find("clip_warp_fade_domains");warped!=image["children"].end() && !warped->empty()) {
+        auto& domain=(*warped)[0];const auto offset=adi::detail::signedInteger(row.at("content_offset_ticks"));
         for(const auto& pair:{std::pair{"in_begin_ticks","in_end_ticks"},std::pair{"out_begin_ticks","out_end_ticks"}}) {
             const bool outgoing=std::string_view(pair.first)=="out_begin_ticks";
-            if(outgoing?!activeOut:!activeIn)continue;
             if(domain.at(pair.first).is_null() || domain.at(pair.second).is_null())continue;
             const auto a=adi::detail::signedInteger(domain.at(pair.first)),b=adi::detail::signedInteger(domain.at(pair.second));
             if(b<a)throw std::runtime_error("end resize needs ordered warped fade domains");
+            if(outgoing?!activeOut:!activeIn) {
+                if(outgoing && a>=edit::addTime(offset,oldTicks)) {
+                    domain[pair.first]=nullptr;domain[pair.second]=nullptr;
+                    clip_edit::clearExpiredFadeSide(image,"out");
+                }
+                continue;
+            }
             const auto available=outgoing?ticks:std::max<std::int64_t>(0,edit::addTime(offset,ticks)-a);
             const auto count=std::min(b-a,available);
             const auto finish=outgoing?edit::addTime(offset,ticks):edit::addTime(a,count);

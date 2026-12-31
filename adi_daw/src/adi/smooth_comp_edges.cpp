@@ -93,8 +93,8 @@ CompClip captureCompClip(Store &store, const rows::Model &model, std::int64_t id
     CompClip result{.id = id, .track = clip->trackId, .begin = begin, .end = end, .audibleBegin = begin, .audibleEnd = end,
                     .originTick = musical ? position : time.ticks(position), .offsetTick = clip->contentOffsetTicks,
                     .warped = source->warpEnabled,
-                    .authoredIn = clip->fadeInTicks > 0 || clip->fadeClockNs[0].has_value() || clip->fadeClockTicks[0].has_value(),
-                    .authoredOut = clip->fadeOutTicks > 0 || clip->fadeClockNs[2].has_value() || clip->fadeClockTicks[2].has_value(),
+                    .authoredIn = clip->fadeInTicks > 0,
+                    .authoredOut = clip->fadeOutTicks > 0,
                     .rampIn = {}, .rampOut = {}};
     if (source->warpEnabled) {
         if (!source->warpMarkers || result.offsetTick < 0) throw std::runtime_error("A comp clip's Warp map is unavailable.");
@@ -102,6 +102,10 @@ CompClip captureCompClip(Store &store, const rows::Model &model, std::int64_t id
         if (!map) throw std::runtime_error("A comp clip's Warp map is invalid.");
         const auto tail = std::min(map.markers.back().tick, clip->endMarkerTicks.value_or(map.markers.back().tick));
         result.audibleEnd = std::min(end, time.nanos(edit::addTime(result.originTick, std::max<std::int64_t>(0, tail - result.offsetTick))));
+        const auto spanTicks = musical ? length : std::max<std::int64_t>(0, time.ticks(end) - result.originTick);
+        const auto visibleEnd = edit::addTime(result.offsetTick, spanTicks);
+        result.authoredIn = result.authoredIn || (clip->fadeClockTicks[1] && *clip->fadeClockTicks[1] > result.offsetTick);
+        result.authoredOut = result.authoredOut || (clip->fadeClockTicks[2] && *clip->fadeClockTicks[2] < visibleEnd);
     } else {
         const auto rate = compSourceRate(model, *source, mediaPath);
         result.offsetNanos = clip->contentOffsetNs ? *clip->contentOffsetNs : time.duration(result.originTick, result.offsetTick);
@@ -112,6 +116,9 @@ CompClip captureCompClip(Store &store, const rows::Model &model, std::int64_t id
         else if (clip->endMarkerTicks) tail = std::min(tail, time.duration(result.originTick, *clip->endMarkerTicks));
         if (consumed < 0) result.audibleBegin = edit::addTime(begin, -consumed);
         result.audibleEnd = std::min(end, edit::addTime(begin, edit::addTime(tail, -consumed)));
+        const auto visibleEnd = edit::addTime(result.offsetNanos, end - begin);
+        result.authoredIn = result.authoredIn || (clip->fadeClockNs[1] && *clip->fadeClockNs[1] > result.offsetNanos);
+        result.authoredOut = result.authoredOut || (clip->fadeClockNs[2] && *clip->fadeClockNs[2] < visibleEnd);
     }
     result.fadeInPeak = fadePeak(result, *clip, time, true);
     result.fadeOutPeak = fadePeak(result, *clip, time, false);

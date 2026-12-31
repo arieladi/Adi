@@ -32,8 +32,10 @@
 #include "adi/ops.hpp"
 #include "adi/ui/audio_drop.hpp"
 #include "adi/ui/clip_edits.hpp"
+#include "adi/ui/fade_edits.hpp"
 #include "adi/ui/tempo_edits.hpp"
 #include "adi/ui/loop_edits.hpp"
+#include "adi/engine/snapshot.hpp"
 #include "adi/transport_settings.hpp"
 #include "adi/textproj.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -3004,6 +3006,141 @@ void smoothCompEdges() {
     check(!noRoom.edit.ok && noRoom.edit.requests.empty() && noRoom.edit.error.find("no shared fade room") != std::string::npos,
           "smoothing refuses a crossfade that would alter the other fade side");
 }
+
+void splitRetainedAndExpiredFadeDomains() {
+    // A pinned offset can leave the clock row unchanged after pruning.
+    {
+        Fixture f(48000, 2, 48000, -1.0);
+        f.add(1, 0, 2000, 0, 4000);
+        auto& db = f.store->db();
+        db.exec("UPDATE clips SET fade_out_ticks=48048 WHERE id=1");
+        db.exec("INSERT INTO clip_playback_details(clip_id,content_offset_ns) VALUES(1,0)");
+        const engine::FadeShape manual{{0.,0.,0.},{.5,.75,0.},{1.,1.,0.}};
+        clip_fade_shapes::write(db, 1, {engine::FadeShape{},manual});
+        const auto onlyOut = clip_edit::prepareSplit(*f.store, 1, 2, {1, ns(1000)}, 48000);
+        check(onlyOut.ok && clip_edit::commitPrepared(*f.store,onlyOut).ok &&
+              db.execAndGet("SELECT COUNT(*) FROM clip_fade_shapes WHERE clip_id=1").getInt()==0 &&
+              History(*f.store).undo().ok &&
+              clip_fade_shapes::read(db,1)==engine::FadeShapes{engine::FadeShape{},manual},
+              "split and undo remove and restore an outgoing-only manual shape on a pinned clip");
+    }
+    // Part 1: splitting strictly outside authored fades prunes non-overlapping domains on the cut
+    // side, while splitting inside a fade keeps continuity and stays deletable by ui::deleteFades.
+    {
+        Fixture f(48000, 2, 48000, -1.0);
+        f.add(1, 0, 2000, 0, 4000);
+        auto& db = f.store->db();
+        OpRequest setFades;
+        setFades.opType = "clip.setFades";
+        setFades.payload = {{"id", 1}, {"in", {{"ticks", textproj::kPPQ / 120}}}, {"out", {{"ticks", textproj::kPPQ / 120}}}};
+        check(OpJournal(*f.store).commit(setFades).ok, "author outer fades before splitting outside them");
+        const engine::FadeShape manual{{0.,0.,0.},{.5,.75,0.},{1.,1.,0.}};
+        clip_fade_shapes::write(db, 1, {manual,manual});
+        const auto splitOutside = clip_edit::prepareSplit(*f.store, 1, 2, {1, ns(1000)}, 48000);
+        auto damaged = splitOutside;
+        bool changed = false;
+        for (auto& request : damaged.requests) {
+            if (request.opType != "clip.split") continue;
+            for (auto& change : request.payload.at("changes")) {
+                if (change.at("table") == "clip_fade_shapes" && change.at("id") == 1) {
+                    change["after"] = nullptr;
+                    changed = true;
+                }
+            }
+        }
+        check(changed && !clip_edit::commitPrepared(*f.store, damaged).ok,
+              "split cannot discard the original clip's outer fade-in shape");
+        check(splitOutside.ok && clip_edit::commitPrepared(*f.store, splitOutside).ok,
+              "split outside authored fades commits");
+        check(db.execAndGet("SELECT count(*) FROM clip_playback_details WHERE clip_id=1 AND in_begin_ns IS NOT NULL AND out_begin_ns IS NULL").getInt() == 1 &&
+                  db.execAndGet("SELECT count(*) FROM clip_playback_details WHERE clip_id=2 AND in_begin_ns IS NULL AND out_begin_ns IS NOT NULL").getInt() == 1,
+              "splitting strictly outside authored fades prunes non-overlapping domains on the cut sides");
+        check(clip_fade_shapes::read(db,1) == engine::FadeShapes{manual,engine::FadeShape{}} &&
+              clip_fade_shapes::read(db,2) == engine::FadeShapes{engine::FadeShape{},manual},
+              "split clears only the manual shapes of the expired sides");
+        const std::array<std::int64_t, 1> track1{1};
+        edit_plan::Options opts;
+        opts.policy.automationFollowsClips = false;
+        const auto extend = edit_plan::prepareResizeEnd(
+            *f.store, edit_plan::materialScope(track1, edit_plan::PlacementClock::Nanoseconds, {0, ns(2500)}),
+            {1, {1, ns(2000)}}, opts);
+        check(extend.ok && clip_edit::commitPrepared(*f.store, extend).ok, "extend left split half past original end");
+        f.load(2048);
+        const auto extended = f.render(2000);
+        check(std::abs(extended[1950] - 0.5f) < 1e-5f,
+              "extending the left split half past the old fade-out does not resurrect a ghost fade");
+        check(History(*f.store).undo().ok && History(*f.store).undo().ok, "undo extend and outside split");
+
+        // Now split inside a longer fade-in and verify ui::deleteFades deletes the retained fade.
+        OpRequest longIn;
+        longIn.opType = "clip.setFades";
+        longIn.payload = {{"id", 1}, {"in", {{"ticks", textproj::kPPQ / 24}}}, {"out", {{"ticks", 0}}}};
+        check(OpJournal(*f.store).commit(longIn).ok, "author a 1000-sample fade-in for mid-fade split");
+        const auto splitInside = clip_edit::prepareSplit(*f.store, 1, 3, {1, ns(500)}, 48000);
+        check(splitInside.ok && clip_edit::commitPrepared(*f.store, splitInside).ok,
+              "split inside fade-in commits");
+        const auto snap = SnapshotBuilder::fromStore(*f.store);
+        const auto del = ui::deleteFades(snap->tracks, {3});
+        check(del.refusal.empty() && del.ops.size() == 1 && OpJournal(*f.store).commit(del.ops).ok &&
+                  db.execAndGet("SELECT count(*) FROM clip_playback_details WHERE clip_id=3 AND in_begin_ns IS NULL").getInt() == 1,
+              "Delete Fades removes a split-retained fade even when fade_in_ticks is 0");
+    }
+
+    // Part 2: expired non-overlapping fade domains (e.g., boundary splits or older saved rows)
+    // must not suppress Auto Fades/Crossfades, Smooth Comp Edges, onlyWithoutFades, or right extend.
+    {
+        Fixture f(48000, 2, 100000, -1.0);
+        f.add(1, 0, 600, 0, 2000);
+        f.add(2, 400, 600, 2000, 2000);
+        auto& db = f.store->db();
+        const auto verifiedMedia = media::blake3File(f.dir.path() / "audio.wav");
+        if (!verifiedMedia) throw std::runtime_error("hash expired-domain fixture media");
+        SQLite::Statement updateMedia(db, "UPDATE media_files SET sample_rate=48000,frames=100000,hash_blake3=? WHERE id=1");
+        updateMedia.bind(1, verifiedMedia.hex);
+        updateMedia.exec();
+        SQLite::Statement dom1(db, "INSERT INTO clip_playback_details(clip_id,content_offset_ns,out_begin_ns,out_end_ns) VALUES(1,0,?,?)");
+        dom1.bind(1, ns(600));
+        dom1.bind(2, ns(800));
+        dom1.exec();
+        SQLite::Statement dom2(db, "INSERT INTO clip_playback_details(clip_id,content_offset_ns,in_begin_ns,in_end_ns) VALUES(2,?,0,?)");
+        dom2.bind(1, ns(400));
+        dom2.bind(2, ns(400));
+        dom2.exec();
+
+        AutoFadeSettings autoSettings;
+        autoSettings.fadeIn = autoSettings.fadeOut = autoSettings.crossfade = true;
+        autoSettings.inMilliseconds = autoSettings.outMilliseconds = 5.0;
+        autoSettings.law = AutoFadeLaw::EqualPower;
+        check(OpJournal(*f.store).commit(setAutoFades({}, autoSettings)).ok, "enable Auto Fades with expired domains");
+        f.load(2048);
+        const auto rendered = f.render(1100);
+        check(rendered[0] < 0.05f && rendered[499] > 0.65f && rendered[499] < 0.75f && rendered[999] < 0.05f,
+              "Auto Fades and Auto Crossfades apply across expired non-overlapping fade domains");
+
+        const std::array<std::int64_t, 2> both{1, 2};
+        const auto smooth = clip_edit::prepareSmoothCompEdges(*f.store, both);
+        check(smooth.edit.ok && smooth.crossfades == 1 && smooth.edit.requests.size() == 2,
+              "Smooth Comp Edges crossfades clips whose only stored fade domains are expired");
+
+        clip_edit::FadeChange onlyEmpty;
+        onlyEmpty.onlyWithoutFades = true;
+        onlyEmpty.in.emplace().length = clip_edit::TimePoint{0, textproj::kPPQ / 100};
+        const auto applied = clip_edit::prepareSetFades(*f.store, both, onlyEmpty);
+        check(applied.ok && applied.requests.size() == 2,
+              "onlyWithoutFades applies to clips carrying only expired non-overlapping fade domains");
+
+        db.exec("DELETE FROM clips WHERE id=2");
+        const std::array<std::int64_t, 1> track1{1};
+        edit_plan::Options opts;
+        opts.policy.automationFollowsClips = false;
+        const auto extend = edit_plan::prepareResizeEnd(
+            *f.store, edit_plan::materialScope(track1, edit_plan::PlacementClock::Nanoseconds, {0, ns(1200)}),
+            {1, {1, ns(800)}}, opts);
+        check(extend.ok && clip_edit::commitPrepared(*f.store, extend).ok &&
+                  db.execAndGet("SELECT out_begin_ns IS NULL FROM clip_playback_details WHERE clip_id=1").getInt() == 1,
+              "extending past an expired dormant boundary fade-out clears it instead of resurrecting a ghost fade");
+    }
+}
 }
 int main(int argc,char** argv) {
     std::setvbuf(stdout,nullptr,_IONBF,0);
@@ -3024,7 +3161,7 @@ int main(int argc,char** argv) {
             volumeEnvelopePlayback();croppedVolumeEnvelopePlayback();warpedVolumeEnvelopePlayback();
             offlineVolumeEnvelopePlayback();
         }
-        if (groups.begin("edits", "fades")) {editedFades();manualShapePlayback();shortenedFade();resizeClampsFades();}
+        if (groups.begin("edits", "fades")) {editedFades();manualShapePlayback();shortenedFade();resizeClampsFades();splitRetainedAndExpiredFadeDomains();}
         if (groups.begin("edits", "auto-fades")) automaticFades();
         if (groups.begin("edits", "smooth-comp-edges")) smoothCompEdges();
         if (groups.begin("split", "split")) {splitSourceClocks();splitInsideFades();twoPointSplitSourceClocks();twoPointSplitWarpFades();rangeSurvivorSourceClocks();silenceSourceClocks();deleteTimeSourceClocks();timeClipboardSourceClocks();}
