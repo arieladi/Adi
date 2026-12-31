@@ -3938,3 +3938,7 @@ SC-770 · clipWarpSwitchWithOnsets, --beat-origin-only. Ctrl/Cmd with Left or Ri
 For win: codex/sc770-sample-keys at 6e0e0c35c is ready against 1d85573d6. The test alone on 08e9b1c8c failed 8/321 checks. Fixed one shadow warning before push. All 326 focused checks passed and I inspected the pictures before and after fitting. At landing check with SC-764 on codex/selected-latency-reverse-cpu, especially the arrow direction and deletion on reversed material. No text conflict in a trial merge calculation.
 
 Windows with warnings as errors passed six validators, 18 window checks, the other 24 GUI targets, four export and four plug-in checks. Core 441 passed, optional FFmpeg loudness skipped. In the shared run adi_pitch_playback_tests failed on prime clip (60.69 s) and adi_render_queue_tests failed the SC-414 comparison (167.29 s). Both passed three consecutive runs alone on the same commit, 10.99, 9.06 and 10.10 s for pitch, 58.28, 37.58 and 181.56 s for the queue. The focused run printed the harness assertion probe and two 32-byte debug allocations. GCC and Clang not run here.
+
+## Grooves sidebar · l-builder-d · 31 December 2026
+
+CLAIMED SC-762, l-builder-d, 2026-12-31 · codex/grooves-sidebar. Keep User Library visible after the first and later library snapshots. Make Grooves behave like the other built-in category labels in Edit Mode, including rename and hide. Planned 15 source and 40 test lines.
