@@ -78,6 +78,19 @@ public:
         const OpPresentationImageGuard&) {
         return capture(scratch, base, owner, strategy, requests);
     }
+    /// Carries the gesture's captured TargetClaims so live presentation keeps
+    /// automated lanes suspended even when the current coordinate matches the
+    /// saved baseline and emits no SQL operations.
+    virtual CaptureResult captureWithClaims(const Store& scratch, const Base& base,
+        const OwnerToken& owner, Strategy strategy, std::span<const OpRequest> requests,
+        std::span<const TargetClaim>) {
+        return capture(scratch, base, owner, strategy, requests);
+    }
+    virtual CaptureResult captureVerifiedWithClaims(const Store& scratch, const Base& base,
+        const OwnerToken& owner, Strategy strategy, std::span<const OpRequest> requests,
+        const OpPresentationImageGuard& image, std::span<const TargetClaim>) {
+        return captureVerified(scratch, base, owner, strategy, requests, image);
+    }
     /// Called only after explicit successful SQL rollback. Heavy engine/source
     /// preparation may occur here, with zero mutation of the current generation.
     virtual PrepareResult prepare(std::unique_ptr<const CapturedPresentation>) = 0;
@@ -113,6 +126,11 @@ public:
                           std::span<const OpRequest>) override;
     CaptureResult captureVerified(const Store&, const Base&, const OwnerToken&, Strategy,
                                   std::span<const OpRequest>, const OpPresentationImageGuard&) override;
+    CaptureResult captureWithClaims(const Store&, const Base&, const OwnerToken&, Strategy,
+                                    std::span<const OpRequest>, std::span<const TargetClaim>) override;
+    CaptureResult captureVerifiedWithClaims(const Store&, const Base&, const OwnerToken&, Strategy,
+                                            std::span<const OpRequest>, const OpPresentationImageGuard&,
+                                            std::span<const TargetClaim>) override;
     PrepareResult prepare(std::unique_ptr<const CapturedPresentation>) override;
     PresentationStatus publish(std::unique_ptr<PreparedPresentation>) override;
     PresentationStatus promote(const Store&, const Base&, const OwnerToken&,

@@ -732,3 +732,40 @@ All other cells have zero misses. All rows have zero event drops and rejected ev
 | clang | mpe-storm | 1024 | 136.657 | 141.244 | +3.36 | 189.991 | 240.706 | 0 |
 | clang | mpe-storm | 2048 | 400.613 | 411.562 | +2.73 | 525.304 | 2509.395 | 0 |
 | clang | mpe-storm | 4096 | 1349.275 | 1411.788 | +4.63 | 2236.814 | 3983.118 | 0 |
+
+## Large songs
+
+Build the optional `adi_large_song` target in an existing core build. From that build
+directory run each example in a separate process, with a fresh output directory.
+For the full song allow enough open files for the audio sources and a second
+graph during edits. For example, on Linux with a suitable hard limit run
+
+```sh
+(ulimit -Sn 32768 && ./adi_large_song full --seed 42)
+./adi_large_song tenth --seed 42 --tracks 20 --clips 500 --notes 20000 \
+    --points 10000 --samples 200 --seconds 1080 --edits 180 --paste 50
+```
+
+The defaults are 200 tracks plus Main, 5,000 clips, 200,000 notes, 100,000 pan
+points, 2,000 short mono WAVs, 10,800 seconds at 120 BPM, 1,800 Undo steps
+and a 500-clip paste. For equal clipboard sizes run the second command again
+with a fresh directory and `--paste 500`. Each sample backs one audio clip.
+The seed controls the music. The store still issues its own random identifiers.
+The original `song.adi` and its media stay together. Measurements use a
+working copy, create a timed backup and switch to `saved.adi` at the end.
+
+History measures individual journal commits, then assigns their timestamps
+across 365 days. The page growth diagnostic includes journal indexes and
+excludes the WAL. Open includes projection and graph creation. First sound
+adds preparation, priming and processing until the first nonzero block.
+Save takes a named snapshot. Backup includes both preparation and writing.
+Edit, Undo, Redo, tempo insertion and Paste include document synchronization.
+Redo keeps the cost of forking the Undo history out of the tempo measurement.
+Copy selects clips in timeline order. Paste appends them beyond the last clip.
+Close destroys the active document.
+
+Standard output is CSV. Peak resident memory is cumulative for the process
+on Linux and macOS (-1 when unavailable). SQL counts cover the active store
+connection while traced, excluding separate file workers. Blank fields mean
+no trace. Standard error lists expensive statements. Compare work counts and
+repeat timings on the same build configuration. The trace itself adds overhead.

@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/digest.hpp"
+#include "adi/groove.hpp"
+#include "adi/groove_edit.hpp"
+#include "adi/blob.hpp"
+#include "adi/history.hpp"
+#include "groove_fixture.hpp"
 #include "adi/freeze_fingerprint.hpp"
 #include "adi/store.hpp"
 #include "temp_directory.hpp"
@@ -65,6 +70,36 @@ struct Project {
         store->db().exec("ROLLBACK TO fingerprint_mutation;RELEASE fingerprint_mutation");
     }
 };
+void grooveInputs() {
+    Project p;
+    auto &db = p.store->db();
+    test::applyGrooves(db);
+    OpRequest add;
+    add.opType = "groove.set";
+    add.payload = groove::edit(1, groove::swings().at(-5));
+    if (!OpJournal(*p.store).commit(add).ok) throw std::runtime_error("add freeze groove");
+    db.exec("INSERT INTO groove_global VALUES(1,50);"
+            "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,value_domain,unit,min_value,max_value) "
+            "VALUES(1,'track',9,'grooveAmount','real','%',0,130)");
+    const auto put = [&](double amount) {
+        const std::vector<AutomationPoint> points{{0,amount,0,1,0,0,1}};
+        const auto lane = writeStream<AutomationPoint>(FourCC::Automation,points,1,StreamFlags::SortedByTime);
+        if (!p.store->putAutomationData(1,std::nullopt,lane)) throw std::runtime_error("freeze groove lane");
+    };
+    put(90);
+    const auto amount = "UPDATE groove_global SET amount=25";
+    p.mutation(p.spec(),amount,false,"DF-W83: no groove assignment keeps the old freeze valid");
+    db.exec("INSERT INTO clip_grooves VALUES(1,1)");
+    p.mutation(p.spec(),amount,true,"DF-W83: a frozen groove depends on the global amount");
+    p.mutation(p.spec(),"UPDATE automation_lanes SET enabled=0 WHERE id=1",true,
+               "DF-W83: bypassing Main's groove envelope changes the freeze input");
+    p.mutation(p.spec(),"UPDATE automation_lanes SET visible=0 WHERE id=1",false,
+               "DF-W83: hiding the lane does not change a freeze");
+    const auto before = freeze::fingerprint(*p.store,p.spec()).hash;
+    put(0);
+    check(before != freeze::fingerprint(*p.store,p.spec()).hash,
+          "DF-W83: changing Main groove points invalidates the old freeze");
+}
 void fields() {
     Project p;
     const auto spec = p.spec();
@@ -219,6 +254,7 @@ void groups() {
 int main() {
     try {
         fields();
+        grooveInputs();
         dependencies();
         midiInputs();
         groups();
