@@ -4255,3 +4255,7 @@ CLAIMED SC-721, checker, 2026-12-31 · codex/sc721-automation-echo. Check that l
 ## Rack defaults and exported switch state · Codex Pro recorder · 31 December 2026
 CLAIMED SC-750, recorder, 2026-12-31 · Preserve playable Drum Rack pads, chain mixes and selectors in track defaults and supported presets. Keep drum chain Save Preset off under ADR-0314. Use existing song fields only. Plan +350 / -20.
 CLAIMED SC-744, recorder, 2026-12-31 · Include unsaved Rack Auto Select settings in Collect and Export for staged 1.50. Plan +65 / -5.
+
+### CLAP parameter lists · checker · 2026-12-31
+
+CLAIMED SC-723, checker, 2026-12-31 · codex/sc721-automation-echo alongside SC-721. Check added and restored parameters across live restart, including the existing automation indices. Plan 55 test and 20 implementation lines. No format changes.
