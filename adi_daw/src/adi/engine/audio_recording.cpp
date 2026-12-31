@@ -585,14 +585,21 @@ struct Job {
         }
         appendPreview(frames);
     }
+    static void appendRecoveryWarning(std::string& target,std::string addition) {
+        if(addition.empty() || target==addition)return;
+        if(target.empty())target=std::move(addition);
+        else {target+=' ';target+=addition;}
+    }
     void writeRecoveryStart() {
         if(!recovery)return;
         try {
             auto warning=recording_recovery::writeStart(
                 directory,recovery->plan.recordingId,firstSample.load(std::memory_order_relaxed),punchWindow);
-            if(!warning.empty())recoveryWarning=std::move(warning);
+            appendRecoveryWarning(recoveryWarning,std::move(warning));
         } catch(const std::exception& refused) {
-            recoveryWarning=std::string("This take could not be made recoverable after a crash (")+refused.what()+").";
+            appendRecoveryWarning(
+                recoveryWarning,
+                std::string("This take could not be made recoverable after a crash (")+refused.what()+").");
         }
     }
     void markGap(std::uint64_t start,std::uint32_t frames,std::optional<std::int64_t> diskTimeline={}) {
@@ -932,6 +939,7 @@ std::shared_ptr<const AudioRecordingPreview> AudioInputRecorder::preview()const 
 }
 bool AudioInputRecorder::start(const AudioRecordingSpec& spec,std::string& error,AudioRecordingSinkFactory factory) {
     fs::path owned;
+    std::string registeredId;
     try {
         if(audio::onAudioThread)throw std::runtime_error("start recording off callback");
         if(impl_->job)throw std::runtime_error("a recording is still pending");
@@ -1044,12 +1052,19 @@ bool AudioInputRecorder::start(const AudioRecordingSpec& spec,std::string& error
         if(!spec.recoveryProjectUuid.empty()) {
             job->recovery=recording_recovery::begin(spec,owned,spec.recoveryProjectUuid);
             job->recoveryWarning=job->recovery->warning;
+            auto pendingId=job->recovery->plan.recordingId;
             auto launchWarning=recording_recovery::registerLaunchTake(owned,job->recovery->plan);
-            if(!launchWarning.empty())job->recoveryWarning=std::move(launchWarning);
+            registeredId.swap(pendingId);
+            Job::appendRecoveryWarning(job->recoveryWarning,std::move(launchWarning));
         }
         job->worker=std::thread([raw=job.get()]{raw->run();});
         auto state=std::make_unique<State>();state->job=job;impl_->published->publish(std::move(state));impl_->job=std::move(job);impl_->stoppedSeq=0;error.clear();return true;
-    }catch(const std::exception& exception){error=exception.what();if(!owned.empty()){std::error_code cleanup;fs::remove_all(owned,cleanup);}return false;}
+    }catch(const std::exception& exception){
+        if(!registeredId.empty())recording_recovery::forgetLaunchTake(registeredId);
+        if(!owned.empty()){std::error_code cleanup;fs::remove_all(owned,cleanup);}
+        error=exception.what();
+        return false;
+    }
 }
 void AudioInputRecorder::stop(bool cancel) {
     if(!impl_->job)return;

@@ -856,13 +856,17 @@ MidiOwnedTake beginMidiTake(const AudioRecordingSpec& spec, const fs::path& work
     }
     if (owned.empty())
         refuse("cannot reserve private MIDI recording directory");
+    std::string registeredId;
     try {
         auto plan = begin(spec, owned, projectUuid);
+        auto pendingId = plan.plan.recordingId;
         auto launchWarning = registerLaunchTake(owned, plan.plan);
-        if (!launchWarning.empty())
-            plan.warning = std::move(launchWarning);
+        registeredId.swap(pendingId);
+        if (!launchWarning.empty() && plan.warning != launchWarning)
+            plan.warning = plan.warning.empty() ? std::move(launchWarning) : plan.warning + " " + launchWarning;
         return {std::move(plan), std::move(owned)};
     } catch (...) {
+        if (!registeredId.empty()) forgetLaunchTake(registeredId);
         std::error_code cleanup;
         fs::remove_all(owned, cleanup);
         throw;
