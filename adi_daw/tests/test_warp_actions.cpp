@@ -525,6 +525,48 @@ void warpFromHereMovesLateStart() {
           history.redo().ok && digestProject(*f.store).text==after,
           "late Start and loop survive Undo and Redo");
 }
+void warpFromHereClampsSubFrameLoop() {
+    const auto exercise=[](std::int64_t start,std::int64_t length,double bpm,std::int64_t expectedLength,
+                           bool fast,bool moveOffset,const char* label) {
+        Fixture f(false);
+        auto warp=f.options();
+        warp.analysis.sourceBpm=120;
+        if(!apply(f,clip_edit::prepareSetWarp(*f.store,7,warp,48000),label))return;
+        auto& db=f.store->db();
+        if(fast)db.exec("INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120),("+std::to_string(q)+
+                        ",300),("+std::to_string(3*q/2)+",120)");
+        SQLite::Statement setLoop(db,"UPDATE clips SET pos_ticks=0,content_offset_ticks=?,loop_enabled=1,"
+                                     "loop_start_ticks=?,loop_len_ticks=? WHERE id=7");
+        setLoop.bind(1,moveOffset?start:0);setLoop.bind(2,start);setLoop.bind(3,length);setLoop.exec();
+        const auto playable=[&] {
+            auto session=std::make_unique<Session>();
+            return session->load(*f.store,{},{2,48000,256}) && session->clips() &&
+                   !session->clips()->clipUnavailable(7) && session->problems().empty() &&
+                   session->exportBlockingProblems().empty();
+        };
+        check(playable(),"the original loop is playable before shortening the map");
+        const auto before=digestProject(*f.store).text;
+        audio::AutoWarpOptions analysis;
+        analysis.sourceBpm=bpm;
+        if(!apply(f,clip_edit::prepareWarpFromHere(*f.store,7,q,{},analysis,48000),label))return;
+        check(db.execAndGet("SELECT loop_start_ticks FROM clips WHERE id=7").getInt64()==q &&
+              db.execAndGet("SELECT loop_len_ticks FROM clips WHERE id=7").getInt64()==expectedLength &&
+              db.execAndGet("SELECT content_offset_ticks FROM clips WHERE id=7").getInt64()==(moveOffset?q:0),label);
+        check(playable(),"shortening the map keeps a playable and exportable loop");
+        const auto after=digestProject(*f.store).text;
+        History history(*f.store);
+        check(history.undo().ok && digestProject(*f.store).text==before &&
+              history.redo().ok && digestProject(*f.store).text==after && playable(),
+              "Undo and Redo restore the exact loop state and playback");
+    };
+    exercise(3*q/2-5,q/2,60,q/2,false,false,"loop just inside the new End rounds to End");
+    exercise(3*q/2-5,q/2,60,q/2,false,true,"clip Start and loop both round to End");
+    // At 120 BPM, 300 ticks span 1.25 output frames. Mapping the last
+    // source frame into a 30 BPM suffix leaves less than half a frame.
+    exercise(2*q-300,300,30,300,false,false,"remapped late loop rounds to End");
+    // At the fallback point 300 BPM puts the first sample boundary at tick 301.
+    exercise(2*q-300,300,30,301,true,false,"fast fallback keeps the shortest playable loop");
+}
 void warpWholeSampleAsLoop() {
     Fixture f(false);
     auto warp=f.options();
@@ -655,6 +697,7 @@ int main() {
         actionAndHistory();
         warpFromHereClampsBounds();
         warpFromHereMovesLateStart();
+        warpFromHereClampsSubFrameLoop();
         stretchHistory();
         beatOriginFollowsTheMap();
         replaceClipSource();

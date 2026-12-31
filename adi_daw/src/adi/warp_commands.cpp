@@ -20,6 +20,7 @@
 #include <cstring>
 #include <iterator>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 namespace adi::clip_edit {
 namespace {
@@ -429,8 +430,6 @@ PreparedEdit prepareWarpMapEdit(Store& store,std::int64_t clipId,double referenc
             static_cast<std::uint64_t>(frames));
         if(!map || map.futureLayout)throw std::runtime_error("Warp map is unreadable or in a newer format");
         edit::RowEdits plan(store.db());
-        transform(map.markers,source,image,plan);
-        if(writeMap)source["warp_markers"]=capturedWarpMap(map.markers,static_cast<std::uint64_t>(frames));
         engine::TempoMap tempo;
         SQLite::Statement points(store.db(),"SELECT pos_ticks,bpm,curve,tension FROM tempo_map ORDER BY pos_ticks,id");
         while(points.executeStep())
@@ -439,6 +438,11 @@ PreparedEdit prepareWarpMapEdit(Store& store,std::int64_t clipId,double referenc
         if(tempo.events.empty() || tempo.events.front().posTicks!=0)tempo.events.insert(tempo.events.begin(),{0,120,0});
         const auto origin=integer(root,"time_base")==0?integer(root,"pos_ticks"):
             tempo.storedNanosecondsToTicks(integer(root,"pos_ns"));
+        const auto samplesAt=[&](std::int64_t offsetTicks,std::int64_t tick) {
+            return engine::warpSourceSamples(tempo,origin-offsetTicks,tick,referenceRate);
+        };
+        transform(map.markers,source,image,plan,samplesAt);
+        if(writeMap)source["warp_markers"]=capturedWarpMap(map.markers,static_cast<std::uint64_t>(frames));
         const auto offset=integer(root,"content_offset_ticks");
         if(offset<0 || engine::projectWarpAnchors(map.markers,tempo,origin-offset,referenceRate).back().outputFrame>0x7fffffffULL)
             throw std::runtime_error("warped clip exceeds supported duration");
@@ -580,7 +584,7 @@ PreparedEdit prepareCommitGroove(Store& store,std::int64_t clip,double reference
         if (!row || !row->at("alias_of").is_null()) throw std::runtime_error("Choose an independent clip.");
         if (row->at("kind")=="audio") {
             result = prepareWarpMapEdit(store,clip,referenceRate,"Commit Groove",
-                [&](auto& markers,const Payload&,Payload&,edit::RowEdits&) {
+                [&](auto& markers,const Payload&,Payload&,edit::RowEdits&,const auto&) {
                     applyGroove(markers,*pattern,clip,pool.amount);
                 });
             if (!result.ok) return result;
@@ -623,7 +627,7 @@ PreparedEdit prepareWarpMarkerEdit(Store& store,std::int64_t clipId,WarpMarkerCh
                                   WarpMarker marker,double referenceRate) {
     const auto* label=change==WarpMarkerChange::Add?"Insert Warp Marker(s)":
         change==WarpMarkerChange::Move?"Move Warp Marker(s)":"Delete Warp Marker";
-    return prepareWarpMapEdit(store,clipId,referenceRate,label,[&](auto& markers,const Payload&,Payload&,edit::RowEdits&) {
+    return prepareWarpMapEdit(store,clipId,referenceRate,label,[&](auto& markers,const Payload&,Payload&,edit::RowEdits&,const auto&) {
         if(marker.sourceFrame<=0 || marker.sourceFrame>=markers.back().sourceFrame)
             throw std::runtime_error("The Warp map's first and last anchors are fixed.");
         const auto it=std::ranges::lower_bound(markers,marker.sourceFrame,{},&WarpMarker::sourceFrame);
@@ -640,7 +644,7 @@ PreparedEdit prepareWarpMarkerEdit(Store& store,std::int64_t clipId,WarpMarkerCh
 }
 PreparedEdit prepareBeatOrigin(Store& store,std::int64_t clipId,std::int64_t sourceTick,double referenceRate) {
     return prepareWarpMapEdit(store,clipId,referenceRate,"Set 1.1.1 Here",
-        [&](const auto& markers,const Payload&,Payload&,edit::RowEdits& plan) {
+        [&](const auto& markers,const Payload&,Payload&,edit::RowEdits& plan,const auto&) {
             if(!tablePresent(store.db(),"clip_beat_origins"))
                 throw std::runtime_error("This project format cannot save a beat origin.");
             if(sourceTick<0 || sourceTick>=markers.back().tick)
@@ -657,7 +661,7 @@ PreparedEdit prepareBeatOrigin(Store& store,std::int64_t clipId,std::int64_t sou
 }
 PreparedEdit prepareQuantizeWarpMarkers(Store& store,std::int64_t clipId,std::int64_t gridTicks,double referenceRate,
                                         std::span<const std::uint64_t> fileFrames) {
-    return prepareWarpMapEdit(store,clipId,referenceRate,"Quantize Audio",[&](auto& markers,const Payload& source,Payload& image,edit::RowEdits&) {
+    return prepareWarpMapEdit(store,clipId,referenceRate,"Quantize Audio",[&](auto& markers,const Payload& source,Payload& image,edit::RowEdits&,const auto&) {
         if(gridTicks<=0 || gridTicks>(std::int64_t{1}<<50))
             throw std::runtime_error("The audio quantize grid is out of range.");
         if(!fileFrames.empty())promoteTransients(markers,source,fileFrames);
@@ -676,7 +680,7 @@ PreparedEdit prepareQuantizeWarpMarkers(Store& store,std::int64_t clipId,std::in
 PreparedEdit prepareWarpMarkersAtTransients(Store& store,std::int64_t clipId,std::span<const std::uint64_t> fileFrames,
                                            double referenceRate) {
     return prepareWarpMapEdit(store,clipId,referenceRate,"Add Warp Markers at Transients",
-        [&](auto& markers,const Payload& source,Payload&,edit::RowEdits&) {
+        [&](auto& markers,const Payload& source,Payload&,edit::RowEdits&,const auto&) {
             promoteTransients(markers,source,fileFrames);
         });
 }
@@ -685,7 +689,7 @@ PreparedEdit prepareWarpFromHere(Store& store,std::int64_t clipId,std::int64_t s
                                 double referenceRate) {
     options.fromFirstBeat=false;
     return prepareWarpMapEdit(store,clipId,referenceRate,"Warp From Here",
-        [&](auto& markers,const Payload& source,Payload& image,edit::RowEdits& plan) {
+        [&](auto& markers,const Payload& source,Payload& image,edit::RowEdits& plan,const auto& samplesAt) {
             if(startTick<0 || startTick>=markers.back().tick)
                 throw std::runtime_error("Choose a point before the end of the sample.");
             const auto oldMarkers=markers;
@@ -731,19 +735,37 @@ PreparedEdit prepareWarpFromHere(Store& store,std::int64_t clipId,std::int64_t s
             moveBeatOrigin(store.db(),plan,clipId,remap);
             if(newEnd>=oldEnd)return;
 
-            // A start one tick before End can round to End in samples. Preserve
-            // the source frame for starts displaced by the shorter map.
+            // Playback rounds both edges on the source clock. Even a
+            // start several ticks before End can land on the same sample.
             auto& root=image.at("row");
-            for(const auto* field:{"content_offset_ticks","loop_start_ticks"}) {
-                const auto tick=integer(root,field);
-                if(tick>=newEnd) {
-                    const auto moved=remap(tick);
-                    root[field]=moved==newEnd-1 ? startTick : moved;
-                }
-            }
+            const auto fits=[&](std::int64_t offset,std::int64_t tick) {
+                return tick>=0 && tick<newEnd && samplesAt(offset,tick)<samplesAt(offset,newEnd);
+            };
+            auto offset=integer(root,"content_offset_ticks");
+            if(offset>=newEnd)offset=remap(offset);
+            if(!fits(offset,offset))offset=fits(startTick,startTick)?startTick:0;
+            root["content_offset_ticks"]=offset;
+            auto loopStart=integer(root,"loop_start_ticks");
+            if(loopStart>=newEnd)loopStart=remap(loopStart);
+            if(!fits(offset,loopStart))loopStart=fits(offset,startTick)?startTick:0;
+            root["loop_start_ticks"]=loopStart;
             if(!root.at("loop_len_ticks").is_null()) {
-                const auto room=newEnd-integer(root,"loop_start_ticks");
-                root["loop_len_ticks"]=std::min(integer(root,"loop_len_ticks"),room);
+                auto length=std::min(integer(root,"loop_len_ticks"),newEnd-loopStart);
+                if(length>0 && integer(root,"loop_enabled")!=0) {
+                    // A moved loop can now sit in faster music. Extend it
+                    // only as far as the first distinct output sample.
+                    const auto first=samplesAt(offset,loopStart);
+                    if(samplesAt(offset,loopStart+length)==first) {
+                        auto low=loopStart+length,high=newEnd;
+                        while(high-low>1) {
+                            const auto mid=std::midpoint(low,high);
+                            if(samplesAt(offset,mid)>first)high=mid;
+                            else low=mid;
+                        }
+                        length=high-loopStart;
+                    }
+                }
+                root["loop_len_ticks"]=length;
             }
             const auto& children=image.at("children");
             const auto& properties=children.at("clip_properties");
@@ -777,7 +799,7 @@ PreparedEdit prepareWarpFromHere(Store& store,std::int64_t clipId,std::int64_t s
 PreparedEdit prepareWarpAsLoop(Store& store,std::int64_t clipId,std::optional<WarpLoopSelection> selection,
                               std::int64_t lengthTicks,double referenceRate) {
     return prepareWarpMapEdit(store,clipId,referenceRate,selection?"Warp Selection as Loop":"Warp Sample as Loop",
-        [&](auto& markers,const Payload&,Payload& image,edit::RowEdits& plan) {
+        [&](auto& markers,const Payload&,Payload& image,edit::RowEdits& plan,const auto&) {
             const auto range=selection.value_or(WarpLoopSelection{0,markers.back().tick});
             if(lengthTicks<=0 || range.from<0 || range.to<=range.from || range.to>markers.back().tick)
                 throw std::runtime_error("Choose a nonempty part of the warped source and a positive loop length.");
