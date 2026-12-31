@@ -115,6 +115,45 @@ void compoundDeletion() {
     check(History(*p.store).redo().ok && digestProject(*p.store).text==after,"redo reproduces the captured whole Set");
     p.store.reset();StoreError error{};p.store=Store::open(p.temporary.path()/"song.adi",error);
     check(p.store && digestProject(*p.store).text==after && History(*p.store).undo().ok && digestProject(*p.store).text==before,"reopened history restores composite tuning and arranger children");
+    {
+        // Unlooped MIDI and unwarped audio clips with a shortened End marker must not fail whole-Set time edits.
+        Project shortened;auto& sdb=shortened.store->db();
+        sdb.exec("INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES"
+                 "(8,22,'midi',0,34594560),(9,21,'audio',0,34594560);"
+                 "INSERT INTO media_files(id,hash_blake3,format) VALUES(300,'short-end','wav');"
+                 "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) VALUES(9,300,0,100000);"
+                 "INSERT INTO clip_properties(clip_id,end_marker_ticks) VALUES(8,11531520),(9,23063040);"
+                 "INSERT INTO clip_playback_details(clip_id,content_offset_ns,source_end_ns) VALUES(9,0,1000000000)");
+        const auto orig=digestProject(*shortened.store).text;
+        check(!clip_edit::prepareSplit(*shortened.store,8,99,{0,3*q},48000).ok,
+              "direct split still refuses starting an unlooped right clip past its End marker");
+        check(shortened.commit(clip_edit::prepareInsertSilence(*shortened.store,3*q,q,48000)) &&
+              shortened.integer("SELECT count(*) FROM clips")==2 &&
+              shortened.integer("SELECT length_ticks FROM clips WHERE id=8")==3*q &&
+              shortened.integer("SELECT length_ticks FROM clips WHERE id=9")==3*q,
+              "Insert Silence past an unlooped End marker trims the silent tail without creating an empty right clip");
+        check(History(*shortened.store).undo().ok && digestProject(*shortened.store).text==orig,"Undo restores shortened clips after Insert Silence");
+        check(shortened.commit(clip_edit::prepareDeleteTime(*shortened.store,q,3*q,48000)) &&
+              shortened.integer("SELECT count(*) FROM clips")==2 &&
+              shortened.integer("SELECT length_ticks FROM clips WHERE id=8")==q &&
+              shortened.integer("SELECT length_ticks FROM clips WHERE id=9")==q,
+              "Delete Time crossing an unlooped End marker keeps the left portion and omits the silent tail");
+        check(History(*shortened.store).undo().ok && digestProject(*shortened.store).text==orig,"Undo restores shortened clips after middle Delete Time");
+        check(shortened.commit(clip_edit::prepareDeleteTime(*shortened.store,0,3*q,48000)) &&
+              shortened.integer("SELECT count(*) FROM clips")==0,
+              "Delete Time covering all material before an unlooped End marker removes the silent tail");
+        check(History(*shortened.store).undo().ok && digestProject(*shortened.store).text==orig,"Undo restores shortened clips after prefix Delete Time");
+        check(shortened.commit(clip_edit::prepareDuplicateTime(*shortened.store,q,3*q,48000)) &&
+              shortened.integer("SELECT count(*) FROM clips")==4,
+              "Duplicate Time ending past an unlooped End marker copies the audible slice cleanly");
+        check(History(*shortened.store).undo().ok && digestProject(*shortened.store).text==orig,"Undo restores shortened clips after Duplicate Time");
+        const auto atEnd=clip_edit::copyTime(*shortened.store,2*q,3*q,48000);
+        check(atEnd.ok && atEnd.material.images.empty(),
+              "Copy Time starting exactly on either physical End omits the silent remainder");
+        const auto silentCopy=clip_edit::copyTime(*shortened.store,3*q,4*q,48000);
+        check(silentCopy.ok && silentCopy.material.images.empty(),
+              "Copy Time purely past an unlooped End marker omits silent clips instead of failing");
+    }
 }
 void automationCurves() {
     for(int base=0;base<=1;++base)for(int curve=0;curve<=5;++curve)for(const float tension:{-0.6f,0.4f}) {

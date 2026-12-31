@@ -376,16 +376,30 @@ std::optional<double> volumeCutFrame(Store& store, Payload& image, const ImageCu
     if(rate<=0 || frame<0 || frame>static_cast<double>(frames))return std::nullopt;
     return firstFrame+(reversed?static_cast<double>(frames)-frame:frame);
 }
-Payload splitImage(Store& store,Payload& image,std::int64_t rightId,TimePoint point,
-                   const edit::TimeMap& time,double referenceRate,CopyIds& ids) {
-    const auto cut=prepareImageCut(store,image,point,time,referenceRate);
-    if(auto envelope=image["children"].find(clip_volume::kTable);envelope!=image["children"].end()) {
+void subdivideVolumeAtCut(Store& store,Payload& image,const ImageCut& cut) {
+    if(auto envelope=image["children"].find(clip_volume::kTable);envelope!=image["children"].end() && !envelope->empty()) {
         if(const auto frame=volumeCutFrame(store,image,cut))
             clip_volume::subdivideRow(envelope->front(),*frame);
     }
-    auto right=cloneImage(image,rightId,ids,ClonePurpose::SplitPiece);
+}
+// A direct Split promises two pieces. A time edit drops a silent
+// suffix when the unlooped source already ended at or before the cut.
+std::optional<Payload> splitImageOrTrim(Store& store,Payload& image,TimePoint point,
+                                        const edit::TimeMap& time,double referenceRate,CopyIds& ids,
+                                        std::optional<std::int64_t> rightId=std::nullopt) {
+    const auto cut=prepareImageCut(store,image,point,time,referenceRate);
+    subdivideVolumeAtCut(store,image,cut);
+    if(!cut.rightBeforeEnd && !rightId) {
+        keepLeft(image,cut);
+        return std::nullopt;
+    }
+    auto right=cloneImage(image,rightId?*rightId:ids.next("clips"),ids,ClonePurpose::SplitPiece);
     keepLeft(image,cut);keepRight(right,cut);
     return right;
+}
+Payload splitImage(Store& store,Payload& image,std::int64_t rightId,TimePoint point,
+                   const edit::TimeMap& time,double referenceRate,CopyIds& ids) {
+    return splitImageOrTrim(store,image,point,time,referenceRate,ids,rightId).value();
 }
 using ClockRange=std::pair<std::int64_t,std::int64_t>;
 struct ReverseWindow {std::int64_t start,end;bool loop;};
@@ -552,18 +566,30 @@ void eraseRange(Store& store,edit::RowEdits& plan,CopyIds& ids,const RangeSelect
             if(last<=begin || first>=end)continue;
             if(first>=begin && last<=end){deleteImage(plan,image);continue;}
             if(first<begin && last>end) {
-                auto tail=splitImage(store,image,ids.next("clips"),{base,begin},time,rate,ids);
-                const auto cut=prepareImageCut(store,tail,{base,end},time,rate);
-                keepRight(tail,cut);
+                const auto leftCut=prepareImageCut(store,image,{base,begin},time,rate);
+                const auto rightCut=calculateImageCut(image,{base,end},time,rate);
+                subdivideVolumeAtCut(store,image,leftCut);
+                std::optional<Payload> tail;
+                if(rightCut.rightBeforeEnd) {
+                    tail=cloneImage(image,ids.next("clips"),ids,ClonePurpose::SplitPiece);
+                    keepRight(*tail,rightCut);
+                }
+                keepLeft(image,leftCut);
                 plan.set("clips",id,image.at("row"));retainDetails(plan,image);
-                createImage(plan,tail);
-                if(fades)edit_plan::detail::appendEdgeFades(*fades,tail.at("row"),true,false,time,"Delete Time");
+                if(tail) {
+                    createImage(plan,*tail);
+                    if(fades)edit_plan::detail::appendEdgeFades(*fades,tail->at("row"),true,false,time,"Delete Time");
+                }
             } else if(first<begin) {
                 const auto cut=prepareImageCut(store,image,{base,begin},time,rate);
                 keepLeft(image,cut);
                 plan.set("clips",id,image.at("row"));retainDetails(plan,image);
             } else {
                 const auto cut=prepareImageCut(store,image,{base,end},time,rate);
+                if(!cut.rightBeforeEnd) {
+                    deleteImage(plan,image);
+                    continue;
+                }
                 keepRight(image,cut);
                 plan.set("clips",id,image.at("row"));retainDetails(plan,image);
             }
@@ -1271,12 +1297,15 @@ PreparedEdit prepareInsertion(Store& store,std::int64_t atTicks,std::int64_t tic
             if(first>=at) {
                 freezeAudio(store,image,time,referenceRate);image["row"][position]=edit::addTime(first,gap);
             } else {
-                auto right=splitImage(store,image,ids.next("clips"),{base,at},time,referenceRate,ids);
-                if(edgeFades) {
+                if(auto right=splitImageOrTrim(store,image,{base,at},time,referenceRate,ids)) {
+                    if(edgeFades) {
+                        edit_plan::detail::appendEdgeFades(fades,image.at("row"),false,true,time,"Insert Silence");
+                        edit_plan::detail::appendEdgeFades(fades,right->at("row"),true,false,time,"Insert Silence");
+                    }
+                    (*right)["row"][position]=edit::addTime(at,gap);createImage(plan,*right);
+                } else if(edgeFades) {
                     edit_plan::detail::appendEdgeFades(fades,image.at("row"),false,true,time,"Insert Silence");
-                    edit_plan::detail::appendEdgeFades(fades,right.at("row"),true,false,time,"Insert Silence");
                 }
-                right["row"][position]=edit::addTime(at,gap);createImage(plan,right);
             }
             plan.set("clips",id,image.at("row"));
             retainDetails(plan,image);
@@ -1523,8 +1552,16 @@ RangeCopy copyRangeImpl(Store& store,const RangeSelection& selection,double refe
                 freezeAudio(store,image,time,referenceRate);
                 const bool cutIn=result.clearsRange && first<begin;
                 const bool cutOut=result.clearsRange && last>end;
-                if(cutIn)image=splitImage(store,image,ids.next("clips"),{base,begin},time,referenceRate,ids);
-                if(cutOut)(void)splitImage(store,image,ids.next("clips"),{base,end},time,referenceRate,ids);
+                if(cutIn) {
+                    auto right=splitImageOrTrim(store,image,{base,begin},time,referenceRate,ids);
+                    if(!right)continue;
+                    image=std::move(*right);
+                }
+                if(cutOut) {
+                    const auto cut=prepareImageCut(store,image,{base,end},time,referenceRate);
+                    subdivideVolumeAtCut(store,image,cut);
+                    keepLeft(image,cut);
+                }
                 image["cutIn"]=cutIn;image["cutOut"]=cutOut; // SC-537: a paste may fade these edges where they land
                 image["row"][position]=detail::signedInteger(image.at("row").at(position))-begin;
                 if(copyClipEnvelopes)
