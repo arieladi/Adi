@@ -3859,3 +3859,13 @@ CLAIMED SC-1386, core-3, 31 December 2026
 CLAIMED SC-1387, core-3, 31 December 2026
 CLAIMED SC-1269, core-3, 31 December 2026
 CLAIMED SC-1388, core-3, 31 December 2026
+
+## Sample Editor, Mixer and Control Bar · Codex Pro inspector · 2026-12-31
+
+SC-764 · clipWarpSwitchWithOnsets in --beat-origin-only. Reflect ticks after mapping source frames. Paint, click, drag, insert and undo on an asymmetric reversed map, including Escape after merging landing 39. Plan 35 source and 70 test lines, final +20/−11 source and +82 tests. Sample Editor part of SC-731 only. Extract Groove remains separate.
+SC-766 · mixerMonitorControls in --mixer-monitor-only. The Track Options button and In/Auto menu set selected recording tracks in one Undo, including mixed values. An unselected click acts alone. Plan 20 source and 55 test lines, final +13 source and +59 tests.
+SC-768 · controlBarFeedback in --cpu-meter-only. Average above Current, each independently switchable. One percentage follows the newly enabled level or the remaining level. Off clears both. Plan 60 source and 55 test lines, final +53/−21 source and +60 tests.
+
+For win: codex/selected-latency-reverse-cpu at a7148b4be is ready against 1d85573d6. Tests alone on fe1ea370b failed 6/224, 4/29 and 6/63 respectively. All three passed on 2c67c8dbe and after merging main, 323/323, 29/29 and 63/63 on the final head. Inspected seven pictures. Check the reversed drag cancellation where landing 39 touched the same line. The focused runs show the assertion probe and two 32-byte debug allocations. No song format or sound changes.
+
+Windows with warnings as errors, final head. Six validators, all 18 window cases, 24 other GUI targets, four export and four plug-in checks passed. Core 441 passed, optional FFmpeg loudness skipped, two failures in the shared run. The device-loss take check in adi_ui_document_tests_record (361.19 s) passed three times alone (86.55, 59.11, 54.01 s). The 140 BPM launch in adi_session_warp_integration_tests_tempo (37.41 s) passed three times alone (38.28, 42.24, 48.95 s). Both passed on main 1d85573d6 as well (122.38 and 83.18 s). The earlier full run on 2c67c8dbe before landing 39 had the same take check fail in adi_ui_document_tests (1072.02 s), then three passes alone (969.45, 793.18, 782.22 s). No isolated failure. Keep both checks under observation in the landing run. No GCC or Clang run here.
