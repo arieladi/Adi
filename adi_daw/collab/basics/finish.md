@@ -3807,3 +3807,33 @@ CLAIMED SC-743, recorder, 2026-12-31 · Preserve first Save on startup recovery 
 SC-1106 · backupWithProjectAudio · planned 20 source and 65 test lines, final +8/-1 source, +41/-2 tests, one register row. The mapped run failed three times before bba7fdbe7 and passed three times there and three more on 3df119471. --mapped-backup-only uses a Windows network drive for TEMP and TMP. The normal local fixture passes as well. Windows Debug with warnings as errors passed six validators, 443 core tests and one optional loudness skip, all 18 window registrations, all 24 extra GUI targets, four exports and four plug-in suites.
 
 For win: codex/mapped-backup at 3df119471 is ready
+
+## Plug-ins and recovery · core-3 · 31 December 2026
+
+- SC-1200 · cc708c3f6 · testExtremePluginLatencyDoesNotOverflowOrCrash and testExtremeSidechainLatency · planned +145 · final +131/-23
+- SC-1400 · 302bf67a8 · leasesDoNotLiveInTmp and recycledInodes · planned +50 · final +52/-3
+- SC-1403 · e7b45fd8a · midiCrashRecovery · planned +130 · final +78/-1
+- SC-1404 · c2e4aabcf · mixedMidiOnlyRecoveryReceipt and mixedAudioAndMidiLoopUndo · planned +90 · final +95/-8
+- SC-1201 · ae80a2ab7 · pendingInputAcrossFormatChange · planned +85 · final +77/-8
+- SC-1203 · bc11b11bb · newerPluginVersionDroppedParameter · planned +70 · final +76/-5
+- SC-1405 · 0db117bf9 · deletedCacheFileRedecodesOnReopen · planned +80 · final +51/-3
+- SC-1406 · f27fd89ea · restoredMtimeKeepsDistinctWarpResults · planned +60 · final +22/-1
+- SC-1208 · eccd19c35 · dynamicRebuildAndRetapSyncCueTapsAndProblems · planned +200 · final +185/-38
+- SC-1408 · ae55263a7 · backupsSucceedOnPreEpochClock · planned +35 · final +40/-1
+- SC-1409 · 40cea018e · preEpochClockDoesNotQuarantinePlugins · planned +45 · final +45/-16
+- SC-1410 · 3fd3a3bc5 · recoverAfterProcessExit · planned +40 · final +30/-2
+
+For win: codex/plugins-day at 3fd3a3bc5 is ready. Includes main 1d85573d6. Linux Debug with warnings as errors. 446 of 447 passed in 3540.93 seconds, zero failures. The optional loudness comparison skipped because the external program was unavailable. Second compiler syntax and warnings passed for 22 changed units.
+
+### Windows handoff
+
+- SC-1401 · 72848cc21 · heldOffAfterACrash · planned +290 · final +297/-56 · awaits Windows
+- SC-1402 · 0246c2f4d · interruptedStartup · planned +25 · final +24/-2 · awaits Windows
+- SC-1202 · 4c06ed443 · testOutOfRangeParameterValuesAreSanitized and outOfRangeParameterValuesAreSanitized · planned +295 · final +297/-29 · awaits Windows
+- SC-1204 · b1578468d · testLoadPresetFileDiscardsPendingParams · planned +75 · final +68/-0 · awaits Windows
+- SC-1205 · 44a98a97f · testWildcardClapNoteOffAndChoke · planned +290 · final +303/-5 · awaits Windows
+- SC-1206 · 55de187dd · contract with adiFixtureTransposeWildcardOff · planned +190 · final +140/-4 · awaits Windows
+- SC-1207 · 643461eac · outputParameterChangesFollowController · planned +55 · final +54/-0 · awaits Windows
+- SC-1407 · 8c9986e8b · backupsRotateOnVolumesWithoutFlush · planned +55 · final +64/-5 · awaits Windows
+
+For win: codex/plugins-day-window at 8c9986e8b is local on 3fd3a3bc5, unbuilt and unpushed. Please give the eight open rows to the Windows session for the app, hosted plug-ins and the full GUI set.
