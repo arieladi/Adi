@@ -214,6 +214,17 @@ bool restore(OpContext& context, const Payload& payload) {
             detail::restoreRow(context.db,"clip_playback_details",playback,exists?"clip_id":"");
         }
     }
+    if(payload.contains("warpFades")) {
+        if(!present(context.db,"clip_warp_fade_domains"))throw std::runtime_error("captured warp fade domains table is missing");
+        const auto& warpFades=payload.at("warpFades");
+        if(warpFades.is_null()) {
+            SQLite::Statement erase(context.db,"DELETE FROM clip_warp_fade_domains WHERE clip_id=?");erase.bind(1,clipId);erase.exec();
+        } else {
+            if(signedInteger(warpFades.at("clip_id"))!=clipId)throw std::runtime_error("captured warp fade domains owner differs");
+            const auto exists=detail::captureRow(context.db,"clip_warp_fade_domains","clip_id",clipId).has_value();
+            detail::restoreRow(context.db,"clip_warp_fade_domains",warpFades,exists?"clip_id":"");
+        }
+    }
     return true;
 }
 } // namespace
@@ -249,6 +260,14 @@ bool inverse(OpContext& context, const Payload& payload, Payload& captured, std:
             {"properties",detail::captureRow(context.db,"clip_properties","clip_id",id(payload)).value_or(Payload(nullptr))}};
         if(present(context.db,"clip_playback_details"))
             captured["playback"]=detail::captureRow(context.db,"clip_playback_details","clip_id",id(payload)).value_or(Payload(nullptr));
+        return true;
+    } catch (const std::exception& e) { error = e.what(); return false; }
+}
+bool inverseStart(OpContext& context, const Payload& payload, Payload& captured, std::string& error) {
+    if (!inverse(context, payload, captured, error)) return false;
+    try {
+        if (present(context.db,"clip_warp_fade_domains"))
+            captured["warpFades"]=detail::captureRow(context.db,"clip_warp_fade_domains","clip_id",id(payload)).value_or(Payload(nullptr));
         return true;
     } catch (const std::exception& e) { error = e.what(); return false; }
 }
@@ -317,6 +336,10 @@ bool start(OpContext& context, const Payload& payload, std::string& error) {
         setProperties(context,clipId,{{"end_marker_ticks",finish}}); // pin End while Start moves
         setStartTicks(context,clipId,value);
         clearClocks(context,clipId,"content_offset_ns=NULL,in_begin_ns=NULL,in_end_ns=NULL,out_begin_ns=NULL,out_end_ns=NULL");
+        if(present(context.db,"clip_warp_fade_domains")) {
+            SQLite::Statement erase(context.db,"DELETE FROM clip_warp_fade_domains WHERE clip_id=?");
+            erase.bind(1,clipId);erase.exec();
+        }
         return true;
     } catch (const std::exception& e) { error = e.what(); return false; }
 }

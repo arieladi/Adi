@@ -1096,6 +1096,54 @@ void warpFadesAcrossTempoAndLinearSplit() {
               "range deletion captures both edge domains and undoes without losing the original fade");
     }
 }
+void warpedStartClearsFadeDomains() {
+    for(const auto width:{Precision::Float32,Precision::Float64}) {
+        Fixture f;auto& db=f.store->db();
+        db.exec("UPDATE audio_clips SET warp_mode='re-pitch' WHERE clip_id=7;"
+                "UPDATE clips SET length_ticks=2882880,fade_in_ticks=360360,fade_out_ticks=360360 WHERE id=7;"
+                "INSERT INTO clip_properties(clip_id,end_marker_ticks) VALUES(7,5765760);"
+                "ALTER TABLE clip_warp_fade_domains ADD COLUMN future_blob BLOB NOT NULL DEFAULT X'00FF01';"
+                "INSERT INTO clip_warp_fade_domains(clip_id,in_begin_ticks,in_end_ticks,out_begin_ticks,out_end_ticks) "
+                "VALUES(7,0,360360,2522520,2882880);UPDATE clip_warp_fade_domains SET future_blob=X'002A9B' WHERE clip_id=7");
+        const auto before=digestProject(*f.store).text;
+        OpRequest moveForward;
+        moveForward.opType="clip.setStartMarker";
+        moveForward.payload={{"id",7},{"ticks",q/4}};
+        check(OpJournal(*f.store).commit(moveForward).ok &&
+              db.execAndGet("SELECT count(*) FROM clip_warp_fade_domains WHERE clip_id=7").getInt()==0,
+              "moving Start forward on a warped clip clears stranded clip_warp_fade_domains");
+        const auto after=digestProject(*f.store).text;
+        f.load(width);
+        const auto shifted=f.render(12000,width);
+        double tailPower=0;
+        for(std::size_t frame=7000;frame<10000;++frame)tailPower+=shifted[frame*2]*shifted[frame*2];
+        check(f.session.problems().empty() && std::abs(shifted[0])<1e-6 && tailPower>1.0,
+              "moving Start forward keeps fade-in at the clip edge and plays the tail without silence");
+        History history(*f.store);
+        check(history.undo().ok && digestProject(*f.store).text==before &&
+              db.execAndGet("SELECT count(*) FROM clip_warp_fade_domains WHERE clip_id=7 AND out_end_ticks=2882880 AND hex(future_blob)='002A9B'").getInt()==1,
+              "undoing warped Start move restores clip_warp_fade_domains and future columns exactly");
+        check(history.redo().ok && digestProject(*f.store).text==after &&
+              db.execAndGet("SELECT count(*) FROM clip_warp_fade_domains WHERE clip_id=7").getInt()==0,
+              "redoing warped Start move clears clip_warp_fade_domains again");
+
+        db.exec("INSERT OR REPLACE INTO clip_warp_fade_domains(clip_id,in_begin_ticks,in_end_ticks,out_begin_ticks,out_end_ticks) "
+                "VALUES(7,1441440,1801800,3963960,4324320)");
+        OpRequest moveBackward;
+        moveBackward.opType="clip.setStartMarker";
+        moveBackward.payload={{"id",7},{"ticks",0}};
+        check(OpJournal(*f.store).commit(moveBackward).ok &&
+              db.execAndGet("SELECT count(*) FROM clip_warp_fade_domains WHERE clip_id=7").getInt()==0,
+              "moving Start backward on a warped clip clears stranded clip_warp_fade_domains");
+        check(f.session.refresh(*f.store),"refresh after moving warped Start backward");
+        f.session.transport().locate(0);
+        const auto head=f.render(12000,width);
+        double headPower=0;
+        for(std::size_t frame=2000;frame<5000;++frame)headPower+=head[frame*2]*head[frame*2];
+        check(f.session.problems().empty() && headPower>1.0,
+              "moving Start backward plays the revealed head instead of silencing it until old in_begin_ticks");
+    }
+}
 }
 int main(int argc,char** argv) {
     try {
@@ -1131,6 +1179,7 @@ int main(int argc,char** argv) {
             groups.run("edits", "warpedEditsKeepHeardFades", warpedEditsKeepHeardFades);
             groups.run("edits", "warpFadeProjectionAndSharing", warpFadeProjectionAndSharing);
             groups.run("edits", "warpFadesAcrossTempoAndLinearSplit", warpFadesAcrossTempoAndLinearSplit);
+            groups.run("edits", "warpedStartClearsFadeDomains", warpedStartClearsFadeDomains);
             if (!groups.complete()) return 2;
         }
     } catch(const std::exception& error){check(false,error.what());}
