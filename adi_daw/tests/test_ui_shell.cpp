@@ -37994,6 +37994,32 @@ void sampleEditorMouse(AppCommands &commands, settings::AppSettings &settings, c
             mailbox.setSampleRate(48000);
             root.frame();
             check(loopPoint() == repeatedSource, "SC-1741: changing back restores streaming");
+
+            // SC-1743: a cut on a repeat preserves the unrolled Start. A click in
+            // the loop must reach its first occurrence inside the right piece.
+            const auto rightId = document->store().db().execAndGet("SELECT max(id)+1 FROM clips").getInt64();
+            const bool cut = root.commitEdit(clip_edit::prepareSplit(document->store(), id, rightId, {0, changeAt}, 48000));
+            check(cut, "SC-1743: split the Complex clip at the tempo change");
+            if (cut) {
+                root.frame();
+                root.arrangement.selectClip(track, rightId);
+                root.frame();
+                check(panel.node() && panel.node()->id == rightId && panel.node()->contentOffsetTicks > 5 * beat,
+                      "SC-1743: the right piece begins after the first loop turn");
+                const auto seek = [&](int hz, std::int64_t expected, const char *message) {
+                    mailbox.setSampleRate(hz);
+                    root.frame();
+                    edit.time.scale = 128.;
+                    edit.time.left = 3.;
+                    scrub(repeatedSource);
+                    const auto sample = std::llround(root.reader().tempo()->ticksToSeconds(expected) * hz);
+                    check(driver.playing() && std::llabs(driver.position() - sample) <= 1, message);
+                    mailbox.post(TransportMailbox::Command::Stop);
+                    mailbox.drain(driver);
+                };
+                seek(48000, changeAt + beat / 4, "SC-1743: streaming scrub advances by a quarter beat");
+                seek(96000, changeAt + beat / 8, "SC-1743: prepared scrub advances by a quarter of the original loop");
+            }
         }
     }
     commands.detach(root);
