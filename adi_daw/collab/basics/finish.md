@@ -4239,3 +4239,7 @@ SC-774 · test_midi_tools, clipViewTools and clipViewNoteGrid. Reset clears pend
 For win: codex/sc774-midi-tool-edits at 8d4a62d0a is ready against ab05b07d4. Tests alone on 4c3d4a82c failed one core and eight editor checks on Mac. With the Arrangement dialog covered, eec55ee53 failed one core and nine editor checks on Windows. The first repair exposed a gesture in SC-243 that still pressed at the top after moving a point to the bottom. Corrected the press and checked the point.
 
 Final commit with warnings as errors passed 43 tests on Mac and the Windows focused run, 24 additional GUI targets and 693 MIDI tool checks. Inspected four pictures covering Shaper hit testing, preview and Reset and Euclidean Reset. The focused run printed the harness probe and two 32-byte debug allocations. The Windows whole run passed six validators, 18 window, four export and four plug-in suites. Nine of 444 core suites failed on that run. The optional FFmpeg test was skipped. Changeset, plug-in discovery, metronome clicks, auto-fade renders, slow device 129, steady Warp streaming, render queue and both large and render document suites then passed three times each in isolation at the same commit. GCC not run.
+
+## Note Editor rulers and menu · Codex Pro inspector · 2026-12-31
+
+CLAIMED SC-784, inspector, 2026-12-31 · Check independent ruler zoom, X, Draw Mode, Deactivate on the note ruler and Split eligibility. Live 12 §§10.2, 10.4.1, 10.5.7–10.5.8. Plan 120 source and 115 test lines.
