@@ -655,7 +655,13 @@ struct Clip {
     std::optional<std::array<std::int64_t,slots>> retainedPages;
     std::array<std::atomic<std::int64_t>, slots> requests;
     std::atomic<std::uint32_t> requestSeq{0}, underruns{0}, errors{0};
+    std::atomic<std::uint64_t> peakResampleFrames{0};
     std::atomic<bool> invalidWarpRate{false};
+    void recordResampleFrames(std::uint64_t frames) noexcept {
+        auto prev = peakResampleFrames.load(std::memory_order_relaxed);
+        while (prev < frames &&
+               !peakResampleFrames.compare_exchange_weak(prev, frames, std::memory_order_relaxed)) {}
+    }
     Clip() { for (auto& r : requests) r.store(-1); }
     bool preparationPending() const noexcept {
         return (prepared && prepared->pending.load(std::memory_order_acquire)) ||
@@ -959,49 +965,83 @@ struct Clip {
             std::swap_ranges(left,left+channels,right);
         }
     }
-    std::vector<float> renderRange(std::int64_t first, std::int64_t count, std::uint32_t currentRate) {
-        if (currentRate == sourceRate) {
-            std::vector<float> buf(static_cast<std::size_t>(count)*channels, 0.0f);
-            const auto readBegin = std::max<std::int64_t>(0, first);
-            const auto readEnd = std::min<std::int64_t>(static_cast<std::int64_t>(sourceLength), first + count);
-            if (readEnd > readBegin) {
-                auto* dst = buf.data() + static_cast<std::size_t>(readBegin - first) * channels;
-                readSource(static_cast<std::uint64_t>(readBegin),dst,static_cast<std::uint32_t>(readEnd-readBegin));
-            }
-            return buf;
+    // Keep the aligned fast path when even its worst page fits. A nearly
+    // coprime rate can need a whole second of padding to reach phase zero.
+    static constexpr std::int64_t maxResampleInput = 65536;
+    bool alignedPageFits() const noexcept {
+        if (!src_is_valid_ratio(static_cast<double>(rate) / sourceRate)) return false;
+        const std::int64_t divisor = std::gcd(rate, sourceRate);
+        const std::int64_t inPeriod = sourceRate / divisor, outPeriod = rate / divisor;
+        if (std::max(inPeriod, outPeriod) > 4096) return false;
+        const std::int64_t guard = 1024 * ((inPeriod + outPeriod - 1) / outPeriod);
+        const auto lead = ((guard + inPeriod - 1) / inPeriod) * outPeriod + outPeriod - 1;
+        return lead <= maxResampleInput &&
+               ((pageFrames + lead) * inPeriod + outPeriod - 1) / outPeriod + guard <= maxResampleInput;
+    }
+
+    // Worker only. Use the same sinc-best filter, including its full support
+    // when downsampling. Derive every chunk's phase from its absolute frame.
+    void renderBounded(std::int64_t first, std::int64_t count, std::int64_t outputRate, float* dst) {
+        if (outputRate == sourceRate) {
+            std::fill_n(dst, static_cast<std::size_t>(count) * channels, 0.0f);
+            const auto readBegin = std::max<std::int64_t>(first, 0);
+            const auto readEnd = std::min(first + count, static_cast<std::int64_t>(sourceLength));
+            if (readEnd > readBegin)
+                readSource(static_cast<std::uint64_t>(readBegin), dst + (readBegin - first) * channels,
+                           static_cast<std::uint32_t>(readEnd - readBegin));
+            return;
         }
 
-        std::uint32_t priorRate = sourceRate;
-        while (static_cast<double>(currentRate) / priorRate > 256.0) {
-            priorRate *= 128;
+        // Split extreme ratios so the filter context fits into a chunk.
+        // At most 768 kHz * 16 / 44.1 kHz down, or 768 kHz / 1 Hz up.
+        std::int64_t inputRate = sourceRate;
+        if (inputRate > outputRate * 24) inputRate = outputRate * 16;
+        while (outputRate > inputRate * 256) inputRate *= 128;
+
+        constexpr std::int64_t warmup = 160; // sinc-best needs fewer than 144 frames per side at unity
+        const auto guard = warmup * ((inputRate + outputRate - 1) / outputRate);
+        const auto chunk = (maxResampleInput - 2 * guard - 1) * outputRate / inputRate;
+        std::vector<float> discard(static_cast<std::size_t>(warmup) * channels);
+        std::vector<float> input;
+        std::unique_ptr<SRC_STATE, decltype(&src_delete)> converter(
+            src_new(SRC_SINC_BEST_QUALITY, channels, nullptr), src_delete);
+        if (!converter) throw std::runtime_error("cannot create page resampler");
+        while (count > 0) {
+            const auto n = std::min(count, chunk);
+            const auto frames = (n * inputRate + outputRate - 1) / outputRate + 2 * guard + 1;
+            recordResampleFrames(static_cast<std::uint64_t>(frames));
+            input.resize(static_cast<std::size_t>(frames) * channels);
+            // Use floor division even for an earlier stage's negative pre-roll.
+            const auto scaled = (first % outputRate) * inputRate;
+            const auto remainder = (scaled % outputRate + outputRate) % outputRate;
+            const auto base = (first / outputRate) * inputRate + (scaled - remainder) / outputRate;
+            renderBounded(base - guard, frames, inputRate, input.data());
+
+            // Advance through exactly guard + fraction input frames in the
+            // discarded prefix. Switch immediately to the real ratio before
+            // the first audible sample, without interpolating between rates.
+            const auto fraction = static_cast<double>(remainder) / static_cast<double>(outputRate);
+            SRC_DATA data{};
+            data.data_in = input.data();
+            data.input_frames = static_cast<long>(frames);
+            data.data_out = discard.data();
+            data.output_frames = static_cast<long>(warmup);
+            data.src_ratio = static_cast<double>(warmup) / (static_cast<double>(guard) + fraction);
+            if (src_reset(converter.get()) || src_process(converter.get(), &data) ||
+                data.output_frames_gen != data.output_frames)
+                throw std::runtime_error("resampler did not reach page phase");
+            data.data_in += data.input_frames_used * channels;
+            data.input_frames -= data.input_frames_used;
+            data.data_out = dst;
+            data.output_frames = static_cast<long>(n);
+            data.src_ratio = static_cast<double>(outputRate) / static_cast<double>(inputRate);
+            if (src_set_ratio(converter.get(), data.src_ratio) || src_process(converter.get(), &data) ||
+                data.output_frames_gen != data.output_frames)
+                throw std::runtime_error("resampler did not fill page");
+            count -= n;
+            first += n;
+            dst += n * channels;
         }
-        while (static_cast<double>(priorRate) / currentRate > 256.0) {
-            priorRate /= 128;
-        }
-
-        const std::int64_t divisor=std::gcd(currentRate, priorRate);
-        const std::int64_t inPeriod=priorRate/divisor, outPeriod=currentRate/divisor;
-        const std::int64_t guard=1024*std::max<std::int64_t>(1,(priorRate+currentRate-1)/currentRate);
-        const auto anchor=(first/outPeriod)*inPeriod;
-        const auto begin=anchor-((guard+inPeriod-1)/inPeriod)*inPeriod;
-        const auto outBegin=(begin/inPeriod)*outPeriod;
-        const auto inputCount=static_cast<std::int64_t>(std::ceil(static_cast<double>(first+count-outBegin)*priorRate/currentRate))+guard;
-        const auto outputCount=static_cast<std::int64_t>(std::ceil(static_cast<double>(inputCount)*currentRate/priorRate))+32;
-
-        std::vector<float> input = renderRange(begin, inputCount, priorRate);
-        std::vector<float> output(static_cast<std::size_t>(outputCount)*channels,0.0f);
-
-        SRC_DATA data{};
-        data.data_in=input.data(); data.data_out=output.data();
-        data.input_frames=static_cast<long>(inputCount); data.output_frames=static_cast<long>(outputCount);
-        data.src_ratio=static_cast<double>(currentRate)/priorRate; data.end_of_input=1;
-        const int error=src_simple(&data,SRC_SINC_BEST_QUALITY,channels);
-        if(error!=0 || data.output_frames_gen<first-outBegin+count) throw std::runtime_error("resampler did not fill page");
-
-        std::vector<float> cropped(static_cast<std::size_t>(count)*channels);
-        std::copy_n(output.data()+static_cast<std::size_t>(first-outBegin)*channels,
-                    static_cast<std::size_t>(count)*channels, cropped.data());
-        return cropped;
     }
 
     void readPreparedLaps(std::int64_t timelineFirst, float* out, std::uint32_t count) {
@@ -1068,9 +1108,8 @@ struct Clip {
             readSource(static_cast<std::uint64_t>(first),p.data.get(),static_cast<std::uint32_t>(count));
             if (streamingWarp) for (std::size_t i=0; i<static_cast<std::size_t>(count)*channels; ++i)
                 if (!std::isfinite(p.data[i])) p.data[i] = 0;
-        } else if (!src_is_valid_ratio(static_cast<double>(rate) / sourceRate)) {
-            std::vector<float> res = renderRange(first, count, rate);
-            std::copy_n(res.begin(), static_cast<std::size_t>(count)*channels, p.data.get());
+        } else if (!alignedPageFits()) {
+            renderBounded(first, count, rate, p.data.get());
         } else {
             // Independent rationally aligned pages with real context either
             // side. Alignment makes the resampler phase identical at a page
@@ -1085,6 +1124,7 @@ struct Clip {
             // The right guard supplies filter context. Its output is outside
             // this page and need not be computed.
             const auto outputCount=first-outBegin+count;
+            recordResampleFrames(static_cast<std::uint64_t>(inputCount));
             std::vector<float> input(static_cast<std::size_t>(inputCount)*channels,0.0f);
             const auto readBegin=std::max<std::int64_t>(0,begin);
             const auto readEnd=std::min<std::int64_t>(static_cast<std::int64_t>(sourceLength),begin+inputCount);
@@ -3455,6 +3495,12 @@ void ClipPlayback::setRequestSnapshotProbeForTest(const RequestSnapshotProbeForT
 }
 std::uint32_t ClipPlayback::underrunSamples() const noexcept { std::uint32_t n=0;for(const auto& c:impl_->clips)n+=c->underruns.load();return n; }
 std::uint32_t ClipPlayback::readErrors() const noexcept { std::uint32_t n=0;for(const auto& c:impl_->clips)n+=c->errors.load();return n; }
+std::uint64_t ClipPlayback::peakResampleFramesForTest() const noexcept {
+    std::uint64_t peak = 0;
+    if (impl_) for (const auto& c : impl_->clips)
+        peak = std::max(peak, c->peakResampleFrames.load(std::memory_order_relaxed));
+    return peak;
+}
 std::uint64_t ClipPlayback::pageBytesCeiling() const noexcept {
     std::uint64_t bytes = 0;
     for (const auto& clip : impl_->clips)

@@ -214,6 +214,7 @@ public:
     void setRequestSnapshotProbeForTest(const RequestSnapshotProbeForTest*) noexcept;
     std::uint32_t underrunSamples() const noexcept;
     std::uint32_t readErrors() const noexcept;
+    [[nodiscard]] std::uint64_t peakResampleFramesForTest() const noexcept;
     [[nodiscard]] std::uint64_t pageBytesCeiling() const noexcept;
     // Off-callback owner snapshot of terminal asynchronous decode diagnostics.
     // Initial construction problems remain in problems().

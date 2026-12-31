@@ -19,6 +19,7 @@
 #include "adi/audio/decode.hpp"
 #include "adi/audio/progressive_decode.hpp"
 #include "adi/audio/wav_file.hpp"
+#include "adi/audio/warp.hpp"
 #include "adi/audio/warp_map.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/auto_fades.hpp"
@@ -2022,6 +2023,73 @@ void stereoConversionMatchesSinc() {
     check(peak < 5e-7f, "stereo conversion matches sinc-best at the start, seams, seeks, and tail");
 }
 
+void coprimeTransposedResampling() {
+    const auto nsAt = [](std::int64_t frames, double rate) {
+        return static_cast<std::int64_t>(std::llround(static_cast<double>(frames) * 1e9 / rate));
+    };
+    const auto addTransposed = [&](Fixture& f, std::int64_t lengthFrames, double outputRate,
+                                   std::uint32_t sourceFrames, double semitones) {
+        SQLite::Statement clip(f.store->db(),
+            "INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns) VALUES(1,1,'audio',1,0,?)");
+        clip.bind(1, nsAt(lengthFrames, outputRate));
+        clip.exec();
+        SQLite::Statement audio(f.store->db(),
+            "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames,warp_enabled,transpose_semis) "
+            "VALUES(1,1,0,?,0,?)");
+        audio.bind(1, static_cast<std::int64_t>(sourceFrames));
+        audio.bind(2, semitones);
+        audio.exec();
+    };
+
+    struct Case {
+        std::uint32_t source, output, frames;
+        int semitones;
+        std::int64_t length, seek;
+        int block;
+        double hz, rmsLimit, peakLimit;
+        bool reject = false;
+    };
+    constexpr Case cases[]{
+        // Coprime periods. Cross a page boundary, then seek into a different page.
+        {192000, 192000, 384000, 1, 345600, 32700, 4096, 997., 1e-4, 5e-4},
+        {192000, 192000, 384000, 1, 345600, 100000, 4096, 997., 1e-4, 5e-4},
+        {384000, 384000, 384000, 43, 30000, 4096, 4096, 440., 1e-2, 2e-2},
+        {768000, 44100, 768000, 47, 2800, 512, 512, 50., 2e-2, 5e-2},
+        // Small periods with large input spans, both direct and cascaded conversion.
+        {768000, 48000, 768000, 48, 2800, 512, 512, 50., 2e-2, 5e-2},
+        {768000, 44100, 768000, 48, 2500, 512, 512, 50., 2e-2, 5e-2},
+        // A short filter must not turn an above-Nyquist tone into an audible alias.
+        {768000, 48000, 768000, 48, 2800, 512, 512, 1200., 1e-4, 5e-4},
+        {768000, 48000, 768000, 48, 2800, 512, 512, 2100., 1e-5, 1e-4, true},
+        {768000, 48000, 768000, 0, 48000, 8150, 512, 30000., 1e-5, 1e-4, true},
+        {384000, 48000, 384000, 0, 48000, 8150, 512, 19999., 1e-4, 5e-4},
+    };
+    for (const auto& c : cases) {
+        Fixture f(c.source, 1, c.frames, c.hz);
+        addTransposed(f, c.length, c.output, c.frames, c.semitones);
+        f.load(c.block, c.output);
+        const double pitched = audio::pitchedSampleRate(c.source, c.semitones);
+        f.session.transport().locate(c.seek);
+        const auto out = f.render(c.block);
+        double squared = 0., peak = 0.;
+        for (int i = 0; i < c.block; ++i) {
+            const double t = static_cast<double>(c.seek + i) * pitched / (static_cast<double>(c.output) * c.source);
+            const double want = c.reject ? 0. : 0.5 * std::sin(2. * std::numbers::pi * c.hz * t);
+            const double err = static_cast<double>(out[static_cast<std::size_t>(i)]) - want;
+            squared += err * err;
+            peak = std::max(peak, std::abs(err));
+        }
+        const double rms = std::sqrt(squared / c.block);
+        const auto* playback = f.session.clips();
+        const auto frames = playback->peakResampleFramesForTest();
+        std::printf("SC-1240 %u %+d -> %u %.0f Hz input %llu rms %.8g peak %.8g\n",
+                    c.source, c.semitones, c.output, c.hz, static_cast<unsigned long long>(frames), rms, peak);
+        check(rms < c.rmsLimit && peak < c.peakLimit, c.reject ? "reject above-Nyquist tone" : "keep sine phase and level");
+        check(playback->underrunSamples() == 0 && playback->readErrors() == 0, "transposed page arrives intact");
+        check(frames > 0 && frames <= 65536, "SC-1240: resampler input stays within 65536 frames");
+    }
+}
+
 // Run explicitly in a Release build. A shared CI runner cannot guarantee the
 // callback cadence of a device, so keep wall-clock deadlines out of the suite.
 void realtimeConversion() {
@@ -2961,7 +3029,7 @@ int main(int argc,char** argv) {
         if (groups.begin("edits", "smooth-comp-edges")) smoothCompEdges();
         if (groups.begin("split", "split")) {splitSourceClocks();splitInsideFades();twoPointSplitSourceClocks();twoPointSplitWarpFades();rangeSurvivorSourceClocks();silenceSourceClocks();deleteTimeSourceClocks();timeClipboardSourceClocks();}
         if (groups.begin("media", "seeks")) {seeksAndStalls();arrangementRamMode();}
-        if (groups.begin("edits", "conversion")) {conversion();stereoConversionMatchesSinc();}
+        if (groups.begin("edits", "conversion")) {conversion();stereoConversionMatchesSinc();coprimeTransposedResampling();}
         if(only=="realtime-conversion")realtimeConversion();
         if (groups.begin("media", "markers")) {sourceMarkers();editPinnedSourceMarkers();endSourceClocks();absoluteLinearEndSamples();}
         if (groups.begin("media", "refresh")) refreshAndVariableBlocks();
