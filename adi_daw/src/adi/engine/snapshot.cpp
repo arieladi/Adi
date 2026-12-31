@@ -279,15 +279,15 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
                 lastTick = pos;
             }
         }
-        // A map with no event at 0 has no defined tempo before its first one
-        // (adi_tool check warns about it). The engine cannot render a warning,
-        // so it assumes 120 from the start rather than dividing by nothing.
+        // Match TempoMap::fromRows: a project without a tick-zero event holds
+        // its first authored tempo from the start, falling back to 120 only when empty.
+        const double leadBpm = tempo->events.empty() ? 120.0 : tempo->events.front().bpm;
         if (tempo->events.empty() || tempo->events.front().posTicks != 0)
-            tempo->events.insert(tempo->events.begin(), {0, 120.0, 0});
+            tempo->events.insert(tempo->events.begin(), {0, leadBpm, 0});
 
         // Keep an empty project's implicit 120 out of the authored-parameter filter.
         if (!points->points.empty() && points->points.front().time != 0)
-            points->points.insert(points->points.begin(), {0, 0, 120., 0.f, 0});
+            points->points.insert(points->points.begin(), {0, 0, leadBpm, 0.f, 0});
         if (previous.songTempo && *previous.songTempo->envelopes.front() == *points)
             snap->songTempo = previous.songTempo;
         else {

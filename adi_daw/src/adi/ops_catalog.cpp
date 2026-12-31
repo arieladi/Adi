@@ -1001,9 +1001,11 @@ Payload captureUnwarpedTempoLengths(SQLite::Database& db, const Payload& p, bool
         const auto at = std::ranges::lower_bound(after.events, position, {}, &engine::TempoEvent::posTicks);
         after.events.insert(at, engine::TempoEvent{position, p.at("bpm").get<double>(), p.value("curve", 0)});
     }
-    for (auto* map : {&before, &after})
+    for (auto* map : {&before, &after}) {
+        const double leadBpm = map->events.empty() ? 120.0 : map->events.front().bpm;
         if (map->events.empty() || map->events.front().posTicks > 0)
-            map->events.insert(map->events.begin(), {0,120,0});
+            map->events.insert(map->events.begin(), {0,leadBpm,0});
+    }
 
     do {
         const auto start = clips.getColumn(1).getInt64();

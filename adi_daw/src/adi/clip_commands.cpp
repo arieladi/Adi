@@ -2492,7 +2492,10 @@ Payload mapContext(Store& store,const char* table,std::int64_t position) {
     SQLite::Statement context(store.db(),"SELECT id FROM "+std::string(table)+" WHERE pos_ticks<=? ORDER BY pos_ticks DESC,id DESC LIMIT 1");context.bind(1,position);
     if(context.executeStep())return mapImage(store,table,*edit::row(store.db(),table,context.getColumn(0).getInt64()));
     Payload defaults={{"id",1},{"pos_ticks",0}};
-    if(std::string(table)=="tempo_map")defaults["bpm"]=120.0;
+    if(std::string(table)=="tempo_map") {
+        SQLite::Statement first(store.db(),"SELECT bpm FROM tempo_map ORDER BY pos_ticks,id LIMIT 1");
+        defaults["bpm"]=first.executeStep()?first.getColumn(0).getDouble():120.0;
+    }
     else if(std::string(table)=="time_signature_map"){defaults["numerator"]=4;defaults["denominator"]=4;}
     else defaults["root"]=0;
     return mapImage(store,table,edit::defaultRow(store.db(),table,defaults),false);

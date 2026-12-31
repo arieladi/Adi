@@ -14,6 +14,7 @@
 #include "adi/ui/arrangement_geometry.hpp"
 #include "adi/ops.hpp"
 #include "adi/store.hpp"
+#include "adi/store_rows.hpp"
 #include "adi/history.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -636,6 +637,25 @@ void testSnapshotFromRealProject() {
         check(b->tempo && !b->tempo->events.empty(),
               "a project with no tempo events still has a map");
         check(b->tempo->bpmAt(0) == 120.0, "defaulting to 120 rather than dividing by 0");
+    }
+    // When the first authored tempo event is after tick 0, SnapshotBuilder must
+    // match TempoMap::fromRows so UI and playback share one lead-in tempo.
+    Scratch late("late_tempo");
+    if (late.store) {
+        late.store->db().exec("INSERT INTO project(id,name) VALUES (1,'L');"
+                              "INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES (23063040,90.0,0)");
+        const auto snapLate = SnapshotBuilder::fromStore(*late.store);
+        const auto engineMap = TempoMap::fromRows(rows::readModel(*late.store).tempo);
+        check(snapLate->tempo && snapLate->tempo->bpmAt(0) == engineMap.bpmAt(0) &&
+                  snapLate->tempo->bpmAt(0) == 90.0 &&
+                  std::abs(snapLate->tempo->ticksToSeconds(46126080) -
+                           engineMap.ticksToSeconds(46126080)) < 1e-9,
+              "late first tempo event matches TempoMap::fromRows lead-in");
+        check(snapLate->songTempo && !snapLate->songTempo->envelopes.empty() &&
+                  !snapLate->songTempo->envelopes.front()->points.empty() &&
+                  snapLate->songTempo->envelopes.front()->points.front().id == 0 &&
+                  snapLate->songTempo->envelopes.front()->points.front().value == 90.0,
+              "Song Tempo envelope lead-in uses the first authored BPM with implicit id 0");
     }
 }
 

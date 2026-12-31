@@ -8756,6 +8756,16 @@ bool AdiRootComponent::setTempoChange(std::int64_t pos, const std::string &text)
             payload["curve"] = stmt.getColumn(2).getInt64();
             payload["tension"] = stmt.getColumn(3).getDouble();
             ops.push_back(track_edits_detail::op("project.removeTempoEvent", {{"pos", pos}}, label));
+        } else if (pos > 0) {
+            // A new first event would otherwise replace the implicit lead-in
+            // before the edit. Capture it in the same undo step.
+            SQLite::Statement firstTempo(store.db(), "SELECT pos_ticks,bpm FROM tempo_map ORDER BY pos_ticks,id LIMIT 1");
+            const bool hasTempoRows = firstTempo.executeStep();
+            if (!hasTempoRows || pos < firstTempo.getColumn(0).getInt64()) {
+                const double leadBpm = hasTempoRows ? firstTempo.getColumn(1).getDouble() : 120.;
+                ops.push_back(track_edits_detail::op("project.insertTempoEvent",
+                    {{"pos", 0}, {"bpm", leadBpm}, {"curve", 0}}, label));
+            }
         }
     } catch (const std::exception &e) {
         return fail(e.what());
@@ -8772,13 +8782,17 @@ bool AdiRootComponent::setTempoAtPlay(const std::string &text, const char *label
         return fail("The tempo needs an open project.");
     const auto at = timelineTick();
     const auto &events = current->tempo->events;
-    const bool surely = tempoSurelyStored(events);
+    const bool surely = current->songTempo && !current->songTempo->envelopes.empty() &&
+                            current->songTempo->envelopes.front() && !current->songTempo->envelopes.front()->points.empty()
+                        ? (current->songTempo->envelopes.front()->points.front().time == 0 &&
+                           current->songTempo->envelopes.front()->points.front().id != 0)
+                        : tempoSurelyStored(events);
     auto edit = setTempoAt(events, at, text, surely, label);
     if (!edit.refusal.empty())
         return fail(std::move(edit.refusal));
     if (edit.ops.empty())
         return true;
-    // A 120 at the start may be stored or the snapshot's own, as for the signature.
+    // An implicit start has no stored event to remove.
     if (!surely && edit.ops.size() == 1 && edit.ops.front().payload.at("pos").get<std::int64_t>() == 0)
         return submitStartEdit(std::move(edit.ops), setTempoAt(events, at, text, true, label).ops);
     return submitEdits(std::move(edit.ops));

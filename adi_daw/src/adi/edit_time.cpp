@@ -26,7 +26,7 @@ std::int64_t nanosFromSeconds(double seconds) {
         throw std::runtime_error("edit time is outside nanosecond range");
     return static_cast<std::int64_t>(std::llround(value));
 }
-TimeMap::TimeMap(SQLite::Database& db, Prelude prelude) {
+TimeMap::TimeMap(SQLite::Database& db, Prelude) {
     SQLite::Statement st(db,"SELECT pos_ticks,bpm,curve,tension FROM tempo_map ORDER BY pos_ticks,id");
     while(st.executeStep()) {
         const auto position=st.getColumn(0).getInt64();const auto bpm=st.getColumn(1).getDouble();
@@ -34,8 +34,8 @@ TimeMap::TimeMap(SQLite::Database& db, Prelude prelude) {
         fastest_=std::max(fastest_,bpm);tempo_.events.push_back({position,bpm,st.getColumn(2).getInt(),st.getColumn(3).getDouble()});
     }
     if (tempo_.events.empty()) tempo_.events.push_back({0,120,0});
-    if (prelude == Prelude::Edit && tempo_.events.front().posTicks != 0)
-        tempo_.events.insert(tempo_.events.begin(), {0,120,0});
+    if (tempo_.events.front().posTicks != 0)
+        tempo_.events.insert(tempo_.events.begin(), {0,tempo_.events.front().bpm,0});
     variableTempo_ = variableTempo(tempo_);
 }
 TimeMap::TimeMap(engine::TempoMap tempo) : tempo_(std::move(tempo)) {
@@ -46,8 +46,9 @@ TimeMap::TimeMap(engine::TempoMap tempo) : tempo_(std::move(tempo)) {
         previous = event.posTicks;
         fastest_ = std::max(fastest_, event.bpm);
     }
+    const double leadBpm = tempo_.events.empty() ? 120.0 : tempo_.events.front().bpm;
     if (tempo_.events.empty() || tempo_.events.front().posTicks != 0)
-        tempo_.events.insert(tempo_.events.begin(), {0, 120, 0});
+        tempo_.events.insert(tempo_.events.begin(), {0, leadBpm, 0});
     variableTempo_ = variableTempo(tempo_);
 }
 double TimeMap::seconds(std::int64_t ticks)const {

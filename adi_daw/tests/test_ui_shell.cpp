@@ -3332,7 +3332,7 @@ void groupTracks(AppCommands &commands, const std::filesystem::path &dir) {
         enter("96.5");
         const auto *tempo = root.reader().tempo();
         check(!ruler.tempoEditor.isVisible() && tempo->events.size() == 2 && tempo->bpmAt(bar2 - 1) == 120. &&
-                  tempo->bpmAt(bar2) == 96.5 && rulerPixel() != empty && submitter.nextUndo()->opCount == 1,
+                  tempo->bpmAt(bar2) == 96.5 && rulerPixel() != empty && submitter.nextUndo()->opCount == 2,
               "SC-74: the exact new event takes effect at bar 2 and draws its ruler mark in one undo step");
         // An imported event can carry identity and curvature the playback map does not expose.
         store->db().exec("UPDATE tempo_map SET id=987, curve=1, tension=0.4 WHERE bpm=96.5");
@@ -3345,7 +3345,8 @@ void groupTracks(AppCommands &commands, const std::filesystem::path &dir) {
               "editing replaces only the exact event's BPM in one undo step");
         check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo), "undo the two tempo gestures");
         root.frame();
-        check(root.reader().tempo()->events.size() == 1 && rulerPixel() == empty,
+        check(root.reader().tempo()->events.size() == 1 && rulerPixel() == empty &&
+                  value(*store, "SELECT count(*) FROM tempo_map") == "0",
               "the original map and plain ruler return after the two undos");
     }
     // Tap Tempo (manual 9.1.2): from the second tap the tempo follows; a run is one step.
@@ -30198,7 +30199,7 @@ void selectionDurationAcrossTempo(AppCommands &commands, const std::filesystem::
     check(store != nullptr, "open the time selection duration project");
     if (!store)
         return;
-    store->db().exec("INSERT INTO project(id,name) VALUES(1,'Selection duration')");
+    store->db().exec("INSERT INTO project(id,name) VALUES(1,'Selection duration');INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120)");
     engine::ProjectView view;
     view.refresh(*store);
     OpSubmitter submitter(*store, view);
@@ -53182,9 +53183,12 @@ void songTempoEnvelope(AppCommands &commands, const std::filesystem::path &dir) 
     const bool hadStart = pointAt(0) != 0;
     const auto movedId = pointAt(beat);
     check((!hadStart || root.deleteAutomationPoint(1, pointAt(0))) && !pointAt(0) &&
+              root.current()->tempo->bpmAt(0) == 100. &&
+              root.setTempoAtPlay("115") && root.current()->tempo->bpmAt(0) == 115. && undoTempo() &&
+              root.current()->tempo->bpmAt(0) == 100. &&
               root.editSongTempo({{movedId, 0, 100.}}, {0}, "Moving Breakpoints") &&
               pointAt(0) == movedId && !pointAt(beat) && undoTempo() && (!hadStart || undoTempo()),
-          "SC-547: a drag overwriting the implicit start moves the real breakpoint to zero");
+          "SC-547: deleting start tempo holds the first authored BPM, allows Control Bar editing, and moves to zero");
     check(pointAt(beat) && root.moveAutomationPoint(1, pointAt(beat), 2 * beat, 110.) &&
               !pointAt(beat) && pointAt(2 * beat) &&
               root.moveAutomationPoint(1, pointAt(2 * beat), 2 * beat, 110.25, true) &&
@@ -65286,6 +65290,8 @@ int main(int argc, char **argv) {
         integrated.say({});
         OpRequest tempoChange;
         tempoChange.opType = "project.insertTempoEvent";
+        tempoChange.payload = {{"pos", 0}, {"bpm", 120.0}, {"curve", 0}};
+        check(document->ops().submit(tempoChange).ok, "set the hardware-rate fixture's initial 120 BPM");
         tempoChange.payload = {{"pos", 2 * textproj::kPPQ}, {"bpm", 60.0}, {"curve", 0}};
         check(document->ops().submit(tempoChange).ok && document->synchronise(),
               "tempo change for hardware-rate test");

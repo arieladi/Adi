@@ -11,6 +11,7 @@
 #include "adi/store.hpp"
 #include "adi/store_rows.hpp"
 #include "adi/transport_settings.hpp"
+#include "adi/edit_time.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <cmath>
 #include <cstdio>
@@ -355,7 +356,7 @@ void timeClipboards() {
         check(history.undo().ok && history.undo().ok && digestProject(*p.store).text==before,
               "Undo after uniform Paste/Duplicate Time restores the exact original Set");
         // Pasting a different tempo right on top of a real boundary event must still insert the carry event.
-        db.exec("INSERT INTO tempo_map(id,pos_ticks,bpm) VALUES(11,23063040,140)");
+        db.exec("INSERT INTO tempo_map(id,pos_ticks,bpm) VALUES(10,0,120),(11,23063040,140)");
         const auto fast=clip_edit::copyTime(*p.store,4*q,8*q,48000);
         check(fast.ok && p.commit(clip_edit::preparePasteTime(*p.store,fast,4*q,48000)) &&
               p.integer("SELECT CAST(bpm AS INTEGER) FROM tempo_map WHERE pos_ticks=23063040")==140 &&
@@ -400,6 +401,34 @@ void copiedTempoAndTuning() {
     check(p.integer("SELECT CAST(bpm AS INTEGER) FROM tempo_map WHERE pos_ticks=11531520")==120 &&
           p.integer("SELECT root FROM key_map WHERE pos_ticks=0")==1,"zero insertion replaces the root and restores old context at the far join");
     check(History(*p.store).undo().ok && digestProject(*p.store).text==before,"zero-root paste restores exact original root bindings and absence");
+    {
+        // A late first tempo row holds its authored BPM from tick zero until the event.
+        Project late;auto& ldb=late.store->db();
+        ldb.exec("DELETE FROM tempo_map;INSERT INTO tempo_map(id,pos_ticks,bpm) VALUES(10,23063040,90);"
+                 "INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns) VALUES(7,21,'midi',1,4000000000,1000000000)");
+        const edit::TimeMap fromDb(ldb);
+        engine::TempoMap raw;raw.events.push_back({4*q,90.0,0});
+        const edit::TimeMap fromRaw(raw);
+        check(fromDb.bpmBefore(q)==90.0 && fromRaw.bpmBefore(q)==90.0 &&
+              fromDb.nanos(2*q)==1333333333 && fromRaw.nanos(2*q)==1333333333,
+              "edit::TimeMap uses the first authored BPM before a late first tempo event");
+        const auto copied=clip_edit::copyTime(*late.store,0,2*q,48000);
+        check(copied.ok && copied.nanos==1333333333 &&
+              late.commit(clip_edit::preparePasteTime(*late.store,copied,2*q,48000)) &&
+              late.integer("SELECT count(*) FROM tempo_map WHERE CAST(bpm AS INTEGER)=120")==0 &&
+              late.integer("SELECT pos_ns FROM clips WHERE id=7")==5333333333,
+              "Copy/Paste Time before a late first tempo event preserves 90 BPM without injecting 120 BPM");
+        check(History(*late.store).undo().ok, "restore the late first event before editing its lead-in");
+        ldb.exec("INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(8,21,'audio',0,5765760);"
+                 "INSERT INTO media_files(id,hash_blake3,format) VALUES(300,'late-tempo','wav');"
+                 "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) VALUES(8,300,0,96000)");
+        OpRequest lead;lead.opType="project.insertTempoEvent";lead.payload={{"pos",0},{"bpm",120.0},{"curve",0}};
+        check(OpJournal(*late.store).commit(lead).ok &&
+              late.integer("SELECT length_ticks FROM clips WHERE id=8")==4*q/3,
+              "Warp-off length follows the actual 90 BPM lead-in when adding a 120 BPM root");
+        check(History(*late.store).undo().ok && late.integer("SELECT length_ticks FROM clips WHERE id=8")==q,
+              "Undo restores the original lead-in and unwarped length");
+    }
 }
 
 void timeClipboardEnvelopeEdges() {
