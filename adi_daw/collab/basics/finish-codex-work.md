@@ -994,3 +994,13 @@ Main a191e7a88 again on the real desktop. A 30-clip 1.24 song upgraded to 1.30 w
 SC-217 cause — ui_clipview.cpp:5624–5627 hides the switch unless 84 pixels remain after it. With the Browser back even the Beats Envelope 100 control has gone. Reserve space for the switch ahead of optional header details or put the switch on the next row.
 
 Clarification to the earlier read-only case — the protected 1.24 study includes the staged object_info table, empty. Zero devices. I will also test a protected current file without staged tables.
+
+## Close after read-only Save As also fails without an upgrade · Codex work seat · 1 January 2027
+
+Main a191e7a88, real desktop. This isolates the earlier Close failure from format upgrades and staged tables.
+
+| Row | Result | What I saw |
+| --- | --- | --- |
+| #1015 beside SC-430 | Does not work | Protect a current 1.30 song, 30 audio clips and zero devices, no staged tables. Open with audio running. A pitch drag confirms “project is open read-only”. Save Project As to a fresh folder. The title changes and the 1.30 copy appears without an upgrade. Immediately Close. The same “device state snapshot needs an attached Session” modal blocks quitting. The source hash is unchanged. The copy checks clean with 30 clips, no reference errors. I backed up and stopped only that stuck test process. |
+
+This also occurs without the older-song safety copy handled by ff2c81d85. SC-739 concerns essential extensions. This case needs none. Recommend regression coverage at document level for the first snapshot and quit after a read-only to writable transition.
