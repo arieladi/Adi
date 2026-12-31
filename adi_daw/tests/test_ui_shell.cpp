@@ -34610,6 +34610,57 @@ void locators(AppCommands &commands, const std::filesystem::path &dir) {
                   document->ops().nextUndo()->label == "Delete Locator", "SC-371: only the selected locator is deleted");
         mappings->clearAllKeyPresses(C::PreviousLocator);
         mappings->clearAllKeyPresses(C::NextLocator);
+        // While playing, Previous Locator restarts the current section when well past a locator,
+        // and steps back to the preceding locator within the grace window instead of trapping playback.
+        const auto remaining = located();
+        check(remaining.size() >= 2, "two locators remain for playing Previous Locator checks");
+        if (remaining.size() >= 2) {
+            const auto firstPos = remaining[0].pos;
+            const auto secondPos = remaining[1].pos;
+            auto &mailbox = document->mailbox();
+            const auto savedRate = mailbox.sampleRate();
+            engine::Transport driver;
+            mailbox.setSampleRate(48000.);
+            mailbox.drain(driver);
+            driver.play();
+            const auto locatePlayingAt = [&](double seconds) {
+                driver.locate(static_cast<std::int64_t>(std::llround(seconds * 48000.)));
+                mailbox.publish(driver);
+                root.frame();
+            };
+            const auto settleJump = [&] {
+                mailbox.drain(driver);
+                mailbox.publish(driver);
+                root.frame();
+            };
+            const auto locatorSnapshot = root.current();
+            const auto &tempo = *locatorSnapshot->tempo;
+            locatePlayingAt(tempo.ticksToSeconds(secondPos) + 2.0);
+            check(root.playing() && root.jumpLocator(false), "Previous Locator while well past second locator");
+            settleJump();
+            check(root.timelineTick() == secondPos, "first Previous press restarts the current locator");
+            locatePlayingAt(tempo.ticksToSeconds(secondPos) + 0.2);
+            check(root.jumpLocator(false), "Previous Locator pressed again within the grace window");
+            settleJump();
+            check(root.timelineTick() == firstPos, "second Previous press steps back to the earlier locator");
+            locatePlayingAt(tempo.ticksToSeconds(firstPos) + 0.2);
+            check(root.jumpLocator(false), "Previous Locator near the first locator");
+            settleJump();
+            check(root.timelineTick() == 0, "Previous Locator steps back to the start of the arrangement");
+            const auto nearby = secondPos - q / 4;
+            check(root.addLocatorAt(nearby, false), "add a locator a sixteenth before the second one");
+            root.frame();
+            for (const double elapsed : {0., 0.2}) {
+                locatePlayingAt(tempo.ticksToSeconds(secondPos) + elapsed);
+                check(root.jumpLocator(false), "Previous Locator among closely spaced locators");
+                settleJump();
+                check(root.timelineTick() == nearby, "Previous skips only the current locator");
+            }
+            driver.play(false);
+            mailbox.publish(driver);
+            mailbox.setSampleRate(savedRate);
+            root.frame();
+        }
     }
     root.afterEdit = nullptr;
     document->release();

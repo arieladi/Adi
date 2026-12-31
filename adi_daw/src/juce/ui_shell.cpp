@@ -8515,7 +8515,14 @@ bool AdiRootComponent::jumpLocator(bool forward, bool selectTarget) {
     auto &sel = arrangement.geometry.selection;
     const auto from = playing_ ? timelineTick() : sel.insert;
     const auto locators = locatorsOf(*current);
-    const auto to = nextLocator(locators, from, forward);
+    auto to = nextLocator(locators, from, forward);
+    // After a jump the playhead can already be a block past the target.
+    // Skip only that locator, even when several are less than half a second apart.
+    if (playing_ && !forward && current->tempo && to && !locatorAt(locators, from)) {
+        constexpr double kPreviousLocatorGraceSeconds = 0.5;
+        if (current->tempo->ticksToSeconds(from) - current->tempo->ticksToSeconds(*to) <= kPreviousLocatorGraceSeconds)
+            to = nextLocator(locators, *to, false);
+    }
     // Past the first or the last locator, the arrangement's start or end (manual 6.4).
     const auto tick = to ? *to : forward ? arrangementEnd() : 0;
     if (!jumpTo(tick))
