@@ -315,6 +315,7 @@ private:
         };
         std::vector<TailRange> tails;
         std::size_t size = 0;
+        std::size_t midiSize = 0;
         std::size_t tailCount = 0;
         LaunchPagedAudio* cuePages = nullptr;
         std::int64_t cueClip = 0;

@@ -656,6 +656,7 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
     for (std::size_t index = 0; index < ranges_.size(); ++index) {
         auto& ranges = ranges_.data()[index];
         ranges.size = 0;
+        ranges.midiSize = 0;
         ranges.tailCount = 0;
     }
     const auto frames = block.frames;
@@ -940,7 +941,7 @@ void LaunchAudioRuntime::add(LaunchAudioDriver& driver, const LaunchAudioProject
         return;
     auto& ranges = ranges_.data()[track - ids];
     if (ranges.size >= ranges.items.size()) return;
-    if (!ranges.midi.empty()) ranges.midi.data()[ranges.size] = {section, block, base};
+    if (ranges.midiSize < ranges.midi.size()) ranges.midi.data()[ranges.midiSize++] = {section, block, base};
     const auto* retained = driver.retainedFor(section.track,section.clip,section.run);
     const auto* declared = retained ? pinnedCandidate(block.sample,section.track,section.clip) : nullptr;
     const auto* pinned = declared && samePinnedShape(retained->slot,declared->slot) ? retained->source : nullptr;
@@ -997,7 +998,7 @@ std::span<const LaunchRenderSlice> LaunchAudioRuntime::sectionsFor(std::int64_t 
     if (found == end || *found != track) return {};
     const auto& ranges = ranges_.data()[found - ids];
     return ranges.midi.empty() ? std::span<const LaunchRenderSlice>{}
-                               : std::span<const LaunchRenderSlice>{ranges.midi.data(), ranges.size};
+                               : std::span<const LaunchRenderSlice>{ranges.midi.data(), ranges.midiSize};
 }
 
 std::int32_t LaunchAudioRuntime::latencyForTrack(std::int64_t track) const noexcept {
