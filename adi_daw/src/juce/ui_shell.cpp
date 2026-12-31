@@ -2475,7 +2475,16 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
     juce::Desktop::getInstance().addFocusChangeListener(this);
     addMouseListener(&focusMarkClicks_, true);
 }
+// A component that goes away with the keyboard in it hands the keyboard to its parent. While the window is
+// taken down, that parent has already lost its own lists: nothing in it takes the keyboard any more.
+static void refuseKeyboard(juce::Component &component) {
+    component.setWantsKeyboardFocus(false);
+    for (auto *child : component.getChildren())
+        refuseKeyboard(*child);
+}
 AdiRootComponent::~AdiRootComponent() {
+    refuseKeyboard(*this);
+    refuseKeyboard(mixViewPanel);   // it may stand in a window of its own
     infoEditor_.onFocusLost = nullptr;
     midiMap_.reset();
     arrangement.dismissPopups();
