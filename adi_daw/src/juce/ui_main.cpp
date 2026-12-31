@@ -2259,6 +2259,19 @@ class AdiApplication final : public juce::JUCEApplication,
     void openProject(const juce::File &file, bool create) {
         if (pluginStateQuit_.pending())
             return;
+        if (document_ && !quitAfterExport_ && !projectSave_ && !projectOpen_ && !installingDocument_ &&
+            ProjectDocument::isAlreadyOpen(document_->store().path(), document_->store().readOnly(),
+                                           projectPlugins_.holdOff->scope != PluginHoldOff::Scope::None,
+                                           pathFromUtf8(file.getFullPathName().toStdString()), create)) {
+            if (window_ && !testLaunch()) {
+                if (window_->isMinimised())
+                    window_->setMinimised(false);
+                window_->toFront(true);
+                if (auto *modal = juce::Component::getCurrentlyModalComponent())
+                    modal->toFront(true);
+            }
+            return;
+        }
         confirmExportInterruption(create ? "Creating a new project" : "Opening another project",
                                   [this, file, create] { beginProjectOpen(file, create); });
     }
@@ -2816,8 +2829,11 @@ class AdiApplication final : public juce::JUCEApplication,
         }
         // The timer and posted callbacks read root_; the window's teardown can run them (walk-A A27).
         releaseWindow(window_, root_);
-        if (!afterHistoryReload)
+        if (!afterHistoryReload) {
+            if (!create && document_ && !next->adoptWindowHistory(*document_))
+                report(next->error());
             closeProject(takeSettled);
+        }
         document_ = std::move(next);
         startupTakeOpeningNotice_.clear();
         startupScanNotice_.reset();

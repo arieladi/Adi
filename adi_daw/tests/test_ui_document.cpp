@@ -1024,6 +1024,63 @@ void slowProjectOpen(const std::filesystem::path &dir) {
     stale.reset();
     check(trace.ownerOnly && trace.created > 0 && trace.destroyed == trace.created,
           "a stale candidate releases all of its devices on the owner");
+
+    // Reopening the same project file skips redundant reloads while allowing read-only and held-off
+    // reopens, and keeps Undo working across handoff writes on the same file.
+    {
+        const auto sameFile = dir / "same-project-reopen.adi";
+        std::string openError;
+        auto doc1 = ui::ProjectDocument::open(sameFile, true, {}, openError);
+        check(doc1 != nullptr, "create project for same-file reopen handoff");
+        if (doc1) {
+            check(ui::ProjectDocument::isAlreadyOpen(sameFile, false, false, sameFile, false),
+                  "reopening the same writable project with no held-off plug-ins is recognised before export interruption");
+            check(!ui::ProjectDocument::isAlreadyOpen(sameFile, true, false, sameFile, false),
+                  "a read-only open project is still allowed to reopen once made writable");
+            check(!ui::ProjectDocument::isAlreadyOpen(sameFile, false, true, sameFile, false),
+                  "a project with held-off plug-ins is still allowed to reopen");
+            check(!ui::ProjectDocument::isAlreadyOpen(sameFile, false, false, sameFile, true),
+                  "creating a new project is never treated as already open");
+            auto renameTrack = [](std::string name) {
+                OpRequest req;
+                req.opType = "track.rename";
+                req.payload = {{"id", 4}, {"name", std::move(name)}};
+                req.label = "Rename Track";
+                return req;
+            };
+            check(doc1->ops().submit(renameTrack("Before Reopen")).ok && doc1->synchronise(),
+                  "commit an initial edit before reopening the same file");
+            auto reopenJob = ui::ProjectDocument::startOpen(sameFile, false, {});
+            while (reopenJob && active(*reopenJob))
+                reopenJob->advance();
+            auto doc2 = reopenJob ? reopenJob->takeDocument() : nullptr;
+            check(doc2 != nullptr, "replacement document reaches ready before outgoing handoff");
+            if (doc2) {
+                // Outgoing document settles Info Text / plug-in state / recording onto the same file during install().
+                check(doc1->ops().submit(renameTrack("Settled On Handoff")).ok && doc1->synchronise(),
+                      "outgoing document commits handoff write to the same file");
+                check(doc2->adoptWindowHistory(*doc1), "installed replacement adopts handoff writes");
+                doc1.reset();
+                doc2->tick(500);
+                const auto snapshot = doc2->view().current();
+                const auto *t4 = snapshot ? snapshot->findTrack(4) : nullptr;
+                check(t4 && t4->name == "Settled On Handoff" && doc2->view().storeCurrent(doc2->store()),
+                      "replacement view immediately reflects the outgoing document's handoff write");
+                check(doc2->ops().canUndo() && doc2->ops().undo().ok && doc2->synchronise(),
+                      "Undo remains available across the outgoing document's handoff write");
+                const auto undone = doc2->view().current();
+                const auto *t4Undone = undone ? undone->findTrack(4) : nullptr;
+                check(t4Undone && t4Undone->name == "Before Reopen",
+                      "Undo reverts the handoff write cleanly");
+                auto nextWindow = ui::ProjectDocument::open(sameFile, false, {}, openError);
+                StoreError issue{};
+                auto other = Store::open(sameFile, issue);
+                check(nextWindow && other && OpJournal(*other).commit(renameTrack("Outside Edit")).ok &&
+                          nextWindow->adoptWindowHistory(*doc2) && !nextWindow->ops().canUndo(),
+                      "SC-921: another writer during handoff still blocks Undo at the outside edit");
+            }
+        }
+    }
 }
 
 void backgroundWorkersOpenReadOnly(const std::filesystem::path &dir) {

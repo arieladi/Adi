@@ -1055,3 +1055,4 @@ Faults and small gaps found by checking ADI against the Live 12 public manual (c
 | SC | Basic, and what happens today | Grade | State | Where | Queue | Wave | Row |
 |---|---|---|---|---|---|---|---|
 | SC-920 | Read-only songs show Info Text but cannot open its editor. Close, Quit, Save As and opening another project remain available. | A | Done · test `objectInfoText` | `src/juce/ui_shell.cpp` | project | 1 | `objectInfoText` checks the clip and locator commands and five ways to leave the song. |
+| SC-921 | Reopening the current writable song leaves playback and export running. If a fresh window is needed, edits made while closing the old one remain undoable. | B | Done · test `slowProjectOpen` | `src/juce/ui_main.cpp` | project | 1 | `slowProjectOpen` checks the same file, a late rename and Undo in the replacement document. |
