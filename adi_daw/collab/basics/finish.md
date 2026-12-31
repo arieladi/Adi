@@ -4217,3 +4217,7 @@ CLAIMED SC-733, recorder, 2026-12-31 · Prevent silent loss of a Follow Action a
 ## Browser and Hot-Swap · Codex Pro inspector · 2026-12-31
 
 CLAIMED SC-780, inspector, 2026-12-31 · Check Q with no device focus, opening the current folder, closing from the bar and sidebar, folding device folders and switching the Drum Rack and pad target. Live 12 §§23.2.4, 24.6.1 and 41.4. Plan 255 source and 165 test lines using the existing swap paths.
+
+## MIDI tool slider input · Codex Pro inspector · 2026-12-31
+
+CLAIMED SC-782, inspector, 2026-12-31 · Verify individual reset, typing and fine drag on the Velocity Shaper and Euclidean controls. They now derive from ValueSlider but do not enable value edits. Plan 15 source and 75 test lines.
