@@ -5,6 +5,7 @@
 #include "adi/audio/io_audit.hpp"
 #include "adi/textproj.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -101,5 +102,33 @@ void explicitAndGuards() {
     check(callback.error==audio::AutoWarpError::Realtime && callbackAllocations.load()==allocations+cost &&
           audio::callbackFileIo.load()==io,"tempo analysis refuses on the callback before allocation or I/O");
 }
+void wholeBarRounding() {
+    struct Case { std::uint32_t rate; double bpm; int bars; std::uint64_t frames; };
+    constexpr std::array<Case, 4> cases{{
+        {44100u, 128.0, 1, 82688u},
+        {48000u, 140.0, 1, 82286u},
+        {48000u, 140.0, 4, 329143u},
+        {48000u, 127.0, 1, 90709u},
+    }};
+    for(const auto& item : cases) {
+        audio::AutoWarpOptions options;
+        options.sourceBpm=item.bpm;
+        options.fromFirstBeat=false;
+        const auto warped=audio::autoWarpFromOnsets({},item.frames,item.rate,options);
+        check(warped && warped.markers.size()==static_cast<std::size_t>(item.bars)+1 &&
+              warped.markers.front()==WarpMarker{0,0} &&
+              warped.markers.back().sourceFrame==static_cast<std::int64_t>(item.frames) &&
+              static_cast<bool>(audio::writeWarpMap(warped.markers,item.frames)),
+              "exact whole-bar lengths whose frame count rounds up by less than half a frame still warp");
+    }
+    audio::AutoWarpOptions straight;
+    straight.detectTempoChanges=false;
+    const std::vector<std::uint64_t> onsets{0u,20572u,41143u,61715u};
+    const auto detected=audio::autoWarpFromOnsets(onsets,82287u,48000u,straight);
+    check(detected && detected.markers.size()==2 &&
+          detected.markers.back().sourceFrame==82287 &&
+          static_cast<bool>(audio::writeWarpMap(detected.markers,82287u)),
+          "onset-detected Straight warp whose final bar rounds onto sourceFrames succeeds without Precision error");
 }
-int main(){try{steadyAndPhase();changingTempoAndRests();explicitAndGuards();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+}
+int main(){try{steadyAndPhase();changingTempoAndRests();explicitAndGuards();wholeBarRounding();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

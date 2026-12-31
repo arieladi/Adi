@@ -124,6 +124,7 @@ AutoWarpResult autoWarpFromOnsets(std::span<const std::uint64_t> onsets,std::uin
             const auto& a=beats[segment];const auto& b=beats[segment+1];
             const long double fraction=static_cast<long double>(position-a.tick)/static_cast<long double>(b.tick-a.tick);
             const auto frame=a.frame+static_cast<std::uint64_t>(std::llround(fraction*static_cast<long double>(b.frame-a.frame)));
+            if(frame==sourceFrames && endTick-position<=barTicks)break;
             if(frame<=static_cast<std::uint64_t>(result.markers.back().sourceFrame) || frame>=sourceFrames)throw Failure{AutoWarpError::Precision};
             result.markers.push_back({static_cast<std::int64_t>(frame),position});
         }
