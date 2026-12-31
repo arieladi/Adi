@@ -2,6 +2,7 @@
 // HI-01: real native playback and view publication, never a fake presentation.
 #include "temp_directory.hpp"
 #include "groove_fixture.hpp"
+#include "wait_for_event.hpp"
 #include "adi/applied_batches.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/audio/wav_file.hpp"
@@ -9,6 +10,8 @@
 #include "adi/blob.hpp"
 #include "adi/controller_lanes.hpp"
 #include "adi/digest.hpp"
+#include "adi/engine/audio_recording.hpp"
+#include "adi/engine/launch_audio_runtime.hpp"
 #include "adi/engine/project_view.hpp"
 #include "adi/engine/midi_hardware.hpp"
 #include "adi/engine/session.hpp"
@@ -1731,6 +1734,125 @@ void countInAcrossGesture(Precision precision) {
     f.session.transport().play(false);
 }
 
+void monitorAutoAfterStructuralGesture() {
+    test::TempDirectory folder{"gesture_playback", "monitor_auto_session"};
+    StoreError error{};
+    auto store = Store::createEmpty(folder.path() / "song.adi", error);
+    require(static_cast<bool>(store), "create Monitor Auto gesture-preview store");
+    store->db().exec(
+        "INSERT INTO tracks(id,kind,name,index_in_parent,monitor_mode,record_armed) VALUES"
+        "(1,'audio','Arranged',0,2,1),(2,'audio','Session Only',1,2,1),(9,'master','Main',2,0,0);"
+        "DELETE FROM tempo_map; INSERT INTO tempo_map(id,pos_ticks,bpm,curve,tension) VALUES(37,0,120,0,0.25);"
+        "INSERT INTO media_files(id,hash_blake3,rel_path,format) VALUES(1,'arr','arr.wav','wav');"
+        "INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns) VALUES(10,1,'audio',1,0,2000000000);"
+        "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) VALUES(10,1,0,96000);");
+    const auto writeTone = [&](const char* name, float sample) {
+        const std::vector<float> signal(96000, sample);
+        audio::WavWriter wav(folder.path() / name, 48000, 1, audio::WavFormat::Float32);
+        wav.write(signal.data(), 96000);
+        wav.close();
+    };
+    writeTone("arr.wav", 0.125f);
+    writeTone("slot1.wav", 0.25f);
+    writeTone("slot2.wav", 0.125f);
+    constexpr std::uint64_t stamp = 7;
+    std::vector<LaunchAudioClip> pcm;
+    pcm.push_back(LaunchAudioClip::read(101, 0, folder.path() / "slot1.wav", 48000, 96000 * 4 * sizeof(float)));
+    pcm.push_back(LaunchAudioClip::read(102, 0, folder.path() / "slot2.wav", 48000, 96000 * 4 * sizeof(float)));
+    LaunchSlot slot1, slot2;
+    slot1.track = 1; slot1.scene = 10; slot1.clip = 101; slot1.endTick = 2 * textproj::kWhole; slot1.fade = false;
+    slot2.track = 2; slot2.scene = 10; slot2.clip = 102; slot2.endTick = 2 * textproj::kWhole; slot2.fade = false;
+    auto launchProject = std::make_shared<const LaunchAudioProject>(
+        stamp, 120, std::vector<std::int64_t>{1, 2}, std::vector<LaunchSlot>{slot1, slot2},
+        std::vector<std::int64_t>{10}, std::move(pcm), LaunchQuantization::None);
+    auto engineSession = std::make_unique<Session>();
+    auto& session = *engineSession;
+    session.graph().setFadeFrames(0);
+    SessionSpec spec;
+    spec.sampleRate = 48000;
+    spec.maxFrames = 64;
+    spec.channels = 2;
+    spec.synchronousClipReads = true;
+    spec.launchAudio = launchProject;
+    require(session.load(*store, {}, spec), "load Monitor Auto gesture-preview Session: " + session.error());
+    const std::array monitorInputs{RecordingTarget{1, {0}}, RecordingTarget{2, {1}}};
+    require(session.setAudioMonitorInputs(monitorInputs), "bind live inputs for Monitor Auto gesture test");
+    ProjectView view;
+    view.refresh(*store);
+    auto presentation = std::make_shared<g::EnginePresentation>(view, session);
+    auto attached = g::Coordinator::attach(*store, presentation);
+    require(attached.status.ok() && attached.value, "attach coordinator for Monitor Auto gesture test");
+    auto coordinator = std::move(attached.value);
+    g::Spec gestureSpec;
+    gestureSpec.strategy = g::Strategy::Structural;
+    gestureSpec.label = "structural tempo preview";
+    auto begun = coordinator->begin(gestureSpec, g::tempoProducer(0));
+    require(begun.status.ok() && begun.session, "begin structural gesture before Session launch");
+    check(begun.session->update(std::make_unique<g::TempoInput>(110)).status.ok(),
+          "structural preview rebuilds graph through GestureRuntime::generation");
+    check(begun.session->cancel().status.ok(),
+          "cancelling structural preview publishes restored graph through GestureRuntime::generation");
+
+    session.transport().play();
+    std::int64_t stream = 0;
+    std::array<float, 64> inOne{}, inTwo{};
+    inOne.fill(0.5f);
+    inTwo.fill(0.0625f);
+    const float* inputs[]{inOne.data(), inTwo.data()};
+    const auto renderAndExpect = [&](float expected, const char* label) {
+        require(session.clips()->prime(), std::string(label) + ": prime");
+        std::array<float, 128> pcmOut{};
+        float* out[]{pcmOut.data(), pcmOut.data() + 64};
+        AudioIo io;
+        io.out = out;
+        io.in = inputs;
+        io.numOut = 2;
+        io.numIn = 2;
+        io.frames = 64;
+        io.streamTimeSamples = stream;
+        { const audio::CallbackScope callback; session.process(io); }
+        stream += 64;
+        bool ok = true;
+        for (std::size_t i = 0; i < 64; ++i)
+            ok = ok && std::abs(pcmOut[i] - expected) < 1e-6f && std::abs(pcmOut[64 + i] - expected) < 1e-6f;
+        check(ok, label);
+    };
+
+    LaunchRequest launchScene;
+    launchScene.kind = LaunchRequestKind::ScenePress;
+    launchScene.scene = 10;
+    launchScene.incarnation = stamp;
+    require(session.postLaunchGesture(std::array{launchScene}), "launch Scene 10 after structural gesture");
+    renderAndExpect(0.25f + 0.125f, "Monitor Auto mutes live input on Session-only Track 2 after structural gesture");
+
+    LaunchRequest stopOne;
+    stopOne.kind = LaunchRequestKind::StopTrack;
+    stopOne.track = 1;
+    stopOne.incarnation = stamp;
+    require(session.postLaunchGesture(std::array{stopOne}), "stop Track 1 after structural gesture");
+    renderAndExpect(0.5f + 0.125f, "Monitor Auto passes Track 1 live input after Session stop post-gesture");
+
+    AudioRecordingSpec recSpec;
+    recSpec.workFolder = folder.path();
+    recSpec.sampleRate = 48000;
+    recSpec.maxFrames = 64;
+    recSpec.ringFrames = 4096;
+    recSpec.targets = {{1, {0}}, {2, {1}}};
+    std::string recError;
+    require(session.startRecording(recSpec, recError), "start recording on Session-only Track 2 post-gesture");
+    renderAndExpect(0.5f + 0.0625f, "recording suppresses Session audio on Track 2 after structural gesture");
+    session.recording().stop();
+    renderAndExpect(0.5f + 0.125f, "stopping recording restores Track 2 Session playback after structural gesture");
+    check(test::waitForEvent("structural gesture recording discard", [&] {
+              if (auto taken = session.recording().poll()) {
+                  (void)taken->discard();
+                  return true;
+              }
+              return false;
+          }),
+          "structural gesture recording stops and discards cleanly");
+}
+
 } // namespace
 int main() {
     for (const auto precision : {Precision::Float32, Precision::Float64}) {
@@ -1744,6 +1866,7 @@ int main() {
     try { endpointLifetimes(); } catch (const std::exception& exception) { check(false, std::string("unexpected endpoint fixture exception: ") + exception.what()); }
     try { readOnlyInspection(); } catch (const std::exception& exception) { check(false, std::string("unexpected read-only fixture exception: ") + exception.what()); }
     try { relativeScalarOrigins(); } catch (const std::exception& exception) { check(false, std::string("unexpected relative-origin fixture exception: ") + exception.what()); }
+    try { monitorAutoAfterStructuralGesture(); } catch (const std::exception& exception) { check(false, std::string("unexpected Monitor Auto gesture fixture exception: ") + exception.what()); }
     for (const auto precision : {Precision::Float32, Precision::Float64}) {
         try { frozenForeignAdoption(precision); }
         catch (const std::exception& exception) { check(false, std::string("unexpected frozen-foreign fixture exception: ") + exception.what()); }
