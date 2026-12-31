@@ -14292,6 +14292,45 @@ void trackClipboard(AppCommands &commands, const std::filesystem::path &dir) {
                           "SC-09 window: Ungroup refuses to delete a group whose plug-in cannot save");
                     if (auto *gp = liveGroupPlugin())
                         gp->refuseSave = false;
+                    // Surviving child tracks are reparented, not deleted: a child plug-in refusing to save
+                    // must not block Ungroup, and an open child editor must not be prematurely committed.
+                    if (auto *cp = livePlugin()) {
+                        cp->patch = 95;
+                        cp->refuseSave = true;
+                    }
+                    check(winRoot.groupTracks(true, groupId) && sc09Doc->synchronise() &&
+                              sc09Doc->view().current()->findTrack(groupId) == nullptr &&
+                              sc09Doc->view().current()->findTrack(targetTrack) != nullptr &&
+                              livePlugin() != nullptr && livePlugin()->patch == 95,
+                          "SC-2013: Ungroup succeeds when a surviving child track plug-in refuses to save");
+                    if (auto *cp = livePlugin())
+                        cp->refuseSave = false;
+                    if (sc09Doc->view().current()->findTrack(groupId) == nullptr)
+                        check(winRoot.command(AppCommands::Undo) &&
+                                  sc09Doc->view().current()->findTrack(groupId) != nullptr,
+                              "SC-2013: Undo restores group after child-refusal Ungroup");
+                    check(sc09Doc->beginPluginEditorState(devId),
+                          "SC-2013: open editor on surviving child track before Ungroup");
+                    if (auto *cp = livePlugin())
+                        cp->patch = 96;
+                    const auto headBeforeChildUngroup = History(sc09Doc->store()).head();
+                    const auto stepsBeforeChildUngroup = sc09Doc->ops().timeline().steps.size();
+                    check(winRoot.groupTracks(true, groupId) && sc09Doc->synchronise() &&
+                              sc09Doc->view().current()->findTrack(groupId) == nullptr &&
+                              sc09Doc->hasPluginEditorState(devId) &&
+                              livePlugin() != nullptr && livePlugin()->patch == 96 &&
+                              sc09Doc->ops().timeline().steps.size() == stepsBeforeChildUngroup + 1,
+                          "SC-2013: Ungroup keeps surviving child track's open editor pending with one history step");
+                    check(winRoot.command(AppCommands::Undo) &&
+                              sc09Doc->view().current()->findTrack(groupId) == nullptr &&
+                              livePlugin() != nullptr && livePlugin()->patch == 95,
+                          "SC-2013: first Undo settles and reverts only the surviving child's pending edit");
+                    check(winRoot.command(AppCommands::Undo) &&
+                              sc09Doc->view().current()->findTrack(groupId) != nullptr &&
+                              History(sc09Doc->store()).head() == headBeforeChildUngroup,
+                          "SC-2013: second Undo restores the group with no extra state step left behind");
+                    check(sc09Doc->endPluginEditorState(devId),
+                          "SC-2013: close child editor after Ungroup test");
                 }
                 winPeer.removeChildComponent(&winRoot);
                 winPeer.removeFromDesktop();
@@ -43840,6 +43879,7 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
                 out.view = std::move(comp);
                 return out;
             };
+            const auto stepWithY = History(secondDoc->store()).head();
             const auto key = AdiRootComponent::pluginWindowKey(reusedId);
             check(repRoot.togglePluginWindow(reusedId, false) && repHost.contains(key) && openedUid == "test.same-id-y",
                   "open Plug-in Y floating window on reused ID");
@@ -43851,6 +43891,26 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
             check(restored && restored->identity().uid == "test.same-id-x" &&
                       !displaced.sameInstance(secondDoc->session().deviceRuntimeToken(reusedId)),
                   "the numeric ID now resolves to a different live plug-in instance");
+            // Even before collect() runs, the displaced window must not pose as Plug-in X's open editor.
+            check(!repRoot.pluginWindowOpen(reusedId),
+                  "SC-2016: displaced Plug-in Y window does not light up Plug-in X's wrench before collect()");
+            repRoot.followPluginWindows();
+            check(repHost.window(key) != nullptr &&
+                      repHost.window(key)->getName().toStdString().find("Plug-in X") == std::string::npos,
+                  "SC-2016: followPluginWindows does not relabel displaced Plug-in Y window as Plug-in X");
+            check(repRoot.openPluginWindow(reusedId) && repRoot.pluginWindowOpen(reusedId) &&
+                      openedUid == "test.same-id-x",
+                  "SC-2016: openPluginWindow before collect() replaces stale Plug-in Y window with Plug-in X");
+            check(secondDoc->ops().restoreHistoryHead(stepWithY, 510).ok && secondDoc->synchronise(),
+                  "SC-2016: History Jump back to Plug-in Y displaces Plug-in X on the same ID");
+            secondDoc->tick(2);
+            check(!repRoot.pluginWindowOpen(reusedId) &&
+                      repRoot.togglePluginWindow(reusedId, false) && repRoot.pluginWindowOpen(reusedId) &&
+                      openedUid == "test.same-id-y",
+                  "SC-2016: togglePluginWindow before collect() opens Plug-in Y directly instead of only closing stale Plug-in X");
+            check(secondDoc->ops().restoreHistoryHead(stepWithX, 520).ok && secondDoc->synchronise(),
+                  "SC-2016: History Jump to Plug-in X again for collect() check");
+            secondDoc->tick(3);
             repHost.collect();
             check(!repHost.contains(key),
                   "FloatingHost closes displaced Plug-in Y window when the same numeric ID now belongs to Plug-in X");
