@@ -8,6 +8,7 @@
 // everything 1.0 really had, comments in its DDL included, and the upgraded
 // file must then match a fresh one object for object.
 
+#include "test_groups.hpp"
 #include "adi/media/media_ops.hpp"
 #include "older_minor_fixture.hpp"
 #include "session_schema_fixture.hpp"
@@ -144,7 +145,10 @@ fs::path buildOld(const fs::path& dir, int minor, bool embeddedMedia = false) {
     const auto ddl = readFile(fs::path(ADI_SCHEMA_HISTORY_DIR) /
                               ("schema-1." + std::to_string(minor) + ".sql"));
     SQLite::Database db(media::pathUtf8(p), SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
-    db.exec("PRAGMA page_size = 4096");
+    // The fixture is the closed file. Enable constraints before BEGIN (the
+    // frozen DDL's foreign_keys pragma is a no-op inside a transaction).
+    db.exec("PRAGMA page_size = 4096; PRAGMA foreign_keys = ON;");
+    SQLite::Transaction fixture(db);
     db.exec(ddl);
     db.exec("INSERT INTO project(id, name) VALUES (1, 'Old Song')");
     db.exec("INSERT INTO tracks(id, kind, name) VALUES (1, 'midi', 'Keys')");
@@ -155,6 +159,7 @@ fs::path buildOld(const fs::path& dir, int minor, bool embeddedMedia = false) {
         db.exec("INSERT INTO media_files(id, hash_blake3, embedded) VALUES (9, 'abc', 1)");
         db.exec("INSERT INTO media_blobs(media_id, chunk_index, data) VALUES (9, 0, X'0102')");
     }
+    fixture.commit();
     return p;
 }
 
@@ -177,6 +182,9 @@ bool addRemark(Store& s) {
 // --- the upgrade itself ------------------------------------------------------------
 
 void testUpgradeEachMinor() {
+    // All old versions are compared to the same current schema.
+    test::TempDirectory reference("migrate", "fresh");
+    const auto fresh = freshObjects(reference.path());
     for (int minor = 0; minor < kSchemaMinor; ++minor) {
         // ADR-0318 d12: no format is 1.26 or 1.27, so no file of theirs exists.
         if (emptySchemaMinor(minor)) continue;
@@ -185,7 +193,6 @@ void testUpgradeEachMinor() {
                     kSchemaMinor);
         adi::test::TempDirectory temp("migrate", ("up" + std::to_string(minor)).c_str());
         const auto p = buildOld(temp.path(), minor);
-        const auto fresh = freshObjects(temp.path());
         fs::path backupPath;
         check(userVersion(p) == 1000 + minor, v + ": the fixture really is " + v);
 
@@ -3028,6 +3035,27 @@ void testSafetyCopyFlush() {
     checkOpensWithoutUpgrade(song, StoreError::MigrationBackupFailed, "a folder that refuses the copy's name", false);
 }
 
+void testReadOnlySaveAs() {
+    adi::test::TempDirectory source("migrate", "protected-source"), dest("migrate", "saved");
+    const auto file = buildSongAt24(source.path(), "Song.adi");
+    const auto bytes = readFile(file);
+    StoreError error{};
+    auto song = Store::open(file, error, true);
+    check(song && song->readOnly() && song->schemaMinor() == 24 && song->upgradeRefusal().empty(),
+          "the older project opens read-only without attempting an upgrade");
+    if (!song) return;
+    media::PublishHooks hooks;
+    hooks.syncDirectory = flushFails;
+    const SafetyCopyVolume noExtraBackup(hooks);
+    const auto saved = song->saveAs(dest.path() / "Saved.adi");
+    check(saved.ok && !song->readOnly() && song->schemaMinor() == kSchemaMinor &&
+              song->db().execAndGet("SELECT count(*) FROM clips").getInt() == 5 && addRemark(*song),
+          "Save As directly upgrades an editable copy without a second safety copy: " + saved.error);
+    song.reset();
+    check(readFile(file) == bytes && namesIn(dest.path()) == std::vector<std::string>{"Saved.adi"},
+          "the old project remains untouched and only the requested file is created");
+}
+
 void testUpgradeOnAFullDisk() {
     section("a full disk opens an older song read-only");
     for (const bool roomForCopy : {false, true}) {
@@ -3040,49 +3068,52 @@ void testUpgradeOnAFullDisk() {
     }
 }
 
-int runAll() {
+int runAll(int argc, char **argv) {
+    test::Groups groups(argc, argv, g_checks);
     std::printf("adi_migrate_tests -- ADR-0144, SPEC 11\n\n");
-    testUpgradeEachMinor();
-    testEmbeddedMediaSurvives();
-    testReadOnlyNeverWrites();
-    testNewerMinorUntouched();
-    testFailureLeavesTheOldFile();
-    testProjectDefaultMigration();
-    testProjectMigrationRefusesDataLoss();
-    testUpgradeCopiesCommittedWal();
+    groups.run("versions", "testUpgradeEachMinor", testUpgradeEachMinor);
+    groups.run("files", "testEmbeddedMediaSurvives", testEmbeddedMediaSurvives);
+    groups.run("files", "testReadOnlyNeverWrites", testReadOnlyNeverWrites);
+    groups.run("files", "testNewerMinorUntouched", testNewerMinorUntouched);
+    groups.run("files", "testFailureLeavesTheOldFile", testFailureLeavesTheOldFile);
+    groups.run("files", "testProjectDefaultMigration", testProjectDefaultMigration);
+    groups.run("files", "testProjectMigrationRefusesDataLoss", testProjectMigrationRefusesDataLoss);
+    groups.run("files", "testUpgradeCopiesCommittedWal", testUpgradeCopiesCommittedWal);
 #ifndef _WIN32
-    testUpgradeRefusesReplacedPath();
-    testUpgradeRequiresSafetyCopy();
+    groups.run("files", "testUpgradeRefusesReplacedPath", testUpgradeRefusesReplacedPath);
+    groups.run("files", "testUpgradeRequiresSafetyCopy", testUpgradeRequiresSafetyCopy);
 #endif
-    testOrder();
-    testEmptyMinors();
-    testSessionMigration();
-    testNegativeTrackIdAfterSessionStep();
-    testSessionSongSavesAndReopens();
-    testOlderReaderRefusesSessionSong();
-    testSessionOwnership();
-    testMpeMigration();
-    testMpeSongSavesAndReopens();
-    testOlderReaderKeepsMpe();
-    testWarpMigration();
-    testWarpSongSavesAndReopens();
-    testOlderReaderAndWarpSong();
-    testWarpMarkerKeepsOlderUndo();
-    testWarpMarkerKeepsOlderRedo();
-    testWarpMarkerBesideRowAtZero();
-    testRoutingMigration();
-    testRoutingSongSavesAndReopens();
-    testOlderReaderAndRoutingSong();
-    testRoutingMarkerKeepsOlderUndo();
-    testRoutingMarkerKeepsOlderRedo();
-    testRoutingMarkerBesideForeignRows();
-    testFadeMigration();
-    testFadeTablesInANewProject();
-    testUpgradeSafety();
-    testSafetyCopyWithoutExclusiveRename();
-    testDeletedSongsLease();
-    testSafetyCopyFlush();
-    testUpgradeOnAFullDisk();
+    groups.run("files", "testOrder", testOrder);
+    groups.run("files", "testEmptyMinors", testEmptyMinors);
+    groups.run("session", "testSessionMigration", testSessionMigration);
+    groups.run("session", "testNegativeTrackIdAfterSessionStep", testNegativeTrackIdAfterSessionStep);
+    groups.run("session", "testSessionSongSavesAndReopens", testSessionSongSavesAndReopens);
+    groups.run("session", "testOlderReaderRefusesSessionSong", testOlderReaderRefusesSessionSong);
+    groups.run("session", "testSessionOwnership", testSessionOwnership);
+    groups.run("session", "testMpeMigration", testMpeMigration);
+    groups.run("session", "testMpeSongSavesAndReopens", testMpeSongSavesAndReopens);
+    groups.run("session", "testOlderReaderKeepsMpe", testOlderReaderKeepsMpe);
+    groups.run("warp", "testWarpMigration", testWarpMigration);
+    groups.run("warp", "testWarpSongSavesAndReopens", testWarpSongSavesAndReopens);
+    groups.run("warp", "testOlderReaderAndWarpSong", testOlderReaderAndWarpSong);
+    groups.run("warp", "testWarpMarkerKeepsOlderUndo", testWarpMarkerKeepsOlderUndo);
+    groups.run("warp", "testWarpMarkerKeepsOlderRedo", testWarpMarkerKeepsOlderRedo);
+    groups.run("warp", "testWarpMarkerBesideRowAtZero", testWarpMarkerBesideRowAtZero);
+    groups.run("routing", "testRoutingMigration", testRoutingMigration);
+    groups.run("routing", "testRoutingSongSavesAndReopens", testRoutingSongSavesAndReopens);
+    groups.run("routing", "testOlderReaderAndRoutingSong", testOlderReaderAndRoutingSong);
+    groups.run("routing", "testRoutingMarkerKeepsOlderUndo", testRoutingMarkerKeepsOlderUndo);
+    groups.run("routing", "testRoutingMarkerKeepsOlderRedo", testRoutingMarkerKeepsOlderRedo);
+    groups.run("routing", "testRoutingMarkerBesideForeignRows", testRoutingMarkerBesideForeignRows);
+    groups.run("warp", "testFadeMigration", testFadeMigration);
+    groups.run("warp", "testFadeTablesInANewProject", testFadeTablesInANewProject);
+    groups.run("warp", "testUpgradeSafety", testUpgradeSafety);
+    groups.run("warp", "testSafetyCopyWithoutExclusiveRename", testSafetyCopyWithoutExclusiveRename);
+    groups.run("warp", "testDeletedSongsLease", testDeletedSongsLease);
+    groups.run("warp", "testSafetyCopyFlush", testSafetyCopyFlush);
+    groups.run("warp", "testUpgradeOnAFullDisk", testUpgradeOnAFullDisk);
+    groups.run("files", "testReadOnlySaveAs", testReadOnlySaveAs);
+    if (!groups.complete()) return 2;
     std::printf("\n%s -- %d checks, %d failure(s)\n", g_failures ? "FAILED" : "PASS", g_checks,
                 g_failures);
     return g_failures ? 1 : 0;
@@ -3090,11 +3121,11 @@ int runAll() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char **argv) {
     // Unbuffered, so the last line before a crash survives (see test_history).
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     try {
-        return runAll();
+        return runAll(argc, argv);
     } catch (const std::exception& e) {
         std::printf("\nFAILED -- exception escaped: %s\n", e.what());
         return 1;

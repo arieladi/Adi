@@ -5,12 +5,13 @@
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
+#include <future>
 #include <nlohmann/json.hpp>
-#include <thread>
+#include <stdexcept>
+#include <stop_token>
 #include <tuple>
 namespace {
 using namespace adi;
@@ -38,16 +39,24 @@ void identityAndScan() {
     Fixture f;std::string error;library::MarkerVolumeProvider provider;library::Volume again;
     check(provider.identify(f.root,again,error)&&again.id==f.volume.id,"volume marker persists across probes");
     check(f.volume.id.size()==32,"identity is random marker, not root path");
+    // Measure the write itself. The scanner can be descheduled for an arbitrary
+    // interval before it publishes the timestamp, especially on a busy runner.
+    const auto unixNs = [] {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::system_clock::now().time_since_epoch()).count();
+    };
+    const auto beforeWrite = unixNs();
     fs::create_directory(f.root/"samples");write(f.root/"samples/a", "alpha");write(f.root/"samples/b","beta");
+    const auto afterWrite = unixNs();
     auto scan=f.scan();check(scan.ok&&scan.files==2&&scan.queued==2,"new files enumerated without hashing marker");
     check(f.index->entries().size() == 2 && f.index->entries().front().hash.empty() &&
               f.index->stats().hashed == 0,
           "new files browsable before worker starts");
-    const auto epochNow=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
     const auto initialEntries = f.index->entries();
     const auto stored =
         initialEntries.empty() ? std::int64_t{0} : initialEntries.front().modifiedNs;
-    check(stored>=epochNow-10000000000LL&&stored<=epochNow+10000000000LL,"timestamps share the Unix epoch across platforms");
+    check(stored >= beforeWrite - 5000000000LL && stored <= afterWrite + 5000000000LL,
+          "timestamps share the Unix epoch across platforms");
     f.finish();
     check(f.index->stats().hashed == 2 && !f.index->entries().empty() &&
               f.index->entries().front().hash.size() == 64,
@@ -149,16 +158,25 @@ void cancellation() {
     {
         Fixture idle(true);
         for (unsigned n=0;n<20;++n) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            idle.index->waitIdle();
             idle.index->cancel(); idle.index->start();
         }
         idle.index->cancel();
         check(idle.index->stats().hashed==0,"idle worker cancellation and restart complete");
     }
-    std::atomic<bool> entered=false;
-    Fixture f(true,[&](const fs::path& path,std::stop_token stop){entered=true;while(!stop.stop_requested())std::this_thread::sleep_for(std::chrono::milliseconds(1));return media::blake3File(path,stop);});
+    std::promise<void> entered;
+    auto started = entered.get_future();
+    Fixture f(true, [&](const fs::path& path, std::stop_token stop) {
+        std::promise<void> cancelled;
+        auto stopped = cancelled.get_future();
+        std::stop_callback wake(stop, [&] { cancelled.set_value(); });
+        entered.set_value();
+        stopped.wait();
+        return media::blake3File(path, stop);
+    });
     write(f.root/"big",std::string(1024,'x'));check(f.scan().ok,"cancellation setup");
-    while(!entered.load())std::this_thread::yield();
+    if (started.wait_for(std::chrono::seconds(90)) != std::future_status::ready)
+        throw std::runtime_error("timed out waiting for the library worker to enter the hash callback");
     check(!f.index->entries().empty() && f.index->entries().front().hash.empty(),
           "browse remains available while hash runs");
     f.index->cancel();

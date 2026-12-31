@@ -34,7 +34,7 @@ struct Fixture {
         std::vector<float> input(beats ? 44100+1234 : 44100,0);
         if(beats)for(std::size_t beat=0;beat<4;++beat)input[1234+11025*beat]=1;
         {audio::WavWriter writer(temporary.path()/"source.wav",44100,1,audio::WavFormat::Float32);writer.write(input.data(),static_cast<std::uint32_t>(input.size()));writer.close();}
-        clip_edit::ImportOptions options;options.source=temporary.path()/"source.wav";options.track=1;options.clipId=7;options.mediaId=8;options.at={0,q};
+        clip_edit::ImportOptions options;options.copyIn=false;options.source=temporary.path()/"source.wav";options.track=1;options.clipId=7;options.mediaId=8;options.at={0,q};
         auto imported=clip_edit::prepareImportAudio(*store,options,48000);const auto committed=clip_edit::commitMaterial(*store,imported);
         if(!committed.ok)throw std::runtime_error(committed.error);
     }
@@ -99,6 +99,9 @@ void replaceWarpedSource() {
     if(!captured.ok || !captured.audio)return;
     if(!apply(fixture,clip_edit::prepareSetSource(store,7,captured.mediaId,captured.audio->frames,captured.audio->sampleRate,
                                                   std::move(imported)),"commit import and unequal-duration replacement as one edit"))return;
+    check(db.execAndGet("SELECT count(*) FROM media_files WHERE id=19 AND rel_path LIKE 'audio/%' "
+                        "AND abs_path_hint IS NULL").getInt() == 1 && std::filesystem::exists(file),
+          "PD-17: replacing a clip sample commits a verified copy and keeps the source");
     SQLite::Statement current(db,"SELECT warp_markers FROM audio_clips WHERE clip_id=7");
     current.executeStep();
     const auto bytes=current.getColumn(0);

@@ -287,6 +287,7 @@ FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engi
         data->heavyJob = control.heavyJob;
         data->stop = callerStop.stop_possible() ? callerStop : control.stop;
         const bool background = control.offlineAdmission == OfflineAdmission::Background;
+        if (store.projectFileMoved()) throw std::runtime_error(kProjectMoved);
         const auto folder = media::projectFolder(store);
         std::uint64_t outputBytes = 0;
         if (background) {

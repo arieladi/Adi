@@ -23,7 +23,7 @@ struct ImportOptions {
     std::filesystem::path source;
     std::int64_t track=0,clipId=0,mediaId=0,importedUtc=0;
     TimePoint at;
-    bool copyIn=false,warp=false,edgeFades=false; // Create Fades defaults off
+    bool copyIn=true,warp=false,edgeFades=false; // Create Fades defaults off
     audio::WarpMode warpMode=audio::WarpMode::Beats;
     audio::AutoWarpOptions warpAnalysis;
     std::stop_token stop;

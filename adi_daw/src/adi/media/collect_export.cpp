@@ -62,7 +62,7 @@ void audioDirectory(const fs::path& folder) {
     const auto status = fs::symlink_status(audio, ec);
     if (fs::is_symlink(status)) throw std::runtime_error("audio/ must not be a symlink");
     if (ec && ec != std::errc::no_such_file_or_directory) throw fs::filesystem_error("inspect audio", audio, ec);
-    fs::create_directories(audio);
+    fs::create_directory(audio);
 }
 fs::path publish(const fs::path& staged, const fs::path& folder, const std::string& original,
                  std::int64_t id, const std::string& expectedHash, detail::PublishedRollback& owned) {
@@ -123,9 +123,11 @@ FileResult extractMedia(Store& store) {
     detail::PublishedRollback published;
     try {
         if (store.readOnly()) return {false, "project is read-only"};
+        if (store.projectFileMoved()) return {false, kProjectMoved};
         SQLite::Transaction transaction(store.db());
         const auto ids = embeddedIds(store.db());
         if (ids.empty()) { transaction.commit(); return {true, {}}; }
+        if (store.projectFileMoved()) throw std::runtime_error(kProjectMoved);
         const auto folder = projectFolder(store); audioDirectory(folder);
         Stage stage(folder / "audio");
         for (const auto id : ids) {
@@ -139,6 +141,7 @@ FileResult extractMedia(Store& store) {
             relocate(store.db(), id, folder, target);
             SQLite::Statement erase(store.db(), "DELETE FROM media_blobs WHERE media_id=?"); erase.bind(1, id); erase.exec();
         }
+        if (store.projectFileMoved()) throw std::runtime_error(kProjectMoved);
         transaction.commit(); published.committed = true; return {true, {}};
     } catch (const std::exception& e) { return {false, e.what(),published.rollback()}; }
 }
@@ -151,6 +154,9 @@ FileResult collectExport(const fs::path& input, const fs::path& output,
         StoreError error;
         auto source = Store::open(fs::absolute(input), error, true);
         if (!source || error != StoreError::Ok) return {false, "cannot open source: " + pathUtf8(input) + ": " + toString(error)};
+        // Report the source locations before rebasing the private snapshot,
+        // where even a local sample would appear to be outside the project.
+        const auto outside = mediaUsedInPlace(*source, keepUndoHistory);
         Stage stage(target.parent_path());
         const auto project = stage.path / "project"; fs::create_directory(project);
         const auto filename = input.extension() == ".adi" ? safeName(pathUtf8(input.filename()), 0) : std::string("project.adi");
@@ -187,6 +193,14 @@ FileResult collectExport(const fs::path& input, const fs::path& output,
         advanceArchive(control, {ArchivePhase::Publish, entries});
         auto publication = publishFile(zipPath, target, {}, PublishPolicy::AtomicOnly);
         if (publication.status != PublishStatus::published) throw std::runtime_error("publish archive: " + publication.error);
+        if (!outside.empty()) {
+            if (!publication.warning.empty()) publication.warning += " ";
+            publication.warning += "Collected files used in place: ";
+            for (const auto& file : outside) {
+                if (&file != &outside.front()) publication.warning += ", ";
+                publication.warning += file;
+            }
+        }
         return {true, {}, std::move(publication.warning)};
     } catch (const ArchiveCancelled&) {
         return {false, "collection export cancelled", {}, true};

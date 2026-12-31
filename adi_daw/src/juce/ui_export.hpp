@@ -214,6 +214,7 @@ class ExportPage final : public juce::Component {
     void showRangeChoice();
     void setState(State);
     std::optional<ExportRange> rangeOf(int which) const;
+    SongEnd songEndFor(std::int64_t start, std::int64_t length) const;
     double seconds(std::int64_t start, std::int64_t length) const;
     void paintVeil(juce::Graphics &);
     void seedBatch();
@@ -231,6 +232,7 @@ class ExportPage final : public juce::Component {
     bool startOk_ = true, lengthOk_ = true, peakOk_ = true;
     juce::String shownStart_, shownLength_;
     std::int64_t exactStart_ = 0, exactLength_ = 0;
+    SongEnd exactSongEnd_{};
     std::vector<std::string> refusals_, notes_, problems_, warnings_;
     bool chosen_ = false;
     juce::String shownPeak_;

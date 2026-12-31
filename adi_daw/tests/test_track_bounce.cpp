@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "midi_destinations_fixture.hpp"
+#include "chain_mix_fixture.hpp"
+#include "adi/store_rows.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/bounce_commands.hpp"
+#include "adi/blob.hpp"
 #include "adi/digest.hpp"
 #include "adi/engine/snapshot.hpp"
 #include "adi/freeze_commands.hpp"
 #include "adi/history.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/store.hpp"
+#include "adi/ui/export_choices.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
@@ -36,6 +40,7 @@ struct Multiply : device::DeviceInstance {
     bool loaded() const noexcept override {
         return true;
     }
+    std::int32_t sidechainInputChannels() const noexcept override { return 2; }
     bool processesDouble() const noexcept override {
         return true;
     }
@@ -51,8 +56,28 @@ struct Multiply : device::DeviceInstance {
             }
     }
 };
+struct Tone final : Multiply {
+    bool playing = false;
+    engine::EventFlow eventFlow() const noexcept override { return engine::EventFlow::Consume; }
+    void process(const engine::NodeIo &io) noexcept override {
+        for (int i = io.blockOffset; i < io.blockOffset + io.frames; ++i) {
+            for (const auto &event : io.events) {
+                if (event.frame != i) continue;
+                if (event.type == engine::EventType::NoteOn) playing = true;
+                if (event.type == engine::EventType::NoteOff) playing = false;
+            }
+            for (int c = 0; c < io.channels; ++c) {
+                if (io.wide()) io.out64[c][i] = playing ? 0.125 : 0.0;
+                else io.out[c][i] = playing ? 0.125f : 0.0f;
+            }
+        }
+    }
+};
 engine::DeviceLoader loader() {
-    return [](const engine::DeviceRequest &, std::string &) { return std::make_unique<Multiply>(); };
+    return [](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
+        if (request.ref && request.ref->subtype == "instrument") return std::make_unique<Tone>();
+        return std::make_unique<Multiply>();
+    };
 }
 struct Project {
     test::TempDirectory directory{"track_bounce", "project"};
@@ -315,6 +340,49 @@ void wetCopy() {
     check(History(store).undo().ok && digestProject(store).text == state,
           "one Undo restores the original clips, strip and routes");
 }
+void groupMutedOrExternalSoloBounce() {
+    for (const bool muteGroup : {true, false}) {
+        Project p;
+        auto &store = *p.store;
+        auto &db = store.db();
+        db.exec("DELETE FROM routing WHERE id=80");
+        clip_edit::ImportOptions sibling;
+        sibling.source = p.projectDirectory / "input.wav";
+        sibling.track = 22;
+        sibling.clipId = 12;
+        sibling.mediaId = 112;
+        sibling.at = {1, 0};
+        auto imported = clip_edit::prepareImportAudio(store, sibling, 48000.0);
+        if (!clip_edit::commitMaterial(store, imported).ok) throw std::runtime_error("muted sibling fixture");
+        db.exec("UPDATE tracks SET muted=1 WHERE id=22");
+        auto job = p.options().job;
+        job.beginSample = 192;
+        job.endSample = 672;
+        const auto before = hear(p, "group-audible", engine::Precision::Float32, &job);
+        db.exec(muteGroup ? "UPDATE tracks SET muted=1 WHERE id=10" : "UPDATE tracks SET soloed=1 WHERE id=41");
+        const auto state = digestProject(store).text;
+        auto bounced = clip_edit::prepareBounceSelection(store, p.options(), {{10}, {1, 4000000}, {1, 14000000}}, {}, loader());
+        check(bounced.ready(), bounced.error().empty() ? "prepare a gated group bounce" : bounced.error().c_str());
+        if (!bounced.ready()) continue;
+        const auto committed = clip_edit::commitTrackBounce(store, bounced, 7);
+        check(committed.ok, committed.error.empty() ? "commit a gated group bounce" : committed.error.c_str());
+        if (!committed.ok) continue;
+        const auto track = db.execAndGet("SELECT id FROM tracks WHERE name='Parent (Bounce)'").getInt64();
+        check(db.execAndGet("SELECT muted FROM tracks WHERE name='Parent (Bounce)'").getInt() == int(muteGroup) &&
+                  db.execAndGet("SELECT soloed FROM tracks WHERE id=41").getInt() == int(!muteGroup),
+              "SC-532: preserve group mute on the new track and leave outside Solo alone");
+        OpRequest listen;
+        listen.opType = muteGroup ? "track.setMute" : "track.setSolo";
+        listen.payload = {{"id", muteGroup ? track : 41}, {muteGroup ? "muted" : "soloed", false}};
+        check(OpJournal(store).commit(listen).ok, "audition the bounced group");
+        const auto after = hear(p, "group-bounced", engine::Precision::Float32, &job);
+        check(before == after && std::any_of(after.begin(), after.end(), [](float value) { return value != 0; }),
+              muteGroup ? "SC-532: a muted group bounces audibly with a muted child still silent"
+                        : "SC-532: soloing another track cannot silence the group bounce");
+        check(History(store).undo().ok && History(store).undo().ok && digestProject(store).text == state,
+              "undoing the audition and bounce restores the original group");
+    }
+}
 void groupSelectionBounce() {
     Project p;
     auto &store = *p.store;
@@ -389,6 +457,94 @@ void frozenWetCopy() {
               store.db().execAndGet("SELECT muted FROM clips WHERE id=7").getInt() == 0 && processed == 0,
           "SC-532: silence the frozen track without editing its clips or rerunning its effect");
     check(History(store).undo().ok && digestProject(store).text == state, "one Undo restores the frozen selection");
+}
+void linearClipRoundedEndBounce() {
+    Project p;
+    auto &store = *p.store;
+    auto &db = store.db();
+    db.exec("INSERT OR REPLACE INTO tempo_map(id,pos_ticks,bpm,curve) VALUES(1,0,60,0)");
+    const auto linearWav = p.projectDirectory / "linear44117.wav";
+    {
+        std::vector<float> pcm(std::size_t{44117} * 2, 0.25f);
+        pcm[pcm.size() - 2] = 0.75f;
+        pcm[pcm.size() - 1] = 0.75f;
+        audio::WavWriter writer(linearWav, 44100, 2, audio::WavFormat::Float32);
+        writer.write(pcm.data(), 44117u);
+        writer.close();
+    }
+    clip_edit::ImportOptions imp;
+    imp.source = linearWav;
+    imp.track = 22;
+    imp.clipId = 15;
+    imp.mediaId = 16;
+    imp.at = {1, 0};
+    imp.copyIn = true;
+    imp.warp = false;
+    auto imported = clip_edit::prepareImportAudio(store, imp, 48000.0);
+    if (!clip_edit::commitMaterial(store, imported).ok)
+        throw std::runtime_error("linear clip fixture");
+    const auto snap = engine::SnapshotBuilder::fromStore(store);
+    const auto *track = snap ? snap->findTrack(22) : nullptr;
+    const auto *clip = track && !track->clips.empty() ? track->clips.front().get() : nullptr;
+    check(clip && clip->timeBase == 1 && clip->posNs && *clip->posNs == 0 &&
+              clip->lengthNs && *clip->lengthNs == 1000385488 &&
+              clip->posTicks + clip->lengthTicks == 5767982,
+          "snapshot floors 44117-frame 44.1 kHz linear clip end to tick 5767982");
+    if (!clip)
+        return;
+    auto whole = p.options().job;
+    whole.beginSample = 0;
+    ui::SongEnd end;
+    end.include(*clip);
+    whole.endSample = end.sample(*snap->tempo, end.position(*snap->tempo, 48000), 48000);
+    const auto exportAudio = hear(p, "linear-end", engine::Precision::Float32, &whole);
+    check(exportAudio.size() == 48019u * 2, "Whole Song includes the last sample of a linear clip");
+    const clip_edit::RangeSelection floored{{22}, {0, clip->posTicks}, {0, clip->posTicks + clip->lengthTicks}};
+    const std::array<std::int64_t, 1> picked{15};
+    {
+        const auto before = digestProject(store).text;
+        auto bounced = clip_edit::prepareBounceSelection(store, p.options(), floored, picked, loader());
+        check(bounced.ready(), bounced.error().empty() ? "unfrozen picked linear clip bounce prepares"
+                                                       : bounced.error().c_str());
+        if (bounced.ready()) {
+            const auto committed = clip_edit::commitTrackBounce(store, bounced, 7);
+            check(committed.ok, committed.error.empty() ? "commit unfrozen picked linear clip bounce"
+                                                        : committed.error.c_str());
+            if (committed.ok) {
+                check(db.execAndGet("SELECT count(*) FROM clips WHERE track_id=22").getInt() == 1 &&
+                          db.execAndGet("SELECT muted FROM clips WHERE id=15").getInt() == 1,
+                      "unfrozen picked linear clip is muted whole with no 1-sample sliver");
+                check(db.execAndGet("SELECT a.src_len_frames FROM audio_clips a JOIN clips c ON c.id=a.clip_id "
+                                    "JOIN tracks t ON t.id=c.track_id WHERE t.name='Sibling (Bounce)'").getInt64() == 48019 &&
+                          db.execAndGet("SELECT c.length_ns FROM clips c JOIN tracks t ON t.id=c.track_id "
+                                        "WHERE t.name='Sibling (Bounce)'").getInt64() == 1000385488,
+                      "unfrozen picked linear clip bounce renders all 48019 samples");
+                check(History(store).undo().ok && digestProject(store).text == before,
+                      "one Undo restores unfrozen linear clip bounce");
+            }
+        }
+    }
+    freezeSource(p, 22, 48019);
+    {
+        const auto before = digestProject(store).text;
+        auto bounced = clip_edit::prepareBounceSelection(store, p.options(), floored, picked, loader());
+        check(bounced.ready(), bounced.error().empty() ? "frozen picked linear clip bounce does not refuse"
+                                                       : bounced.error().c_str());
+        if (bounced.ready()) {
+            const auto committed = clip_edit::commitTrackBounce(store, bounced, 7);
+            check(committed.ok, committed.error.empty() ? "commit frozen picked linear clip bounce"
+                                                        : committed.error.c_str());
+            if (committed.ok) {
+                check(db.execAndGet("SELECT muted FROM tracks WHERE id=22").getInt() == 1 &&
+                          db.execAndGet("SELECT muted FROM clips WHERE id=15").getInt() == 0 &&
+                          db.execAndGet("SELECT a.src_len_frames FROM audio_clips a JOIN clips c ON c.id=a.clip_id "
+                                        "JOIN tracks t ON t.id=c.track_id WHERE t.name='Sibling (Bounce)'").getInt64() == 48019,
+                      "frozen picked linear clip bounce renders all 48019 samples");
+                check(History(store).undo().ok && digestProject(store).text == before,
+                      "one Undo restores frozen linear clip bounce");
+            }
+        }
+    }
 }
 void frozenSelectionCoverage() {
     Project p(std::vector<float>(2400, 0.25f)); // 25 ms stereo at 48 kHz
@@ -648,6 +804,383 @@ void inPlaceManualArm() {
           "one Undo restores the source without replaying its manual Arm switch");
     check(arm() && history.redo().ok && armed(), "Redo keeps a newer manual Arm switch");
 }
+void writeSwitch(Store &store, std::int64_t lane, bool enabled = true) {
+    AutomationPoint on{};
+    on.point_id = 1;
+    on.value = enabled ? 1.0 : 0.0;
+    const std::array<AutomationPoint, 1> points{on};
+    if (!store.putAutomationData(lane, {}, writeStream<AutomationPoint>(FourCC::Automation, points)))
+        throw std::runtime_error("cannot write automation fixture");
+}
+void inPlaceRefusesPreFxTap() {
+    auto makeOptions = [](const Project &p, bool replaceDevices) {
+        clip_edit::InPlaceBounceOptions options;
+        options.sourceTrack = 21;
+        options.clipId = 31;
+        options.mediaId = 32;
+        options.documentGeneration = 7;
+        options.replaceDevices = replaceDevices;
+        options.job = p.options().job;
+        options.job.beginSample = 0;
+        options.job.endSample = 1024;
+        return options;
+    };
+    {
+        Project p;
+        auto &store = *p.store;
+        auto &db = store.db();
+        db.exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(42,'return','Return',3);"
+                "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,ord,gain_db,pan,pre_fader,enabled) "
+                "VALUES(82,'track',21,'track',42,'send',0,0,0,1,1);"
+                "INSERT INTO routing_send_taps(routing_id,tap) VALUES(82,'pre_fx');");
+        const auto state = digestProject(store).text;
+        const auto refusedReplace = clip_edit::prepareBounceInPlace(store, makeOptions(p, true), loader());
+        const auto refusedPark = clip_edit::prepareBounceInPlace(store, makeOptions(p, false), loader());
+        check(!refusedReplace.ready() && refusedReplace.error().find("Pre FX") != std::string::npos &&
+                  !refusedPark.ready() && refusedPark.error().find("Pre FX") != std::string::npos &&
+                  digestProject(store).text == state,
+              "Bounce in Place refuses when an enabled insert would turn a Pre FX send wet");
+        db.exec("UPDATE devices SET enabled=0 WHERE id=1; UPDATE mixer_strip SET input_gain_db=6 WHERE track_id=21;");
+        const auto refusedGain = clip_edit::prepareBounceInPlace(store, makeOptions(p, true), loader());
+        check(!refusedGain.ready() && refusedGain.error().find("Pre FX") != std::string::npos,
+              "Bounce in Place refuses when nonzero input gain would alter a Pre FX send");
+        db.exec("UPDATE mixer_strip SET input_gain_db=0 WHERE track_id=21;");
+        const auto allowedDry = clip_edit::prepareBounceInPlace(store, makeOptions(p, true), loader());
+        check(allowedDry.ready(),
+              allowedDry.error().empty() ? "Bounce in Place succeeds with Pre FX send when nothing post-PreFX is baked"
+                                         : allowedDry.error().c_str());
+    }
+    {
+        Project p;
+        auto &store = *p.store;
+        auto &db = store.db();
+        db.exec("INSERT INTO device_chains(id,track_id) VALUES(2,22);"
+                "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(2,2,0,1,'KeyTarget');"
+                "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,ord,gain_db,pan,pre_fader,enabled) "
+                "VALUES(83,'track',21,'device',2,'sidechain',0,0,0,1,1);"
+                "INSERT INTO routing_key_taps(routing_id,tap) VALUES(83,'pre_fx');");
+        const auto state = digestProject(store).text;
+        const auto refused = clip_edit::prepareBounceInPlace(store, makeOptions(p, true), loader());
+        check(!refused.ready() && refused.error().find("Pre FX") != std::string::npos &&
+                  digestProject(store).text == state,
+              "Bounce in Place refuses when an enabled insert would turn a Pre FX sidechain wet");
+        db.exec("UPDATE routing_key_taps SET tap='post_fx' WHERE routing_id=83;");
+        const auto allowed = clip_edit::prepareBounceInPlace(store, makeOptions(p, true), loader());
+        check(allowed.ready(),
+              allowed.error().empty() ? "changing sidechain tap to Post FX allows Bounce in Place"
+                                      : allowed.error().c_str());
+    }
+    {
+        Project p;
+        auto &store = *p.store;
+        auto &db = store.db();
+        db.exec("INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,pre_fader) "
+                "VALUES(83,'track',21,'device',1,'sidechain',1);"
+                "INSERT INTO routing_key_taps(routing_id,tap) VALUES(83,'pre_fx');");
+        const auto state = digestProject(store).text;
+        const auto parked = clip_edit::prepareBounceInPlace(store, makeOptions(p, false), loader());
+        check(!parked.ready() && parked.error().find("Pre FX") != std::string::npos,
+              "a parked device keeps its dry self-key");
+        auto removed = clip_edit::prepareBounceInPlace(store, makeOptions(p, true), loader());
+        check(removed.ready(), removed.error().empty() ? "removing the device also removes its own Pre FX key"
+                                                      : removed.error().c_str());
+        if (removed.ready()) {
+            const auto result = clip_edit::commitTrackBounce(store, removed, 7);
+            check(result.ok && db.execAndGet("SELECT count(*) FROM routing WHERE id=83").getInt() == 0 &&
+                      History(store).undo().ok && digestProject(store).text == state,
+                  "self-key disappears with its device and returns on Undo");
+        }
+    }
+    {
+        Project p;
+        auto &store = *p.store;
+        auto &db = store.db();
+        db.exec("UPDATE tracks SET kind='instrument' WHERE id=21;"
+                "UPDATE devices SET plugin_ref_id=NULL,is_rack=1,rack_kind=NULL WHERE id=1;"
+                "INSERT INTO device_chains(id,parent_device_id) VALUES(2,1);"
+                "INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(2,'vst3','test.notes','Notes','instrument');"
+                "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(2,2,0,2,'Notes');"
+                "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(42,'return','Return',3);"
+                "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,pre_fader) "
+                "VALUES(82,'track',21,'track',42,'send',1);"
+                "INSERT INTO routing_send_taps(routing_id,tap) VALUES(82,'pre_fx');");
+        const auto allowed = clip_edit::prepareBounceInPlace(store, makeOptions(p, true), loader());
+        check(allowed.ready(), allowed.error().empty() ? "Pre FX is after an inferred Instrument Rack"
+                                                      : allowed.error().c_str());
+        db.exec("INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(3,1,1,1,'Insert')");
+        const auto refused = clip_edit::prepareBounceInPlace(store, makeOptions(p, true), loader());
+        check(!refused.ready() && refused.error().find("Pre FX") != std::string::npos,
+              "an audio effect after the inferred rack still changes the Pre FX send");
+    }
+    {
+        Project p;
+        auto &store = *p.store;
+        auto &db = store.db();
+        db.exec("UPDATE devices SET enabled=0 WHERE id=1;"
+                "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,value_domain,enabled) "
+                "VALUES(91,'device',1,'enabled','enum',1);"
+                "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(42,'return','Return',3);"
+                "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,pre_fader) "
+                "VALUES(82,'track',21,'track',42,'send',1);"
+                "INSERT INTO routing_send_taps(routing_id,tap) VALUES(82,'pre_fx');");
+        writeSwitch(store, 91, false);
+        check(clip_edit::prepareBounceInPlace(store, makeOptions(p, true), loader()).ready(),
+              "an off-only activator leaves the bypassed device dry");
+        writeSwitch(store, 91);
+        processed = 0;
+        (void)hear(p, "active", engine::Precision::Float32);
+        check(processed > 0, "Device Activator automation actually runs the bypassed effect");
+        for (const bool replace : {false, true}) {
+            const auto refused = clip_edit::prepareBounceInPlace(store, makeOptions(p, replace), loader());
+            check(!refused.ready() && refused.error().find("Pre FX") != std::string::npos,
+                  "an automated insert cannot turn a dry send wet");
+        }
+        db.exec("UPDATE automation_lanes SET enabled=0 WHERE id=91");
+        check(clip_edit::prepareBounceInPlace(store, makeOptions(p, true), loader()).ready(),
+              "a disabled Device Activator lane leaves a bypassed insert dry");
+        db.exec("UPDATE automation_lanes SET enabled=1 WHERE id=91;"
+                "UPDATE routing_send_taps SET tap='post_fx' WHERE routing_id=82");
+        const auto state = digestProject(store).text;
+        auto parked = clip_edit::prepareBounceInPlace(store, makeOptions(p, false), loader());
+        const auto committed = clip_edit::commitTrackBounce(store, parked, 7);
+        check(committed.ok, committed.error.c_str());
+        if (committed.ok) {
+            processed = 0;
+            (void)hear(p, "parked", engine::Precision::Float32);
+            check(processed == 0 && db.execAndGet("SELECT enabled FROM automation_lanes WHERE id=91").getInt() == 0,
+                  "parking the insert also parks its activator so it cannot process twice");
+            check(History(store).undo().ok && digestProject(store).text == state,
+                  "one Undo restores the Device Activator with its points and bypass");
+        }
+    }
+    for (const bool frozen : {false, true}) {
+        Project p;
+        auto &store = *p.store;
+        auto &db = store.db();
+        // Every 1.31 song holds the table; the route goes through the op.
+        check(db.tableExists("track_inputs"), "a new song holds track_inputs");
+        OpRequest route;
+        route.opType = "routing.setTrackAudioInput";
+        route.payload = {{"id", 22}, {"source", 21}, {"tap", "pre_fx"}};
+        const auto routed = OpJournal(store).commit(route);
+        check(routed.ok, routed.error.empty() ? "route a Pre FX Audio From from the bounce source"
+                                              : routed.error.c_str());
+        if (frozen)
+            freezeSource(p, 21, 1200);
+        const auto state = digestProject(store).text;
+        if (frozen) {
+            const auto refused = freeze::flatten(store, 21, 31);
+            check(!refused.ok && refused.error.find("Pre FX") != std::string::npos &&
+                      digestProject(store).text == state,
+                  "Flatten preserves a different track's dry Audio From input");
+        } else {
+            for (const bool replace : {false, true}) {
+                const auto refused = clip_edit::prepareBounceInPlace(store, makeOptions(p, replace), loader());
+                check(!refused.ready() && refused.error().find("Pre FX") != std::string::npos &&
+                          digestProject(store).text == state,
+                      "Bounce in Place preserves a different track's dry Audio From input");
+            }
+            db.exec("UPDATE track_inputs SET tap='post_fx' WHERE track_id=22");
+            const auto allowed = clip_edit::prepareBounceInPlace(store, makeOptions(p, true), loader());
+            check(allowed.ready(), allowed.error().empty() ? "Post FX Audio From permits Bounce in Place"
+                                                          : allowed.error().c_str());
+        }
+    }
+}
+void wholeSongRates() {
+    engine::ClipNode clip;
+    clip.timeBase = 1;
+    clip.posNs = 0;
+    const auto rangeAt = [&](const engine::TempoMap &tempo, std::int64_t ns, int projectRate) {
+        clip.lengthNs = ns;
+        clip.lengthTicks = tempo.storedNanosecondsToTicks(ns);
+        ui::SongEnd end;
+        end.include(clip);
+        return ui::ExportRange{0, end.position(tempo, projectRate), end};
+    };
+    const engine::TempoMap steady{{{0, 120, 0}}};
+    ui::ExportChoices choices;
+    const auto song = rangeAt(steady, 91666667, 48000);
+    choices.lengthTicks = song.length;
+    choices.songEnd = song.songEnd;
+    choices.sampleRate = 44100;
+    check(ui::exportJob(choices, {}, "song.wav", steady).endSample == 4043,
+          "Whole Song keeps the 4043rd sample after switching from 48 to 44.1 kHz");
+    auto &batch = choices.batch;
+    batch.advanced = true;
+    batch.sources = {0};
+    batch.parts = {{"Whole song", 0, song.length, true, song.songEnd}};
+    for (auto part : ui::partsBetweenLocators({{"Intro", 0}, {"End", 1000}}, song.length, song.songEnd)) {
+        part.on = true;
+        batch.parts.push_back(part);
+    }
+    for (const int rate : {48000, 44100}) {
+        ui::ExportFormat format;
+        format.sampleRate = rate;
+        batch.formats.push_back(format);
+    }
+    const auto jobs = ui::exportJobs(choices, {}, {}, steady);
+    check(jobs.size() == 6 && jobs[0].endSample == 4400 && jobs[1].endSample == 4043 &&
+              jobs[2].endSample == jobs[4].beginSample && jobs[3].endSample == jobs[5].beginSample &&
+              jobs[4].endSample == 4400 && jobs[5].endSample == 4043,
+          "Whole Song and the last locator end independently for each format card");
+    check(ui::exportSample(steady, rangeAt(steady, 2947846, 48000).length, 48000) == 141,
+          "jump past the last locator does not add silence to a 130-frame 44.1 kHz clip");
+    engine::ClipNode beat;
+    beat.lengthTicks = 5765760;
+    auto mixed = song.songEnd;
+    mixed.include(beat);
+    check(mixed.position(steady, 48000) == beat.lengthTicks &&
+              mixed.sample(steady, beat.lengthTicks, 44100) == ui::exportSample(steady, beat.lengthTicks, 44100),
+          "a later beat clip wins over an earlier linear endpoint");
+    clip.posNs = 1000000000;
+    clip.lengthNs = 91666667;
+    mixed.include(clip);
+    check(mixed.sample(steady, mixed.position(steady, 48000), 44100) == 48143,
+          "a later linear clip keeps its position across a second boundary");
+    clip.posNs = 0;
+    int longEnds = 0, shortEnds = 0, wrongJumps = 0;
+    for (const double bpm : {20., 60., 91.25, 120., 128., 173., 340., 999.}) {
+        engine::TempoMap tempo{{{0, bpm, 0}}};
+        for (const int source : {44100, 48000, 96000})
+            for (std::int64_t frames = 1; frames <= 5000; ++frames) {
+                const auto ns = (frames * 1000000000 + source / 2) / source;
+                const auto expected = [ns](int rate) { return (ns * rate + 500000000) / 1000000000; };
+                const auto range = rangeAt(tempo, ns, 48000);
+                wrongJumps += ui::exportSample(tempo, range.length, 48000) != expected(48000);
+                for (const int rate : ui::kExportSampleRates) {
+                    const auto samples = range.songEnd.sample(tempo, range.length, rate);
+                    longEnds += samples > expected(rate);
+                    shortEnds += samples < expected(rate);
+                }
+            }
+    }
+    std::printf("whole song: %d long, %d short, %d locator mismatches\n", longEnds, shortEnds, wrongJumps);
+    check(longEnds == 0 && shortEnds == 0 && wrongJumps == 0, "linear song ends agree with playback at all export rates");
+}
+void addTone(Store &store, std::int64_t sender) {
+    store.db().exec("UPDATE clips SET muted=1,track_id=22 WHERE id=7;"
+                    "UPDATE tracks SET kind='instrument' WHERE id=21;"
+                    "UPDATE plugin_refs SET subtype='instrument' WHERE id=1;"
+                    "INSERT INTO clips(id,track_id,kind,time_base,pos_ticks,length_ticks) VALUES(9," +
+                    std::to_string(sender) + ",'midi',0,0,200000)");
+    NoteRecord note{};
+    note.note_id = 1;
+    note.start_ticks = 2000;
+    note.dur_ticks = 180000;
+    note.key = 60;
+    note.vel_on = 100;
+    note.probability = 10000;
+    const std::array<NoteRecord, 1> notes{note};
+    if (!store.putEventStream(9, "notes", writeStream<NoteRecord>(FourCC::Notes, notes)))
+        throw std::runtime_error("could not write the instrument note");
+}
+std::vector<float> bouncePcm(Project &p, clip_edit::TrackBounce &bounce, std::int64_t track = 0) {
+    auto &store = *p.store;
+    const auto state = digestProject(store).text;
+    if (!bounce.ready()) throw std::runtime_error(bounce.error());
+    const auto committed = clip_edit::commitTrackBounce(store, bounce, 7);
+    if (!committed.ok) throw std::runtime_error(committed.error);
+    SQLite::Statement file(store.db(), "SELECT rel_path FROM media_files JOIN audio_clips ON media_id=media_files.id "
+                           "JOIN clips ON clip_id=clips.id JOIN tracks ON track_id=tracks.id "
+                           "WHERE clips.muted=0 AND (tracks.id=? OR (?=0 AND tracks.name LIKE '% (Bounce)'))");
+    file.bind(1, track);
+    file.bind(2, track);
+    if (!file.executeStep()) throw std::runtime_error("no bounced file");
+    audio::WavReader wav(p.projectDirectory / media::pathFromUtf8(file.getColumn(0).getString()));
+    file.reset();
+    std::vector<float> pcm(1024 * 2);
+    check(wav.frames() == 1024 && wav.read(pcm.data(), 1024) == 1024, "read the bounced note");
+    check(History(store).undo().ok && digestProject(store).text == state, "Undo restores all gates and routes");
+    return pcm;
+}
+void nestedDrumReturn() {
+    Project p;
+    auto &store = *p.store;
+    auto &db = store.db();
+    test::installChainMix(store);
+    if (!test::installDrumChains(store)) throw std::runtime_error("missing drum sends");
+    addTone(store, 21);
+    db.exec("DELETE FROM routing WHERE id=80;"
+            "UPDATE tracks SET parent_id=41 WHERE id=10;"
+            "INSERT INTO tracks(id,kind,name,parent_id,index_in_parent) VALUES(42,'return','Room',10,2);"
+            "INSERT INTO devices(id,chain_id,ord,is_rack,rack_kind) VALUES(10,1,1,1,'drum');"
+            "INSERT INTO device_chains(id,parent_device_id,ord) VALUES(11,10,0),(12,10,1);"
+            "UPDATE devices SET chain_id=11 WHERE id=1;"
+            "INSERT INTO rack_drum_chains(chain_id,receive_note,play_note,is_return) "
+            "VALUES(11,60,60,0),(12,NULL,NULL,1);"
+            "INSERT INTO rack_chain_sends(id,chain_id,return_chain_id) VALUES(20,11,12);"
+            "INSERT INTO rack_chain_sends(id,chain_id,return_track_id) VALUES(21,12,42)");
+    const auto render = [&] {
+        auto bounce = clip_edit::prepareBounceSelection(store, p.options(), {{10}, {1, 0}, {1, 21333333}}, {}, loader());
+        return bouncePcm(p, bounce);
+    };
+    const auto open = render();
+    db.exec("UPDATE tracks SET muted=1 WHERE id=42");
+    const auto dry = render();
+    check(open[512] > dry[512] && dry[512] > 0, "the grouped return adds to the dry pad");
+    db.exec("UPDATE tracks SET muted=0 WHERE id=42; UPDATE tracks SET muted=1 WHERE id=41");
+    check(render() == open, "an enclosing mute cannot remove the Drum Rack return");
+    db.exec("UPDATE tracks SET muted=0 WHERE id=41;"
+            "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,value_domain,enabled) "
+            "VALUES(91,'track',41,'mute','enum',1)");
+    writeSwitch(store, 91);
+    check(render() == open, "an enclosing mute envelope cannot remove the Drum Rack return");
+    db.exec("UPDATE automation_lanes SET owner_id=10 WHERE id=91");
+    const auto silent = render();
+    check(std::ranges::all_of(silent, [](float value) { return value == 0; }),
+          "the selected group's own mute envelope still plays");
+}
+void outsideSolo() {
+    Project p;
+    auto &store = *p.store;
+    auto &db = store.db();
+    test::installMidiTrackOutputs(store);
+    db.exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(81,'midi','Sender',3),(82,'audio','Other',4);"
+            "INSERT INTO midi_track_outputs VALUES(81,21,3);DELETE FROM routing WHERE id=80");
+    addTone(store, 81);
+    auto options = p.options();
+    options.job.beginSample = 0;
+    options.job.endSample = 1024;
+    options.muteOriginal = false;
+    options.copyMixerSettings = true;
+    const auto direct = [&] {
+        auto bounce = clip_edit::prepareBounceToNewTrack(store, options, loader());
+        return bouncePcm(p, bounce, options.newTrack);
+    };
+    const auto inPlace = [&] {
+        clip_edit::InPlaceBounceOptions replace;
+        replace.sourceTrack = 21;
+        replace.clipId = 31;
+        replace.mediaId = 32;
+        replace.documentGeneration = 7;
+        replace.job = options.job;
+        replace.replaceDevices = true;
+        auto bounce = clip_edit::prepareBounceInPlace(store, replace, loader());
+        return bouncePcm(p, bounce, 21);
+    };
+    const auto clean = direct();
+    check(clean[512] > 0 && inPlace() == clean, "both track commands print notes forwarded over MIDI To");
+    db.exec("UPDATE tracks SET soloed=1 WHERE id=82");
+    check(direct() == clean, "outside Solo leaves the MIDI To sender audible on a new track");
+    check(inPlace() == clean, "outside Solo leaves the MIDI To sender audible in place");
+    db.exec("INSERT INTO clips(id,track_id,kind,time_base,pos_ticks,length_ticks) VALUES(10,21,'midi',0,0,200000)");
+    auto selection = clip_edit::prepareBounceSelection(store, options, {{21}, {1, 0}, {1, 21333333}}, {}, loader());
+    check(bouncePcm(p, selection) == clean, "the selected receiver also keeps its forwarded notes");
+    db.exec("DELETE FROM clips WHERE id=10");
+    db.exec("UPDATE tracks SET muted=1 WHERE id=81");
+    const auto muted = direct();
+    check(std::ranges::all_of(muted, [](float value) { return value == 0; }), "a muted MIDI sender stays muted");
+    db.exec("UPDATE tracks SET muted=0 WHERE id=81; UPDATE tracks SET soloed=0 WHERE id=82");
+    options.sourceTrack = 10;
+    options.copyMixerSettings = false;
+    const auto bus = direct();
+    check(bus[512] > 0, "the direct group command prints the receiving instrument");
+    db.exec("UPDATE tracks SET soloed=1 WHERE id=82");
+    check(direct() == bus, "direct group bounce ignores outside Solo");
+    db.exec("UPDATE tracks SET soloed=0 WHERE id=82; UPDATE tracks SET muted=1 WHERE id=10");
+    check(direct() == bus, "direct group bounce ignores its static mute");
+}
 void failureRecovery() {
     Project p;
     auto options = p.options();
@@ -694,13 +1227,19 @@ int main() {
         selectionBounce();
         command();
         wetCopy();
+        groupMutedOrExternalSoloBounce();
         groupSelectionBounce();
         frozenWetCopy();
+        linearClipRoundedEndBounce();
         frozenSelectionCoverage();
         nestedFrozenGroupBounce();
         inPlace();
         inPlaceManualArm();
         audioRoutingCopies();
+        inPlaceRefusesPreFxTap();
+        wholeSongRates();
+        nestedDrumReturn();
+        outsideSolo();
         failureRecovery();
     } catch (const std::exception &error) {
         check(false, error.what());

@@ -166,9 +166,9 @@ struct FloatingHost::Entry final : juce::AsyncUpdater {
                 (k.isKeyCode(juce::KeyPress::deleteKey) || k.isKeyCode(juce::KeyPress::backspaceKey)))
                 return true;
             const auto id = h.commands_.manager.getKeyMappings()->findCommandForKeyPress(k);
-            // SC-681: ADI's own windows delete nothing of the song either. The Analysers window is a
-            // normal one, like the Mix View, but only the Mix View deletes its selected tracks.
-            if ((e.ownedKind || e.key == kAnalysersKey) && id == AppCommands::DeleteTrack)
+            // SC-681: only the detached Mix View routes these edits to the song.
+            if ((e.ownedKind || e.key == kAnalysersKey) &&
+                (id == AppCommands::DeleteTrack || AppCommands::clipboardOrTimeCommand(id)))
                 return true;
             if (e.ownedKind && !e.scaled) {
                 // SC-323: a preset field may receive a key before its text is committed.
@@ -453,6 +453,17 @@ void FloatingHost::ownerToFront() {
         if (e->ownedKind && e->window && !e->closing && e->window->isVisible() && !e->window->isMinimised())
             e->window->toFront(false);
 #endif
+}
+bool FloatingHost::blocksSongEditFocused() const {
+    for (const auto &[key, entry] : entries_) {
+        if (!entry || entry->closing || entry->hidden || (!entry->ownedKind && key != kAnalysersKey))
+            continue;
+        const auto *window = entry->window.get();
+        if (window && window->isShowing() &&
+            (window->hasKeyboardFocus(true) || (native_ && window->isActiveWindow())))
+            return true;
+    }
+    return false;
 }
 bool FloatingHost::owned(const std::string &key) const {
     const auto it = entries_.find(key);

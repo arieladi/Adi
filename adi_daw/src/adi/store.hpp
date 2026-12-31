@@ -56,6 +56,7 @@ namespace gesture::detail {struct Domain; struct DomainAccess; class NavigationP
 // SPEC §2. 0x41444931 == 'ADI1'.
 inline constexpr std::int32_t kApplicationId = 1094994225;
 inline constexpr char kExportEditRefusal[] = "Wait for the export to finish before changing the project.";
+inline constexpr char kProjectMoved[] = "The project moved while it was open. Reopen it from its new location.";
 inline constexpr int kSchemaMajor = 1;
 inline constexpr int kSchemaMinor = 31;   // 1.1: ADR-0136; 1.2: remarks (ADR-0131); 1.3: history snapshots (ADR-0128); 1.4: routes, agent requests (ADR-0146); 1.5: the plug-in panel (ADR-0154); 1.6: op clients and clocks (ADR-0161); 1.7: group summing (ADR-0174); 1.8: tuning systems (ADR-0178); 1.9: 44.1 kHz project default (ADR-0203 d18); 1.10: marker notes/prompts (N25); 1.11: split stereo pan (N12); 1.13: retained musical Warp fade domains; 1.14: track recording options; 1.15: return send taps (ADR-0203 d3); 1.16: local clip properties (N33); 1.18: whole-group freeze scope; 1.19: undo checkpoint (ADR-0203 d13); 1.20: content-addressed checkpoint rows (HI-02); 1.21: stored history baselines (HI-02); 1.22: device key taps (DEV-05/MX-24); 1.23: individual send taps (ADR-0245 d10); 1.24: the fade system's stored part: clip volume, Auto Fades, authored fade shapes (ADR-0272, ADR-0278); 1.25: Session View's data: scenes, clip slots, launch settings (TM-SV-02, ADR-0318 d12); 1.28: the MPE zone sent to a hardware MIDI output, optional keys of its channel_map (SC-406, ADR-0309 d6); 1.30: a clip's own Warp settings and its beat origin for Set 1.1.1 Here (SC-211, SC-210, TM-WT-02); 1.31: a track's Audio From another track or a plug-in output, and Audio To Sends Only or Ext. Out (SC-277, SC-331, ADR-0288, ADR-0292). 1.26, 1.27 and 1.29 stay empty (ADR-0318 d12)
 inline constexpr int kUserVersion = kSchemaMajor * 1000 + kSchemaMinor;
@@ -351,6 +352,8 @@ public:
     /// Stable across Save As and copies using the preserve policy. Empty on
     /// an unassigned read-only legacy project or a schema without an identity.
     [[nodiscard]] std::string projectUuid() const;
+    // Before creating or publishing files next to the open database.
+    [[nodiscard]] bool projectFileMoved() const noexcept;
     [[nodiscard]] bool synchronizedLocation() const noexcept { return synchronizedLocation_; }
     [[nodiscard]] const std::filesystem::path& path() const { return path_; }
     [[nodiscard]] int schemaMajor() const { return major_; }
@@ -490,6 +493,7 @@ private:
     bool untitledCleanupReady_=false;
     bool applySessionPragmas();
     // Source invalidation has already completed; fold WAL and release SQLite.
+    std::unique_ptr<SQLite::Database> openSaveReader(const std::filesystem::path&) const;
     bool closeFinalized();
 
     // SQLite closes before its native shared file lease is released.

@@ -517,7 +517,8 @@ def cases():
            ], None)
 
     # --- already merged, and usage -------------------------------------------
-    merged = state(pr={"state": "MERGED", "mergeCommit": {"oid": t.SHA_B}})
+    merged = state(pr={"state": "MERGED", "mergeCommit": {"oid": t.SHA_B},
+                       "statusCheckRollup": t.full_run() + t.draft_run(run=800, ui_run=801)})
     yield ("already merged: reads main's run on its merge commit once, changes nothing",
            "land_top.sh", [N], merged, lambda r: [
                ("exit 0: that run is green", r.rc == 0 and f"main is GREEN on {t.SHA_B}" in r.out),

@@ -1424,6 +1424,35 @@ void NoteEditor::rulerDrag(const juce::ModifierKeys &mods) {
         break;
     }
 }
+bool NoteEditor::hasRulerDrag() const noexcept {
+    const auto *clip = panel.details();
+    return drag_ == Drag::Ruler && clip != nullptr && clip->id == rulerClip_ &&
+           rulerGeneration_ == panel.root.committedGeneration();
+}
+bool NoteEditor::cancelRulerDrag() {
+    const bool had = drag_ == Drag::Ruler;
+    const bool preview = rulerDrag_ != RulerPart::None || loopPreview_.has_value() || markerPreview_.has_value();
+    if (!had && !preview)
+        return false;
+    const bool active = hasRulerDrag();
+    if (had)
+        drag_ = Drag::None;
+    rulerDrag_ = RulerPart::None;
+    if (active)
+        picked_ = priorPicked_;
+    else if (!panel.details() || panel.details()->id != rulerClip_)
+        picked_ = RulerPart::None;
+    priorPicked_ = RulerPart::None;
+    loopPreview_.reset();
+    markerPreview_.reset();
+    panel.root.refreshHistoryControls();
+    repaint();
+    return active;
+}
+void NoteEditor::visibilityChanged() {
+    if (!isVisible())
+        cancelRulerDrag();
+}
 bool NoteEditor::rulerKey(const juce::KeyPress &k) {
     const auto *clip = panel.details();
     if (clip == nullptr || picked_ == RulerPart::None)
@@ -1431,6 +1460,8 @@ bool NoteEditor::rulerKey(const juce::KeyPress &k) {
     const auto code = k.getKeyCode();
     const auto mods = k.getModifiers();
     if (code == juce::KeyPress::escapeKey) {
+        if (cancelRulerDrag())
+            return true;
         picked_ = RulerPart::None;
         repaint();
         return true;
@@ -2459,6 +2490,7 @@ void NoteEditor::mouseDown(const juce::MouseEvent &e) {
     if (!panel.finishTool()) return;
     focusIfShowing(*this);
     releasePianoPreview();
+    cancelRulerDrag();
     drag_ = Drag::None;
     pastSlop_ = false;
     mouseMove(e);
@@ -2550,11 +2582,15 @@ void NoteEditor::mouseDown(const juce::MouseEvent &e) {
         selected_.clear();
         otherSelected_.clear();
         head_.reset();
+        priorPicked_ = picked_;
         picked_ = part == RulerPart::LoopStart || part == RulerPart::LoopEnd ? RulerPart::Loop : part;
         rulerDrag_ = part;
+        rulerClip_ = clip->id;
+        rulerGeneration_ = panel.root.committedGeneration();
         loopPreview_.reset();
         markerPreview_.reset();
         drag_ = Drag::Ruler;
+        panel.root.refreshHistoryControls();
         repaint();
         return;
     }
@@ -2925,6 +2961,10 @@ void NoteEditor::updateDrag(const juce::MouseEvent &e, bool scroll) {
         }
         viewLast_ = to_;
     } else if (drag_ == Drag::Ruler) {
+        if (!hasRulerDrag()) {
+            cancelRulerDrag();
+            return;
+        }
         rulerDrag(e.mods);
     } else if (drag_ == Drag::Shape) {
         shapeStroke();
@@ -2985,10 +3025,12 @@ void NoteEditor::mouseUp(const juce::MouseEvent &e) {
     const bool variation = drag_ == Drag::Chance || drag_ == Drag::Deviation;
     if ((variation ? e.y != to_.y : e.getPosition() != to_) && (pastSlop_ || movedPastSlop(e)))
         updateDrag(e, false);
+    const auto *clip = panel.details();
+    if (drag_ == Drag::Ruler && !hasRulerDrag())
+        cancelRulerDrag();
     const auto kind = std::exchange(drag_, Drag::None);
     const auto ticks = std::exchange(dragTicks_, 0);
     const int keysBy = std::exchange(dragKeys_, 0);
-    const auto *clip = panel.details();
     repaint();
     if (clip == nullptr) {
         mouseMove(e);
@@ -3051,6 +3093,7 @@ void NoteEditor::mouseUp(const juce::MouseEvent &e) {
         const auto part = std::exchange(rulerDrag_, RulerPart::None);
         const auto loop = std::exchange(loopPreview_, std::nullopt);
         const auto marker = std::exchange(markerPreview_, std::nullopt);
+        panel.root.refreshHistoryControls();
         if (loop)
             panel.commit(setClipLoop(*clip, loop->first, loop->second));
         else if (marker)
@@ -3072,6 +3115,7 @@ void NoteEditor::mouseDoubleClick(const juce::MouseEvent &e) {
     const auto *clip = panel.details();
     if (clip == nullptr || e.mods.isPopupMenu())
         return;
+    cancelRulerDrag();
     drag_ = Drag::None;
     if (const auto* n = markerAt(e.getPosition(),false); n && n->variation.deviation) {
         applyVariation({{n->id,0}},false);
@@ -3451,6 +3495,7 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
     return false;
 }
 void NoteEditor::showClip() {
+    cancelRulerDrag();
     picked_ = RulerPart::None;
     releasePianoPreview();
     fitPending_ = true;
@@ -4118,6 +4163,8 @@ bool SampleEditor::hasSelectedWarpMarker() const noexcept {
 bool SampleEditor::deleteWarpMarker() {
     if (!selectedWarpFrame_ || markers_.empty() || !panel.node())
         return false;
+    if (drag_ == Drag::WarpMarker)
+        cancelMarkerDrag();
     const auto frame = *selectedWarpFrame_;
     selectedWarpFrame_.reset();
     panel.root.commitEdit(clip_edit::prepareWarpMarkerEdit(panel.root.editStore(), panel.node()->id,
@@ -4149,13 +4196,14 @@ void SampleEditor::mouseDoubleClick(const juce::MouseEvent &e) {
     repaint();
 }
 void SampleEditor::showClip() {
+    if (!cancelMarkerDrag())
+        drag_ = Drag::None;
     fitPending_ = true;
     insert_.reset();
     sourceRange_.reset();
     selectedWarpFrame_.reset();
     markerRegionSelected_ = false;
     warpContextTick_.reset();
-    drag_ = Drag::None;
 }
 void SampleEditor::updateSource() {
     markers_.clear();
@@ -4231,6 +4279,8 @@ std::int64_t SampleEditor::tickAt(int x, const juce::ModifierKeys &mods) const n
     return std::clamp(raw - lo <= hi - raw ? lo : hi, std::int64_t{0}, sourceEnd_);
 }
 void SampleEditor::mouseDown(const juce::MouseEvent &e) {
+    if (!cancelMarkerDrag())
+        drag_ = Drag::None;
     pressMoved_ = false;
     const auto *clip = panel.details();
     if (!clip)
@@ -4278,12 +4328,15 @@ void SampleEditor::mouseDown(const juce::MouseEvent &e) {
         panel.setField(e.mods.isShiftDown() ? Field::End : Field::Start, at);
         return;
     }
+    priorRegionSelected_ = markerRegionSelected_;
     markerRegionSelected_ = false;
     if (warpMarkerArea().contains(last_)) {
         if (const auto *marker = warpMarkerAt(last_.x)) {
             selectedWarpFrame_ = marker->sourceFrame;
             drag_ = Drag::WarpMarker;
+            dragGeneration_ = panel.root.committedGeneration();
             original_ = preview_ = marker->tick;
+            panel.root.refreshHistoryControls();
         } else {
             selectedWarpFrame_.reset();
         }
@@ -4319,14 +4372,20 @@ void SampleEditor::mouseDown(const juce::MouseEvent &e) {
         drag_ = Drag::SourceRange;
         repaint();
     }
-    markerRegionSelected_ = drag_ == Drag::Start || drag_ == Drag::End || drag_ == Drag::Loop ||
-                            drag_ == Drag::LoopStart || drag_ == Drag::LoopEnd;
+    dragGeneration_ = panel.root.committedGeneration();
+    markerRegionSelected_ = hasMarkerDrag();
     preview_ = original_;
+    if (markerRegionSelected_)
+        panel.root.refreshHistoryControls();
 }
 void SampleEditor::mouseDrag(const juce::MouseEvent &e) {
     const auto *clip = panel.details();
     if (drag_ == Drag::None || !clip || clip->id != gestureClip_)
         return;
+    if (markerPressed() && !hasMarkerDrag()) {
+        cancelMarkerDrag();
+        return;
+    }
     // Nothing moves until the pointer has really moved: a click on a marker with a slip of a pixel writes nothing.
     pressMoved_ = pressMoved_ || movedPastSlop(e);
     if (!pressMoved_)
@@ -4374,7 +4433,14 @@ void SampleEditor::mouseUp(const juce::MouseEvent &e) {
     // The release can carry the final movement, even before the first preview.
     if (drag_ == Drag::SourceRange || e.getPosition() != last_)
         mouseDrag(e);
+    const bool wasMarker = markerPressed();
+    if (wasMarker && !hasMarkerDrag()) {
+        cancelMarkerDrag();
+        return;
+    }
     const auto drag = std::exchange(drag_, Drag::None);
+    if (wasMarker)
+        panel.root.refreshHistoryControls();
     const auto *clip = panel.details();
     if (!clip || clip->id != gestureClip_ || drag == Drag::SourceRange || preview_ == original_)
         return;
@@ -4593,11 +4659,38 @@ bool SampleEditor::chooseWarpContextItem(int item) {
     return panel.root.commitEdit(clip_edit::prepareWarpFromHere(panel.root.editStore(), panel.clip(), *warpContextTick_,
         frames, options, panel.root.editRate()));
 }
+bool SampleEditor::markerPressed() const noexcept {
+    return drag_ == Drag::Start || drag_ == Drag::End || drag_ == Drag::Loop ||
+           drag_ == Drag::LoopStart || drag_ == Drag::LoopEnd || drag_ == Drag::WarpMarker;
+}
+bool SampleEditor::hasMarkerDrag() const noexcept {
+    const auto *clip = panel.details();
+    return markerPressed() && clip != nullptr && clip->id == gestureClip_ &&
+           dragGeneration_ == panel.root.committedGeneration();
+}
+bool SampleEditor::cancelMarkerDrag() {
+    if (!markerPressed())
+        return false;
+    const bool active = hasMarkerDrag();
+    if (active && drag_ != Drag::WarpMarker)
+        markerRegionSelected_ = priorRegionSelected_;
+    // Forget the press too. Another drag event or the release can still carry movement.
+    drag_ = Drag::None;
+    panel.root.refreshHistoryControls();
+    repaint();
+    return active;
+}
+void SampleEditor::visibilityChanged() {
+    if (!isVisible() && !cancelMarkerDrag())
+        drag_ = Drag::None;
+}
 bool SampleEditor::keyPressed(const juce::KeyPress &key) {
     const auto code = key.getKeyCode();
+    if (code == juce::KeyPress::escapeKey && cancelMarkerDrag())
+        return true;
     const bool erase =
         panel.root.commands().manager.getKeyMappings()->findCommandForKeyPress(key) == AppCommands::DeleteTrack;
-    if ((erase || code == juce::KeyPress::deleteKey || code == juce::KeyPress::backspaceKey) && deleteWarpMarker())
+    if ((erase || key == juce::KeyPress::deleteKey || key == juce::KeyPress::backspaceKey) && deleteWarpMarker())
         return true;
     // SC-682: Delete is the editor's while it has the keyboard, as in the Note Editor. With no Warp
     // marker chosen it does nothing, and never deletes the open clip.
@@ -5586,7 +5679,9 @@ void ClipViewPanel::numberChanged(Field field, bool typed) {
 }
 void ClipViewPanel::visibilityChanged() {
     if (!isVisible()) {
+        cancelMarkerDrag();
         envelopes.cancelGesture();
+        audioEnvelopes.cancelDrag();
         closeEditor();
         cancelFieldDrag();
     }
@@ -5595,9 +5690,10 @@ void ClipViewPanel::showEnvelopes(bool show) {
     if ((show && !midi() && !audioLanes()) || envelopesShown_ == show)
         return;
     envelopesShown_ = show;
-    if (show)
+    if (show) {
+        cancelMarkerDrag();
         notes.releasePianoPreview();
-    else
+    } else
         envelopes.cancelGesture();
     resized();
     repaint();
@@ -5643,7 +5739,7 @@ void ClipViewPanel::resized() {
     envelopes.setVisible(midi() && envelopesShown());
     audioEnvelopes.setBounds(editorArea());
     audioEnvelopes.setVisible(audioLanes() && envelopesShown());
-    if (audioEnvelopes.isVisible()) audioEnvelopes.sync();
+    if (audioEnvelopes.isVisible() && !audioEnvelopes.dragCurrent()) audioEnvelopes.sync();
     sample.setVisible(audio() && !envelopesShown());
     layoutValueFields();
 }
@@ -5803,7 +5899,9 @@ void ClipViewPanel::filesDropped(const juce::StringArray &files, int, int) {
         return;
     }
     if (root.commitEdit(clip_edit::prepareSetSource(root.editStore(), clip, source.mediaId, source.frames,
-                                                    source.sampleRate, std::move(source.media))))
+                                                    source.sampleRate, std::move(source.media),
+                                                    importChoicesFrom(root.commands().settings()).copyIn,
+                                                    media::pathFromUtf8(files[0].toStdString()))))
         reread();
 }
 void ClipViewPanel::refreshGrooveChooser() {
@@ -5936,12 +6034,17 @@ void ClipViewPanel::frame(const SnapshotReader &reader) {
         generation_ = generation;
         read_ = true;
         read(reader);
+        if (!details_ || !notes.hasRulerDrag())
+            notes.cancelRulerDrag();
+        if (!details_ || !sample.hasMarkerDrag())
+            sample.cancelMarkerDrag();
         if (audio() && !audioLanes()) envelopesShown_ = false;
         notes.prune();
         resized();
         if (other) {
             closeEditor();
             cancelFieldDrag();
+            notes.cancelRulerDrag();
             notes.select({});
             if (midi())
                 notes.showClip();

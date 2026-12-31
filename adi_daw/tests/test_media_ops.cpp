@@ -12,6 +12,7 @@
 #include "adi/store.hpp"
 #include "adi/history.hpp"
 #include "adi/digest.hpp"
+#include "adi/check.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/material_commands.hpp"
 #include "adi/render/freeze_capture.hpp"
@@ -55,6 +56,41 @@ void registry() {
         check(d && d->apply && d->buildInverse && d->scope == Scope::Edit && !d->ephemeral, "media op registered with inverse");
     }
     check(!OpRegistry::instance().find("media.embed") && !OpRegistry::instance().find("media.extract"), "retired embedding ops never implemented");
+}
+void moveCheck() {
+    Fixture f;
+    const auto sample = f.temp.path() / "outside.bin";
+    write(sample, "belongs to the library");
+    check(media::importMedia(*f.store, sample, 1, 123).ok, "PD-17: use in place");
+    const auto named = [&] {
+        const auto report = checkProject(*f.store, true);
+        return std::any_of(report.findings.begin(), report.findings.end(), [](const Finding& entry) {
+            return entry.code == "media.inPlace" && entry.detail.find("outside.bin") != std::string::npos;
+        });
+    };
+    check(named(), "PD-17: a move check names healthy files used in place");
+    f.store->db().exec("UPDATE media_files SET rel_path='old/outside.bin' WHERE id=1");
+    const auto outside = mediaUsedInPlace(*f.store, false);
+    check(outside.size() == 1 && outside.front().find("outside.bin") != std::string::npos,
+          "PD-17: a stale relative path cannot hide a working external hint from a current-only check");
+    f.store->db().exec("UPDATE media_files SET rel_path='' WHERE id=1");
+    check(mediaUsedInPlace(*f.store, false) == outside,
+          "PD-17: an empty relative path still reports the working external hint");
+    f.store->db().exec("UPDATE media_files SET rel_path=NULL WHERE id=1");
+    check(History(*f.store).undo().ok && named(), "PD-17: the check includes references held only for Redo");
+    check(f.store->collectAllAndSave().ok && !named() && fs::exists(sample),
+          "PD-17: Collect makes the history independent without changing the original");
+#if !defined(_WIN32)
+    // Model a different spelling of the song root without requiring Windows
+    // short names. SQLite keeps the path it opened for this connection.
+    const auto physical = f.temp.path() / "physical";
+    fs::rename(f.folder(), physical);
+    fs::create_directory_symlink(physical, f.folder());
+    const bool local = mediaUsedInPlace(*f.store, true).empty();
+    fs::remove(f.folder());
+    fs::rename(physical, f.folder());
+    check(local, "PD-17: a song opened through a folder alias still owns its collected audio");
+#endif
 }
 void operations() {
     Fixture f; auto& s = *f.store;
@@ -766,7 +802,7 @@ void unsafeMediaPathsRefused() {
 }
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    try { registry(); operations(); replay(); batchRelink(); importClip(); moreThanTwoChannelsRefused(); longPathImports(); plainWordsForUnreadable(); movedProjectKeepsExternalSample(); warmRelocatedWarpRefresh(); captureDecodeAndDedup(); atomicAttachmentFailure(); unsafeMediaPathsRefused(); } catch (const std::exception& e) { check(false, e.what()); }
+    try { registry(); moveCheck(); operations(); replay(); batchRelink(); importClip(); moreThanTwoChannelsRefused(); longPathImports(); plainWordsForUnreadable(); movedProjectKeepsExternalSample(); warmRelocatedWarpRefresh(); captureDecodeAndDedup(); atomicAttachmentFailure(); unsafeMediaPathsRefused(); } catch (const std::exception& e) { check(false, e.what()); }
     std::printf("%s -- %d checks, %d failure(s)\n", failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;
 }

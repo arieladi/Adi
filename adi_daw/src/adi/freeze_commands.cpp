@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/freeze_commands.hpp"
 #include "adi/audio/io_audit.hpp"
+#include "adi/bounce_routing.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/edit_rows.hpp"
 #include "adi/edit_time.hpp"
@@ -254,6 +255,10 @@ CommitResult commitFreeze(Store &store, FreezeEdit &prepared, std::uint64_t gene
     options.beforeCommit = [&](SQLite::Database &db, std::int64_t txn, std::string &error) {
         if (previous && !previous(db, txn, error))
             return false;
+        if (store.projectFileMoved()) {
+            error = kProjectMoved;
+            return false;
+        }
         for (std::size_t i = 0; i < files->files.size(); ++i) {
             if (files->capture.cancelled()) {
                 error = "freeze publication cancelled";
@@ -420,16 +425,10 @@ CommitResult flatten(Store &store, std::int64_t track, std::int64_t clip, Actor 
         const auto mediaRow = media::mediaRow(store.db(), mediaId);
         if (cache.at("pre_media_id") != mediaId) {
             const auto plan = engine::planGraph(rows::readModel(store));
-            bool preFxInput = false;
-            if (store.db().tableExists("track_inputs")) {
-                SQLite::Statement input(store.db(),
-                                        "SELECT 1 FROM track_inputs WHERE source_track_id=? AND tap='pre_fx' LIMIT 1");
-                input.bind(1, track);
-                preFxInput = input.executeStep();
-            }
-            if (preFxInput || std::ranges::any_of(plan.edges, [&](const auto &edge) {
-                    return edge.tap == engine::Tap::PreFx && plan.nodes[edge.from].trackId == track;
-                }))
+            // One rule with Bounce in Place: a Pre FX send, sidechain or Audio
+            // From hears the dry track. A key on a device that goes with the
+            // chain goes with it.
+            if (hasPreFxListener(plan, track, true))
                 throw std::runtime_error(
                     "Flatten would change a Pre FX send, sidechain or Audio From. Change its tap first.");
         }
