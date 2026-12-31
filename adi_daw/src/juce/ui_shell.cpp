@@ -2688,7 +2688,7 @@ bool AdiRootComponent::togglePluginWindow(std::int64_t device, bool several) {
         }
     };
     const bool opened = host->openView(key, device, std::move(editor.view), std::move(onFrame), false, title,
-                                       resizable, std::exchange(editor.onClose, {}));
+                                       resizable, std::exchange(editor.onClose, {}), std::move(editor.alive));
     if (!safe || pluginHost != host)
         return false;
     if (!opened)

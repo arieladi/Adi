@@ -70,7 +70,8 @@ class FloatingHost {
     bool openView(const std::string &key, std::int64_t device, std::unique_ptr<juce::Component>,
                   std::function<void(const SnapshotReader &)> frame = {}, bool scaled = true,
                   std::string title = {}, bool userResizable = false,
-                  std::function<void(bool opened)> onClose = {});
+                  std::function<void(bool opened)> onClose = {},
+                  std::function<bool()> alive = {});
     // Closed at the next collect(), hidden at once: safe from inside the window's own frame.
     void requestClose(const std::string &key);
     // SC-466: the Info box's independent, multi-page analyser (ADR-0285 d3).
@@ -125,6 +126,7 @@ class FloatingHost {
 
   private:
     struct Entry;
+    bool entryAlive(const Entry &) const;
     bool install(std::unique_ptr<Entry>);
     void drainFrame(Entry &);
     void closeEntry(const std::string &key, bool remember);

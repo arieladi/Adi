@@ -43829,6 +43829,10 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
             std::string openedUid;
             repRoot.pluginEditor = [&](std::int64_t id, std::string &) {
                 AdiRootComponent::PluginEditorView out;
+                const auto openingInstance = secondDoc->session().deviceRuntimeToken(id);
+                out.alive = [&, id, openingInstance] {
+                    return openingInstance.sameInstance(secondDoc->session().deviceRuntimeToken(id));
+                };
                 if (const auto *inst = secondDoc->session().instanceFor(id))
                     openedUid = inst->identity().uid;
                 auto comp = std::make_unique<juce::Component>();
