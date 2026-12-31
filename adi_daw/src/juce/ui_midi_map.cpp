@@ -818,9 +818,15 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
         }
         return false;
     }
-    void receive(const ControllerCc &source, int value, double timeMs) {
+    void receive(const ControllerCc &source, int value, double timeMs, const std::string &legacyPort = {}) {
         const auto policy = policyFor(root.commandSettings());
         refresh();
+        const bool hasLegacy = !legacyPort.empty() && legacyPort != source.port;
+        const ControllerCc legacySource{legacyPort, source.channel, source.number, source.note};
+        // A Focus Dial reservation always wins, including one saved under the
+        // legacy raw port id, during both MIDI Learn and normal dispatch.
+        if (hasLegacy && policy.focusDial && *policy.focusDial == legacySource)
+            return;
         if (isVisible()) {
             if (!armed && learning && learning->source == source)
                 relearn(value, policy);
@@ -830,8 +836,11 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
         }
         // A Focus Dial reservation always wins, including a conflicting
         // binding imported from another computer. No double dispatch.
-        (void)dispatchController(source, value, policy, bindings, {},
-                                 [this](const ControllerBinding &item, int raw) { move(item, raw); });
+        const auto dispatched = dispatchController(source, value, policy, bindings, {},
+                                                   [this](const ControllerBinding &item, int raw) { move(item, raw); });
+        if (dispatched != ControllerDispatch::FocusDial && hasLegacy)
+            (void)dispatchController(legacySource, value, policy, bindings, {},
+                                     [this](const ControllerBinding &item, int raw) { move(item, raw); });
     }
 };
 
@@ -845,13 +854,14 @@ bool AdiRootComponent::armMidiMap(const AutomationTarget &target) {
     if (!midiMap_) midiMap_ = std::make_shared<MidiMapPanel>(*this);
     return midiMap_->arm(target);
 }
-void AdiRootComponent::remoteMidi(const std::string &port, int channel, int number, int value, bool note, double timeMs) {
+void AdiRootComponent::remoteMidi(const std::string &port, int channel, int number, int value, bool note, double timeMs,
+                                  const std::string &legacyPort) {
     if (!isEnabled() || port.empty() || channel < 1 || channel > 16 || number < 0 || number > 127 ||
         value < 0 || value > 127 || (note && value == 0) || !std::isfinite(timeMs))
         return;
     try {
         if (!midiMap_) midiMap_ = std::make_shared<MidiMapPanel>(*this);
-        midiMap_->receive({port, channel, number, note}, value, timeMs);
+        midiMap_->receive({port, channel, number, note}, value, timeMs, legacyPort);
     } catch (const std::exception &error) {
         say(error.what());
     }

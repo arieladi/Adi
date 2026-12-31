@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 namespace adi::ui {
@@ -81,6 +82,19 @@ inline settings::Value withMidiPortSwitch(settings::Value ports, const std::stri
 struct MidiPortListing {
     std::string id, name;
 };
+// Stable controller identity for `controller_maps.device_name`: use the port's
+// name when it uniquely names one input so saved MIDI mappings survive another
+// USB port or OS client number, falling back to `portId` when unnamed or shared.
+inline std::string midiRemoteDeviceName(const std::string &portId, const std::string &portName,
+                                        std::span<const MidiPortListing> inputs) {
+    if (portName.empty())
+        return portId;
+    std::size_t matches = 0;
+    for (const auto &entry : inputs)
+        if (entry.name == portName)
+            ++matches;
+    return matches == 1 ? portName : portId;
+}
 // The `midi.ports` record against the ports listed now (N61): each listed port's record keeps the port's name
 // (`midi.port.name`), and a port with no record of its own adopts the record of the same direction and name that
 // another identifier holds (one whose port is gone, or now lists another device), re-keyed to the port's new

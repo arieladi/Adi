@@ -19371,6 +19371,59 @@ void midiMapMode(AppCommands &, const std::filesystem::path &dir) {
         check(sawLeadSend && sawSecondSend,
               "SC-59: MIDI Mappings list prefixes Send rows with their source track name");
     }
+    // Stable device naming survives USB port / OS identifier changes while keeping duplicate models apart.
+    {
+        const std::vector<MidiPortListing> single{{"in:usb-1", "Controller 61"}, {"in:usb-9", "Pad"}};
+        const std::vector<MidiPortListing> moved{{"in:usb-2", "Controller 61"}, {"in:usb-9", "Pad"}};
+        const std::vector<MidiPortListing> twins{{"in:usb-1", "Controller 61"}, {"in:usb-2", "Controller 61"}};
+        check(midiRemoteDeviceName("in:usb-1", "Controller 61", single) == "Controller 61" &&
+                  midiRemoteDeviceName("in:usb-2", "Controller 61", moved) == "Controller 61" &&
+                  midiRemoteDeviceName("in:usb-1", "Controller 61", twins) == "in:usb-1" &&
+                  midiRemoteDeviceName("in:usb-1", "", single) == "in:usb-1",
+              "unique port names map to stable controller names; duplicate or unnamed ports keep port ids");
+        const auto firstDev = midiRemoteDeviceName("in:usb-1", "Controller 61", single);
+        check(root.submitEdit("mixer.setPan", {{"id", 41}, {"pan", 0.}}, "Centre Pan"),
+              "SC-1023: centre the second track before learning the controller");
+        check(root.armMidiMap(panTarget(41)), "arm track 41 pan for USB-moved controller");
+        root.remoteMidi(firstDev, 1, 20, 64, false, juce::Time::getMillisecondCounterHiRes(), "in:usb-1");
+        root.toggleMidiMap();
+        const auto movedDev = midiRemoteDeviceName("in:usb-2", "Controller 61", moved);
+        root.remoteMidi(movedDev, 1, 20, 127, false, juce::Time::getMillisecondCounterHiRes(), "in:usb-2");
+        check(std::abs(root.current()->findTrack(41)->pan - 1.) < 1e-6,
+              "controller plugged into another USB socket still drives its saved MIDI mapping");
+        // Legacy song binding saved under the raw OS port id still works via legacyPort fallback.
+        check(root.armMidiMap(panTarget(41)), "arm track 41 pan with legacy port id");
+        root.remoteMidi("in:usb-legacy", 1, 21, 64, false, juce::Time::getMillisecondCounterHiRes());
+        root.toggleMidiMap();
+        root.remoteMidi("Controller 61", 1, 21, 0, false, juce::Time::getMillisecondCounterHiRes(), "in:usb-legacy");
+        check(std::abs(root.current()->findTrack(41)->pan - (-1.)) < 1e-6,
+              "legacy binding saved under raw port id still dispatches through legacyPort fallback");
+        // Adding a new stable-name binding on the same CC does not mask the legacy-id binding.
+        check(root.armMidiMap(panTarget(40)), "arm track 40 pan with stable port name on same CC");
+        root.remoteMidi("Controller 61", 1, 21, 64, false, juce::Time::getMillisecondCounterHiRes(), "in:usb-legacy");
+        root.toggleMidiMap();
+        root.remoteMidi("Controller 61", 1, 21, 127, false, juce::Time::getMillisecondCounterHiRes(), "in:usb-legacy");
+        check(std::abs(root.current()->findTrack(40)->pan - 1.) < 1e-6 &&
+                  std::abs(root.current()->findTrack(41)->pan - 1.) < 1e-6,
+              "stable-name and legacy-id bindings on the same CC both dispatch without masking");
+        // A Focus Dial reserved under the legacy raw port id ("Keys", ch 2, CC 16) still blocks MIDI Learn.
+        const int beforeFocusLearn = count();
+        const auto beforeFocusHead = History(store).head();
+        check(root.armMidiMap(volumeTarget(41)), "arm track 41 volume to verify legacy Focus Dial Learn guard");
+        root.remoteMidi("Controller 61", 2, 16, 64, false, juce::Time::getMillisecondCounterHiRes(), "Keys");
+        check(count() == beforeFocusLearn && History(store).head() == beforeFocusHead,
+              "Focus Dial reserved under a legacy port id blocks MIDI Learn when arriving under its stable name");
+        root.toggleMidiMap();
+        check(root.armMidiMap(panTarget(41)), "SC-1023: learn the same CC from a different port");
+        root.remoteMidi("Controller 61", 2, 16, 64, false, juce::Time::getMillisecondCounterHiRes());
+        root.toggleMidiMap();
+        root.remoteMidi("Controller 61", 2, 16, 0, false, juce::Time::getMillisecondCounterHiRes(), "Keys");
+        check(std::abs(root.current()->findTrack(41)->pan - 1.) < 1e-6,
+              "SC-1023: the Focus Dial on the old identifier also blocks normal dispatch");
+        root.remoteMidi("Controller 61", 2, 16, 0, false, juce::Time::getMillisecondCounterHiRes(), "in:other");
+        check(std::abs(root.current()->findTrack(41)->pan + 1.) < 1e-6,
+              "SC-1023: the same control still works on an unreserved port");
+    }
 }
 
 void browserTunings(AppCommands &commands, const std::filesystem::path &dir) {

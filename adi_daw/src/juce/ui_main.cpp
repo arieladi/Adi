@@ -6352,12 +6352,18 @@ class AdiApplication final : public juce::JUCEApplication,
             // SC-59. Only the message thread resolves the stable port id and touches
             // the project. Reject buffered messages belonging to a previous song.
             MidiInputFeed::RemoteMessage move;
+            std::vector<MidiPortListing> remoteInputs;
             for (int n = 0; n < 256 && midiFeed_.popRemote(move); ++n) {
                 if (!std::isfinite(move.timeMs) || std::remainder(move.timeMs - remoteOpenedMs_, 4294967296.) < 0)
                     continue;
+                if (remoteInputs.empty())
+                    for (const auto &listed : midiPorts_->ports())
+                        if (listed.input)
+                            remoteInputs.push_back({listed.id, listed.name});
                 for (const auto &port : midiPorts_->ports())
                     if (port.input && port.open && port.switches.remote && engine::midiInputKey(port.id) == move.portKey) {
-                        root_->remoteMidi(port.id, move.channel, move.number, move.value, move.note, move.timeMs);
+                        const auto device = midiRemoteDeviceName(port.id, port.name, remoteInputs);
+                        root_->remoteMidi(device, move.channel, move.number, move.value, move.note, move.timeMs, port.id);
                         break;
                     }
             }
