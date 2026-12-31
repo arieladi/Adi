@@ -695,7 +695,10 @@ void testAgentToolTimeoutAfterTaken(const std::filesystem::path& executable) {
     AppControlOptions options;
     options.tier = Tier::Apply;
     options.agentToolTimeout = 500ms;
-    AppControl app([&owner](Task task) { owner.post(std::move(task)); }, std::move(options));
+    std::atomic<std::int64_t> serviceTime{1000};
+    ServiceOptions timing;
+    timing.nowMs = [&] { return serviceTime.load(); };
+    AppControl app([&owner](Task task) { owner.post(std::move(task)); }, std::move(options), std::move(timing));
     app.attach(document.get());
 
     AgentLaunch launch;
@@ -739,6 +742,24 @@ void testAgentToolTimeoutAfterTaken(const std::filesystem::path& executable) {
     require(abandonedResult.reason == "deadline_passed" &&
             OpJournal(document->store()).headSeq() == headAfter,
             "an untaken agent tool call is abandoned cleanly on timeout without committing late");
+
+    // 3. A configured timeout above Service's 10 s default keeps the call
+    // alive until the owner takes it within agentToolTimeout.
+    AppControlOptions extended;
+    extended.tier = Tier::Apply;
+    extended.agentToolTimeout = 15s;
+    app.configure(extended);
+    auto runExtended = std::async(std::launch::async, [&] {
+        return app.runAgent(launch, uuid, dumpJson(Json(*headAfter)));
+    });
+    auto extendedTurn = owner.takeFor(30s);
+    require(static_cast<bool>(extendedTurn), "extended-timeout proposal reached the owner queue");
+    serviceTime.fetch_add(10200);
+    extendedTurn();
+    const auto extendedResult = runExtended.get();
+    require(extendedResult.reason == "completed" && extendedResult.answer == "applied" &&
+            OpJournal(document->store()).headSeq() != headAfter,
+            "configured agentToolTimeout above 10 s is honored by Service::call's deadline");
 }
 
 void testResponseFrameLimits() {

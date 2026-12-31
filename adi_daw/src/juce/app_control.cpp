@@ -60,13 +60,13 @@ struct Client {
 
 class AppControl::Impl {
 public:
-    Impl(Executor owner, AppControlOptions config)
+    Impl(Executor owner, AppControlOptions config, ServiceOptions serviceOptions)
         : options(std::move(config)),
           currentTier(options.tier), currentMaxOps(options.limits.maxOps), currentMinute(options.maxOpsPerMinute),
           currentAgentToolTimeoutMs(std::max<std::int64_t>(1, options.agentToolTimeout.count())),
           service([owner = std::move(owner), alive = std::weak_ptr<int>(lifetime)](Task task) {
               owner([alive, task = std::move(task)] { if (alive.lock()) task(); });
-          }, grants),
+          }, grants, std::move(serviceOptions)),
           queue(randomChangesetId, [this](const QueuedChangeset& entry, bool initial,
                                           std::string_view actor, std::string_view source) {
               const auto state = initial ? Review::AwaitingReview : entry.state;
@@ -113,8 +113,11 @@ public:
     Outcome agentTool(const Principal& who, std::string_view method, const Json& args,
                       const RequestMeta& meta, std::stop_token stop) {
         if (stop.stop_requested()) return Outcome::fail(errc::AgentStopped, "the agent run stopped");
+        const auto timeout = std::chrono::milliseconds{currentAgentToolTimeoutMs.load()};
+        RequestMeta callMeta = meta;
+        if (!callMeta.deadlineMs) callMeta.deadlineMs = timeout.count();
         auto response = std::make_shared<AgentToolReply>();
-        auto pending = service.call(who, method, args, meta, [response](Outcome value) {
+        auto pending = service.call(who, method, args, callMeta, [response](Outcome value) {
             {
                 std::lock_guard lock(response->mutex);
                 response->outcome = std::move(value);
@@ -123,7 +126,6 @@ public:
         });
         std::unique_lock lock(response->mutex);
         const auto done = [&] { return response->outcome.has_value(); };
-        const auto timeout = std::chrono::milliseconds{currentAgentToolTimeoutMs.load()};
         if (!response->ready.wait_for(lock, stop, timeout, done)) {
             const bool abandoned = pending->abandon();
             if (stop.stop_requested())
@@ -339,8 +341,8 @@ public:
     std::unique_ptr<LoopbackListener> listener;
 };
 
-AppControl::AppControl(Executor owner, AppControlOptions options)
-    : impl_(std::make_unique<Impl>(std::move(owner), std::move(options))) {}
+AppControl::AppControl(Executor owner, AppControlOptions options, ServiceOptions serviceOptions)
+    : impl_(std::make_unique<Impl>(std::move(owner), std::move(options), std::move(serviceOptions))) {}
 
 AppControl::~AppControl() = default;
 bool AppControl::start(std::string& error) { return impl_->start(error); }

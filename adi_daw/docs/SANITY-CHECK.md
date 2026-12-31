@@ -1122,6 +1122,7 @@ Faults and small gaps found by checking ADI against the Live 12 public manual (c
 | SC-1587 | Approving a request just this once keeps other pending one-time choices for the same pairing intact. | A | **Done on branch** | `consent.cpp`, `app_control.cpp` and `test_consent.cpp` | control | 1 | beside SC-1047 |
 | SC-1588 | An agent cannot erase a saved marker prompt by deleting the marker. | A | **Done on branch** | `changeset.cpp` and `test_changeset.cpp` | control | 1 | beside SC-1042 |
 | SC-1589 | Retrying a queued proposal after the recent result cache fills preserves the original request. | B | **Done on branch** | `methods.cpp` and `test_control_mcp.cpp` | control | 2 | beside SC-1048 |
+| SC-1590 | A queued agent tool call respects its deadline even when the application is busy. | B | **Done on branch** | `app_control.cpp` and `test_app_control.cpp` | control | 2 | beside SC-1044 |
 
 ### MIDI clips and Note Editor, 30 December 2026
 

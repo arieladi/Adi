@@ -45,7 +45,7 @@ struct AgentStopReport {
 /// The seams for token display, consent and proposal review are owner-only.
 class AppControl {
 public:
-    AppControl(Executor, AppControlOptions);
+    AppControl(Executor, AppControlOptions, ServiceOptions = {});
     ~AppControl();
     AppControl(const AppControl&) = delete;
     AppControl& operator=(const AppControl&) = delete;
