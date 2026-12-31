@@ -53,6 +53,7 @@
 #include <sqlite3.h>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 // Keep Windows macros (including near, far and small) out of the shared key header.
 #if JUCE_WINDOWS
@@ -2874,7 +2875,8 @@ void AdiRootComponent::frame() noexcept {
     if (automationMode_)
         refreshAdditionalAutomationLanes();
     const auto generation = view_.generation();
-    if (generation_ != generation) {
+    const bool generationChanged = generation_ != generation;
+    if (generationChanged) {
         generation_ = generation;
         // The project view's tree follows the project: tracks come and go, groups with them.
         arrangement.applyView();
@@ -2915,11 +2917,14 @@ void AdiRootComponent::frame() noexcept {
     }
     // Selection is the session's (ADR-0021): present it again when it changed, from
     // this window or any other.
-    if (selectionGeneration_ != session_.generation()) {
+    const bool selectionChanged = selectionGeneration_ != session_.generation();
+    if (selectionChanged) {
         selectionGeneration_ = session_.generation();
         arrangement.geometry.selection = session_.selection();
         dirty_.mark(DirtySet::Layout);
     }
+    if (generationChanged || selectionChanged)
+        reconcileSelection(false);
     const bool envelopesLocked = commands_.envelopesLocked();
     if (namesBar.lock.getToggleState() != envelopesLocked)
         namesBar.lock.setToggleState(envelopesLocked, juce::dontSendNotification);
@@ -4109,6 +4114,92 @@ void AdiRootComponent::refreshSelectionArming() {
                           ((mode == AppCommands::SelectionArm::All && armable(*track)) ||
                            (mode == AppCommands::SelectionArm::Midi && isMidiTrack(*track)));
     changeSelectionArming(eligible ? track->id : 0);
+}
+void AdiRootComponent::reconcileSelection(bool persist) noexcept {
+    try {
+        const auto current = view_.current();
+        const auto *snapshot = current.get();
+        if (snapshot == nullptr)
+            return;
+        if (arrangement.selectedMeter >= 0 && markerAt(snapshot->meters, arrangement.selectedMeter) == 0) {
+            arrangement.selectedMeter = -1;
+            arrangement.repaint();
+        }
+        if (arrangement.takeSelection) {
+            const auto *takeTrack = snapshot->findTrack(arrangement.takeSelection->track);
+            const bool laneExists = takeTrack != nullptr &&
+                std::ranges::any_of(takeTrack->takeLanes, [&](const auto &lane) {
+                    return lane.id == arrangement.takeSelection->lane;
+                });
+            if (!laneExists) {
+                arrangement.takeSelection.reset();
+                arrangement.repaint();
+            }
+        }
+        // A restored advisory selection is presented by frame(), just like an edit
+        // from another window. Don't overwrite it with this window's previous copy.
+        if (selectionGeneration_ != session_.generation())
+            return;
+        auto &sel = arrangement.geometry.selection;
+        // The normal generation change must not allocate. Check a single selection
+        // directly, before constructing any temporary sets for a multi-selection.
+        if (sel.picked.empty() && sel.pickedClips.empty() &&
+            (sel.track == 0 || snapshot->findTrack(sel.track)) &&
+            (sel.toTrack == 0 || snapshot->findTrack(sel.toTrack))) {
+            if (sel.clip == 0)
+                return;
+            for (const auto &songTrack : snapshot->tracks)
+                if (songTrack && std::ranges::any_of(songTrack->clips, [&](const auto &item) {
+                        return item && item->id == sel.clip;
+                    }))
+                    return;
+        }
+        const auto before = sel;
+        // Look for all missing IDs in one pass, including on large multi-clip selections.
+        std::unordered_set<std::int64_t> missingTracks(sel.picked.begin(), sel.picked.end());
+        if (sel.track != 0) missingTracks.insert(sel.track);
+        if (sel.toTrack != 0) missingTracks.insert(sel.toTrack);
+        std::unordered_set<std::int64_t> missingClips(sel.pickedClips.begin(), sel.pickedClips.end());
+        if (sel.clip != 0) missingClips.insert(sel.clip);
+        for (const auto &songTrack : snapshot->tracks) {
+            if (missingTracks.empty() && missingClips.empty()) break;
+            if (!songTrack) continue;
+            missingTracks.erase(songTrack->id);
+            if (!missingClips.empty())
+                for (const auto &item : songTrack->clips) {
+                    if (item) missingClips.erase(item->id);
+                    if (missingClips.empty()) break;
+                }
+        }
+        std::erase_if(sel.picked, [&](std::int64_t id) { return missingTracks.contains(id); });
+        if (missingTracks.contains(sel.toTrack)) sel.toTrack = 0;
+        if (missingTracks.contains(sel.track)) {
+            sel.track = sel.toTrack = 0;
+            sel.clearMaterial();
+            for (const auto &candidate : snapshot->tracks)
+                if (candidate && arrangement.geometry.shown(candidate->id)) {
+                    sel.track = candidate->id;
+                    break;
+                }
+        } else {
+            std::erase_if(sel.pickedClips, [&](std::int64_t id) { return missingClips.contains(id); });
+            if (missingClips.contains(sel.clip))
+                sel.clip = sel.pickedClips.empty() ? std::int64_t{0} : sel.pickedClips.front();
+        }
+        if (!(sel == before)) {
+            if (persist && !submitter_.store().exportInProgress()) {
+                std::string ignored;
+                (void)session_.select(sel, ignored);
+            } else {
+                session_.reconcile(sel);
+            }
+            selectionGeneration_ = session_.generation();
+            if (sel.track != before.track)
+                refreshSelectionArming();
+            dirty_.mark(DirtySet::Layout);
+        }
+    } catch (...) {
+    }
 }
 bool AdiRootComponent::submitEdit(const std::string &op, Payload payload, const char *label) {
     OpRequest request;
@@ -8367,6 +8458,7 @@ bool AdiRootComponent::restoreHistory(const std::function<History::Result()> &re
     arrangement.followPaused = true; // as an undo pauses it
     if (afterEdit)
         afterEdit();
+    reconcileSelection(true);
     refreshHistoryControls();
     commands_.manager.commandStatusChanged();
     error_.clear();
@@ -9560,6 +9652,7 @@ bool AdiRootComponent::command(int id) {
             if (priorTrack != session_.selection().track)
                 refreshSelectionArming();
         }
+        reconcileSelection(true);
         break;
     }
     case AppCommands::SwapPanels: {

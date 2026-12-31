@@ -891,6 +891,7 @@ class AdiRootComponent final : public juce::Component,
     std::function<bool(std::int64_t)> setSelectionArmedTrack;
     std::function<bool(std::int64_t, std::int64_t)> setTakeLaneAudition;
     void refreshSelectionArming();
+    void reconcileSelection(bool persist) noexcept;
     void setRecordStates(RecordStates states) {
         if (states != recordStates_)
             recordStates_ = std::move(states);

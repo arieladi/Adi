@@ -61345,6 +61345,85 @@ void redoShortcut(const std::filesystem::path &dir) {
           "SC-449: the shifted-Z command reapplies the edit with this platform's modifiers");
     window.menu()->removeListener(&observer);
 }
+void selectionReconciledAfterRedoAndUndo(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "selection-reconcile.adi", true, {}, error);
+    check(document != nullptr, "selection reconcile: open project");
+    if (!document) return;
+    auto windowRoot = std::make_unique<AdiRootComponent>(document->view(), document->ops(), document->mailbox(),
+                                                          commands, document->views(), document->sessionState(), "selection-reconcile");
+    auto &root = *windowRoot;
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1440, 900);
+    root.frame();
+    constexpr auto bar = textproj::kWhole;
+    // 1. Deleted clip: Delete -> Undo -> Redo must clear stale selection.clip.
+    check(root.submitEdit("clip.create", {{"id", 50}, {"track", 2}, {"kind", "midi"},
+                                          {"pos", 0}, {"length", bar}}, "Add MIDI Clip"),
+          "selection reconcile: create clip 50");
+    root.frame();
+    root.arrangement.selectClip(2, 50);
+    root.frame();
+    check(root.command(AppCommands::DeleteTrack) && root.command(AppCommands::Undo),
+          "selection reconcile: delete clip 50 then Undo");
+    root.frame();
+    check(root.arrangement.geometry.selection.clip == 50, "selection reconcile: Undo restores clip selection");
+    check(root.command(AppCommands::Redo), "selection reconcile: Redo deletes clip 50 again");
+    root.frame();
+    check(root.arrangement.geometry.selection.clip == 0 && document->sessionState().selection().clip == 0,
+          "selection reconcile: Redo clears stale deleted clip from selection");
+    // 2. Deleted track with active time range: Redo clears stale track AND stale start/end range.
+    check(root.submitEdit("track.create", {{"id", 70}, {"kind", "audio"}, {"name", "Temp"}}, "Create Track"),
+          "selection reconcile: create track 70");
+    root.frame();
+    root.arrangement.geometry.selection = {};
+    root.arrangement.geometry.selection.track = 70;
+    root.publishSelection();
+    root.frame();
+    check(root.command(AppCommands::DeleteTrack) && root.command(AppCommands::Undo),
+          "selection reconcile: delete track 70 then Undo");
+    root.frame();
+    check(root.arrangement.geometry.selection.track == 70, "selection reconcile: Undo restores track 70 selection");
+    root.arrangement.geometry.selection.start = 0;
+    root.arrangement.geometry.selection.end = bar;
+    root.publishSelection();
+    root.frame();
+    check(root.command(AppCommands::Redo), "selection reconcile: Redo deletes track 70 again");
+    root.frame();
+    check(root.arrangement.geometry.selection.track != 70 &&
+              root.arrangement.geometry.selection.start == root.arrangement.geometry.selection.end &&
+              document->view().current()->findTrack(root.arrangement.geometry.selection.track) != nullptr,
+          "selection reconcile: Redo replaces deleted track 70 and clears its stale time range");
+    // 3. Undone time signature marker and stale takeSelection are cleared.
+    check(root.insertMeter(2 * bar, "3/4"), "selection reconcile: insert 3/4 meter at bar 3");
+    root.frame();
+    check(root.arrangement.selectedMeter == 2 * bar, "selection reconcile: inserted meter is selected");
+    root.arrangement.takeSelection = ArrangementView::TakeSelection{2, 99999, 0, bar};
+    check(root.command(AppCommands::Undo), "selection reconcile: Undo removes inserted meter");
+    root.frame();
+    check(root.arrangement.selectedMeter < 0 && !root.arrangement.takeSelection.has_value(),
+          "selection reconcile: Undo clears stale arrangement.selectedMeter and missing takeSelection");
+    // 4. Reconciling inside frame() (e.g. after an external track deletion) must NOT write SQLite.
+    check(root.submitEdit("track.create", {{"id", 71}, {"kind", "audio"}, {"name", "Temp2"}}, "Create Track 2"),
+          "selection reconcile: create track 71");
+    root.frame();
+    root.arrangement.geometry.selection = {};
+    root.arrangement.geometry.selection.track = 71;
+    root.publishSelection();
+    root.frame();
+    OpRequest del71;
+    del71.opType = "track.delete";
+    del71.payload = {{"id", 71}};
+    check(document->ops().submit(del71).ok && document->synchronise(),
+          "selection reconcile: delete track 71 outside window command");
+    const auto changesBeforeFrame = sqlite3_total_changes64(document->store().db().getHandle());
+    root.frame();
+    const auto changesAfterFrame = sqlite3_total_changes64(document->store().db().getHandle());
+    check(root.arrangement.geometry.selection.track != 71 && changesAfterFrame == changesBeforeFrame,
+          "selection reconcile: frame() reconciles stale selection in memory without writing SQLite");
+    commands.detach(root);
+    document->release();
+}
 void undoRedoControlBar(const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "undo-redo-control-bar.adi", true, {}, error);
@@ -63840,6 +63919,7 @@ int main(int argc, char **argv) {
         runFixture("settings", "restoreReopenedProject", [&] { restoreReopenedProject(commands, temp.path()); });
         runFixture("settings", "snapshotVersions", [&] { snapshotVersions(commands, temp.path()); });
         runFixture("settings", "undoHistoryReopenedProject", [&] { undoHistoryReopenedProject(commands, temp.path()); });
+        runFixture("settings", "selectionReconciledAfterRedoAndUndo", [&] { selectionReconciledAfterRedoAndUndo(commands, temp.path()); });
         runFixture("settings", "panelFocusAndOverflow", [&] { panelFocusAndOverflow(commands, temp.path()); });
         runFixture("settings", "panelFocusMarkKeyboardOnly", [&] { panelFocusMarkKeyboardOnly(commands, temp.path()); });
         runFixture("settings", "foldedBuiltinCardLook", [&] { foldedBuiltinCardLook(commands, temp.path()); });
