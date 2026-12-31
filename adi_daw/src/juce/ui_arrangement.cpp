@@ -11615,9 +11615,28 @@ std::optional<std::int64_t> ArrangementCanvas::commitResize() {
             return left ? begin : begin + resizeLength_;
         return std::nullopt;
     }
+    const edit_plan::Options options{view.root.editRate(), edit_plan::capturePolicy(view.root.commandSettings())};
     if (resizeEdge_ == ResizeEdge::Right) {
-        if (view.root.submitEdit("clip.resize", {{"id", id}, {"pos", resizeStart_}, {"length", resizeLength_}}, "Resize Clip"))
-            return resizeStart_ + resizedLength();
+        // Send the requested end so the planner clamps in the clip's native clock.
+        constexpr auto maxTick = std::numeric_limits<std::int64_t>::max();
+        if (resizeStart_ < 0 || std::max(resizeFrom_, resizeLength_) >= maxTick - resizeStart_)
+            return std::nullopt;
+        const auto end = resizeStart_ + resizeLength_;
+        // The scope covers both clip extents, including a fractional tick on a time-locked clip.
+        const auto scope = edit_plan::materialScope(
+            std::array{resizeTrack_}, edit_plan::PlacementClock::Ticks,
+            {std::max<std::int64_t>(0, resizeStart_ - 1), std::max(end, resizeStart_ + resizeFrom_) + 1});
+        auto prepared = edit_plan::prepareResizeEnd(view.root.editStore(), scope, {id, {0, end}}, options);
+        if (prepared.ok && !prepared.requests.empty())
+            prepared.requests.front().label = "Resize Clip";
+        if (!view.root.commitEdit(std::move(prepared)))
+            return std::nullopt;
+        // The engine can clamp an audio extension at the playable end. Use the resulting edge.
+        const SnapshotReader after(view.root.current());
+        if (const auto *track = after.findTrack(resizeTrack_))
+            for (const auto &clip : track->clips)
+                if (clip->id == id && clip->posTicks >= 0 && clip->lengthTicks <= maxTick - clip->posTicks)
+                    return clip->posTicks + clip->lengthTicks;
         return std::nullopt;
     }
     const auto end = resizeStart_ + resizeFrom_;
@@ -11625,7 +11644,6 @@ std::optional<std::int64_t> ArrangementCanvas::commitResize() {
     // The scope covers both clip extents, including a fractional tick on a time-locked clip.
     const auto scope = edit_plan::materialScope(std::array{resizeTrack_}, edit_plan::PlacementClock::Ticks,
                                                {std::max<std::int64_t>(0, std::min(begin, resizeStart_) - 1), end + 1});
-    const edit_plan::Options options{view.root.editRate(), edit_plan::capturePolicy(view.root.commandSettings())};
     auto prepared = edit_plan::prepareTrim(view.root.editStore(), scope, {id, {0, begin}}, options);
     if (prepared.ok && !prepared.requests.empty())
         prepared.requests.front().label = "Resize Clip";

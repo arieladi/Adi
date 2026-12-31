@@ -11864,6 +11864,36 @@ void trimClipStart(AppCommands &commands, const std::filesystem::path &dir) {
     checkSpan(start, "extending the start stops at the beginning of the sample");
     check(geo.selection.start == start, "the selection uses the clamped start");
 
+    {
+        // A right-edge drag must move pinned fade domains with the resized end rather than stranding them.
+        const auto clipId = audioClip() ? audioClip()->id : std::int64_t{0};
+        const auto fadeOutDomain = [&](std::int64_t id) {
+            SQLite::Statement q(root.editStore().db(),
+                                "SELECT out_begin_ns,out_end_ns FROM clip_playback_details WHERE clip_id=?");
+            q.bind(1, id);
+            if (!q.executeStep() || q.isColumnNull(0) || q.isColumnNull(1))
+                return std::pair<std::int64_t, std::int64_t>{-1, -1};
+            return std::pair{q.getColumn(0).getInt64(), q.getColumn(1).getInt64()};
+        };
+        check(clipId != 0 && root.submitEdit("clip.setFades", {{"id", clipId}, {"out", {{"ticks", beat}}}}, "Set Clip Fade"),
+              "author a one-beat fade-out before pinning and right-resizing");
+        root.frame();
+        dragEdge(start, start + beat);
+        check(fadeOutDomain(clipId) == std::pair<std::int64_t, std::int64_t>{1'500'000'000, 2'000'000'000},
+              "left trim pins the fade-out domain to the end of the two-second source");
+        dragRight(end, end - beat, end - beat);
+        check(fadeOutDomain(clipId) == std::pair<std::int64_t, std::int64_t>{1'000'000'000, 1'500'000'000},
+              "shortening the right edge moves the pinned fade-out domain onto the shortened end");
+        dragRight(end - beat, end, end);
+        check(fadeOutDomain(clipId) == std::pair<std::int64_t, std::int64_t>{1'500'000'000, 2'000'000'000},
+              "lengthening the right edge moves the pinned fade-out domain to the extended end");
+        for (int stepUndo = 0; stepUndo < 4; ++stepUndo) {
+            check(root.command(AppCommands::Undo), "undo pinned right-edge fade resize step");
+            root.frame();
+        }
+        checkSpan(start, "undoing the pinned right-edge fade check restores the whole clip");
+    }
+
     auto &sel = geo.selection;
     sel = {};
     sel.track = track;
