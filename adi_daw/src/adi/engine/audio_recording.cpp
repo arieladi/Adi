@@ -694,7 +694,7 @@ struct Job {
             return std::nullopt;
         }
         if(punch==RecordingPunch::Before) {
-            if(begun && spec.loop)fail(RecordingFailure::Discontinuity);
+            if(begun)fail(RecordingFailure::Discontinuity);
             return std::nullopt;
         }
         if(io.frames==0)return std::nullopt;

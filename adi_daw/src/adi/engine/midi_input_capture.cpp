@@ -104,7 +104,13 @@ void MidiInputCapture::beginSlice(const AudioIo& io, const Transport& transport,
         finish(MidiCaptureState::Complete);
         return;
     }
-    if (!started_ && punch == RecordingPunch::Before) waitedForPunchIn_ = true;
+    if (punch == RecordingPunch::Before) {
+        if (started_) {
+            finish(MidiCaptureState::Discontinuity);
+            return;
+        }
+        waitedForPunchIn_ = true;
+    }
     if (!transport.playing() || punch != RecordingPunch::Within) return;
     if (io.streamTimeSamples < 0 ||
         io.streamTimeSamples > std::numeric_limits<std::int64_t>::max() - io.frames) {
