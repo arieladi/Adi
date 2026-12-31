@@ -4247,3 +4247,7 @@ CLAIMED SC-784, inspector, 2026-12-31 · Check independent ruler zoom, X, Draw M
 ## Keyboard navigation · Codex Pro inspector · 2026-12-31
 
 CLAIMED SC-786, inspector, 2026-12-31 · Check Tab on locators and in Settings, keyboard context menus, Escape from the Mixer and Group folding keys. Live 12 §§40.1.2, 40.4.1, 41.16, 41.19 and 41.29. Plan 315 source and 210 test lines.
+
+### Plug-in automation · checker · 2026-12-31
+
+CLAIMED SC-721, checker, 2026-12-31 · codex/sc721-automation-echo. Check that lane feedback preserves automation, and a deliberate editor gesture still reaches the processor. Plan 90 tests and 35 implementation lines, using the existing host fixtures. No format changes.
