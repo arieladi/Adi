@@ -25,6 +25,7 @@ class ClockedView : public juce::Component {
 };
 class AdiRootComponent;
 class DeviceChainStrip;
+struct LibraryFile;
 class SharedAnalysis;
 namespace builtin_card { struct Control; struct Profile; struct View; }
 // One parameter of the DAW-drawn panel (ADR-0150, ADR-0198): its name, a control
@@ -108,6 +109,7 @@ class WrenchButton final : public juce::Button {
 class HotSwapButton final : public juce::Button {
   public:
     HotSwapButton() : juce::Button("Hot-Swap") {}
+    std::function<bool()> closing;
     void paintButton(juce::Graphics &, bool over, bool down) override;
 };
 class RevealSampleButton final : public juce::Button {
@@ -511,6 +513,8 @@ class DeviceChainStrip final : public juce::Component,
     std::optional<std::int64_t> focusedDevice() const;
     bool hasHotSwapContext() const;
     bool hotSwapFocused();
+    bool toggleDrumSwap(std::int64_t rack, bool fromPad);
+    LibraryFile swapSampleFile(const DevicePanelData &, int slot) const;
     const DevicePanelData *comparisonTarget() const;
     bool compareFocused(DeviceCompare);
     // A mapped knob still turning belongs to the side it was turned on, so it is written first.
@@ -639,7 +643,11 @@ class DeviceChainStrip final : public juce::Component,
     std::vector<DevicePanelData> selectedTargets() const;
     std::optional<std::int64_t> nextInChain(const DevicePanelData &) const;
     bool clipboardSelection(Clip);
-    DevicePanelView *focusedHotSwapPanel() const;
+    struct SwapContext {
+        DevicePanelView *panel = nullptr;
+        std::shared_ptr<const DevicePanelData> fallback{};
+    };
+    SwapContext hotSwapContext() const;
     DevicePanelView *moveSource(const SourceDetails &) const;
     bool acceptsSample() const;
     const DevicePanelData *dataOf(std::int64_t device) const;

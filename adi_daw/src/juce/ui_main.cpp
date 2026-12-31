@@ -53,6 +53,7 @@
 #include "ui_project_media.hpp"
 #include "ui_settings.hpp"
 #include "ui_shell.hpp"
+#include "adi/ui/note_geometry.hpp"
 #include "adi/edit_plan.hpp"
 #include "window_release.hpp"
 #include "mix_function_host.hpp"
@@ -4404,8 +4405,15 @@ class AdiApplication final : public juce::JUCEApplication,
     void beginHotSwap(const DevicePanelData &target, std::optional<std::int32_t> slot) {
         if (!root_ || !document_ || root_->arrangement.geometry.selection.track != target.track)
             return;
-        const auto info = document_->hotSwapTarget(target);
-        if (!info) {
+        BrowserPanel::HotSwapFilter filter{{}, target.name, slot.has_value(), {}, target.id};
+        if (target.rack) {
+            if (!root_->devices.validExpected(target)) return;
+            filter.subtype = "drum";
+            if (slot) filter.targetName += " " + noteName(*slot);
+        } else if (const auto info = document_->hotSwapTarget(target)) {
+            filter.subtype = info->subtype;
+            filter.deviceKey = preset::deviceKey(info->device);
+        } else {
             root_->say(document_->error());
             return;
         }
@@ -4420,22 +4428,32 @@ class AdiApplication final : public juce::JUCEApplication,
             root_->say("Show the Browser beside Device View to use Hot-Swap.");
             return;
         }
-        hotSwap_ = SwapTarget{target, slot};
-        root_->browser.setHotSwap(BrowserPanel::HotSwapFilter{info->subtype, target.name, slot.has_value()});
-        root_->browser.search.grabKeyboardFocus();
+        if (slot) filter.sample = root_->devices.swapSampleFile(target, *slot);
+        hotSwap_ = SwapTarget{target, slot, root_->projectViewGeneration()};
+        root_->browser.setHotSwap(std::move(filter));
+        root_->browser.list.grabKeyboardFocus();
     }
 
     bool swapBrowserChoice(const BrowserPanel::HotSwapChoice &choice) {
         if (!root_ || !document_ || !hotSwap_)
             return false;
         const auto target = hotSwap_->expected;
-        if (root_->arrangement.geometry.selection.track != target.track || !document_->hotSwapTarget(target)) {
+        if (root_->arrangement.geometry.selection.track != target.track ||
+            (target.rack ? (!root_->devices.validExpected(target) || hotSwap_->generation != root_->projectViewGeneration())
+                         : !document_->hotSwapTarget(target))) {
             leaveHotSwap();
             root_->say("Choose a current device to use Hot-Swap.");
             return false;
         }
         try {
             using Kind = BrowserPanel::HotSwapChoice::Kind;
+            if (target.rack) {
+                if (choice.kind != Kind::Sample || !hotSwap_->slot || !root_->loadDrumSamples) return false;
+                const std::array paths{choice.path};
+                if (!root_->loadDrumSamples(target.track, target.id, *hotSwap_->slot, paths, false)) return false;
+                leaveHotSwap();
+                return true;
+            }
             std::int64_t device = 0;
             switch (choice.kind) {
             case Kind::Builtin:
@@ -6519,6 +6537,7 @@ class AdiApplication final : public juce::JUCEApplication,
                 root_->status.setAudioDeviceProblem(juce::String::fromUTF8(format->c_str()));
             if (hotSwap_ && (!root_->browser.isShowing() ||
                              root_->arrangement.geometry.selection.track != hotSwap_->expected.track ||
+                             (hotSwap_->expected.rack && hotSwap_->generation != root_->projectViewGeneration()) ||
                              !root_->devices.validExpected(hotSwap_->expected)))
                 leaveHotSwap();
             root_->transport.setCpuLoad(live_ ? live_->cpuLoad() : std::nullopt, !noAudio_ && !audioEngineOff_);
@@ -6774,6 +6793,7 @@ class AdiApplication final : public juce::JUCEApplication,
     struct SwapTarget {
         DevicePanelData expected;
         std::optional<std::int32_t> slot;
+        std::uint64_t generation;
     };
     std::optional<SwapTarget> hotSwap_;
     juce::Component::SafePointer<juce::AlertWindow> snapshotPrompt_;

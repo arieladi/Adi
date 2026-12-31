@@ -7177,6 +7177,34 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
           "SC-295: sixteen pads, C1 at bottom left through D#2 at top right");
     if (!kick || !hat || !empty) return;
     const auto centre = [](juce::Component &item) { return item.getLocalBounds().getCentre().toFloat(); };
+    std::vector<int> swapNotes;
+    root.devices.hotSwap = [&](const DevicePanelData &target, std::optional<std::int32_t> pad) {
+        if (target.id != 71) return;
+        swapNotes.push_back(pad.value_or(-1));
+        root.browser.setHotSwap(BrowserPanel::HotSwapFilter{"drum", "Kit", pad.has_value(), {}, target.id});
+    };
+    refresh();
+    const auto swapPad = [&](juce::Component &cell) {
+        auto *button = dynamic_cast<juce::Button *>(child(cell, "Hot-Swap Sample"));
+        if (!button || !button->isEnabled() || !button->onClick) return false;
+        button->onClick();
+        return true;
+    };
+    check(swapPad(*empty) && swapPad(*kick) && swapNotes == std::vector<int>{37,36},
+          "SC-780: empty and single pads request a sample for their own note");
+    check(root.browser.list.keyPressed(juce::KeyPress('d')) && swapNotes == std::vector<int>{37,36,-1} &&
+              root.browser.shown().empty(), "SC-780: D changes the target from Kick to the Rack");
+    check(root.browser.list.keyPressed(juce::KeyPress('d')) && swapNotes == std::vector<int>{37,36,-1,36},
+          "SC-780: another D returns to the last pad");
+    root.browser.setHotSwap(std::nullopt);
+    swapNotes.clear();
+    auto &rackSwap = root.devices.panels.front()->hotSwapButton;
+    rackSwap.onClick();
+    check(swapNotes == std::vector<int>{-1} && rackSwap.closing && rackSwap.closing(),
+          "SC-780: the Rack title targets the whole Rack and shows the exit button");
+    rackSwap.onClick();
+    check(!root.browser.hotSwapActive() && swapNotes.size() == 1 && !rackSwap.closing(),
+          "SC-780: the title X closes the Browser mode without requesting a new target");
     int preview = -1, releases = 0;
     root.previewMidiNote = [&](std::int64_t track, int key, int velocity, bool held) {
         if (track==2 && velocity>0 && held) preview = key;
@@ -7389,6 +7417,10 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
     check(hat->getName()=="Multi" && list && list->getNumSelectedRows()==2 &&
               list->isRowSelected(0) && list->isRowSelected(1),
           "SC-295: one pad selects both mapped chains");
+    const auto swapCount = swapNotes.size();
+    check(!swapPad(*hat) && swapNotes.size() == swapCount,
+          "SC-780: Hot-Swap stays disabled on a Multi pad");
+    root.devices.hotSwap = {};
     auto *group = dynamic_cast<juce::Button *>(child(*hat, "Mute"));
     if (group && group->onClick) group->onClick();
     refresh();
@@ -10518,6 +10550,33 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
                              (row.plugin && row.plugin->kind != PluginEntry::Kind::Effect);
                   }) && linked("Ice", "First Shell"),
               "SC-285: device Hot-Swap lists compatible devices and their exact preset identities");
+        {
+            browser.setHotSwap(BrowserPanel::HotSwapFilter{"effect", "Renamed", false, vstFirstKey});
+            const int parent = presetRow("Ice") - 1;
+            check(parent >= 0 && browser.list.getSelectedRow() == parent &&
+                      browser.rows()[static_cast<std::size_t>(parent)].folderOpen,
+                  "SC-780: Hot-Swap opens and selects the current device folder");
+            if (parent >= 0) {
+                browser.list.selectRow(parent);
+                check(browser.list.keyPressed(juce::KeyPress(juce::KeyPress::leftKey)) &&
+                          presetRow("Ice") < 0 && linked("Warm", "Second Shell"),
+                      "SC-780: Left folds just this shell member");
+                check(browser.list.keyPressed(juce::KeyPress(juce::KeyPress::rightKey)) && linked("Ice", "First Shell"),
+                      "SC-780: Right reopens its presets");
+            }
+            const auto header = browser.nameHeaderArea();
+            browser.mouseDown(pressAt(browser, {static_cast<float>(header.getRight()-9),
+                                                static_cast<float>(header.getCentreY())},
+                                      juce::ModifierKeys::leftButtonModifier));
+            check(!browser.hotSwapActive() && browser.search.getText() == "ice",
+                  "SC-780: the Hot-Swap bar X restores the previous search");
+            browser.setHotSwap(BrowserPanel::HotSwapFilter{"effect", "Utility"});
+            browser.mouseDown(pressAt(browser, browser.sidebarRowBounds(instruments).getCentre().toFloat(),
+                                      juce::ModifierKeys::leftButtonModifier));
+            check(!browser.hotSwapActive() && browser.selected() == instruments,
+                  "SC-780: a Browser label leaves Hot-Swap");
+            browser.setHotSwap(BrowserPanel::HotSwapFilter{"effect", "Utility"});
+        }
         int normalLoads = 0;
         root.loadPlugin = [&](rows::PluginRef, DeviceLoadTarget, bool) {
             ++normalLoads;
@@ -12360,6 +12419,13 @@ void oneShotTile(AppCommands &commands, const std::filesystem::path &dir) {
               !overlapsControl && panels[0]->getLocalBounds().contains(tile.getBounds()) && tile.getHeight() >= 40,
           "OneShot's declared Sample tile is empty and fits inside the card without covering controls");
     check(!tile.slotChooser.isVisible() && tile.hotSwapButton.isVisible(), "a single slot offers Hot-Swap without a chooser");
+    root.arrangement.canvas.grabKeyboardFocus();
+    check(root.command(AppCommands::HotSwap) && swappingDevice == dev && !swappingSlot,
+          "SC-780: Q with no focused panel targets the instrument on the selected MIDI track");
+    root.browser.setHotSwap(BrowserPanel::HotSwapFilter{"instrument", "OneShot"});
+    check(root.command(AppCommands::HotSwap) && !root.browser.hotSwapActive(),
+          "SC-780: Q exits an open swap rather than choosing a second target");
+    root.browser.setHotSwap(std::nullopt);
     tile.hotSwapButton.onClick();
     check(swappingDevice == dev && swappingSlot == 1, "the sample tile opens the Browser for its exact slot");
     const auto wav = dir / "oneshot-sample.wav";
@@ -12403,6 +12469,14 @@ void oneShotTile(AppCommands &commands, const std::filesystem::path &dir) {
     tile.reveal.onClick();
     check(revealedSamples.size() == 1 && sameAudioCopy(revealedSamples.front(), wav),
           "SC-291: the folder action resolves the assigned sample file");
+    const auto sampleFeed = document->parameterFeed().current();
+    const auto *source = sampleFeed ? publishedDevice(*sampleFeed, dev) : nullptr;
+    check(source != nullptr, "SC-780: sample target still published");
+    if (source) {
+        const auto file = root.devices.swapSampleFile(*source, 1);
+        check(file.name == tile.fileName().toStdString() && sameAudioCopy(file.path, wav),
+              "SC-780: Hot-Swap resolves the current slot to the same sample as Show in Folder");
+    }
     auto &waveforms = document->waveforms();
     for (int i = 0; i < 5000 && waveforms.delivered() == 0; ++i)
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -12517,7 +12591,22 @@ void oneShotTile(AppCommands &commands, const std::filesystem::path &dir) {
     check(tile.fileName() == "oneshot-replacement.wav" && revealedSamples.size() == 2 &&
               sameAudioCopy(revealedSamples.back(), replacement),
           "SC-291: assigning a replacement refreshes the displayed filename and folder action");
+    root.arrangement.canvas.grabKeyboardFocus();
+    root.arrangement.geometry.selection.track = 4;
+    check(!root.command(AppCommands::HotSwap), "SC-780: no fallback to the previous track's panel");
+    check(document->insertBuiltin("org.adidaw.builtin.utility", 4, {}) &&
+              document->insertBuiltin("org.adidaw.builtin.utility", 4, {}), "SC-780: two effects on an audio track");
+    refresh();
+    check(panels.size() == 2 && root.command(AppCommands::HotSwap) &&
+              swappingDevice == panels.front()->id && !swappingSlot,
+          "SC-780: Q falls back to the first audio effect");
     // The Sampler's slots are declared too: its panel draws the first, by its declared name.
+    root.setDetailViews(true, false);
+    root.arrangement.geometry.selection.track = 2;
+    refresh();
+    check(!root.devices.isShowing() && root.command(AppCommands::HotSwap) && swappingDevice == dev && !swappingSlot,
+          "SC-780: when Clip View hides the old panels Q still follows the selected MIDI track");
+    root.setDetailViews(false, true);
     root.arrangement.geometry.selection.track = 3;
     refresh();
     const bool sampler = panels.size() == 1 && panels[0]->sample && panels[0]->sample->slot == 1 &&
@@ -16634,6 +16723,18 @@ void audioDrop(AppCommands &commands, const std::filesystem::path &dir) {
                   instruments.back().second == browser.shown()[0]->path,
               "SC-283: a Browser sample double-click loads an instrument on the selected MIDI track");
         using Swap = BrowserPanel::HotSwapChoice;
+        {
+            const auto &clap = listing.files[1];
+            browser.setHotSwap(BrowserPanel::HotSwapFilter{{}, "OneShot", true, {}, 0, clap});
+            const auto selectedSwap = browser.list.getSelectedRow();
+            const auto &items = browser.rows();
+            check(selectedSwap > 0 && items[static_cast<std::size_t>(selectedSwap)].file &&
+                      items[static_cast<std::size_t>(selectedSwap)].file->path == clap.path &&
+                      items[static_cast<std::size_t>(selectedSwap)-1].folderOpen &&
+                      items[static_cast<std::size_t>(selectedSwap)-1].heading == "Drums",
+                  "SC-780: the current sample is selected in its open folder");
+            browser.setHotSwap(std::nullopt);
+        }
         browser.setHotSwap(BrowserPanel::HotSwapFilter{{}, "OneShot", true});
         browser.search.setText("rim", false);
         browser.search.onTextChange();
@@ -17589,6 +17690,23 @@ void browserCurrentProject(AppCommands &commands, const std::filesystem::path &d
     browser.setListing(shared);
     check(browser.selected() == current && browser.shown().size() == 2,
           "SC-134: the project publication fills the current label and survives an independent Places update");
+    {
+        const auto alternate = take.parent_path() / "Lead 0002.wav";
+        browser.setCurrentProjectSnapshot(std::make_shared<const BrowserLibrarySnapshot>(LibraryListing{
+            {}, {{"Lead 0001.wav", take, {}}, {"Lead 0002.wav", alternate, {}}}, {}}));
+        browser.setHotSwap(BrowserPanel::HotSwapFilter{{}, "OneShot", true, {}, 0, {"Lead 0001.wav", take, {}}});
+        const auto &rowsInFolder = browser.rows();
+        check(rowsInFolder.size() >= 3 && rowsInFolder[0].folderOpen && rowsInFolder[0].heading == "Recorded" &&
+                  rowsInFolder[1].file && rowsInFolder[1].file->path == take && rowsInFolder[1].depth == 1 &&
+                  rowsInFolder[2].file && rowsInFolder[2].file->path == alternate && rowsInFolder[2].depth == 1 &&
+                  browser.list.getSelectedRow() == 1,
+              "SC-780: a project recording opens beside other takes outside the shared library");
+        browser.setCurrentProjectSnapshot(project);
+        check(std::ranges::none_of(browser.shown(), [&](const auto *file) { return file->path == alternate; }) &&
+                  std::ranges::count_if(browser.shown(), [&](const auto *file) { return file->path == take; }) == 1,
+              "SC-780: a refresh removes retired takes and lists the current take once");
+        browser.setHotSwap(std::nullopt);
+    }
     browser.search.setText("0001 lead", false);
     browser.search.onTextChange();
     std::filesystem::path audition;
