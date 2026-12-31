@@ -383,7 +383,7 @@ class AdiApplication final : public juce::JUCEApplication,
                              private juce::Timer,
                              private juce::ChangeListener {
     struct ProjectPluginLoad {
-        std::shared_ptr<LoadingGuard> guard = std::make_shared<LoadingGuard>(loadingMarkerFile());
+        std::shared_ptr<LoadingGuard> guard = std::make_shared<LoadingGuard>(loadingMarkerFile(), true);
         std::shared_ptr<PluginHoldOff> holdOff = std::make_shared<PluginHoldOff>();
     };
     struct ExportPicker {
@@ -2316,7 +2316,7 @@ class AdiApplication final : public juce::JUCEApplication,
             }
             std::string catalogueError;
             (void)loader_.hydrateCatalogue(catalogueError);
-            if (auto marker = LoadingGuard::read(open.plugins.guard->file()); marker && LoadingGuard::names(*marker, open.path)) {
+            if (auto marker = LoadingGuard::read(open.plugins.guard->file(), open.path)) {
                 open.crashed = std::move(marker);
                 open.plugins.holdOff->scope = PluginHoldOff::Scope::All;
             }
@@ -2427,8 +2427,10 @@ class AdiApplication final : public juce::JUCEApplication,
             clearProjectOpen();
             if (!install(file, false, std::move(next), std::move(plugins)))
                 return;
-            if (crashed)
+            if (crashed) {
+                LoadingGuard::clear(projectPlugins_.guard->file(), document_->store().path());
                 askHeldOff(*crashed);
+            }
             std::optional<std::string> recoveryNotice;
             if (auto take = std::exchange(startupTake_, {})) {
                 const bool started = document_->startTakeRecovery(*take);
@@ -2474,9 +2476,8 @@ class AdiApplication final : public juce::JUCEApplication,
         const juce::ScopedValueSetter<bool> installing(installingDocument_, true);
         const auto &path = document_->store().path();
         auto *guard = projectPlugins_.guard.get();
-        // A cancelled recovery open can leave a different project's marker for its next open.
-        const auto interrupted = LoadingGuard::read(guard->file());
-        const ScopedLoadingMarker marker(!interrupted || LoadingGuard::names(*interrupted, path) ? guard : nullptr, path);
+        // This launch writes its own marker even if another song is waiting for recovery.
+        const ScopedLoadingMarker marker(guard, path);
         if (const auto woke = document_->wakeMissingPlugins(); woke != 0 && root_)
             root_->say(woke == 1 ? std::string("A missing plug-in is installed now and loaded in its place.")
                                  : std::to_string(woke) + " missing plug-ins are installed now and loaded in their places.");

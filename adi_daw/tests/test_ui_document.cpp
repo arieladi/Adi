@@ -1793,6 +1793,51 @@ void heldOffAfterACrash(const std::filesystem::path &dir) {
     holdOff->scope = ui::PluginHoldOff::Scope::None;
     check(document->wakeMissingPlugins() == 1 && session.entryFor(4) && !session.entryFor(4)->placeholder,
           "held off: Load All loads Crashy too");
+
+    // Two live ADI instances must not mistake each other's active startup/load for a crash.
+    {
+        const auto multiDir = dir / "multi-instance-guard";
+        const auto sharedMarker = multiDir / "loading-project.json";
+        const auto song = multiDir / "SongA.adi";
+        auto first = std::make_unique<ui::LoadingGuard>(sharedMarker, true);
+        check(first->beginStartup().empty(), "multi-instance: first launch sees no prior crash");
+        first->step("song", "SongA.adi");
+        first->arm(song);
+        first->loading("clap", "test.crashy", "Crashy");
+        {
+            ui::LoadingGuard second(sharedMarker, true);
+            check(second.beginStartup().empty(),
+                  "multi-instance: second live instance does not report the first instance's load as a crash");
+            check(!ui::LoadingGuard::read(sharedMarker, song),
+                  "multi-instance: second live instance does not hold off plug-ins while the first is still loading");
+            second.started();
+            second.arm(song);
+            second.loading("clap", "test.other", "Other");
+            ui::LoadingGuard::clear(sharedMarker, song);
+            second.disarm();
+        }
+        // Destroy the first guard without disarming or finishing startup to simulate a hard crash.
+        first.reset();
+        ui::LoadingGuard recovery(sharedMarker, true);
+        const auto notice = recovery.beginStartup();
+        check(notice.find("Crashy") != std::string::npos && notice.find("SongA.adi") != std::string::npos,
+              "multi-instance: once the first instance crashes, the next launch reports its crash notice");
+        const auto abandoned = ui::LoadingGuard::read(sharedMarker, song);
+        check(abandoned && ui::LoadingGuard::names(*abandoned, song) && abandoned->uid == "test.crashy",
+              "multi-instance: a crashed instance's song still triggers plug-in hold-off");
+        const auto other = multiDir / "SongB.adi";
+        {
+            ui::LoadingGuard legacy(sharedMarker);
+            legacy.arm(other);
+        }
+        ui::LoadingGuard::clear(sharedMarker, song);
+        check(ui::LoadingGuard::read(sharedMarker, other).has_value(),
+              "multi-instance: recovery leaves a different song's legacy marker intact");
+        ui::LoadingGuard::clear(sharedMarker, other);
+        check(!ui::LoadingGuard::read(sharedMarker, song),
+              "multi-instance: clearing after held-off recovery removes the abandoned marker");
+        recovery.started();
+    }
 }
 
 // SC-325: the expression route remembered for a plug-in is the one its next instance starts with, on the
