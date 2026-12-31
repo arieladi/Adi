@@ -3883,3 +3883,7 @@ The focused run failed 16 checks before the fix and passed all 13,387 after it. 
 Both formats of both frozen editor builds passed all 40 off-screen placements with simulated work areas at 100, 125, 150, 175 and 200 percent on one and two screens. At 150 percent the measured 1268 by 654 frame starts 12 across and 18 down within 1280 by 672 logical pixels. Oversized frames at 175 and 200 percent keep their size and reachable controls.
 
 For win: codex/plugin-window-fits at 1062ba85f0e234867aba1e9d50686579354ae7f4 is ready
+
+## Looped Warp display · l-builder-d · 31 December 2026
+
+CLAIMED SC-728, l-builder-d, 2026-12-31 · codex/warp-loop-display. Match the waveform, loop seams and Sample Editor to musical repeats after tempo changes. Keep physical loops on their existing clock. Planned 35 source lines and 55 test lines.
