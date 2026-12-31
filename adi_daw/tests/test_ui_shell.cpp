@@ -34318,6 +34318,17 @@ void locators(AppCommands &commands, const std::filesystem::path &dir) {
         root.frame();
         check(!located()[0].colour, "and no colour before it");
         arrangement.selectedLocator = 0;
+
+        // A very long locator name must stay bounded so it cannot span the Scrub Area and steal hits.
+        const float startX = static_cast<float>(lanes.x(2 * bar));
+        check(root.renameLocator(id, std::string(120, 'W')), "rename locator to a very long label");
+        root.frame();
+        check(scrub.locatorAt(startX + 4.f) == id && scrub.locatorAt(startX + 219.f) == id &&
+                  scrub.locatorAt(startX + 221.f) == 0,
+              "long locator hit box is capped at 220 px");
+        check(root.command(AppCommands::Undo), "undo the long locator rename");
+        root.frame();
+        check(located()[0].name == "1", "Undo restores the locator's original name");
     }
     {
         const auto savedStep = step();

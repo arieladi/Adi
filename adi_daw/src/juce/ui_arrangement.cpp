@@ -396,8 +396,11 @@ juce::Rectangle<float> ScrubArea::markerBox(const textproj::Meter &m) const {
     return {x, kBraceHeight, w, 15.f}; // under the loop brace
 }
 juce::Rectangle<float> ScrubArea::locatorBox(const Locator &l) const {
+    constexpr float kMaxLocatorWidth = 220.f;
     const float x = static_cast<float>(view.geometry.x(l.pos));
-    const float w = 18.f + juce::GlyphArrangement::getStringWidth(look::font(look::fontBody), juce::String::fromUTF8(l.name.c_str()));
+    const float w = std::min(kMaxLocatorWidth,
+                             18.f + juce::GlyphArrangement::getStringWidth(look::font(look::fontBody),
+                                                                           juce::String::fromUTF8(l.name.c_str())));
     return {x, kBraceHeight, w, 15.f};
 }
 std::int64_t ScrubArea::locatorAt(float x) const {
@@ -559,8 +562,8 @@ void ScrubArea::paint(juce::Graphics &g) {
             g.setColour(look::separator);
             g.strokePath(mark, juce::PathStrokeType(1.f));
             g.setColour(look::text);
-            g.drawText(juce::String::fromUTF8(l.name.c_str()), box.withTrimmedLeft(13.f), juce::Justification::centredLeft,
-                       false);
+            g.drawText(juce::String::fromUTF8(l.name.c_str()), box.withTrimmedLeft(13.f).withTrimmedRight(3.f),
+                       juce::Justification::centredLeft, true);
         }
 }
 void ScrubArea::mouseEnter(const juce::MouseEvent &e) { mouseMove(e); }
