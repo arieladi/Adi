@@ -58,7 +58,8 @@ bool sameStructure(const ParameterPublication *a, const ParameterPublication *b)
         if (x.id != y.id || x.track != y.track || x.chain != y.chain || x.instance != y.instance ||
             x.name != y.name || x.uid != y.uid || x.plugin != y.plugin ||
             x.available != y.available || x.enabled != y.enabled ||
-            x.playingEnabled != y.playingEnabled || x.instrument != y.instrument)
+            x.playingEnabled != y.playingEnabled || x.instrument != y.instrument || x.rack != y.rack ||
+            containsMixFunction(x) != containsMixFunction(y))
             return false;
     }
     return true;
@@ -596,7 +597,7 @@ void StackTab::refreshRows(const SnapshotReader &reader, stack::TimeMs time) {
             for (const auto &d : *state_->publication)
                 state_->chain.push_back({d.track, d.id, d.instance,
                     d.plugin ? stack::ItemClass::Plugin : stack::ItemClass::View, d.name, d.available, d.enabledNow(),
-                    !d.plugin && mix::functionForUid(d.uid) != nullptr, d.plugin || folded.contains(d.id)});
+                    containsMixFunction(d), d.plugin || folded.contains(d.id)});
         stack::tracksFromSnapshot(reader, root.arrangement.geometry, provider(), state_->chain, state_->input);
         effects(model().setRows(state_->input.input(generation, state_->revision), time), false);
         if (!alive || state_->frame != frame || state_->layout != layout) return;

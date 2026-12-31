@@ -4236,11 +4236,25 @@ bool DeviceChainStrip::moveDroppedDevice(const SourceDetails &details, std::int6
     root.say("Devices move in the application.");
     return false;
 }
-bool DeviceChainStrip::hasFunction(mix::Function kind) const {
-    if (presented) for (const auto &d : *presented)
-        if (d.track == selectedTrack && !d.plugin)
-            if (const auto *info = mix::functionForUid(d.uid); info && info->kind == kind) return true;
+bool containsMixFunction(const DevicePanelData &device, std::optional<mix::Function> kind) {
+    if (!device.plugin)
+        if (const auto *info = mix::functionForUid(device.uid); info && (!kind || info->kind == *kind))
+            return true;
+    for (const auto &chain : device.rackChains)
+        for (const auto &child : chain.devices)
+            if (containsMixFunction(child, kind))
+                return true;
     return false;
+}
+namespace {
+bool trackHasFunction(const ParameterPublication &devices, std::int64_t track, mix::Function kind) {
+    return std::any_of(devices.begin(), devices.end(), [&](const auto &device) {
+        return device.track == track && containsMixFunction(device, kind);
+    });
+}
+} // namespace
+bool DeviceChainStrip::hasFunction(mix::Function kind) const {
+    return presented && trackHasFunction(*presented, selectedTrack, kind);
 }
 juce::PopupMenu DeviceChainStrip::functionMenu() {
     const auto safe = SafePointer<DeviceChainStrip>(this);
@@ -4260,10 +4274,7 @@ juce::PopupMenu DeviceChainStrip::functionMenuFor(std::int64_t track,
         return menu;
     for (const auto &info : mix::functionCatalog()) {
         const auto present = [track, kind = info.kind](const auto &feed) {
-            return feed && std::any_of(feed->begin(), feed->end(), [&](const auto &d) {
-                       const auto *function = !d.plugin ? mix::functionForUid(d.uid) : nullptr;
-                       return d.track == track && function && function->kind == kind;
-                   });
+            return feed && trackHasFunction(*feed, track, kind);
         };
         const bool exists = present(shown);
         const auto availability = functionAvailability
@@ -5013,10 +5024,8 @@ bool DeviceChainStrip::editExpected(const DevicePanelData &expected, const std::
         return guardedGesture(expected.id, parameter, kind, value, expected.runtime, expected.instance);
     const auto latest = publication ? publication() : nullptr;
     if (!latest) return false;
-    const auto found = std::find_if(latest->begin(), latest->end(), [&](const auto &d) {
-        return d.id == expected.id && d.instance == expected.instance && d.available;
-    });
-    if (found == latest->end()) return false;
+    const auto *found = publishedDevice(*latest, expected.id, expected.instance);
+    if (!found || !found->available) return false;
     if (guardedGesture)
         return guardedGesture(expected.id, parameter, kind, value, expected.runtime, expected.instance);
     // Component/fake-host clients may not expose a Session token. Their publication stamp is

@@ -17,6 +17,7 @@
 #include <string_view>
 #include <utility>
 namespace adi::ui {
+bool containsMixFunction(const DevicePanelData &, std::optional<mix::Function> kind = {});
 // A view that draws on its window's frame clock and never drives its own repaint
 // (ADR-0180 d1): the floating host calls frame() from the window's VBlank.
 class ClockedView : public juce::Component {

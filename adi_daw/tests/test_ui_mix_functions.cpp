@@ -940,6 +940,106 @@ void functions(AppCommands &commands, const std::filesystem::path &directory) {
     check(additions == beforeForeign + 1, "expired foreign add-menu owner cannot add later");
     peer.removeChildComponent(&root); peer.removeFromDesktop();
 }
+void mixFunctionInsideRack(AppCommands &commands, const std::filesystem::path &directory) {
+    std::string error;
+    auto document = ProjectDocument::open(directory / "function-in-rack.adi", true, {}, error);
+    check(document != nullptr, "nested mix function project opens");
+    if (!document) return;
+    auto window = std::make_unique<AdiRootComponent>(document->view(), document->ops(), document->mailbox(), commands,
+                          document->views(), document->sessionState(), "function-in-rack");
+    auto &root = *window;
+    root.setSize(1200, 800);
+    UiPeerRoot peer;
+    peer.setSize(1200, 800); peer.setVisible(true); peer.addToDesktop(0);
+    peer.addAndMakeVisible(root);
+    root.arrangement.geometry.selection.track = 2;
+
+    DevicePanelData rack;
+    rack.id = 50; rack.track = 2; rack.chain = 22; rack.instance = 70;
+    rack.rack = true; rack.available = false; rack.enabled = true; rack.name = "FX Rack";
+    auto limiter = makePanel(20, false, "Limiter");
+    limiter.chain = 51;
+    rack.rackChains.push_back({51, "Chain 1", {limiter}, {}, false, {}});
+    rack.chains.push_back({51, "Chain 1", {}});
+    auto publication = std::make_shared<ParameterPublication>();
+    publication->push_back(rack);
+
+    auto &strip = root.devices;
+    strip.setVisible(true);
+    strip.publication = [&] { return publication; };
+    strip.targetCurrent = [&](std::int64_t device, const engine::DeviceRuntimeToken &, std::uint64_t stamp) {
+        const auto *found = publishedDevice(*publication, device, stamp);
+        return found != nullptr && (found->available || found->rack);
+    };
+    std::vector<Event> events;
+    strip.guardedGesture = [&](std::int64_t device, const std::string &parameter, engine::ParamEventKind kind,
+                                double value, const engine::DeviceRuntimeToken &, std::uint64_t stamp) {
+        events.push_back({device, kind, stamp, value, parameter});
+        return true;
+    };
+    strip.functionAvailability = [](mix::Function kind) {
+        return kind == mix::Function::Limiter || kind == mix::Function::Eq
+            ? mix::Availability{true, {}} : mix::Availability{false, "Core pending"};
+    };
+    strip.addFunction = [](mix::Function, std::int64_t) { return true; };
+
+    strip.frame(2);
+    check(strip.hasFunction(mix::Function::Limiter),
+          "DeviceChainStrip detects a native Mix View function nested inside a Rack chain");
+    const auto menu = menuItems(strip.functionMenu());
+    check(menu.size() == 5 && menu[4].ticked && !menu[4].enabled,
+          "Add Mix View Function menu ticks and disables a function already inside a Rack chain");
+
+    // Open the nested rack chain via the public device menu and edit the Limiter's control.
+    const auto devicesMenu = strip.deviceMenu();
+    bool revealed = false;
+    for (juce::PopupMenu::MenuItemIterator it(devicesMenu); it.next();) {
+        if (!it.getItem().subMenu) continue;
+        for (juce::PopupMenu::MenuItemIterator chainIt(*it.getItem().subMenu); chainIt.next();) {
+            if (!chainIt.getItem().subMenu) continue;
+            for (juce::PopupMenu::MenuItemIterator childIt(*chainIt.getItem().subMenu); childIt.next();) {
+                if (childIt.getItem().text == "Limiter" && childIt.getItem().action) {
+                    childIt.getItem().action();
+                    revealed = true;
+                }
+            }
+        }
+    }
+    check(revealed && strip.panels.size() == 2 && strip.panels[1]->id == 20,
+          "revealing the nested chain displays the Rack and its nested Limiter");
+    if (strip.panels.size() == 2 && !strip.panels[1]->controls.empty()) {
+        auto *control = strip.panels[1]->controls.front().get();
+        control->slider.onDragStart();
+        control->slider.setValue(.6, juce::sendNotificationSync);
+        control->slider.onDragEnd();
+    }
+    check(events.size() == 3 && events[0].device == 20 && events[0].kind == engine::ParamEventKind::Begin &&
+              events[1].kind == engine::ParamEventKind::Value && events[2].kind == engine::ParamEventKind::End &&
+              std::abs(events[2].value - .6) < 1e-6,
+          "editing a native Mix View function inside a Rack delivers Begin/Value/End gestures");
+
+    auto &stack = root.mixViewPanel.stack;
+    stack::TimeMs frameTime = 100;
+    stack.clock = [&] { return frameTime; };
+    root.chooseMixViewTab(static_cast<int>(MixViewPanel::Tab::Stack));
+    root.setMixView(true, false);
+    stack.model().setChannelScope(stack::ChannelScope::WithTools, frameTime);
+    root.frame();
+    stack.frameAt(root.reader(), frameTime += 20);
+    check(stack.model().shownIndex(2).has_value(),
+          "Mix View With tools scope retains a channel whose native Mix View function sits inside a Rack");
+    const auto withLimiter = publication;
+    publication = std::make_shared<ParameterPublication>(*withLimiter);
+    publication->front().rackChains.front().devices.clear();
+    stack.frameAt(root.reader(), frameTime += 20);
+    check(!stack.model().shownIndex(2).has_value(),
+          "With tools drops the track after removing only its nested function");
+    publication = withLimiter;
+    stack.frameAt(root.reader(), frameTime += 20);
+    check(stack.model().shownIndex(2).has_value(),
+          "With tools sees the restored function without a new rack instance");
+    peer.removeChildComponent(&root); peer.removeFromDesktop();
+}
 void processingIssuePresentation(AppCommands &commands, const std::filesystem::path &directory) {
     std::string error;
     auto document = ProjectDocument::open(directory / "processing-issue.adi", true, {}, error);
@@ -3234,6 +3334,7 @@ int main() {
     callbackKeys(commands, temporary.path());
     callbackAnalyzerRateChange(temporary.path());
     functions(commands, temporary.path());
+    mixFunctionInsideRack(commands, temporary.path());
     processingIssuePresentation(commands, temporary.path());
     parameterPages(commands, temporary.path());
     stackEqSpectrum(commands, temporary.path());
