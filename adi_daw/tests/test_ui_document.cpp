@@ -14226,7 +14226,7 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
         return std::nullopt;
     };
     const auto runCase = [&](const char *mode, const char *slug, bool mixed, bool loop, bool corruptTail,
-                             bool emptyAudio = false, bool instrument = false) {
+                             bool emptyAudio = false, bool instrument = false, bool deferred = false) {
         std::string error;
         const std::string_view scenario(mode);
         const bool unnamed = scenario == "new-midi" || scenario == "new-mixed";
@@ -14287,11 +14287,18 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
                            : "SC-680: launch discovery finds interrupted MIDI-only take");
         if (!found)
             return;
-        auto doc = ui::ProjectDocument::open(project, false, {}, error);
+        if (deferred) {
+            auto ordinary = ui::ProjectDocument::open(project, false, {}, error);
+            if (!ordinary) throw std::runtime_error(error);
+            check(ordinary->takeSnapshot("Saved in place", 1000000, 0).ok &&
+                      ordinary->store().db().execAndGet("SELECT count(*) FROM history_snapshots WHERE auto=0").getInt() > 0,
+                  "SC-1734: the original unnamed song was saved in place after Not Now");
+        }
+        auto doc = ui::ProjectDocument::open(deferred ? fs::canonical(project) : project, false, {}, error);
         check(doc != nullptr, "SC-680: reopen project for recovery");
         if (!doc)
             return;
-        if (unnamed) {
+        if (unnamed && !deferred) {
             const auto alias = project.parent_path() / "." / project.filename();
             auto aliasDoc = ui::ProjectDocument::open(alias, false, {}, error);
             check(aliasDoc && found->untitledSource &&
@@ -14300,8 +14307,9 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
         }
         const auto firstSave = doc->untitledAtOpen(false, &*found);
         std::error_code identityError;
-        check(unnamed ? firstSave && firstSave == media::readFileIdentity(project, identityError) : !firstSave,
-              unnamed ? "SC-743: recovering an unnamed song restores first Save for the original file"
+        check(unnamed && !deferred ? firstSave && firstSave == media::readFileIdentity(project, identityError) : !firstSave,
+              deferred ? "SC-1734: a user snapshot protects the saved song when recovery is deferred"
+              : unnamed ? "SC-743: recovering an unnamed song restores first Save for the original file"
                       : "SC-743: recovery of a named song still offers a snapshot, even when called Untitled");
         check(!doc->untitledAtOpen(false, nullptr), "SC-743: an ordinary open does not infer first Save from the name");
         if (unnamed && firstSave) {
@@ -14394,7 +14402,7 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
               "SC-680: recovered MIDI take is never placed twice");
         check(!findTakeIn(workFolder).has_value(),
               "SC-680: launch discovery no longer offers an already-recovered MIDI take");
-        if (unnamed) {
+        if (unnamed && !deferred) {
             check(doc->ops().redo().ok && doc->synchronise(), "SC-1731: redo the recovered take before first Save");
             const auto named = dir / (std::string(slug) + "-saved") / "Saved.adi";
             fs::create_directories(named.parent_path());
@@ -14423,6 +14431,7 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
     runCase("new-midi", "sc743-new-midi", false, false, false);
     runCase("new-mixed", "sc743-new-mixed", true, false, false);
     runCase("named-midi", "sc743-named-midi", false, false, false);
+    runCase("new-midi", "sc1734-deferred", false, false, false, false, false, true);
 }
 
 static bool documentLifetime(test::TempDirectory &temp);

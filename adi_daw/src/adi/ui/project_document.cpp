@@ -6541,9 +6541,16 @@ std::optional<media::FileIdentity> ProjectDocument::untitledAtOpen(
     // First Save can retire the source. A name or project UUID alone also fits a saved copy.
     if (!startupTake || !startupTake->untitledSource || store_->readOnly() || !store_->fileLease_ ||
         store_->fileLease_->identity() != *startupTake->untitledSource || store_->projectFileMoved() ||
-        startupTake->projectUuid.empty() || store_->projectUuid() != startupTake->projectUuid ||
-        deviceCopyIdentity() != startupTake->sourceProject)
+        startupTake->projectUuid.empty() || store_->projectUuid() != startupTake->projectUuid)
         return std::nullopt;
+    try {
+        // A user may have deferred recovery and saved in place since the crash.
+        if (deviceCopyIdentity() != startupTake->sourceProject ||
+            store_->db().execAndGet("SELECT EXISTS(SELECT 1 FROM history_snapshots WHERE auto=0)").getInt() != 0)
+            return std::nullopt;
+    } catch (const SQLite::Exception &) {
+        return std::nullopt;
+    }
     return startupTake->untitledSource;
 }
 bool ProjectDocument::startTakeRecovery(const engine::recording_recovery::LaunchTake &take) {
