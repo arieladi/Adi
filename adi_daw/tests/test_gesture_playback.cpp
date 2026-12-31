@@ -697,7 +697,8 @@ void rebuildAcrossGesture(Precision precision) {
         f.cancel(*volume, "cancel volume drag after frozen rebuilds");
         auto delay = f.begin(g::scalarProducer({g::ScalarKind::TrackDelay, 1}), g::Strategy::Structural);
         f.update(*delay, std::make_unique<g::ScalarInput>(-21), "Track Delay preview with frozen track");
-        check(f.session.graph().currentGraph()->latencySamples() == 21,
+        // The delay is counted at the song rate of 48 kHz; the device runs at 96 kHz here.
+        check(f.session.graph().currentGraph()->latencySamples() == 42,
               "Track Delay preview applies latency with a frozen track present");
         f.session.prepare(48000, 64);
         check(f.session.error().empty() && f.session.live() && f.session.spec().sampleRate == 48000 &&
@@ -1640,9 +1641,15 @@ void frozenForeignAdoption(Precision precision) {
         loopEdit.payload = {{"id", 4}, {"on", true}, {"start", 0}, {"length", 48048}};
         require(OpJournal(*f.store).commit(loopEdit).ok, "commit clip loop on unfrozen track during drag");
         check(f.coordinator->drain(800).status.ok(), "adopt unfrozen clip loop while another track is frozen");
-        // The running readers keep playing until the new pages are loaded, however long the disk takes.
-        check(f.session.clips() && f.session.clips()->prime(std::chrono::seconds(60)),
-              "the looped clip's pages load before listening");
+        // The running readers keep playing until the new pages are there; this driver outruns the disk worker.
+        const auto loaded = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        while (f.session.graph().adoptedTransportState() != f.session.graph().currentTransportState() &&
+               std::chrono::steady_clock::now() < loaded) {
+            f.block(0, 0, false, "take over the looped clip");
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        check(f.session.graph().adoptedTransportState() == f.session.graph().currentTransportState(),
+              "the looped clip takes over once its pages are loaded");
         f.notes({100, 300, 500}, "looped MIDI is audible while the gesture is still held");
         const auto committed = volume->commit();
         check(committed.status.ok() && committed.durable && committed.durable->ok,
