@@ -8479,7 +8479,22 @@ bool AdiRootComponent::setKeepMonitoringLatency(std::int64_t track, bool on) {
     const auto *t = current ? current->findTrack(track) : nullptr;
     if (t == nullptr)
         return fail("That track is gone.");
+    if (t->frozen || t->frozenByGroup != 0)
+        return false; // The track may have frozen while the monitor menu was open.
+    // SC-766: the Track Options button and In/Auto menu share one undo step.
     auto edit = ::adi::ui::setKeepMonitoringLatency(*t, on);
+    const auto selected = arrangement.geometry.selectedTracks(reader());
+    if (selected.size() > 1 && std::find(selected.begin(), selected.end(), track) != selected.end()) {
+        for (const auto id : selected) {
+            if (id == track)
+                continue;
+            const auto *other = current->findTrack(id);
+            if (!other || !armable(*other) || other->frozen || other->frozenByGroup != 0)
+                continue;
+            auto change = ::adi::ui::setKeepMonitoringLatency(*other, on);
+            edit.ops.insert(edit.ops.end(), std::make_move_iterator(change.ops.begin()), std::make_move_iterator(change.ops.end()));
+        }
+    }
     return edit.ops.empty() || submitEdits(std::move(edit.ops));
 }
 bool AdiRootComponent::toggleSoloInPlace() {

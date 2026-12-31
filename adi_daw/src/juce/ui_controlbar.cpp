@@ -7,6 +7,7 @@
 #include "ui_shell.hpp"
 #include "ui_value_entry.hpp"
 #include "adi/ui/tempo_edits.hpp"
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -351,6 +352,13 @@ void BarItem::setText(const juce::String &t) {
         repaint();
     }
 }
+void BarItem::setCpuLevels(int average, int current) {
+    if (averageLevel_ == average && currentLevel_ == current)
+        return;
+    averageLevel_ = average;
+    currentLevel_ = current;
+    repaint();
+}
 void BarItem::clicked(const juce::ModifierKeys &modifiers) {
     if (onModifiedClick)
         onModifiedClick(modifiers);
@@ -410,6 +418,19 @@ void BarItem::paintButton(juce::Graphics &g, bool over, bool down) {
             g.fillRoundedRectangle(r, look::radiusControl);
         else
             g.fillRect(r);
+    }
+    if (averageLevel_ >= 0 || currentLevel_ >= 0) {
+        g.setColour(look::accent.withAlpha(.5f));
+        const auto fillLevel = [&](juce::Rectangle<float> row, int percent) {
+            g.fillRect(row.withWidth(row.getWidth() * static_cast<float>(std::min(percent, 100)) / 100.f));
+        };
+        auto area = r;
+        if (averageLevel_ >= 0 && currentLevel_ >= 0) {
+            // Leave one row between the two readings even when the levels coincide.
+            fillLevel(area.removeFromTop(std::floor(r.getHeight() * .5f)), averageLevel_);
+            area.removeFromTop(1.f);
+        }
+        fillLevel(area, currentLevel_ >= 0 ? currentLevel_ : averageLevel_);
     }
     auto content = r;
     if (dropdown) {
@@ -1165,14 +1186,18 @@ void TransportBar::refresh() {
 }
 void TransportBar::refreshCpuMeter() {
     const auto overloaded = cpuLoad_ && (cpuLoad_->missedDeadline || cpuLoad_->current > 1.f);
-    setCpuOverload(cpuMode_ != CpuMode::Off && overloaded && root_.commandSettings().get("audio.warnOnCurrentCpuOverload") == true);
-    int percent = -1;
-    if (cpuLoad_ && cpuMode_ != CpuMode::Off) {
-        const double fraction = cpuMode_ == CpuMode::Current ? cpuLoad_->current : cpuLoad_->average;
-        if (std::isfinite(fraction) && fraction >= 0)
-            percent = static_cast<int>(std::min(std::round(100. * fraction),
-                                                static_cast<double>((std::numeric_limits<int>::max)())));
-    }
+    setCpuOverload((showAverage_ || showCurrent_) && overloaded &&
+                   root_.commandSettings().get("audio.warnOnCurrentCpuOverload") == true);
+    const auto toPercent = [](double fraction) {
+        if (!std::isfinite(fraction) || fraction < 0.)
+            return -1;
+        return static_cast<int>(std::min(std::round(100. * fraction),
+                                         static_cast<double>((std::numeric_limits<int>::max)())));
+    };
+    const auto average = showAverage_ && cpuLoad_ ? toPercent(cpuLoad_->average) : -1;
+    const auto current = showCurrent_ && cpuLoad_ ? toPercent(cpuLoad_->current) : -1;
+    cpu.setCpuLevels(average, current);
+    const auto percent = textCurrent_ ? current : average;
     if (percent != shownCpuPercent_) {
         shownCpuPercent_ = percent;
         cpu.setText(percent < 0 ? juce::String{} : juce::String(percent) + " %");
@@ -1253,17 +1278,27 @@ void TransportBar::setCpuOverload(bool on) {
 juce::PopupMenu TransportBar::cpuMenu() {
     juce::PopupMenu menu;
     const juce::Component::SafePointer<TransportBar> safe(this);
-    auto addMode = [&](const char *label, CpuMode mode) {
-        menu.addItem(label, true, cpuMode_ == mode, [safe, mode] {
-            if (safe) {
-                safe->cpuMode_ = mode;
-                safe->refreshCpuMeter();
-            }
-        });
-    };
-    addMode("Average", CpuMode::Average);
-    addMode("Current", CpuMode::Current);
-    addMode("Off", CpuMode::Off);
+    // SC-768: independent levels, one number. Show the newly enabled level or the one left on.
+    menu.addItem("Average", true, showAverage_, [safe] {
+        if (safe) {
+            safe->showAverage_ = !safe->showAverage_;
+            safe->textCurrent_ = !safe->showAverage_ && safe->showCurrent_;
+            safe->refreshCpuMeter();
+        }
+    });
+    menu.addItem("Current", true, showCurrent_, [safe] {
+        if (safe) {
+            safe->showCurrent_ = !safe->showCurrent_;
+            safe->textCurrent_ = safe->showCurrent_;
+            safe->refreshCpuMeter();
+        }
+    });
+    menu.addItem("Off", true, !showAverage_ && !showCurrent_, [safe] {
+        if (safe) {
+            safe->showAverage_ = safe->showCurrent_ = safe->textCurrent_ = false;
+            safe->refreshCpuMeter();
+        }
+    });
     menu.addSeparator();
     const bool warn = root_.commandSettings().get("audio.warnOnCurrentCpuOverload") == true;
     menu.addItem("Warn on Current CPU Overload", true, warn, [safe, warn] {
