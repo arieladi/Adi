@@ -17,13 +17,13 @@ std::int64_t TransportMailbox::locateSample(const engine::TempoMap &tempo, std::
     const auto sample = tempo.ticksToSeconds(tick) * rate;
     if (!std::isfinite(sample) || sample <= 0) return 0;
     constexpr auto limit = std::numeric_limits<std::int64_t>::max();
-    return sample >= static_cast<double>(limit) ? limit : static_cast<std::int64_t>(sample);
+    return sample >= static_cast<double>(limit) ? limit : static_cast<std::int64_t>(std::llround(sample));
 }
 std::int64_t TransportMailbox::continueTick(const engine::TempoMap &tempo, double rate) const noexcept {
     if (!(rate > 0)) return 0;
     const auto sample = continuePosition_.load(std::memory_order_relaxed);
     const auto tick = tempo.secondsToTicks(static_cast<double>(sample) / rate);
-    // A Locate truncates to a sample. Choose the tick on the resume side of that boundary.
+    // Choose a tick that rounds back to the saved sample, including when the inverse floors just below it.
     return tick < std::numeric_limits<std::int64_t>::max() && locateSample(tempo, tick, rate) < sample ? tick + 1 : tick;
 }
 namespace {

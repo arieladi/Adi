@@ -1554,6 +1554,8 @@ class AdiRootComponent final : public juce::Component,
     DensityId appliedDensity_ = DensityId::Compact;
     void applyInfoAnalyserMode();
     std::int64_t position_ = 0;
+    std::int64_t locatedSample_ = 0;
+    std::optional<std::int64_t> locatedTick_;
     double sampleRate_ = 0; // the device's granted rate, once a driver runs
     float interfaceZoom_ = 1;
     std::optional<std::string> zoomDisplay_; // the display the zoom was last followed on

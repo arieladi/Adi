@@ -3855,6 +3855,52 @@ void controlBarFeedback(const std::filesystem::path &dir) {
     }
     check(configured && engineToggled, "SC-669: the CPU menu reaches Audio Engine On and Configure Audio");
 }
+void locateExactBarAtNon120Bpm(AppCommands &commands, const std::filesystem::path &dir) {
+    StoreError error{};
+    auto store = Store::createEmpty(dir / "locate-exact-bar.adi", error);
+    check(store != nullptr, "the non-120 BPM locate project opens");
+    if (!store)
+        return;
+    constexpr std::int64_t q = textproj::kPPQ;
+    store->db().exec("INSERT INTO project(id,name,sample_rate) VALUES(1,'Locate',48000);"
+                     "INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,140.0,0),(46126080,100.0,0);"
+                     "INSERT INTO time_signature_map(pos_ticks,numerator,denominator) VALUES(0,4,4),(46126080,3,4);");
+    engine::ProjectView view;
+    view.refresh(*store);
+    OpSubmitter submitter(*store, view);
+    TransportMailbox mailbox;
+    mailbox.setSampleRate(48000.);
+    engine::Transport driver;
+    ViewStateStore persistence(*store);
+    SessionState session(*store);
+    AdiRootComponent root(view, submitter, mailbox, commands, persistence, session, "locate-exact-bar");
+    root.setSize(1440, 900);
+    root.frame();
+    const auto settle = [&] {
+        mailbox.drain(driver);
+        mailbox.publish(driver);
+        root.frame();
+    };
+    check(root.setPositionAt("2.1.1"), "locate Bar 2 at 140 BPM");
+    settle();
+    check(driver.position() == 82286 && root.timelineTick() == 4 * q && root.transport.position.text == "2.  1.  1",
+          "locate rounds to the nearest sample and displays exact Bar 2");
+    check(root.setPositionAt("3.1.1"), "locate Bar 3 at 140 BPM");
+    settle();
+    check(driver.position() == 164571 && root.timelineTick() == 8 * q && root.transport.position.text == "3.  1.  1" &&
+              std::abs(root.bpm() - 100.) < 1.e-9,
+          "Bar 3 keeps exact 3.1.1 readout and Bar 3 tempo when its sample rounds down");
+    check(root.command(AppCommands::AddLocator) && view.current()->markers.size() == 1 &&
+              view.current()->markers.front()->posTicks == 8 * q,
+          "Add Locator at Bar 3 lands on exact tick 8*q");
+    check(root.setMeterAtPlay("5/4") && meterAt(0, view.current()->meters).numerator == 4 &&
+              meterAt(8 * q, view.current()->meters).numerator == 5,
+          "Control Bar signature edit at Bar 3 edits Bar 3 rather than Bar 1");
+    driver.locate(164572);
+    mailbox.publish(driver);
+    root.frame();
+    check(root.timelineTick() > 8 * q, "advancing playback releases the located tick");
+}
 void controlBarAdjustments(AppCommands &commands, const std::filesystem::path &dir) {
     StoreError error{};
     auto store = Store::createEmpty(dir / "control-bar-adjustments.adi", error);
@@ -22325,7 +22371,7 @@ void clipViewScrubArea(AppCommands &commands, const std::filesystem::path &dir) 
     };
     const auto expected = [&](juce::Point<float> at, juce::Rectangle<int> area) {
         const auto tick = editor.time.tick(static_cast<double>(at.x) - area.getX());
-        return static_cast<std::int64_t>(root.reader().tempo()->ticksToSeconds(tick) * 48000.);
+        return static_cast<std::int64_t>(std::llround(root.reader().tempo()->ticksToSeconds(tick) * 48000.));
     };
     check(strip.getHeight() > 0 && strip.getY() == editor.rulerArea().getBottom() &&
               strip.getBottom() == editor.stretchArea().getY(), "the scrub strip sits below the ruler above the editing controls");
@@ -47582,7 +47628,7 @@ void recordWaitsForPlay(AppCommands &commands, settings::AppSettings &settings, 
 
     record.clicked(shift);
     const auto tempo = document->view().current()->tempo;
-    const auto scrubSample = static_cast<std::int64_t>(tempo->ticksToSeconds(3840) * mailbox.sampleRate());
+    const auto scrubSample = static_cast<std::int64_t>(std::llround(tempo->ticksToSeconds(3840) * mailbox.sampleRate()));
     check(root.playFrom(3840), "scrub playback also consumes a waiting Record");
     block();
     check(starts == 5 && startedAt == 3840 && document->recording() && mailbox.position() == scrubSample + io.frames,
@@ -57968,16 +58014,16 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
         const auto right = juce::Point<float>{static_cast<float>(song.getWidth()) * .7f, y};
         check(song.tickAt(static_cast<float>(song.getWidth())) == 48 * textproj::kPPQ,
               "the seekable overview includes an authored loop beyond the clips");
-        const auto from = static_cast<std::int64_t>(root.current()->tempo->ticksToSeconds(song.tickAt(right.x)) *
-                          mailbox.sampleRate());
+        const auto from = static_cast<std::int64_t>(std::llround(
+            root.current()->tempo->ticksToSeconds(song.tickAt(right.x)) * mailbox.sampleRate()));
         song.mouseDown(pressAt(song, left, juce::ModifierKeys::leftButtonModifier));
         song.mouseDrag(pressAt(song, right, juce::ModifierKeys::leftButtonModifier));
         check(!mailbox.desiredPlaying(), "a held song drag previews without starting transport");
         song.mouseUp(pressAt(song, right));
         mailbox.drain(driver);
         check(driver.playing() && driver.position() == from, "song drag release starts playback at the released tick");
-        const auto jump = static_cast<std::int64_t>(root.current()->tempo->ticksToSeconds(song.tickAt(left.x)) *
-                          mailbox.sampleRate());
+        const auto jump = static_cast<std::int64_t>(std::llround(
+            root.current()->tempo->ticksToSeconds(song.tickAt(left.x)) * mailbox.sampleRate()));
         song.mouseDown(pressAt(song, left, juce::ModifierKeys::leftButtonModifier));
         song.mouseUp(pressAt(song, left));
         mailbox.drain(driver);
@@ -63271,6 +63317,7 @@ int main(int argc, char **argv) {
         runFixture("transport", "deviceOutputGrantPublication", deviceOutputGrantPublication);
         runFixture("transport", "missingCueOutputStatus", [&] { missingCueOutputStatus(commands, temp.path()); });
         runFixture("transport", "liveParity", [&] { liveParity(commands, temp.path(), write); });
+        runFixture("transport", "locateExactBarAtNon120Bpm", [&] { locateExactBarAtNon120Bpm(commands, temp.path()); });
         runFixture("transport", "controlBarAdjustments", [&] { controlBarAdjustments(commands, temp.path()); });
         runFixture("transport", "lateBlockInfo", [&] { lateBlockInfo(temp.path()); });
         runFixture("transport", "controlBarFeedback", [&] { controlBarFeedback(temp.path()); });
