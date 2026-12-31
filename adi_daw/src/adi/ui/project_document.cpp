@@ -1357,8 +1357,10 @@ ProjectDocument::HistoryReload ProjectDocument::reopenAtStoredHistory(HistoryRes
     const auto opening = store_->openingHistory();
     const auto reopen = [&](std::string& error) {
         auto document = open(store_->path(), false, renderLoader_, error, nullptr, {}, automationArmed());
-        if (document && opening)
-            document->store_->retainOpeningHistory(opening->seq);
+        if (document) {
+            document->store_->inheritUntitledLease(*store_);
+            if (opening) document->store_->retainOpeningHistory(opening->seq);
+        }
         return document;
     };
     out.document = reopen(out.error);

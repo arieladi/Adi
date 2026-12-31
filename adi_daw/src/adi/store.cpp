@@ -1142,6 +1142,14 @@ void Store::adoptRecoveredUntitled(const media::FileIdentity& expected) noexcept
         (void)fileLease_->adoptPublished(expected);
 }
 
+void Store::inheritUntitledLease(const Store& previous) noexcept {
+    // Keep the new reader's own lock. Only carry creation rights across a
+    // history reload if the original owner still names the same file.
+    if (path_ == previous.path_ && previous.fileLease_ && previous.fileLease_->ownsCreatedFile() &&
+        !previous.projectFileMoved())
+        adoptRecoveredUntitled(previous.fileLease_->identity());
+}
+
 std::unique_ptr<Store> Store::openForHeadlessApply(const std::filesystem::path& path, StoreError& err) {
     return openWithLease(path, err, false, true);
 }

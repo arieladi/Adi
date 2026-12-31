@@ -686,6 +686,12 @@ void keptRedoReload(const std::filesystem::path &path) {
     } else {
         check(false, "ADR-0269 d11: add a step after the restore");
     }
+    const auto saved = path.parent_path() / "saved-after-history" / "Kept.adi";
+    std::filesystem::create_directories(saved.parent_path());
+    check(document->saveAs(saved, true), "SC-1736: first Save succeeds after stored history reload");
+    document.reset();
+    check(!std::filesystem::exists(path) && std::filesystem::is_regular_file(saved),
+          "SC-1736: reload keeps the right to retire the same provisional song on first Save");
 }
 
 void capturedPluginState(const std::filesystem::path &dir) {
