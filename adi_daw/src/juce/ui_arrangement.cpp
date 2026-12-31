@@ -3599,7 +3599,12 @@ bool FadeEditorPanel::done() {
         std::erase_if(prepared->requests, [](const OpRequest &request) {
             return request.opType == "clip.setFades" && !request.payload.contains("in") && !request.payload.contains("out");
         });
+        std::vector<OpRequest> splices;
         for (auto &op : cross) {
+            if (op.opType == "arranger.splice") {
+                splices.push_back(std::move(op));
+                continue;
+            }
             const auto same = std::ranges::find_if(prepared->requests, [&op](const OpRequest &kept) {
                 return kept.opType == op.opType && kept.payload.contains("id") && kept.payload.at("id") == op.payload.at("id");
             });
@@ -3611,6 +3616,13 @@ bool FadeEditorPanel::done() {
                 if (op.payload.contains(key))
                     same->payload[key] = std::move(op.payload[key]);
         }
+        const bool hasSplice = !splices.empty();
+        if (hasSplice) {
+            splices.reserve(splices.size() + prepared->requests.size());
+            for (auto &request : prepared->requests)
+                splices.push_back(std::move(request));
+            prepared->requests = std::move(splices);
+        }
         // A clip's fade in and fade out never overlap: the fades written together are checked against each
         // other and the clip's length (each part was fitted against the other side as it was stored).
         if (const auto now = r->current())
@@ -3620,6 +3632,17 @@ bool FadeEditorPanel::done() {
                 const auto *clip = fadeEditorClip(*now, request.payload.at("id").get<std::int64_t>());
                 if (clip == nullptr)
                     continue;
+                auto clipStart = clip->posTicks;
+                auto clipEnd = clip->posTicks + clip->lengthTicks;
+                if (hasSplice) {
+                    for (const auto &pair : pairs_) {
+                        if (pair.earlier == clip->id)
+                            clipEnd = std::max(clipEnd, pair.window.end);
+                        if (pair.later == clip->id)
+                            clipStart = std::min(clipStart, pair.window.begin);
+                    }
+                }
+                const auto clipLength = clipEnd - clipStart;
                 const auto peak = [&](bool sideIn) -> std::int64_t {
                     const char *key = sideIn ? "in" : "out";
                     if (request.payload.contains(key) && request.payload.at(key).contains("ticks") &&
@@ -3627,7 +3650,7 @@ bool FadeEditorPanel::done() {
                         return request.payload.at(key).at("ticks").get<std::int64_t>();
                     return fadeHandles(*clip, sideIn).peakTicks;
                 };
-                if (peak(true) + peak(false) > clip->lengthTicks) {
+                if (peak(true) + peak(false) > clipLength) {
                     r->say(cross.empty() ? "The fade in and the fade out would overlap on one clip: shorten one of them."
                                          : "The fade and the crossfade would overlap on one clip: shorten the fade or the crossfade.");
                     return false;

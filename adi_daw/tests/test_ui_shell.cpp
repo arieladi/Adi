@@ -40634,6 +40634,70 @@ void fadeEditorCrossfades(AppCommands &commands, const std::filesystem::path &di
     check(editor && !editor->crossfadeAvailable() && editor->crossfadeOnlyTouches() && editor->showCrossfade() &&
               !editor->done() && head() == beforeTouching,
           "clips that only touch are never crossfaded");
+    // Touching clips with audio handles past the cut: editing Fade In and Crossfade in one Done opens
+    // the overlap via arranger.splice before clip.setFades, and validates overlap against post-splice length.
+    if (place(60 * q, "Touching join with handles", false)) {
+        const auto joinLeft = clipsNow().back()->id;
+        const auto joinRight = store.db().execAndGet("SELECT COALESCE(MAX(id),0)+1 FROM clips").getInt64();
+        const bool split = root.commitEdit(clip_edit::prepareSplit(store, joinLeft, joinRight, {0, 61 * q}, 48000));
+        root.frame();
+        check(split && node(joinLeft).lengthTicks == q && node(joinRight).posTicks == 61 * q &&
+                  node(joinRight).lengthTicks == q,
+              "touching join fixture splits a two-beat audio clip into two touching one-beat halves with handles");
+        if (split) {
+            const auto runCombined = [&](const char *fadeInMs, bool needsExtension, const char *label) {
+                const auto before = head();
+                root.arrangement.showFadeEditor({joinLeft, joinRight}, true);
+                editor = root.arrangement.fadeEditorPanel();
+                check(editor && editor->crossfadeAvailable(), label);
+                if (!editor || !editor->crossfadeAvailable())
+                    return;
+                editor->lengthUnit.setSelectedId(1, juce::sendNotificationSync);
+                editor->lengthBox.setText(fadeInMs, false);
+                editor->lengthBox.onReturnKey();
+                check(editor->showCrossfade(), "switch to the Crossfade tab after editing Fade In");
+                editor->equalPowerSwitch.setToggleState(false, juce::dontSendNotification);
+                editor->equalPowerSwitch.onClick();
+                check(editor->done(), label);
+                root.frame();
+                const auto leftEnd = node(joinLeft).posTicks + node(joinLeft).lengthTicks;
+                const auto rightBegin = node(joinRight).posTicks;
+                const auto peaks = fadeHandles(node(joinLeft), true).peakTicks + fadeHandles(node(joinLeft), false).peakTicks;
+                check((peaks > q) == needsExtension && peaks <= node(joinLeft).lengthTicks,
+                      "the longer fade fits only after extending the left clip");
+                const bool applied = head() > before && leftEnd > 61 * q && rightBegin < 61 * q &&
+                                     fadeHandles(node(joinLeft), true).peakTicks > 0 &&
+                                     fadeHandles(node(joinLeft), false).peakTicks > 0 &&
+                                     fadeHandles(node(joinRight), true).peakTicks > 0 &&
+                                     node(joinLeft).fadeOutCurve == 1 && node(joinRight).fadeInCurve == 1;
+                check(applied, label);
+                if (!applied)
+                    return;
+                check(undoesInOne(
+                          [&] {
+                              return head() == before && node(joinLeft).lengthTicks == q &&
+                                     node(joinRight).posTicks == 61 * q &&
+                                     fadeHandles(node(joinLeft), true).peakTicks == 0 &&
+                                     fadeHandles(node(joinLeft), false).peakTicks == 0 &&
+                                     fadeHandles(node(joinRight), true).peakTicks == 0;
+                          },
+                          [&] {
+                              return node(joinLeft).posTicks + node(joinLeft).lengthTicks > 61 * q &&
+                                     node(joinRight).posTicks < 61 * q &&
+                                     fadeHandles(node(joinLeft), true).peakTicks > 0 &&
+                                     fadeHandles(node(joinLeft), false).peakTicks > 0 &&
+                                     fadeHandles(node(joinRight), true).peakTicks > 0;
+                          }),
+                      "combined Fade In and opened touching Crossfade undo and redo cleanly in one step");
+                check(root.command(AppCommands::Undo), "restore touching join before next check");
+                root.frame();
+            };
+            runCombined("100", false, "Fade In plus opened touching Crossfade commits arranger.splice before clip.setFades");
+            runCombined("497", true, "Fade In plus opened touching Crossfade validates overlap against post-splice clip length");
+        }
+    } else {
+        check(false, "place the touching join fixture");
+    }
     commands.detach(root);
 }
 
