@@ -14264,6 +14264,8 @@ void trackClipboard(AppCommands &commands, const std::filesystem::path &dir) {
                     const auto liveGroupPlugin = [&] {
                         return dynamic_cast<SilentTrackPlugin *>(sc09Doc->session().instanceFor(groupDevId));
                     };
+                    check(sc09Doc->beginPluginEditorState(groupDevId),
+                          "SC-09 window: guard the group editor before its unannounced patch change");
                     if (auto *gp = liveGroupPlugin())
                         gp->patch = 93;
                     check(winRoot.groupTracks(true, groupId) && sc09Doc->synchronise() &&
@@ -14273,6 +14275,23 @@ void trackClipboard(AppCommands &commands, const std::filesystem::path &dir) {
                               sc09Doc->view().current()->findTrack(groupId) != nullptr &&
                               liveGroupPlugin() != nullptr && liveGroupPlugin()->patch == 93,
                           "SC-09 window: Undo after Ungroup Tracks restores the unannounced patch 93");
+                    // A retired runtime can still have the right value in memory. Read the saved song afresh.
+                    auto saved = ProjectDocument::open(sc09Doc->store().path(), false, loader, docErr);
+                    auto *savedGroup = saved ? dynamic_cast<SilentTrackPlugin *>(
+                        saved->session().instanceFor(groupDevId)) : nullptr;
+                    check(savedGroup && savedGroup->patch == 93,
+                          "SC-09 window: a fresh session after Ungroup and Undo restores patch 93 from the song");
+                    saved.reset();
+                    if (auto *gp = liveGroupPlugin()) {
+                        gp->patch = 94;
+                        gp->refuseSave = true;
+                    }
+                    check(!winRoot.groupTracks(true, groupId) &&
+                              sc09Doc->view().current()->findTrack(groupId) != nullptr &&
+                              winRoot.error().find("Could not save plug-in state") != std::string::npos,
+                          "SC-09 window: Ungroup refuses to delete a group whose plug-in cannot save");
+                    if (auto *gp = liveGroupPlugin())
+                        gp->refuseSave = false;
                 }
                 winPeer.removeChildComponent(&winRoot);
                 winPeer.removeFromDesktop();
