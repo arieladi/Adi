@@ -3759,9 +3759,14 @@ std::vector<DeviceMoveSource> ProjectDocument::deviceRange(std::span<const Devic
             };
             if (synchronise() && matches(matches, *feed_.current())) continue;
         }
-        if ((selected.size() > 1 && device.runtime.claimIdentity().expired()) ||
-            !deviceTargetCurrent(device.id, device.runtime, device.instance))
+        if (!deviceTargetCurrent(device.id, device.runtime, device.instance))
             throw std::runtime_error("One of the selected devices changed or belongs to another project.");
+        if (selected.size() > 1 && device.runtime.claimIdentity().expired()) {
+            const auto publication = feed_.current();
+            const auto *shown = publishedDevice(*publication, device.id, device.instance);
+            if (!shown || !shown->rack || shown->track != track || shown->chain != chain)
+                throw std::runtime_error("One of the selected devices changed or belongs to another project.");
+        }
     }
     auto &db = store_->db();
     if (track <= 0 || adi::detail::deviceChainOwner(db, chain) != track)
@@ -4076,7 +4081,8 @@ std::int64_t ProjectDocument::loadDevicePreset(preset::Preset presetValue, std::
         if (presetValue.device.format == "internal") {
             if (const auto *info = findBrowserDevice(presetValue.device.uid); info && !info->rackKind.empty()) {
                 if (refuseDuringExport() || !settleParameters()) return 0;
-                auto rack = preset::prepareChain(*store_, presetValue, track, before, retainedDeviceId(), resolvePresetPlugin);
+                auto rack = preset::prepareChain(*store_, presetValue, track, before, retainedDeviceId(),
+                                                 resolvePresetPlugin, device::mixFunctionAvailability);
                 return finishDevicePreset(std::move(rack.insert), {}, PresetLoad::Chain, std::move(rack.settings));
             }
             if (presetValue.device.shellId)
@@ -4529,7 +4535,8 @@ SubmitResult ProjectDocument::submitNewTrack(std::vector<OpRequest> requests) {
 
         const auto source = appliedSource(*store_);
         const auto label = requests.front().label;
-        auto load = preset::prepareTrackDefault(*store_, std::move(requests), *chain, retainedDeviceId(), resolvePresetPlugin);
+        auto load = preset::prepareTrackDefault(*store_, std::move(requests), *chain, retainedDeviceId(),
+                                                resolvePresetPlugin, device::mixFunctionAvailability);
         auto &prepared = load.insert;
         OpTransactionInputs inputs;
         for (auto &[id, values] : load.settings) {

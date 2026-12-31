@@ -6,9 +6,11 @@
 #include "adi/engine/sample_preview.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/history.hpp"
+#include "adi/row_ids.hpp"
 #include "adi/store.hpp"
 #include "adi/textproj.hpp"
 #include "temp_directory.hpp"
+#include "session_layer_net.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <array>
 #include <algorithm>
@@ -108,6 +110,112 @@ struct Fixture {
         return session.load(*store,[this](const DeviceRequest& request,std::string&){return std::make_unique<Effect>(request.device->id==2?2.0:0.1,request.device->id==9?masterDelay:0,request.device->id==2?refFrames:masterFrames);},spec);}
     void process(Block& b){session.process(b.io);}
 };
+// ADR-0269 d10. Even with saved controls, neither an edit nor its inverse
+// may depend on the monitor state. Exercise the registered handlers alone.
+void checkTrackHandler(Fixture& f, const char* op, const Payload& payload) {
+    auto& db = f.store->db();
+    SQLite::Transaction rollback(db);
+    const auto* descriptor = OpRegistry::instance().find(op);
+    OpContext context{*f.store, db};
+    std::string error;
+    Payload inverse;
+    test::SessionLayerNet net(*f.store);
+    net.arm(op);
+    const bool ok = descriptor && descriptor->buildInverse(context, payload, inverse, error) &&
+                    descriptor->apply(context, payload, error);
+    net.disarm();
+    check(ok, "track edit and inverse preparation succeed with saved monitoring");
+    auto touches = net.touches(op);
+    if (std::string_view(op) == "track.delete") {
+        touches.erase("delete session_state");
+        touches.erase("read session_state key"); // manual Arm cleanup
+    }
+    check(touches.empty(), "track handlers leave Cue controls outside the undoable edit");
+}
+void deletedCueAndReferenceTracks() {
+    Fixture f;
+    const auto tempId = RowIds(f.store->db()).next("tracks");
+    check(tempId == 10 && f.op("track.create", {{"id", tempId}, {"kind", "audio"}, {"name", "Temp"}}),
+          "create a track at the highest track id");
+    check(f.op("mixer.setMainOutput", {{"first", 2}}) &&
+              f.op("cue.setOutput", {{"first", 4}}) &&
+              f.op("cue.setVolume", {{"db", -6.0}}) &&
+              f.op("mixer.setSoloInPlace", {{"on", false}}) &&
+              f.op("cue.setMode", {{"on", true}}) &&
+              f.op("cue.setTrack", {{"id", 1}, {"on", true}}) &&
+              f.op("cue.setTrack", {{"id", tempId}, {"on", true}}) &&
+              f.op("cue.setReference", {{"on", true}, {"id", tempId}}),
+          "cue and reference the highest track id alongside custom output settings");
+    checkTrackHandler(f, "track.delete", {{"id", tempId}});
+    check(f.op("track.delete", {{"id", tempId}}), "delete the cued and referenced track");
+    const auto afterDelete = readCueSettings(*f.store);
+    check(afterDelete.selectedTracks == std::vector<std::int64_t>{1} &&
+              !afterDelete.referenceOn && afterDelete.referenceTrack == 0 &&
+              afterDelete.firstMainOutputChannel == 2 && afterDelete.firstOutputChannel == 4 &&
+              afterDelete.volumeDb == -6.0 && afterDelete.cueMode && !afterDelete.soloInPlace,
+          "deleting a track removes its cue and reference ids while keeping surviving monitor settings");
+    check(History(*f.store).undo().ok && readCueSettings(*f.store) == afterDelete,
+          "Undo restores the track without arming its old Cue or Reference");
+    check(f.op("cue.setTrack", {{"id", tempId}, {"on", true}}) &&
+              f.op("cue.setVolume", {{"db", -3.0}}) && History(*f.store).redo().ok,
+          "Redo still deletes the track after independent Cue changes");
+    const auto afterRedo = readCueSettings(*f.store);
+    check(afterRedo.selectedTracks == std::vector<std::int64_t>{1} && afterRedo.volumeDb == -3.0,
+          "Redo drops just the deleted monitor target and keeps the newer Cue volume");
+    const auto reusedId = RowIds(f.store->db()).next("tracks");
+    check(reusedId == tempId && f.op("track.create", {{"id", reusedId}, {"kind", "audio"}, {"name", "Fresh"}}),
+          "the next created track reuses the deleted highest track id");
+    const auto afterRecreate = readCueSettings(*f.store);
+    check(afterRecreate.selectedTracks == std::vector<std::int64_t>{1} &&
+              !afterRecreate.referenceOn && afterRecreate.referenceTrack == 0,
+          "a newly created track that reuses the deleted id is neither auto-cued nor hijacked as reference");
+
+    const auto groupId = RowIds(f.store->db()).next("tracks");
+    check(f.op("track.create", {{"id", groupId}, {"kind", "group"}, {"name", "Bus"}}), "create a group");
+    const auto childId = RowIds(f.store->db()).next("tracks");
+    check(f.op("track.create", {{"id", childId}, {"kind", "audio"}, {"name", "Child"}, {"parent", groupId}}) &&
+              f.op("cue.setTrack", {{"id", childId}, {"on", true}}) &&
+              f.op("track.delete", {{"id", groupId}}),
+          "delete a group containing a cued child track");
+    check(readCueSettings(*f.store).selectedTracks == std::vector<std::int64_t>{1},
+          "deleting a group removes cued descendant ids from cue.controls");
+
+    f.store->db().exec(R"(INSERT OR REPLACE INTO session_state(key,value) VALUES('cue.controls',
+        '{"cue":true,"sip":false,"first":4,"main_first":2,"db":-6,"reference":999,"reference_on":true,"selected":[1,999]}'))");
+    const auto sanitized = readCueSettings(*f.store);
+    check(sanitized.selectedTracks == std::vector<std::int64_t>{1} &&
+              !sanitized.referenceOn && sanitized.referenceTrack == 0 &&
+              sanitized.firstMainOutputChannel == 2 && sanitized.firstOutputChannel == 4 &&
+              sanitized.volumeDb == -6.0 && sanitized.cueMode && !sanitized.soloInPlace,
+          "reading legacy cue.controls with stale ids preserves output, volume and surviving cue state");
+
+    f.store->db().exec(R"(UPDATE session_state SET value=
+        '{"cue":true,"sip":false,"output_ref":"ext:mono:2","main_output_ref":"ext:stereo:4","db":-6,"reference":1,"reference_on":true,"selected":[1,2],"extra":123}'
+        WHERE key='cue.controls')");
+    check(f.op("track.delete", {{"id", 1}}), "delete the selected reference with mono cue output");
+    const auto stored = Payload::parse(f.store->db().execAndGet("SELECT value FROM session_state WHERE key='cue.controls'").getString());
+    check(stored.at("selected") == Payload::array({2}) && stored.at("reference") == 0 && !stored.at("reference_on").get<bool>() &&
+              stored.at("output_ref") == "ext:mono:2" && stored.at("main_output_ref") == "ext:stereo:4" && stored.at("extra") == 123,
+          "clean only deleted track references and keep staged destinations and extra fields");
+}
+void deletedReferenceRole() {
+    Fixture roleFix;
+    roleFix.store->db().exec("ALTER TABLE tracks ADD COLUMN role TEXT;");
+    check(roleFix.op("track.setRole", {{"id", 2}, {"role", "reference"}}) &&
+              roleFix.op("cue.setReference", {{"on", true}}) &&
+              readCueSettings(*roleFix.store).referenceOn &&
+              readCueSettings(*roleFix.store).referenceTrack == 2,
+          "role-based reference track activates cleanly");
+    checkTrackHandler(roleFix, "track.setRole", {{"id", 2}, {"role", nullptr}});
+    check(roleFix.op("track.setRole", {{"id", 2}, {"role", nullptr}}),
+          "clear the reference role through track.setRole");
+    const auto afterRoleClear = readCueSettings(*roleFix.store);
+    check(!afterRoleClear.referenceOn && afterRoleClear.referenceTrack == 0 &&
+              roleFix.op("track.setRole", {{"id", 1}, {"role", "reference"}}) &&
+              !readCueSettings(*roleFix.store).referenceOn &&
+              readCueSettings(*roleFix.store).referenceTrack == 1,
+          "clearing tracks.role clears stored reference_on so a later reference track is not silently enabled");
+}
 void settings() {
     Fixture f;const auto initial=SnapshotBuilder::fromStore(*f.store);
     check(!initial->cue.cueMode && initial->cue.soloInPlace && initial->cue.volumeDb==0,"Cue defaults match saved Solo/SIP and unity cue volume");
@@ -1291,5 +1399,5 @@ void allocation() {
 }
 
 }
-int main(){try{settings();for (const bool mono : {false,true}) {trackExternalOutput(Precision::Float32, mono);trackExternalOutput(Precision::Float64, mono);}referenceSwap(Precision::Float32);referenceSwap(Precision::Float64);soloAndCue();compensatedAndClick();metronomeLevel();samplePreview();sparseCueOutput();metronomeOptions();automationOnlyRecordingClick();compensatedPunchClick();locateOutsideMidiPunchSilencesClick();formatChangeClearsPendingRecordingClick();offline();offlineCueModeIgnoresHiddenSolo();selectionAndRole();defaultRole();for(auto precision:{Precision::Float32,Precision::Float64}) { mainListening(precision,false); mainListening(precision,true); }filterListenLifecycle();automationLifetime();automationPlays();monitorDestinations();hardwareMainOut();inactiveBits();coldReference();dynamicRebuildAndRetapSyncCueTapsAndProblems();allocation();}
+int main(){try{settings();deletedCueAndReferenceTracks();deletedReferenceRole();for (const bool mono : {false,true}) {trackExternalOutput(Precision::Float32, mono);trackExternalOutput(Precision::Float64, mono);}referenceSwap(Precision::Float32);referenceSwap(Precision::Float64);soloAndCue();compensatedAndClick();metronomeLevel();samplePreview();sparseCueOutput();metronomeOptions();automationOnlyRecordingClick();compensatedPunchClick();locateOutsideMidiPunchSilencesClick();formatChangeClearsPendingRecordingClick();offline();offlineCueModeIgnoresHiddenSolo();selectionAndRole();defaultRole();for(auto precision:{Precision::Float32,Precision::Float64}) { mainListening(precision,false); mainListening(precision,true); }filterListenLifecycle();automationLifetime();automationPlays();monitorDestinations();hardwareMainOut();inactiveBits();coldReference();dynamicRebuildAndRetapSyncCueTapsAndProblems();allocation();}
     catch(const std::exception& e){check(false,e.what());}std::printf("%s -- %d checks, %d failure(s)\n",failures?"FAIL":"PASS",checks,failures);return failures?1:0;}

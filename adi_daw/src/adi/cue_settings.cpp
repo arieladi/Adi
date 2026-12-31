@@ -99,21 +99,20 @@ bool update(OpContext& c,const Payload& p,std::string& error,int field) {
         q.bind(1,value(s, staged).dump());q.exec();return true;
     }catch(const std::exception& e){error=e.what();return false;}
 }
-}
-CueSettings readCueSettings(const Store& store) {
+CueSettings readControls(const SQLite::Database& db, Payload* cleaned) {
     CueSettings s;
     // Read an optional format field without requiring its migration to land
     // with this monitor backend. Win owns the tracks.role placement (N38).
     bool hasRole=false;
-    auto& db=const_cast<SQLite::Database&>(store.db());
     {SQLite::Statement columns(db,"PRAGMA table_info(tracks)");while(columns.executeStep())hasRole=hasRole || columns.getColumn(1).getString()=="role";}
     if(hasRole){SQLite::Statement role(db,"SELECT id FROM tracks WHERE role='reference' AND id>0 AND kind IN ('audio','midi','instrument','group','return') ORDER BY id LIMIT 1");if(role.executeStep())s.projectReferenceTrack=role.getColumn(0).getInt64();}
     s.referenceTrack=s.projectReferenceTrack;
     const auto defaults=s;
-    SQLite::Statement q(const_cast<SQLite::Database&>(store.db()),"SELECT value FROM session_state WHERE key='cue.controls'");
+    SQLite::Statement q(db,"SELECT value FROM session_state WHERE key='cue.controls'");
     if(!q.executeStep())return s;
+    Payload p;
     try {
-        const auto p=json_reader::parse(q.getColumn(0).getString());
+        p=json_reader::parse(q.getColumn(0).getString());
         s.cueMode=p.at("cue").get<bool>();s.soloInPlace=p.at("sip").get<bool>();
         if (!readOutput(p, "output_ref", "first", s.firstOutputChannel, s.monoOutput)) return defaults;
         if (p.contains("main_output_ref") || p.contains("main_first")) {
@@ -126,8 +125,54 @@ CueSettings readCueSettings(const Store& store) {
         s.referenceFromRole=s.referenceTrack==0;
         if(s.referenceFromRole)s.referenceTrack=s.projectReferenceTrack;
         if(p.contains("selected"))s.selectedTracks=p.at("selected").get<std::vector<std::int64_t>>();
-        return valid(s)?s:defaults;
-    }catch(const std::exception&){return defaults;}
+    } catch (const std::exception&) { return defaults; }
+    // Look up just the saved monitor targets. A removed explicit reference
+    // must never turn on another track, even when a role is available.
+    const auto savedCount = s.selectedTracks.size();
+    bool lostReference = false;
+    const bool wasOn = s.referenceOn;
+    if (savedCount != 0 || !s.referenceFromRole) {
+        SQLite::Statement track(db, "SELECT 1 FROM tracks WHERE id=? AND kind IN ('audio','midi','instrument','group','return')");
+        const auto missing = [&](std::int64_t id) {
+            track.reset();
+            track.bind(1, id);
+            return !track.executeStep();
+        };
+        std::erase_if(s.selectedTracks, missing);
+        if (!s.referenceFromRole && s.referenceTrack > 0 && missing(s.referenceTrack)) {
+            lostReference = true;
+            s.referenceFromRole = true;
+            s.referenceTrack = s.projectReferenceTrack;
+            s.referenceOn = false;
+        }
+    }
+    if (!s.referenceTrack) s.referenceOn = false;
+    if (!valid(s)) return defaults;
+    if (cleaned && (savedCount != s.selectedTracks.size() || lostReference || wasOn != s.referenceOn)) {
+        if (savedCount != s.selectedTracks.size()) p["selected"] = s.selectedTracks;
+        if (lostReference) p["reference"] = 0;
+        p["reference_on"] = s.referenceOn;
+        *cleaned = std::move(p);
+    }
+    return s;
+}
+}
+CueSettings readCueSettings(const Store& store) {
+    return readControls(store.db(), nullptr);
+}
+void reconcileCueTargets(SQLite::Database& db, std::string_view applied) {
+    if (applied != "track.delete" && applied != "track.setRole") return;
+    // ADR-0269 d9-10. The undoable handlers and their inverses never see
+    // monitor values. Reconcile only existing controls after the edit, before
+    // another operation in the same transaction can reuse the removed ID.
+    if (!db.execAndGet("SELECT EXISTS(SELECT 1 FROM session_state WHERE key='cue.controls')").getInt())
+        return;
+    Payload cleaned;
+    readControls(db, &cleaned);
+    if (cleaned.is_null()) return;
+    SQLite::Statement write(db, "UPDATE session_state SET value=? WHERE key='cue.controls'");
+    write.bind(1, cleaned.dump());
+    write.exec();
 }
 bool cueModeApply(OpContext& c,const Payload& p,std::string& e){return update(c,p,e,0);}
 bool cueOutputApply(OpContext& c,const Payload& p,std::string& e){return update(c,p,e,1);}

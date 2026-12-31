@@ -1907,6 +1907,7 @@ void Session::prepareInputMonitors(TimingView& timing, const rows::Model& model,
         if (armedAuto || armedOff)
             clips.muteWhileRecording(track.id, recordingAudioTracks_);
         if (!inputOnly && !armedAuto) continue;
+        if (inputOnly) clips.useMonitoredInput(track.id);
         const auto binding = monitorInputs_.find(track.id);
         if (!track.audioInput && binding == monitorInputs_.end()) continue;
         const auto channels = track.audioInput ? std::nullopt
@@ -1916,7 +1917,6 @@ void Session::prepareInputMonitors(TimingView& timing, const rows::Model& model,
         timing.inputMonitors->tracks.emplace(track.id, std::make_unique<InputMonitors::Source>(
             *timing.inputMonitors, transport_, recordingAudioTracks_, track.id, channels, std::move(ranges),
             armedAuto ? timing.launchAudio.get() : nullptr));
-        if (inputOnly) clips.useMonitoredInput(track.id);
     }
 }
 
@@ -2571,8 +2571,7 @@ std::shared_ptr<ClipPlayback> Session::pollExternalSources(const std::shared_ptr
         // The same tracks prepareInputMonitors will serve on this candidate.
         if (timing->spec.performanceState && !timing->spec.exporting) {
             for (const auto& track : model_.tracks) {
-                if (inputMonitorEligible(track) && track.monitorMode == 1 &&
-                    (track.audioInput || monitorInputs_.contains(track.id)))
+                if (inputMonitorEligible(track) && track.monitorMode == 1)
                     monitored.push_back(track.id);
             }
         }
@@ -4461,16 +4460,26 @@ void Session::attachTaps() {
             identity = entry->runtimeIdentity;
             output = source.point == ScopePoint::DeviceOutput;
         } else if (source.point == ScopePoint::ChainInput) {
-            const auto chain = chainFor(source.track);
-            std::size_t first = 0;
-            for (std::size_t i = 0; i < chain.size(); ++i)
-                if (chain[i]->eventFlow() == EventFlow::Consume) first = i + 1;
-            if (first < chain.size()) node = chain[first];
-            const auto gain = inputGains_.find(source.track);
-            if (gain != inputGains_.end()) node = gain->second.get();
             if (frozenSources_.contains(source.track)) {
                 const auto cached = trackChain(source.track);
                 if (!cached.empty()) node = cached.front();
+            } else if (const auto gain = inputGains_.find(source.track); gain != inputGains_.end()) {
+                node = gain->second.get();
+            } else if (deviceLayout_) {
+                // The first audio effect follows the last instrument. A rack's
+                // stage is its sum, so tap its router before the branches.
+                Node* first = nullptr;
+                for (const auto* row : trackDevices(source.track, *deviceLayout_)) {
+                    auto* stage = deviceStage(*row, *deviceLayout_);
+                    if (!stage) continue;
+                    if (stage->eventFlow() == EventFlow::Consume) first = nullptr;
+                    else if (!first) first = stage;
+                }
+                if (first) {
+                    node = first;
+                    if (const auto rack = rackIds_.find(first); rack != rackIds_.end())
+                        node = &racks_.at(rack->second)->router;
+                }
             }
         }
         const auto nodeId = graph->find(*node);
