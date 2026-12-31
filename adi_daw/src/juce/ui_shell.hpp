@@ -1021,6 +1021,9 @@ class AdiRootComponent final : public juce::Component,
         // A successful window runs this once after editor teardown. A refused install
         // calls it with false to release the opening state without publishing an edit.
         std::function<void(bool opened)> onClose;
+        // Instance-specific liveness check: false when the same numeric device ID now belongs
+        // to a different live runtime instance (for example after reopen + History Jump).
+        std::function<bool()> alive;
     };
     std::function<PluginEditorView(std::int64_t device, std::string &error)> pluginEditor;
     std::function<bool()> pluginEditorStateHeld;

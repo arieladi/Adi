@@ -2688,7 +2688,7 @@ bool AdiRootComponent::togglePluginWindow(std::int64_t device, bool several) {
         }
     };
     const bool opened = host->openView(key, device, std::move(editor.view), std::move(onFrame), false, title,
-                                       resizable, std::exchange(editor.onClose, {}));
+                                       resizable, std::exchange(editor.onClose, {}), std::move(editor.alive));
     if (!safe || pluginHost != host)
         return false;
     if (!opened)
@@ -6450,6 +6450,13 @@ bool AdiRootComponent::groupTracks(bool ungroup, std::int64_t group) {
                                                  RowIds(submitter_.store().db()).next("tracks"));
     if (!edit.refusal.empty())
         return fail(std::move(edit.refusal));
+    if (ungroup) {
+        settleRemoteMidi();
+        std::string error;
+        const std::array<std::int64_t, 1> removed{id};
+        if (beforeDeleteTrack && !beforeDeleteTrack(removed, error))
+            return fail(std::move(error));
+    }
     // A new group's own colour in the same step (ADR-0211 d2); ungrouping creates none.
     colourNewTrack(submitter_.store().db(), edit.ops, [this](std::int64_t t) { return arrangement.colourIndex(t); });
     if (!submitRoutingEdits(std::move(edit.ops)))

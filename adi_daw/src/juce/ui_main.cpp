@@ -3921,8 +3921,8 @@ class AdiApplication final : public juce::JUCEApplication,
                 why = "The plug-in is not loaded, so it has no window.";
                 return out;
             }
+            const auto openingInstance = owner->session().deviceRuntimeToken(id);
             if (!owner->store().readOnly()) {
-                const auto openingInstance = owner->session().deviceRuntimeToken(id);
                 const bool alreadyTracked = owner->hasPluginEditorState(id);
                 if (!owner->beginPluginEditorState(id)) {
                     why = owner->error();
@@ -3959,6 +3959,10 @@ class AdiApplication final : public juce::JUCEApplication,
                 return raw->error();
             };
             out.gone = [raw] { return !raw->editor() || !raw->editor()->valid(); };
+            out.alive = [this, owner, generation, id, openingInstance] {
+                return document_.get() == owner && generation == installGeneration_ &&
+                       openingInstance.sameInstance(owner->session().deviceRuntimeToken(id));
+            };
             out.resizable = raw->editor() && raw->editor()->resizable(); // SC-328
             out.view = std::move(editor);
             return out;
