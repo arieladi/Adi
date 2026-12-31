@@ -71,6 +71,42 @@ inline juce::KeyPress nonLatinShortcutFallback(const juce::KeyPress &key) noexce
     return key;
 }
 
+bool digitNeedsShiftOnActiveLayout(int code) noexcept;
+
+// Layouts such as French/Belgian AZERTY, Czech, and Slovak produce top-row digits 0-9 with Shift held
+// (textCharacter is '0'..'9', or textCharacter is 0 under Ctrl/Alt on Windows where WM_CHAR is suppressed).
+inline bool isShiftedDigitKey(const juce::KeyPress &key, bool layoutShiftsDigit) noexcept {
+    const auto mods = key.getModifiers();
+    if (!mods.isShiftDown())
+        return false;
+    const auto ch = key.getTextCharacter();
+    if (ch >= juce::juce_wchar{'0'} && ch <= juce::juce_wchar{'9'})
+        return true;
+    const auto code = key.getKeyCode();
+    return ch == 0 && code >= '0' && code <= '9' &&
+           (mods.isCommandDown() || mods.isCtrlDown() || mods.isAltDown()) && layoutShiftsDigit;
+}
+
+inline bool isShiftedDigitKey(const juce::KeyPress &key) noexcept {
+    return isShiftedDigitKey(key, digitNeedsShiftOnActiveLayout(key.getKeyCode()));
+}
+
+inline juce::KeyPress stripShiftForDigit(const juce::KeyPress &key, bool layoutShiftsDigit) noexcept {
+    if (!isShiftedDigitKey(key, layoutShiftsDigit))
+        return key;
+    const auto ch = key.getTextCharacter();
+    const bool hasDigitText = ch >= juce::juce_wchar{'0'} && ch <= juce::juce_wchar{'9'};
+    const auto digit = hasDigitText ? ch : static_cast<juce::juce_wchar>(key.getKeyCode());
+    return juce::KeyPress(static_cast<int>(digit),
+                          juce::ModifierKeys(key.getModifiers().getRawFlags() &
+                                             ~static_cast<int>(juce::ModifierKeys::shiftModifier)),
+                          hasDigitText ? digit : juce::juce_wchar{0});
+}
+
+inline juce::KeyPress stripShiftForDigit(const juce::KeyPress &key) noexcept {
+    return stripShiftForDigit(key, digitNeedsShiftOnActiveLayout(key.getKeyCode()));
+}
+
 inline bool computerMidiKeyDown(const InputClock &input, int letter) {
 #if JUCE_WINDOWS
     if (!input.keyDown && letter >= 'a' && letter <= 'z') {

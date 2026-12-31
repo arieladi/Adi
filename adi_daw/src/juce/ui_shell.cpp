@@ -106,6 +106,19 @@ int computerMidiKeyCode(const juce::KeyPress &key) noexcept {
     return code;
 }
 
+// True when the active keyboard layout requires Shift (without Ctrl/Alt) to type top-row digit '0'..'9'
+// (for example French/Belgian AZERTY, Czech, or Slovak). Used when Ctrl/Alt suppresses WM_CHAR on Windows.
+bool digitNeedsShiftOnActiveLayout(int code) noexcept {
+    if (code < '0' || code > '9')
+        return false;
+#if JUCE_WINDOWS
+    const auto translated = VkKeyScanExW(static_cast<wchar_t>(code), GetKeyboardLayout(0));
+    return translated != -1 && (translated & 0xff) == code && (translated & 0x0100) != 0 && (translated & 0x0600) == 0;
+#else
+    return false;
+#endif
+}
+
 namespace {
 bool hasSeparateCueOutput(const engine::OutputChannelMap &outputs, const Store &store) {
     // As in the choosers, older songs can only store conventional stereo pairs.
@@ -1842,7 +1855,9 @@ bool AppCommands::key(const juce::KeyPress &pressed, AdiRootComponent &root, boo
     activate(root);
     const auto *mappings = manager.getKeyMappings();
     if (root.browser.list.hasKeyboardFocus(true)) {
-        const auto direct = mappings->findCommandForKeyPress(pressed);
+        auto direct = mappings->findCommandForKeyPress(pressed);
+        if (direct == 0 && isShiftedDigitKey(pressed))
+            direct = mappings->findCommandForKeyPress(stripShiftForDigit(pressed));
         if (direct >= ToggleFavorite && direct <= ToggleCollectionGray)
             return root.command(direct);
     }
@@ -1857,6 +1872,13 @@ bool AppCommands::key(const juce::KeyPress &pressed, AdiRootComponent &root, boo
                 key = latin;
                 id = mapped;
             }
+        }
+    }
+    if (id == 0 && isShiftedDigitKey(key)) {
+        const auto unshifted = stripShiftForDigit(key);
+        if (const auto mapped = mappings->findCommandForKeyPress(unshifted); mapped != 0) {
+            key = unshifted;
+            id = mapped;
         }
     }
     const int physical = computerMidiKeyCode(pressed);

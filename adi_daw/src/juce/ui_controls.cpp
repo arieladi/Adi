@@ -223,11 +223,13 @@ bool ValueSlider::keyPressed(const juce::KeyPress &key) {
         return applied;
     }
     fineKeyValue_.reset();
-    if (!editsEnabled_ || mods.isAnyModifierKeyDown())
+    if (!editsEnabled_)
         return juce::Slider::keyPressed(key);
-    if (code == juce::KeyPress::deleteKey || code == juce::KeyPress::backspaceKey)
+    if (!mods.isAnyModifierKeyDown() && (code == juce::KeyPress::deleteKey || code == juce::KeyPress::backspaceKey))
         return resetValue();
-    if (const auto first = valueEntryStart(key); code == juce::KeyPress::returnKey || first != 0) {
+    // Allow Shift-produced numeric starters ('+' on US QWERTY, '0'-'9' and '.' on AZERTY/Czech/Slovak).
+    const auto first = onlyShift ? valueEntryStart(key) : static_cast<juce::juce_wchar>(0);
+    if ((!mods.isAnyModifierKeyDown() && code == juce::KeyPress::returnKey) || first != 0) {
         cancelClickAction();
         openValueEntry(first);
         return true;

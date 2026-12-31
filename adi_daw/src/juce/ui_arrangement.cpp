@@ -12322,10 +12322,13 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
     if (takeKey == juce::KeyPress::escapeKey && view.scrub.cancelDrag())
         return true;
     // The chooser beside the pointer (sheet fades-1, 2): with the button held, its number key picks a relation.
+    const auto fadeKey = isShiftedDigitKey(normalizedTake) ? stripShiftForDigit(normalizedTake) : normalizedTake;
+    const auto fadeCode = fadeKey.getKeyCode();
+    const auto fadeMods = fadeKey.getModifiers();
     if (fadeDrag_ && !fadeDragCancelled_ && !fadeDrag_->curve && fadeDragAudioClips_ >= 2 &&
-        !takeMods.isCommandDown() && !takeMods.isAltDown() && !takeMods.isCtrlDown() && takeKey >= '1' &&
-        takeKey < '1' + static_cast<int>(kFadeSharing.size())) {
-        fadeDragPicked_ = kFadeSharing[static_cast<std::size_t>(takeKey - '1')].first;
+        !fadeMods.withoutMouseButtons().isAnyModifierKeyDown() && fadeCode >= '1' &&
+        fadeCode < '1' + static_cast<int>(kFadeSharing.size())) {
+        fadeDragPicked_ = kFadeSharing[static_cast<std::size_t>(fadeCode - '1')].first;
         planHeldFadeDrag();
         return true;
     }
@@ -12607,18 +12610,19 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
         view.root.deleteMeter(view.selectedMeter);
         return true;
     }
+    const bool zeroKey = k == juce::KeyPress('0') || (isShiftedDigitKey(k) && stripShiftForDigit(k) == juce::KeyPress('0'));
     if (hasAutomationSelection()) {
         if (k == juce::KeyPress::deleteKey || k == juce::KeyPress::backspaceKey) {
             view.root.deleteAutomationRange();
             return true;
         }
-        if (k == juce::KeyPress('0'))
+        if (zeroKey)
             return true;
     }
     // Live's Delete, and 0 to deactivate (§6.9), on a time selection: every selected track's
     // material, as one undo step.
     const bool erase = k == juce::KeyPress::deleteKey || k == juce::KeyPress::backspaceKey;
-    if (erase || (k == juce::KeyPress('0') && (sel.clip != 0 || sel.start != sel.end))) {
+    if (erase || (zeroKey && (sel.clip != 0 || sel.start != sel.end))) {
         editMaterialSelection(!erase);
         return true;
     }

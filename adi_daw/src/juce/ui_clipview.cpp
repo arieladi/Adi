@@ -3516,10 +3516,13 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
     {
         // A velocity typed for the selected notes (manual 10.5.12): digits, then Enter. A 0 typed
         // first is the deactivate key, as before.
-        const int digit = code >= '0' && code <= '9'                                              ? code - '0'
-                          : code >= juce::KeyPress::numberPad0 && code <= juce::KeyPress::numberPad9 ? code - juce::KeyPress::numberPad0
-                                                                                                     : -1;
-        if (digit >= 0 && !mods.isAnyModifierKeyDown() && anySelected() && (chanceFocus_ || digit != 0 || typedVelocity_.isNotEmpty())) {
+        const auto digitKey = isShiftedDigitKey(k) ? stripShiftForDigit(k) : k;
+        const auto digitCode = digitKey.getKeyCode();
+        const auto digitMods = digitKey.getModifiers();
+        const int digit = digitCode >= '0' && digitCode <= '9'                                              ? digitCode - '0'
+                          : digitCode >= juce::KeyPress::numberPad0 && digitCode <= juce::KeyPress::numberPad9 ? digitCode - juce::KeyPress::numberPad0
+                                                                                                               : -1;
+        if (digit >= 0 && !digitMods.isAnyModifierKeyDown() && anySelected() && (chanceFocus_ || digit != 0 || typedVelocity_.isNotEmpty())) {
             if (typedVelocity_.length() < 3)
                 typedVelocity_ << digit;
             repaint();
@@ -3689,8 +3692,10 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
         repaint();
         return true;
     }
-    if (mods.isCommandDown() && !mods.isShiftDown() && !mods.isAltDown() && code >= '1' && code <= '5') {
-        gridKey(code - '0');
+    const auto gridDigitKey = isShiftedDigitKey(k) ? stripShiftForDigit(k) : k;
+    if (gridDigitKey.getModifiers().isCommandDown() && !gridDigitKey.getModifiers().isShiftDown() &&
+        !gridDigitKey.getModifiers().isAltDown() && gridDigitKey.getKeyCode() >= '1' && gridDigitKey.getKeyCode() <= '5') {
+        gridKey(gridDigitKey.getKeyCode() - '0');
         return true;
     }
     if (!mods.isAnyModifierKeyDown() && (code == 'w' || code == 'W')) {
@@ -3820,7 +3825,8 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
         }
     }
     // 0 deactivates the selected notes, or activates them when all are off (manual 10.5.7).
-    if (code == '0' && !mods.isAnyModifierKeyDown() && anySelected()) {
+    const auto deactivateKey = isShiftedDigitKey(k) ? stripShiftForDigit(k) : k;
+    if (deactivateKey.getKeyCode() == '0' && !deactivateKey.getModifiers().isAnyModifierKeyDown() && anySelected()) {
         commit(across([](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) { return toggleNotesActive(of, ids); }));
         return true;
     }

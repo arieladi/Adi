@@ -921,6 +921,40 @@ void sharedValueSlider(const std::filesystem::path &dir) {
         field->focusLost(juce::Component::focusChangedDirectly);
     }
     check(at(33.25) && messages.empty() && !editor(), "leaving entry without Enter keeps the old value");
+    {
+        // Shift-produced numeric starters ('+' on US QWERTY, '0'-'9' and '.' on AZERTY/Czech/Slovak)
+        // must open ValueSlider entry, while US Shift+1 ('!') must not.
+        ValueSlider shifted;
+        shifted.setRange(-24., 24., 0.1);
+        shifted.setValue(0., juce::dontSendNotification);
+        shifted.enableValueEdits(0., 1.);
+        juce::juce_wchar openedWith = 0;
+        shifted.onValueEntry = [&](juce::juce_wchar ch) { openedWith = ch; };
+        check(shifted.keyPressed(juce::KeyPress('+', juce::ModifierKeys::shiftModifier, '+')) && openedWith == '+',
+              "US QWERTY Shift+= ('+') starts typed entry on a focused ValueSlider");
+        openedWith = 0;
+        check(shifted.keyPressed(juce::KeyPress('5', juce::ModifierKeys::shiftModifier, '5')) && openedWith == '5',
+              "AZERTY Shift-digit ('5') starts typed entry on a focused ValueSlider");
+        openedWith = 0;
+        check(shifted.keyPressed(juce::KeyPress('.', juce::ModifierKeys::shiftModifier, '.')) && openedWith == '.',
+              "AZERTY Shift-dot ('.') starts typed entry on a focused ValueSlider");
+        openedWith = 0;
+        check(!shifted.keyPressed(juce::KeyPress('1', juce::ModifierKeys::shiftModifier, '!')) && openedWith == 0,
+              "US QWERTY Shift+1 ('!') does not start numeric entry");
+
+        // Windows suppresses WM_CHAR under Ctrl/Alt, leaving textCharacter == 0; the active-layout
+        // flag distinguishes AZERTY/Czech/Slovak Ctrl+Shift+4 from US QWERTY Ctrl+Shift+4.
+        const auto cmd = juce::ModifierKeys::commandModifier;
+        const auto cmdShift = cmd | juce::ModifierKeys::shiftModifier;
+        const auto winCtrlShift4 = juce::KeyPress('4', cmdShift, 0);
+        check(isShiftedDigitKey(winCtrlShift4, true) &&
+                  stripShiftForDigit(winCtrlShift4, true) == juce::KeyPress('4', cmd, 0),
+              "Windows AZERTY Ctrl+Shift+4 with WM_CHAR == 0 maps to Ctrl+4");
+        check(!isShiftedDigitKey(winCtrlShift4, false) && stripShiftForDigit(winCtrlShift4, false) == winCtrlShift4,
+              "Windows US QWERTY Ctrl+Shift+4 with WM_CHAR == 0 is left untouched");
+        check(!isShiftedDigitKey(juce::KeyPress('4', juce::ModifierKeys::shiftModifier, 0), true),
+              "plain Shift+4 without textCharacter does not trigger the Ctrl/Alt fallback");
+    }
 
     const int clickInterval = juce::MouseEvent::getDoubleClickTimeout();
     juce::MouseEvent::setDoubleClickTimeout(20);
@@ -26194,6 +26228,35 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
               "Esc drops what was typed and keeps the selection");
         check(ed.keyPressed(key('0')) && !note(1).active && ed.velocityReadout() == "127" && ed.keyPressed(key('0')) && note(1).active,
               "a 0 typed first is still the deactivate key");
+        // AZERTY/Czech/Slovak Shift-produced top-row digits type velocity, deactivate notes, and toggle grid snap.
+        check(ed.keyPressed(juce::KeyPress('8', juce::ModifierKeys::shiftModifier, '8')) &&
+                  ed.keyPressed(juce::KeyPress('0', juce::ModifierKeys::shiftModifier, '0')) &&
+                  ed.velocityReadout() == "80" && ed.keyPressed(key(juce::KeyPress::returnKey)) &&
+                  note(1).velocity == 80 && note(2).velocity == 80,
+              "AZERTY Shift-digits type note velocity");
+        check(ed.keyPressed(juce::KeyPress('0', juce::ModifierKeys::shiftModifier, '0')) && !note(1).active &&
+                  ed.keyPressed(juce::KeyPress('0', juce::ModifierKeys::shiftModifier, '0')) && note(1).active,
+              "AZERTY Shift-0 deactivates and reactivates selected notes");
+        check(ed.keyPressed(key('1')) && ed.keyPressed(key('2')) && ed.keyPressed(key('7')) &&
+                  ed.keyPressed(key(juce::KeyPress::returnKey)) && note(1).velocity == 127 && note(2).velocity == 127,
+              "restore 127 velocity after AZERTY check");
+        {
+            const auto cmdShift = juce::ModifierKeys::commandModifier | juce::ModifierKeys::shiftModifier;
+            const bool edSnapBefore = ed.time.grid.snap;
+            check(!ed.keyPressed(juce::KeyPress('4', cmdShift, '$')) && ed.time.grid.snap == edSnapBefore,
+                  "US QWERTY Ctrl+Shift+4 ('$') does not toggle Note Editor grid snap");
+            check(ed.keyPressed(juce::KeyPress('4', cmdShift, '4')) && ed.time.grid.snap != edSnapBefore,
+                  "AZERTY Ctrl+Shift+4 ('4') toggles Note Editor grid snap");
+            ed.keyPressed(juce::KeyPress('4', cmdShift, '4'));
+            const bool arrSnapBefore = root.arrangement.geometry.grid.snap;
+            check(!root.keyPressed(juce::KeyPress('4', cmdShift, '$')) &&
+                      root.arrangement.geometry.grid.snap == arrSnapBefore,
+                  "US QWERTY Ctrl+Shift+4 ('$') does not trigger Arrangement Snap to Grid");
+            check(root.keyPressed(juce::KeyPress('4', cmdShift, '4')) &&
+                      root.arrangement.geometry.grid.snap != arrSnapBefore,
+                  "AZERTY Ctrl+Shift+4 ('4') triggers Arrangement Snap to Grid");
+            root.keyPressed(juce::KeyPress('4', cmdShift, '4'));
+        }
         // Ctrl/Cmd and up or down.
         check(ed.keyPressed(key(down, command)) && note(1).velocity == 117 && note(2).velocity == 117 && undoIs("Change Velocity", 1),
               "Ctrl and Down take 10 off the selected notes' velocity");
@@ -39937,6 +40000,27 @@ void clipVolumeCurveManyClips(AppCommands &commands, const std::filesystem::path
         root.frame();
     };
     const auto half = q / 2;
+    {
+        const auto before = head();
+        const bool dragged = dragOut({}, std::nullopt, [&] {
+            canvas.keyPressed(juce::KeyPress('1', juce::ModifierKeys::shiftModifier, '!'));
+            const auto unpicked = canvas.fadeDragChooser();
+            check(unpicked && !unpicked->picked,
+                  "SC-1385: Shift+1 producing punctuation leaves the chooser alone");
+            constexpr std::array<int, 5> symbols{'&', 0x00e9, '"', '\'', '('};
+            constexpr std::array relations{FadeRelation::SameLength, FadeRelation::Graded, FadeRelation::SameShare,
+                                           FadeRelation::ToPointer, FadeRelation::ToNextClip};
+            for (std::size_t i = 0; i < symbols.size(); ++i) {
+                const auto text = static_cast<juce::juce_wchar>('1' + static_cast<int>(i));
+                const bool handled = canvas.keyPressed(juce::KeyPress(symbols[i], juce::ModifierKeys::shiftModifier, text));
+                const auto picked = canvas.fadeDragChooser();
+                check(handled && picked && picked->picked && picked->relation == relations[i],
+                      "SC-1385: a shifted digit selects the corresponding held fade relation");
+            }
+            canvas.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+        });
+        check(dragged && head() == before && noFades(), "SC-1385: cancelling the chooser leaves no fade edit");
+    }
     shared("a plain drag", {}, std::nullopt, FadeRelation::SameLength, 3, [&](const auto &out) {
         return closeTicks(out[0], half) && out[1] == out[0] && out[2] == out[0];
     });
