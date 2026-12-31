@@ -64433,6 +64433,16 @@ int main(int argc, char **argv) {
     }
     audit = false;
     check(allocations == 0, "steady and dirty frame paths allocate zero");
+    // SC-1623. A generation can remove several tracks with active auditions.
+    a.arrangement.auditionedTakes.emplace(900001, 1);
+    a.arrangement.auditionedTakes.emplace(900002, 2);
+    allocations = 0;
+    audit = true;
+    a.arrangement.clearHiddenTakeState();
+    a.arrangement.clearHiddenTakeState();
+    audit = false;
+    check(allocations == 0 && a.arrangement.auditionedTakes.empty(),
+          "SC-1623: removing stale auditions and checking an empty view allocate nothing");
     check(submitter.submit(track(2)).ok, "new model for changed frame audit");
     // A new track realises its mixer row once; that is the one allocation a new
     // generation may make. A new generation with the same rows makes none.
