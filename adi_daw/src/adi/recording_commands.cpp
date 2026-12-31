@@ -146,7 +146,7 @@ void checkRecordingDestinations(SQLite::Database& db,const engine::recording_rec
         track.bind(1,id);
         if(!frozen.contains(id) && track.executeStep()) {
             const auto kind=track.getColumn(0).getString();
-            if(kind=="midi" || (midi ? kind=="instrument" : kind=="audio"))return;
+            if(midi ? (kind=="midi" || kind=="instrument") : kind=="audio")return;
         }
         throw std::runtime_error("recording track "+std::to_string(id)+" no longer accepts a take");
     };
@@ -1202,8 +1202,8 @@ std::vector<RecordingEdit::PreparedSource> RecordingEdit::prepareSources(Store& 
         const auto expected=recorded.directory()/("take-"+std::to_string(index)+".wav");
         if(target.file!=expected || !fs::is_regular_file(fs::symlink_status(expected)))throw std::runtime_error("recording file is not its owned regular take");
         SQLite::Statement track(store.db(),"SELECT kind,locked,name FROM tracks WHERE id=?");track.bind(1,target.trackId);
-        if(!track.executeStep() || (track.getColumn(0).getString()!="audio" && track.getColumn(0).getString()!="midi") || track.getColumn(1).getInt()!=0)
-            throw std::runtime_error("recording target is gone, locked or not a regular track");
+        if(!track.executeStep() || track.getColumn(0).getString()!="audio" || track.getColumn(1).getInt()!=0)
+            throw std::runtime_error("recording target is gone, locked or not an audio track");
         const auto trackName = wanted.trackName.empty() ? track.getColumn(2).getString() : wanted.trackName;
         if (staged) {
             // The worker established exact bytes and native WAV dimensions.

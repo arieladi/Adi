@@ -2212,6 +2212,11 @@ void recoverInterruptedLoop() {
         group.exec();
         refusedBeforeStaging("SC-735: a member of a frozen group is protected even with its own frozen flag clear");
     }
+    {
+        SQLite::Transaction change(f.store->db());
+        f.store->db().exec("UPDATE tracks SET kind='midi' WHERE id=22");
+        refusedBeforeStaging("SC-1732: a reused MIDI track cannot receive recovered audio");
+    }
     auto recovered=recording::recoverInterrupted(*f.store,root,original);
     check(recovered.status==recording::RecoveryStatus::Ready && recovered.capture.recovered(),
           recovered.error.empty()?"reopen a stale-header recorder take from its plan":recovered.error.c_str());
@@ -2229,6 +2234,12 @@ void recoverInterruptedLoop() {
         }
         check(exact && media::blake3File(damaged).hex==hash.hex,
               "header repair matches captured PCM and leaves the original untouched");
+    }
+    {
+        SQLite::Transaction change(f.store->db());
+        f.store->db().exec("UPDATE tracks SET kind='midi' WHERE id=22");
+        check(!recording::prepareLoopCommit(*f.store,recovered.capture,loopIds(recovered.capture)).ok,
+              "SC-1732: audio commit preparation refuses a MIDI destination");
     }
     auto refused=recording::prepareLoopCommit(*f.store,recovered.capture,loopIds(recovered.capture));
     refused.options.beforeCommit=[](SQLite::Database&,std::int64_t,std::string& text) {
