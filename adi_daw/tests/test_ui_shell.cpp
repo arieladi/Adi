@@ -36335,8 +36335,10 @@ void clipWarpSwitchWithOnsets(AppCommands &commands, const std::filesystem::path
         return;
     }
     WaveformCache waveforms(
-        [](std::optional<std::int64_t>, const std::string &, std::stop_token) -> media::PeakResult {
-            return {media::PeakProblem::invalidSource, {}, {}};
+        [](std::optional<std::int64_t>, const std::string &hash, std::stop_token) -> media::PeakResult {
+            media::MediaPeaks quiet{hash, 48000, 1, 96000, 1000, {}};
+            quiet.bins.assign(96, media::PeakBin{-.25f, .25f});
+            return {media::PeakProblem::none, {}, std::move(quiet)};
         },
         [](std::int64_t, const std::string &, std::stop_token) {
             return std::vector<std::uint64_t>{0, 30000, 66000};
@@ -36375,6 +36377,7 @@ void clipWarpSwitchWithOnsets(AppCommands &commands, const std::filesystem::path
             return audio::readWarpMap(*source.warpMarkers, static_cast<std::uint64_t>(source.sourceLengthFrames)).markers;
         };
         const auto original = markers();
+        waveforms.peaks(*panel.node()->audio);
         waveforms.transients(*panel.node()->audio);
         for (int i = 0; i < 1000 && !waveforms.idle(); ++i)
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -36408,6 +36411,97 @@ void clipWarpSwitchWithOnsets(AppCommands &commands, const std::filesystem::path
                   result[1] == WarpMarker{30000, beat} && result[2] == WarpMarker{66000, 3 * beat} &&
                   result.back() == original.back() && root.undoTitle(false) == "Undo Quantize Audio",
               "Quantize Audio snaps cached transients while retaining the straight Warp map's fixed anchors");
+        if (quantized && result.size() == 4) {
+            // SC-770: two movable markers, at beats one and three of a four-beat source.
+            auto &sample = panel.sample;
+            const auto key = [&](int code, int modifiers = 0) {
+                return sample.keyPressed(juce::KeyPress(code, modifiers, 0));
+            };
+            const auto range = [&](std::int64_t from, std::int64_t to) {
+                const auto at = [&](std::int64_t tick) {
+                    return juce::Point<float>{static_cast<float>(sample.time.x(tick)), sample.waveArea().getCentre().toFloat().y};
+                };
+                sample.mouseDown(pressAt(sample, at(from), juce::ModifierKeys::leftButtonModifier));
+                sample.mouseUp(dragAt(sample, at(from), at(to)));
+            };
+            const auto shot = [&](const char *name) {
+                const auto image = sample.createComponentSnapshot(sample.getLocalBounds(), true, 1.f, juce::SoftwareImageType{});
+                if (const auto folder = juce::SystemStats::getEnvironmentVariable("ADI_UI_PARITY", {}); folder.isNotEmpty()) {
+                    auto stream = juce::File(folder).getChildFile(name).createOutputStream();
+                    check(stream && juce::PNGImageFormat{}.writeImageToStream(image, *stream), "SC-770: sample view picture");
+                }
+                return image;
+            };
+            const auto savedGrid = sample.time.grid;
+            sample.time.grid.snap = true;
+            sample.time.grid.fixedQuarters = .5;
+            const auto headBefore = History(document->store()).head();
+            const auto originalZoom = sample.time.scale;
+            range(beat / 2, 2 * beat);
+            check(key('z') && std::abs(sample.time.left - .5) < .01 && sample.time.scale > originalZoom * 2. &&
+                      sample.time.x(2 * beat) <= sample.getWidth(), "SC-770: Z fits just the dragged time selection");
+            check(key('x') && sample.time.scale == originalZoom, "SC-770: X restores the view before selection zoom");
+            sample.time.zoom(2., 100.);
+            check(key('w') && sample.time.left == 0. && sample.time.x(4 * beat) <= sample.getWidth() &&
+                      sample.time.x(4 * beat) >= .9 * sample.getWidth(), "SC-770: W fits the whole source despite the selection");
+            const auto quiet = shot("adi-sample-quiet.png");
+            const auto fittedScale = sample.time.scale;
+            const bool fitted = key('h');
+            const auto tall = shot("adi-sample-fit.png");
+            const auto x = sample.getWidth() * 3 / 4, y = sample.waveArea().getY() + 8;
+            check(fitted && quiet.getPixelAt(x, y) != tall.getPixelAt(x, y) && sample.time.scale == fittedScale &&
+                      History(document->store()).head() == headBefore, "SC-770: H fits a quiet waveform without editing or panning");
+
+            range(0, 0);
+            const auto right = juce::KeyPress::rightKey, left = juce::KeyPress::leftKey;
+            constexpr int selectMarker = juce::ModifierKeys::commandModifier;
+            check(key(right, selectMarker) && sample.hasSelectedWarpMarker() && markers() == result,
+                  "SC-770: select the first interior marker from the insert point without an edit");
+            const bool nudged = key(right);
+            root.frame();
+            auto expected = result;
+            expected[1].tick += beat / 2;
+            check(nudged && markers() == expected, "SC-770: Right moves the selected marker by one grid step");
+            if (markers() != result) {
+                check(root.command(AppCommands::Undo), "SC-770: Undo a nudge");
+                root.frame();
+            }
+            const bool previous = key(right, selectMarker) && key(left, selectMarker) && key(left);
+            root.frame();
+            expected[1].tick = beat / 2;
+            check(previous && markers() == expected, "SC-770: next and previous skip the fixed endpoints, Left moves earlier");
+            if (markers() != result) {
+                check(root.command(AppCommands::Undo), "SC-770: Undo the earlier nudge");
+                root.frame();
+            }
+            range(7 * beat / 2, beat / 2);
+            const auto selected = sample.hasSelectedWarpMarker();
+            const bool removed = key(juce::KeyPress::deleteKey);
+            root.frame();
+            check(selected && removed && markers() == original && !sample.hasSelectedWarpMarker(),
+                  "SC-770: Delete a backward range of Warp markers, retaining both fixed anchors");
+            const auto afterDelete = History(document->store()).head();
+            key(juce::KeyPress::deleteKey);
+            root.frame();
+            check(panel.node() && panel.node()->id == id && History(document->store()).head() == afterDelete,
+                  "SC-770: a second Delete changes neither clip nor history");
+            if (markers() != result) {
+                check(root.command(AppCommands::Undo), "SC-770: Undo the range deletion");
+                root.frame();
+                check(markers() == result, "SC-770: one Undo restores both markers");
+            }
+            range(beat / 2, 2 * beat);
+            const bool single = key(juce::KeyPress::backspaceKey);
+            root.frame();
+            check(single && markers() == std::vector<WarpMarker>{result.front(), result[2], result.back()},
+                  "SC-770: Backspace preserves the marker outside the range");
+            if (markers() != result) {
+                check(root.command(AppCommands::Undo), "SC-770: Undo Backspace");
+                root.frame();
+            }
+            range(0, 0);
+            sample.time.grid = savedGrid;
+        }
         if (quantized) {
             check(root.command(AppCommands::Undo), "undo transient promotion and quantizing together");
             root.frame();

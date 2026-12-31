@@ -638,6 +638,19 @@ PreparedEdit prepareWarpMarkerEdit(Store& store,std::int64_t clipId,WarpMarkerCh
         }
     });
 }
+PreparedEdit prepareDeleteWarpMarkers(Store& store,std::int64_t clipId,std::span<const std::int64_t> frames,
+                                      double referenceRate) {
+    return prepareWarpMapEdit(store,clipId,referenceRate,"Delete Warp Markers",
+        [&](auto& markers,const Payload&,Payload&,edit::RowEdits&) {
+            if(frames.empty() || !std::ranges::is_sorted(frames) || frames.front()<=0 ||
+               frames.back()>=markers.back().sourceFrame)
+                throw std::runtime_error("Select interior Warp markers.");
+            const auto removed=std::erase_if(markers,[&](const WarpMarker& marker) {
+                return std::ranges::binary_search(frames,marker.sourceFrame);
+            });
+            if(removed!=frames.size())throw std::runtime_error("The selected Warp markers have changed.");
+        });
+}
 PreparedEdit prepareBeatOrigin(Store& store,std::int64_t clipId,std::int64_t sourceTick,double referenceRate) {
     return prepareWarpMapEdit(store,clipId,referenceRate,"Set 1.1.1 Here",
         [&](const auto& markers,const Payload&,Payload&,edit::RowEdits& plan) {
