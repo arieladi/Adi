@@ -2645,6 +2645,30 @@ void recoverAfterProcessExit(const std::filesystem::path& executable) {
           "startup finds the unclosed process's recording without being given its directory despite Unicode entries");
     check(strays.size()>1 && std::ranges::all_of(strays,[](const auto& path){return fs::is_regular_file(path);}),
           "startup leaves unrelated Unicode entries in the registry and session alone");
+    // Change only the timestamp in the exited child's real session. Retain
+    // the lease, registration, directory and take identity checks on discovery.
+    if (candidate != launched.end()) {
+        fs::path header;
+        for (const auto& session : fs::directory_iterator(sessions))
+            if (session.is_directory() && fs::is_regular_file(session.path()/("recording-"+candidate->recordingId+".json")))
+                header = session.path()/"session.json";
+        if (header.empty()) throw std::runtime_error("missing interrupted session header");
+        Payload meta;
+        { std::ifstream input(header, std::ios::binary); input >> meta; }
+        const auto discoveredWithStart = [&](const Payload& stamp) {
+            meta["started"] = stamp;
+            std::ofstream output(header, std::ios::binary);
+            output << meta.dump();
+            output.close();
+            if (!output) throw std::runtime_error("could not change session timestamp");
+            const auto found = recording::discoverInterrupted();
+            return std::ranges::any_of(found, [&](const auto& item) {
+                return item.recordingId == candidate->recordingId && item.directory == known;
+            });
+        };
+        check(!discoveredWithStart("yesterday"), "launch discovery rejects a malformed timestamp");
+        check(discoveredWithStart(-7200), "launch discovery finds an interrupted take with a pre-1970 timestamp");
+    }
     auto recovered=recording::recoverInterrupted(*fixture.store,root,directory);
     check(recovered.status==recording::RecoveryStatus::Ready && recovered.capture.frames==128 &&
           recovered.capture.startSample==512,
