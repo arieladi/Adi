@@ -8,6 +8,8 @@
 #include "adi/engine/launcher.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/store.hpp"
+#include "adi/history.hpp"
+#include "adi/freeze_commands.hpp"
 #include "adi/textproj.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -82,7 +84,8 @@ struct Render {
     }
 };
 
-void exercise() {
+enum class ClockExit { Arrangement, Tempo, Meter, Stop, Freeze, External };
+void exercise(ClockExit action) {
     test::TempDirectory folder{"scene_clock", "project"};
     StoreError error{};
     auto store = Store::createEmpty(folder.path() / "clock.adi", error);
@@ -156,6 +159,67 @@ void exercise() {
         store->db().execAndGet("SELECT numerator FROM time_signature_map WHERE pos_ticks=0").getInt() == 4 &&
         store->db().execAndGet("SELECT count(*) FROM time_signature_map").getInt() == 1,
         "the effective clock leaves authored tempo and signature rows intact");
+    const auto checkClock = [&](double bpm, int numerator, const char* message) {
+        render.runThrough(session.transport().position() + 2 * blockSize);
+        const auto& heard = device.changes[device.count - 1];
+        const auto effective = session.beginRender().bpmAtTick(12 * quarter);
+        require(heard.bpm == bpm && heard.numerator == numerator && heard.denominator == 4 &&
+                    effective == bpm, message);
+    };
+    if (action == ClockExit::External) {
+        require(session.setExternalTempo(*store, 111.), "switch to an external clock after the scene");
+        LaunchRequest global;
+        global.kind = LaunchRequestKind::BackToArrangement;
+        global.incarnation = incarnation;
+        require(session.submitLaunchGesture(std::array{global}), "return during external sync");
+        checkClock(111., 4, "SC-727: dropping the scene meter preserves an independent external tempo");
+    } else if (action == ClockExit::Arrangement) {
+        LaunchRequest stale;
+        stale.kind = LaunchRequestKind::BackToArrangement;
+        stale.incarnation = incarnation + 1;
+        require(!session.submitLaunchGesture(std::array{stale}), "SC-727: refuse a stale global return");
+        OpRequest back;
+        back.opType = "session.backToArrangement";
+        back.payload = {{"track", 1}, {"incarnation", incarnation}};
+        require(OpJournal(*store).commit(back).ok, "return an individual track");
+        render.runThrough(session.transport().position() + blockSize);
+        require(device.count == 3, "SC-727: returning one track leaves the global scene clock intact");
+        back.payload.erase("track");
+        require(OpJournal(*store).commit(back).ok, "return all tracks");
+        checkClock(120., 4, "SC-727: global Back to Arrangement restores authored tempo and meter");
+    } else if (action == ClockExit::Stop || action == ClockExit::Freeze) {
+        session.transport().play(false);
+        float* out[]{render.left.data(), render.right.data()};
+        session.process(AudioIo{out, nullptr, 2, 0, blockSize, render.stream});
+        render.stream += blockSize;
+        if (action == ClockExit::Freeze) {
+            render::FreezeCaptureSpec spec;
+            spec.tracks = {1};
+            spec.endSample = 48000;
+            spec.session = {2, 48000, blockSize};
+            auto capture = render::captureFreezeAudio(*store, spec);
+            require(capture.ready(), "capture a cache with the authored map");
+            auto prepared = freeze::prepareFreeze(*store, capture, 0, 100);
+            require(prepared.ready() && freeze::commitFreeze(*store, prepared, 0).ok, "install the track cache");
+            require(session.refresh(*store), "SC-727: refresh the frozen track after Stop");
+            const auto effective = session.beginRender().bpmAtTick(12 * quarter);
+            require(effective == 120., "SC-727: a cached track after Stop uses the authored clock");
+            return;
+        }
+        (void)session.tick(6000);
+        session.transport().play();
+        checkClock(120., 4, "SC-727: restarting after Stop uses the Arrangement clock");
+    } else {
+        const bool tempo = action == ClockExit::Tempo;
+        OpRequest edit;
+        edit.opType = tempo ? "project.insertTempoEvent" : "project.insertTimeSignature";
+        edit.payload = tempo ? Payload{{"pos", quarter}, {"bpm", 95.}}
+                             : Payload{{"pos", quarter}, {"num", 5}, {"den", 4}};
+        require(OpJournal(*store).commit(edit).ok && session.refresh(*store), "SC-727: edit the Arrangement clock");
+        checkClock(tempo ? 95. : 120., tempo ? 4 : 5, "SC-727: the edited clock replaces both scene overrides");
+        require(History(*store).undo().ok && session.refresh(*store), "SC-727: undo the clock edit");
+        checkClock(120., 4, "SC-727: Undo cannot revive a previously performed scene clock");
+    }
     require(allocations == 0 && audio::callbackFileIo == 0, "scene clock handling performs no allocation or file I/O on the driver");
     std::printf("PASS -- 120→140 at 96000, 7/8 at 178286, next scene at 250286, 0 callback allocations/file calls\n");
 }
@@ -585,7 +649,8 @@ void rawAudioClockBank(RawClockCase variant) {
 
 int main() {
     try {
-        exercise();
+        for (const auto action : {ClockExit::Arrangement, ClockExit::Tempo, ClockExit::Meter, ClockExit::Stop, ClockExit::Freeze, ClockExit::External})
+            exercise(action);
         audioHandover();
         rawAudioClockBank(RawClockCase::Seek);
         rawAudioClockBank(RawClockCase::Stop);

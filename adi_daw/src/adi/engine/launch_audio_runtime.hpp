@@ -128,6 +128,7 @@ class LaunchAudioDriver {
 public:
     explicit LaunchAudioDriver(std::size_t tracks) : launcher_(tracks), gains_(tracks), tails_(tracks * 2),
         retained_(tracks), retiring_(tracks * 4) {}
+    [[nodiscard]] bool canPost(std::size_t count) const noexcept { return launcher_.canPost(count); }
     [[nodiscard]] bool post(std::span<const LaunchRequest> requests) noexcept { return launcher_.post(requests); }
     [[nodiscard]] bool readStatus(std::span<LaunchTrackStatus> tracks, LaunchStatusHeader& header) const noexcept {
         return launcher_.readStatus(tracks, header);

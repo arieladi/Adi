@@ -194,6 +194,7 @@ struct LaunchSink {
 class Launcher {
 public:
     explicit Launcher(std::size_t maximumTracks);
+    [[nodiscard]] bool canPost(std::size_t count) const noexcept { return gestures_.canPush(count); }
     [[nodiscard]] bool post(std::span<const LaunchRequest> requests) noexcept {
         return gestures_.push(requests);
     }
