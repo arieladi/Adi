@@ -2842,6 +2842,7 @@ class AdiApplication final : public juce::JUCEApplication,
         if (appControl_) appControl_->attach(document_.get());
         projectPlugins_ = std::move(plugins);
         document_->devicePresetLibrary = [this] { return userLibraryPath(); };
+        document_->copyImportedMedia = [this] { return importChoicesFrom(*settings_).copyIn; };
         document_->resolvePresetPlugin = [this](const preset::Identity &identity, bool midi) {
             return installedPresetDevice(identity, midi);
         };

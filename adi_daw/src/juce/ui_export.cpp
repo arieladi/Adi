@@ -278,7 +278,7 @@ ExportPage::ExportPage(ExportChoices initial, std::vector<ExportTrack> tracks, s
     // The page draws only what it shows: Live's other choices stay as Live starts them.
     choices_.includeReturnAndMain = choices_.convertToMono = choices_.createAnalysisFile = choices_.video = false;
     if (!around_.song)
-        around_.song = ExportRange{choices_.startTicks, choices_.lengthTicks};
+        around_.song = ExportRange{choices_.startTicks, choices_.lengthTicks, choices_.songEnd};
     // Source: Main, every track, the selected ones, or one track.
     renderedTrack.addItem("Main", 1);
     renderedTrack.addItem("All Individual Tracks", 2);
@@ -303,7 +303,7 @@ ExportPage::ExportPage(ExportChoices initial, std::vector<ExportTrack> tracks, s
     // exact while they are unchanged, so the song's last part is not cut to a sixteenth.
     for (int which = 0; which < 3; ++which)
         range.setItemEnabled(which, rangeOf(which).has_value());
-    setRangeFields({choices_.startTicks, choices_.lengthTicks});
+    setRangeFields({choices_.startTicks, choices_.lengthTicks, choices_.songEnd});
     includeTail.setToggleState(choices_.includeTail, juce::dontSendNotification);
     renderAsLoop.setToggleState(choices_.renderAsLoop, juce::dontSendNotification);
     // File: the type (MP3 is one of them), the rate, the depth, the dither, a mono file too.
@@ -421,6 +421,7 @@ ExportPage::ExportPage(ExportChoices initial, std::vector<ExportTrack> tracks, s
                                                                           : textproj::kWhole / 16;
                 result.length = std::max<std::int64_t>(0, from + steps * unit);
             }
+            result.songEnd = songEndFor(result.start, result.length);
             setRangeFields(result);
             changed();
             showRangeChoice();
@@ -429,7 +430,10 @@ ExportPage::ExportPage(ExportChoices initial, std::vector<ExportTrack> tracks, s
             if (position && lengthOk_) {
                 const auto at = parsePosition(start.getText().toStdString());
                 if (const auto tick = at ? tickOf(*at, meters_) : std::nullopt) {
-                    exactLength_ = choices_.lengthTicks;
+                    if (exactLength_ != choices_.lengthTicks) {
+                        exactLength_ = choices_.lengthTicks;
+                        exactSongEnd_ = songEndFor(exactStart_, exactLength_);
+                    }
                     shownLength_ = exportLengthText(*tick, exactLength_, meters_);
                     length.setText(shownLength_, false);
                 }
@@ -635,7 +639,9 @@ void ExportPage::seedBatch() {
                                   {"The time selection", around_.selection ? around_.selection->start : 0,
                                    around_.selection ? around_.selection->length : 0, false}};
     const std::int64_t songEnd = around_.song ? around_.song->start + around_.song->length : 0;
-    for (auto &part : partsBetweenLocators(around_.locators, songEnd))
+    if (around_.song)
+        parts.front().songEnd = around_.song->songEnd;
+    for (auto &part : partsBetweenLocators(around_.locators, songEnd, parts.front().songEnd))
         parts.push_back(std::move(part));
     // A part ticked before stays ticked where this song still has it by name.
     bool any = false;
@@ -749,6 +755,12 @@ std::optional<ExportRange> ExportPage::rangeOf(int which) const {
     const auto &r = which == 0 ? around_.loop : which == 1 ? around_.selection : around_.song;
     return r && r->length > 0 ? r : std::nullopt;
 }
+SongEnd ExportPage::songEndFor(std::int64_t from, std::int64_t span) const {
+    for (int which = 0; which < 3; ++which)
+        if (const auto r = rangeOf(which); r && r->start == from && r->length == span)
+            return which == 2 ? r->songEnd : SongEnd{};
+    return {};
+}
 void ExportPage::fillRange(int which) {
     if (const auto chosen = rangeOf(which))
         setRangeFields(*chosen);
@@ -761,6 +773,8 @@ void ExportPage::setRangeFields(ExportRange value) {
     shownLength_ = length.getText();
     exactStart_ = value.start;
     exactLength_ = value.length;
+    exactSongEnd_ = value.songEnd;
+    choices_.songEnd = value.songEnd;
 }
 void ExportPage::showRangeChoice() {
     // The range the fields hold, where it is one of the three; none lit once they are typed away from it.
@@ -825,6 +839,10 @@ void ExportPage::read() {
         choices_.lengthTicks = exactLength_;
         lengthOk_ = true;
     }
+    choices_.songEnd = start.getText() == shownStart_ && length.getText() == shownLength_
+                           ? exactSongEnd_
+                           : startOk_ && lengthOk_ ? songEndFor(choices_.startTicks, choices_.lengthTicks)
+                                                   : SongEnd{};
     choices_.includeTail = includeTail.getToggleState();
     choices_.renderAsLoop = renderAsLoop.getToggleState();
     if (const int type = fileType.choice(); type == 3) {
@@ -866,11 +884,14 @@ void setExportEncodingChoices(OneOfChoice &depths, juce::ComboBox &rates, juce::
     dithers.setEnabled(setup && !mp3 && bits != 32);
     for (int i = 0; i < rates.getNumItems(); ++i) {
         const int hz = rates.getItemText(i).getIntValue();
-        rates.setItemEnabled(rates.getItemId(i), mp3 ? mp3Rate(hz ? hz : projectRate) : !flac || (hz ? hz : projectRate) >= 44100);
+        const int effective = hz ? hz : projectRate;
+        rates.setItemEnabled(rates.getItemId(i),
+                             mp3 ? mp3Rate(effective) : effective >= 44100 && effective <= (flac ? 655350 : 768000));
     }
     for (int i = 1; i < levels.getNumItems(); ++i)
         levels.setItemEnabled(levels.getItemId(i), !mp3);
-    rates.setTooltip(mp3 ? "MP3 needs 44100 or 48000 Hz." : flac ? "FLAC needs at least 44100 Hz." : "");
+    rates.setTooltip(mp3 ? "MP3 needs 44100 or 48000 Hz."
+                         : flac ? "FLAC needs 44100 to 655350 Hz." : "Export needs 44100 to 768000 Hz.");
     levels.setTooltip(mp3 ? "MP3 is encoded without normalization." : "");
     dithers.setTooltip(mp3 ? "MP3 has no PCM bit depth or dither." : "");
 }

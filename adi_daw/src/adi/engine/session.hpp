@@ -504,7 +504,8 @@ public:
     // With the audio callback detached, finish without waiting for another slice.
     void finishMidiInputCapture() noexcept;
 
-    [[nodiscard]] bool midiHistoryAvailable() const noexcept;
+    // Zero asks about all inputs. A refused take can ask about its own track.
+    [[nodiscard]] bool midiHistoryAvailable(std::int64_t track = 0) const noexcept;
     bool readMidiHistories(std::vector<MidiMemorySnapshot>&, std::string& error) const;
     void consumeMidiHistories(std::span<const MidiMemorySnapshot>) noexcept;
 

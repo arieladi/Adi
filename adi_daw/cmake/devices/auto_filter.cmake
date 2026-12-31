@@ -2,7 +2,12 @@
 target_sources(adi_core PRIVATE src/adi/dsp/auto_filter.cpp)
 add_executable(adi_auto_filter_tests tests/test_auto_filter.cpp)
 target_link_libraries(adi_auto_filter_tests PRIVATE adi_core adi_warnings)
-add_test(NAME adi_auto_filter_tests COMMAND adi_auto_filter_tests)
+set(_adi_auto_filter_parts controls response blocks tails)
+foreach(_part IN LISTS _adi_auto_filter_parts)
+    add_test(NAME adi_auto_filter_tests_${_part}
+        COMMAND adi_auto_filter_tests --part ${_part} ${_adi_auto_filter_parts})
+    set_tests_properties(adi_auto_filter_tests_${_part} PROPERTIES COST 25)
+endforeach()
 if(ADI_WITH_PD)
     target_sources(adi_pd_builtins PRIVATE src/adi/pd_builtins/auto_filter_tilde.cpp)
     add_executable(adi_auto_filter_pd_tests tests/test_auto_filter_pd.cpp)

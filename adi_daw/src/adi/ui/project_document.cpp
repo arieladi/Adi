@@ -604,6 +604,23 @@ struct ProjectDocument::MidiRecording {
             return passes.empty() ? std::span<const recording::MidiLinearTake>{} : passes.front().takes;
         }
     };
+    bool canTryCapture(const engine::Session &session) const {
+        // Capture is a separate, bounded live history. A recovered journal
+        // or an empty armed track cannot tell us that the performance is in it.
+        if (recoveredTake)
+            return false;
+        const auto played = [](const Track::Pass &part) {
+            return !part.notes.empty() || !part.controllerPoints.empty();
+        };
+        for (std::size_t i = 0; i < tracks.size(); ++i) {
+            const auto &track = tracks[i];
+            if ((played(track.capture) || std::ranges::any_of(track.completed, played)) &&
+                session.midiHistoryAvailable(preview[i].track))
+                return true;
+        }
+        return false;
+    }
+
     Placement placements(RowIds &rows, const SnapshotReader &current) {
         Placement placement;
         const auto passCount = loop ? tracks.front().completed.size() + 1 : 1;
@@ -4819,7 +4836,7 @@ bool ProjectDocument::loadDrumSamples(std::int64_t track, std::int64_t rack, int
                                       std::span<const std::filesystem::path> files, std::int64_t nowUtc, bool layer) {
     if (refuseDuringExport()) return false;
     return finishSampleInstrument(prepareDrumSamples(*store_, track, rack, key, files, engineRate_, nowUtc,
-                                                     &audio::defaultDecodeCache(), retainedDeviceId(), layer));
+                                                     &audio::defaultDecodeCache(), retainedDeviceId(), layer, copyImportedMedia()));
 }
 bool ProjectDocument::loadSampleInstrument(std::int64_t track, const std::filesystem::path &file,
                                            std::int64_t nowUtc) {
@@ -4832,7 +4849,8 @@ bool ProjectDocument::loadSampleInstrument(std::int64_t track, const std::filesy
         return false;
     }
     auto prepared = prepareSampleInstrument(*store_, track, file, engineRate_, nowUtc, &audio::defaultDecodeCache(),
-                                            retainedDeviceId(), drop ? drop->device.uid : "org.adidaw.builtin.oneshot");
+                                            retainedDeviceId(), drop ? drop->device.uid : "org.adidaw.builtin.oneshot",
+                                            copyImportedMedia());
     if (!prepared.ok) {
         error_ = prepared.error.empty() ? "The sample instrument could not be loaded." : prepared.error;
         return false;
@@ -4879,7 +4897,7 @@ ProjectDocument::SampleAssignmentResult ProjectDocument::assignSampleWithIdentit
     std::string_view expectedHash) {
     // The decode cache takes every format the browser lists (AIFF, FLAC, MP3...), not WAV alone.
     auto prepared = prepareSampleAssignment(*store_, device, slot, file, engineRate_, nowUtc,
-                                            &audio::defaultDecodeCache(), expectedHash);
+                                            &audio::defaultDecodeCache(), expectedHash, copyImportedMedia());
     const bool sourceChanged = prepared.sourceChanged;
     if (commitSampleEdit(std::move(prepared)))
         return SampleAssignmentResult::Applied;
@@ -4890,7 +4908,7 @@ bool ProjectDocument::clearSample(std::int64_t device, std::int32_t slot) {
 }
 ProjectDocument::SampleEditJob ProjectDocument::sampleEditJob(std::int64_t device, std::int32_t slot,
                                                               const std::filesystem::path &file, std::int64_t nowUtc) const {
-    return {store_->path(), file, device, slot, nowUtc, engineRate_, OpJournal(*store_).headSeq(), {}};
+    return {store_->path(), file, device, slot, nowUtc, engineRate_, OpJournal(*store_).headSeq(), {}, copyImportedMedia()};
 }
 ProjectDocument::SampleEditJob ProjectDocument::colorCabDesignJob(std::int64_t device, dsp::ColorCabOptions options) const {
     auto job = sampleEditJob(device, 1, {}, 0);
@@ -4911,7 +4929,7 @@ PreparedSampleAssignment ProjectDocument::captureSampleEdit(const SampleEditJob 
     }
     auto prepared = job.colorCabOptions ? prepareColorCabDesign(*store, job.device, *job.colorCabOptions, job.rate)
                                      : prepareSampleAssignment(*store, job.device, job.slot, job.file, job.rate,
-                                                               job.importedUtc, &audio::defaultDecodeCache());
+                                                               job.importedUtc, &audio::defaultDecodeCache(), {}, job.copyIn);
     if (prepared.ok && (!prepared.options.expectHead || *prepared.options.expectHead != job.head)) {
         refused.error = "The project changed while the sample edit was starting.";
         return refused;
@@ -6360,6 +6378,11 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
             timing.monitor = session_.midiRecordMonitor(track);
         }
     }
+    if ((!armed.audio.empty() || (midi && recordingRecoveryEnabled_ && recordFolder.empty())) &&
+        store_->projectFileMoved()) {
+        error_ = kProjectMoved;
+        return false;
+    }
     spec.workFolder = media::projectFolder(*store_);
     if ((!armed.audio.empty() || recordingRecoveryEnabled_) && !recordFolder.empty()) {
         if (recordFolder.find('\0') != std::string::npos) {
@@ -6734,6 +6757,7 @@ std::string recordedTakeMessage(std::size_t clips, const std::string &audioProbl
         message += (hasMidi ? " MIDI recording ended: " : " MIDI was not kept: ") + midiProblem + ".";
     return message;
 }
+constexpr auto captureMidiHint = " Try Capture MIDI for recent input. With playback stopped, it starts at the cursor.";
 std::string attachmentFailure(const engine::AudioRecordingResult &recorded, const std::string &error) {
     return "Could not add the recorded take. " + error + "." + recordingGapNotice(recorded) +
            recordingGaps(recorded) + retainedCaptureLocation(recorded);
@@ -6797,9 +6821,18 @@ void ProjectDocument::finishMidiTake(const MidiRecording &midi, const recording:
         outcome.message += " Record Quantize could not be applied: " + problem + ".";
 }
 ProjectDocument::TakeLanded ProjectDocument::commitMidiTake(MidiRecording &midi, const std::string &audioProblem,
-                                                            const std::string &audioLocation) {
+                                                            const std::string &audioLocation,
+                                                            std::string *midiRefusal) {
     const auto fail = [&](const std::string &why) -> TakeLanded {
-        return {false, {}, "Could not add the recorded take. " + why + "." + audioLocation, false};
+        if (midiRefusal)
+            *midiRefusal = why;
+        auto message = "Could not add the recorded take. " + why + ".";
+        if (!audioProblem.empty())
+            message += " Audio recording ended: " + audioProblem + ".";
+        message += audioLocation;
+        if (!audioProblem.empty() && !store_->readOnly() && midi.canTryCapture(session_))
+            message += captureMidiHint;
+        return {false, {}, std::move(message), false};
     };
     TakeLanded outcome;
     try {
@@ -6849,13 +6882,24 @@ ProjectDocument::TakeLanded ProjectDocument::commitMidiTake(MidiRecording &midi,
 }
 ProjectDocument::TakeLanded ProjectDocument::keepMidiWithoutAudio(MidiRecording &midi,
                                                                   const engine::AudioRecordingResult &recorded,
-                                                                  const std::string &reason) {
+                                                                  const std::string &reason, bool outsideRange) {
     const auto location = retainedCaptureLocation(recorded);
-    auto outcome = commitMidiTake(midi, {}, location);
-    if (!outcome.ok)
-        return {false, {}, attachmentFailure(recorded, reason), false};
-    outcome.message += " The MIDI was added. The audio could not be added: " + reason + "." +
-                       recordingGapNotice(recorded) + recordingGaps(recorded) + location;
+    std::string midiRefusal;
+    auto outcome = commitMidiTake(midi, {}, location, &midiRefusal);
+    if (!outcome.ok) {
+        outcome.message = attachmentFailure(recorded, reason);
+        if (!midiRefusal.empty()) {
+            outcome.message += " The MIDI could not be added. " + midiRefusal + ".";
+            if (!store_->readOnly() && midi.canTryCapture(session_))
+                outcome.message += captureMidiHint;
+        }
+        return outcome;
+    }
+    if (outsideRange)
+        outcome.message += " Audio stayed in the recording folder because " + reason + "." + location;
+    else
+        outcome.message += " The MIDI was added. The audio could not be added: " + reason + "." +
+                           recordingGapNotice(recorded) + recordingGaps(recorded) + location;
     outcome.audioRefused = true;
     return outcome;
 }
@@ -6873,8 +6917,7 @@ ProjectDocument::TakeLanded ProjectDocument::captureRecentMidi(std::int64_t posi
     if (!session_.readMidiHistories(histories, outcome.message)) return outcome;
     std::erase_if(histories, [this](const auto& history) {
         if (std::any_of(history.events.begin(), history.events.end(), [](const auto& event) {
-                return event.event.type == engine::EventType::NoteOn || event.event.type == engine::EventType::Controller ||
-                       capture::isChannelPitchWheel(event.event);
+                return capture::canStartCapture(event.event);
             })) return false;
         session_.consumeMidiHistories(std::span(&history, 1));
         return true;
@@ -7109,6 +7152,7 @@ void ProjectDocument::landTake() {
             if (hasMidi)
                 take.midi = std::move(midi);
             take.midiProblem = std::move(midiProblem);
+            if (store_->projectFileMoved()) throw std::runtime_error(kProjectMoved);
             take.startStaging(media::projectFolder(*store_));
         } catch (const std::exception &error) {
             const auto publication = std::move(takePublication_);
@@ -7149,13 +7193,7 @@ void ProjectDocument::pollTakePublication() {
                          : TakeLanded{false, {}, attachmentFailure(take.recorded, error), false});
     };
     const auto keepPlaceableMidi = [&](const std::string &reason) {
-        const auto location = retainedCaptureLocation(take.recorded);
-        auto outcome = commitMidiTake(*take.midi, {}, location);
-        if (outcome.ok) {
-            outcome.message += " Audio stayed in the recording folder because " + reason + "." + location;
-            outcome.audioRefused = true;
-        }
-        finish(std::move(outcome));
+        finish(keepMidiWithoutAudio(*take.midi, take.recorded, reason, true));
     };
     const auto ready = [](auto &task) { return task.wait_for(std::chrono::seconds(0)) == std::future_status::ready; };
     const auto preparePlacement = [&] {
@@ -7209,6 +7247,7 @@ void ProjectDocument::pollTakePublication() {
             const auto refreshed = recording::refreshStagedCommit(*store_, take.staged, edit, take.ids, midi.linear(),
                                                                   take.recorded.placementOffsetSamples, recordEdgeFades_);
             if (refreshed == recording::StagedRefresh::restage && !take.retried) {
+                if (store_->projectFileMoved()) throw std::runtime_error(kProjectMoved);
                 take.retried = true;
                 take.startStaging(media::projectFolder(*store_));
                 return;

@@ -963,7 +963,8 @@ StagedTake stageTake(const engine::AudioRecordingResult& recorded,const fs::path
         staged->recorded = recorded;
         staged->folder = recordingFolder(projectFolder);
         requireRecordingFolder(staged->folder);
-        fs::create_directories(staged->folder);
+        fs::create_directory(staged->folder.parent_path());
+        fs::create_directory(staged->folder);
         staged->publicationDirectory = reservePublication(staged->folder);
         staged->waves.reserve(recorded.tracks.size());
         std::map<std::string,std::size_t> copies;
@@ -1166,6 +1167,7 @@ std::vector<RecordingEdit::PreparedSource> RecordingEdit::prepareSources(Store& 
        recorded.startSample<0 || recorded.frames>static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()-recorded.startSample) ||
        ids.size()!=recorded.tracks.size() || ids.empty() || recorded.directory().empty())throw std::runtime_error("recording is not a completed attachable take");
     result.options.expectHead.emplace(OpJournal(store).headSeq());
+    if (store.projectFileMoved()) throw std::runtime_error(kProjectMoved);
     const auto projectFolder = media::projectFolder(store);
     const auto folder = recordingFolder(projectFolder);
     requireRecordingFolder(folder);
@@ -1175,7 +1177,8 @@ std::vector<RecordingEdit::PreparedSource> RecordingEdit::prepareSources(Store& 
             throw std::runtime_error("staged recording belongs to a different project folder");
         files->stagedTake = staged->data_;
     } else {
-        fs::create_directories(folder);
+        fs::create_directory(folder.parent_path());
+        fs::create_directory(folder);
     }
     const auto ownedFolder=fs::weakly_canonical(folder);
     RecordingFileNames names(folder);
@@ -2344,8 +2347,9 @@ CommitResult commit(Store& store,RecordingEdit& edit,Actor actor) {
     auto rollback=files->publications ? files->publications : std::make_shared<media::detail::PublishedRollback>();
     rollback->files.reserve(files->assets.size());
     auto options=edit.options;const auto previous=options.beforeCommit;const auto hooks=edit.publicationHooks;
-    options.beforeCommit=[files,previous,rollback,hooks](SQLite::Database& db,std::int64_t transaction,std::string& error) {
+    options.beforeCommit=[&store,files,previous,rollback,hooks](SQLite::Database& db,std::int64_t transaction,std::string& error) {
         if(previous && !previous(db,transaction,error))return false;
+        if(!files->assets.empty() && store.projectFileMoved()){error=kProjectMoved;return false;}
         const auto& receiptId = !files->source.recordingId().empty() ? files->source.recordingId() : files->midiRecordingId;
         const auto& receiptUuid = !files->source.recordingId().empty() ? files->source.recoveryProjectUuid() : files->midiProjectUuid;
         if(!receiptId.empty()) {

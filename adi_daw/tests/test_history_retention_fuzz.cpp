@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include "test_groups.hpp"
 #include "adi/blob.hpp"
 #include "adi/check.hpp"
 #include "adi/history.hpp"
 #include "adi/store.hpp"
-#include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <array>
 #include <bit>
@@ -116,13 +116,14 @@ Tables material(const Store& store) {
     return result;
 }
 struct Project {
-    test::TempDirectory directory{"history_retention_fuzz", "project"};
     std::unique_ptr<Store> store;
     Tables original;
     State initial;
     Project() {
         StoreError error{};
-        store = Store::create(directory.path() / "song.adi", error);
+        // This oracle reads the live SQL tables after every commit. It never
+        // closes or reopens the song and checks no file-system behaviour.
+        store = Store::create(":memory:", error);
         require(bool(store), "create history fuzz project");
         store->db().exec("ALTER TABLE project ADD COLUMN future_payload BLOB;UPDATE project SET "
                          "future_payload=X'00FF800001';"
@@ -369,34 +370,32 @@ void threeThousand() {
 }
 } // namespace
 int main(int argc, char** argv) {
-    const std::string selected = argc == 2 ? argv[1] : "all";
-    if (argc > 2 || (selected != "all" && selected != "long" && selected != "seed1" &&
-                     selected != "seed2" && selected != "seed3")) {
+    const bool part = argc > 1 && std::string_view(argv[1]) == "--part";
+    const std::string_view selected = argc == 2 ? argv[1] : "all";
+    if (!part && (argc > 2 || (selected != "all" && selected != "long" && selected != "seed1" &&
+                              selected != "seed2" && selected != "seed3"))) {
         std::fprintf(stderr, "usage: history_retention_fuzz [all|long|seed1|seed2|seed3]\n");
         return 2;
     }
-    if (selected == "all" || selected == "long") {
-        const auto before = checks;
+    test::Groups groups(argc, argv, checks, selected);
+    if (groups.begin("long", "long")) {
         try {
             threeThousand();
         } catch (const std::exception& e) {
             check(false, std::string("unexpected long fixture exception: ") + e.what());
         }
-        std::printf("case long: %d checks\n", checks - before);
     }
-    const std::array seeds{0x4849324300112026ULL, 0x4849324300222026ULL, 0x4849324300332026ULL};
-    for (std::size_t i = 0; i < seeds.size(); ++i) {
-        const auto name = "seed" + std::to_string(i + 1);
-        if (selected != "all" && selected != name)
-            continue;
-        const auto before = checks;
+    const auto runSeed = [](std::uint64_t seed) {
         try {
-            seeded(seeds[i], 31);
+            seeded(seed, 31);
         } catch (const std::exception& e) {
             check(false, std::string("unexpected seeded fixture exception: ") + e.what());
         }
-        std::printf("case %s: %d checks\n", name.c_str(), checks - before);
-    }
+    };
+    if (groups.begin("seed1", "seed1")) runSeed(0x4849324300112026ULL);
+    if (groups.begin("seed2", "seed2")) runSeed(0x4849324300222026ULL);
+    if (groups.begin("seed3", "seed3")) runSeed(0x4849324300332026ULL);
+    if (!groups.complete()) return 2;
     std::printf("history retention fuzz: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

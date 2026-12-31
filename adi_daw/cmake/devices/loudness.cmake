@@ -3,7 +3,12 @@
 target_sources(adi_core PRIVATE src/adi/dsp/loudness.cpp)
 add_executable(adi_loudness_tests tests/test_loudness.cpp)
 target_link_libraries(adi_loudness_tests PRIVATE adi_core adi_warnings)
-add_test(NAME adi_loudness_tests COMMAND adi_loudness_tests)
+set(_adi_loudness_parts 44100 48000 96000 windows range)
+foreach(_part IN LISTS _adi_loudness_parts)
+    add_test(NAME adi_loudness_tests_${_part}
+        COMMAND adi_loudness_tests --part ${_part} ${_adi_loudness_parts})
+    set_tests_properties(adi_loudness_tests_${_part} PROPERTIES COST 32)
+endforeach()
 
 # DEV-28 / LD6: ffmpeg's ebur128 filter, the outside check on the 10 Hz loudness
 # range (libebur128 hops at 1 Hz), run as the program on PATH: test-only,

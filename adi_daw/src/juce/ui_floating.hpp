@@ -102,6 +102,7 @@ class FloatingHost {
     void ownerMinimised(bool minimised);
     void ownerToFront();
     bool owned(const std::string &key) const;
+    bool blocksSongEditFocused() const;
     bool withOwner(const std::string &key) const; // hidden while the main window is minimised
     bool taskbarButton(const std::string &key) const;
     // Saves now the place of every window still settling after a move (WIN-02; at quit, and for tests).

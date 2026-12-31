@@ -91,8 +91,14 @@ std::optional<groove::Pattern> GroovePoolView::patternFor(Id key) const {
         return found->second;
     return std::nullopt;
 }
-void GroovePoolView::remove(Id id) {
-    if (id) root_.submitEdit("groove.set",{{"id",id},{"pattern",Payload::object()}},"Remove Groove");
+bool GroovePoolView::tableSelected() const {
+    return table_.hasKeyboardFocus(true) && table_.selected != 0;
+}
+bool GroovePoolView::removeSelected() {
+    return tableSelected() && remove(table_.selected);
+}
+bool GroovePoolView::remove(Id id) {
+    return id != 0 && root_.submitEdit("groove.set",{{"id",id},{"pattern",Payload::object()}},"Remove Groove");
 }
 bool GroovePoolView::swap(Id id, Id clip) {
     if (swapping()) {

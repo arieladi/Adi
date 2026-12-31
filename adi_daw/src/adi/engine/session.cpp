@@ -5698,11 +5698,12 @@ std::optional<Session::MidiRecordMonitor> Session::midiRecordMonitor(std::int64_
     return std::nullopt;
 }
 
-bool Session::midiHistoryAvailable() const noexcept {
+bool Session::midiHistoryAvailable(std::int64_t track) const noexcept {
     const auto* timing = dynamic_cast<const TimingView*>(graph_.currentTransportState());
     if (!live_ || !timing) return false;
-    return std::any_of(timing->midiHistories.begin(), timing->midiHistories.end(), [](const auto& input) {
-        return input.history->memory.hasEventsAfter(input.history->consumed);
+    return std::any_of(timing->midiHistories.begin(), timing->midiHistories.end(), [track](const auto& input) {
+        return (track == 0 || input.history->memory.trackId() == track) &&
+               input.history->memory.hasCapturableEventsAfter(input.history->consumed);
     });
 }
 
