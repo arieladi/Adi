@@ -4063,3 +4063,18 @@ CLAIMED SC-1741, l-builder-d, 2026-12-31 · Carry the device rate through all lo
 CLAIMED SC-1742, l-builder-d, 2026-12-31 · Use the prepared clock for matching stored pitch edits except in Re-Pitch. Planned 15 source and 35 test lines.
 
 CLAIMED SC-1743, l-builder-d, 2026-12-31 · Check Sample Editor seeking into a prepared loop. Planned 30 source and 30 test lines.
+
+### Opening, switching and closing songs · checker · 2026-12-31
+
+SC-920 · objectInfoText · planned 75 lines, final +70 / -8. Read-only songs reject Info Text edits and allow all five exit commands.
+SC-921 · slowProjectOpen · planned 105, final +110 / -1. Keep the same writable song open. A necessary handoff preserves Undo for this window and stops at an outside edit.
+SC-922 · heldOffAfterACrash · planned 265, final +247 / -47. Ignore live sibling loads, keep abandoned markers until the right song opens.
+SC-923 · exportPage · planned 45, final +43 / -7. Ask once, ignore repeat cancellation and stale answers.
+SC-924 · exportPage · planned 25, final +17 / -0. Bring back Export after a display change. Open and Save progress use the same rule.
+SC-925 · windowPlaces · planned 65, final +55 / -2. Reopened Settings fits the current song display.
+SC-926 · objectInfoText · planned 90, final +99 / -13. Hiding Info View releases focus, retains a failed draft and lets Undo restore the previous text.
+SC-927 · launchIsolation · planned 95, final +74 / -11. A second launch raises the song and shown dialogs in order, keeping the modal on top.
+
+Counts are per repair commit. After merging main ab05b07d4 the total is +709 / -86, including the register. All eight failed first. Ten pictures checked offscreen. No song format or audio callback changes.
+
+For win: codex/two-songs at e6eef05ddbedec3292dd4a1f56d2e4218d6d0096 is ready. Windows full pass, six validators, 444 core (optional FFmpeg loudness skipped), 18 UI, 4 export and 4 plug-in programs with no failures, plus all 24 extra GUI targets. Check same-file Undo, independent startup markers, cancellation, display changes, hidden drafts and modal order. The merge with codex/sc772-automation-editing at c2791cd49 conflicts in test_ui_shell.cpp even on main alone. Keep both test groups. Take recovery at 2158a706a merges cleanly.
