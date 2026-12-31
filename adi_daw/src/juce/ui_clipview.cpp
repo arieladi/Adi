@@ -2208,8 +2208,6 @@ bool NoteEditor::chooseContextItem(int item) {
     const auto *clip = panel.details();
     if (clip == nullptr)
         return false;
-    const auto key = [this](int code, int mods = 0) { return keyPressed(juce::KeyPress(code, juce::ModifierKeys(mods), 0)); };
-    const int command = juce::ModifierKeys::commandModifier;
     switch (item) {
     case kSwapLane:
         laneMenu_ = false;
@@ -2224,11 +2222,12 @@ bool NoteEditor::chooseContextItem(int item) {
     case kDuplicate:
         return duplicate();
     case kDelete:
-        return (anySelected() || !notesInTime().empty()) && key(juce::KeyPress::deleteKey);
+        return deleteSelectedNotes();
     case kDeactivate:
-        return anySelected() && key('0');
+        return deactivateSelectedNotes();
     case kSelectAll:
-        return key('a', command);
+        selectAllNotes();
+        return true;
     case kInvertSelection:
         invertSelection();
         return true;
@@ -2277,6 +2276,46 @@ bool NoteEditor::chooseContextItem(int item) {
     default:
         return item >= kGridItems && panel.chooseGrid(item - kGridItems);
     }
+}
+bool NoteEditor::deleteSelectedNotes() {
+    const auto *clip = panel.details();
+    if (clip == nullptr)
+        return false;
+    if (anySelected()) {
+        commit(across([](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) { return deleteNotes(of, ids); }));
+        return true;
+    }
+    if (const auto timed = notesInTime(); !timed.empty()) {
+        commit(deleteNotes(*clip, timed)); // SC-233: the notes that begin in the time selected
+        return true;
+    }
+    return false;
+}
+bool NoteEditor::deactivateSelectedNotes() {
+    if (panel.details() == nullptr || !anySelected())
+        return false;
+    commit(across([](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) { return toggleNotesActive(of, ids); }));
+    return true;
+}
+void NoteEditor::selectAllNotes() {
+    const auto *clip = panel.details();
+    if (clip == nullptr)
+        return;
+    const auto selectAll = [](Selection &selection, const engine::ClipDetails &of) {
+        std::vector<std::uint64_t> ids;
+        ids.reserve(of.notes.size());
+        for (const auto &n : of.notes)
+            ids.push_back(n.id);
+        selection.set(std::move(ids));
+    };
+    selectAll(selected_, *clip);
+    // With several clips shown and Focus off, every clip's notes.
+    otherSelected_.clear();
+    if (!panel.focus())
+        for (const auto &layer : panel.others())
+            if (!layer.details.notes.empty())
+                selectAll(otherSelection(layer.details.id), layer.details);
+    repaint();
 }
 bool NoteEditor::isSelected(std::uint64_t id) const noexcept {
     return selected_.contains(id);
@@ -3223,7 +3262,7 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
         return true;
     }
     // Time inside the clip (manual 10.7): Crop Clip, and the time commands over a time selection.
-    if (k == juce::KeyPress('j', juce::ModifierKeys::commandModifier | juce::ModifierKeys::shiftModifier, 0)) {
+    if (mappedCommand == AppCommands::CropClip) {
         crop();
         return true;
     }
@@ -3261,20 +3300,19 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
             }
             return true;
         }
-        if (k == juce::KeyPress('d', juce::ModifierKeys::commandModifier | juce::ModifierKeys::shiftModifier, 0))
-            return timeCommand(TimeCommand::Duplicate), true;
-        if (both && (code == juce::KeyPress::deleteKey || code == juce::KeyPress::backspaceKey))
-            return timeCommand(TimeCommand::Delete), true;
-        if (k == juce::KeyPress('i', juce::ModifierKeys::commandModifier, 0))
-            return timeCommand(TimeCommand::Insert), true;
+    }
+    if (mappedCommand == AppCommands::DuplicateTime || mappedCommand == AppCommands::DeleteTime ||
+        mappedCommand == AppCommands::InsertSilence) {
+        if (timeSelection())
+            timeCommand(mappedCommand == AppCommands::DuplicateTime ? TimeCommand::Duplicate
+                        : mappedCommand == AppCommands::DeleteTime  ? TimeCommand::Delete
+                                                                    : TimeCommand::Insert);
+        return true;
     }
     // Delete is the editor's while it has the keyboard: with no note selected it does nothing,
     // and never reaches the arrangement's selection.
-    if (code == juce::KeyPress::deleteKey || code == juce::KeyPress::backspaceKey) {
-        if (anySelected())
-            commit(across([](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) { return deleteNotes(of, ids); }));
-        else if (const auto timed = notesInTime(); !timed.empty())
-            commit(deleteNotes(*clip, timed)); // SC-233: the notes that begin in the time selected
+    if (mappedCommand == AppCommands::DeleteTrack) {
+        (void)deleteSelectedNotes();
         return true;
     }
     // Quantize, Split or Chop, and Join are the editor's while it has the keyboard.
@@ -3282,32 +3320,32 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
         chooseContextItem(mappedCommand == AppCommands::Quantize ? kQuantize : kQuantizeSettings);
         return true;
     }
-    if (k == juce::KeyPress('e', juce::ModifierKeys::commandModifier, 0)) {
+    if (mappedCommand == AppCommands::Split) {
         splitOrChop();
         return true;
     }
-    if (k == juce::KeyPress('j', juce::ModifierKeys::commandModifier, 0)) {
+    if (mappedCommand == AppCommands::ConsolidateMidi) {
         join();
         return true;
     }
-    if (k == juce::KeyPress('j', juce::ModifierKeys::commandModifier | juce::ModifierKeys::altModifier, 0)) {
+    if (mappedCommand == AppCommands::FitToTimeRange) {
         fitToRange();
         return true;
     }
     // Cut, Copy and Paste are the editor's while it has the keyboard (manual 10.5.4).
-    if (k == juce::KeyPress('c', juce::ModifierKeys::commandModifier, 0)) {
+    if (mappedCommand == AppCommands::Copy) {
         copySelected();
         return true;
     }
-    if (k == juce::KeyPress('x', juce::ModifierKeys::commandModifier, 0)) {
+    if (mappedCommand == AppCommands::Cut) {
         cutSelected();
         return true;
     }
-    if (k == juce::KeyPress('v', juce::ModifierKeys::commandModifier, 0)) {
+    if (mappedCommand == AppCommands::Paste) {
         paste();
         return true;
     }
-    if (k == juce::KeyPress('d', juce::ModifierKeys::commandModifier, 0)) {
+    if (mappedCommand == AppCommands::Duplicate) {
         // Duplicate is the editor's while it has the keyboard, with or without notes selected.
         duplicate();
         return true;
@@ -3316,15 +3354,15 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
         panel.setFocus(!panel.focus());
         return true;
     }
-    if (!mods.isAnyModifierKeyDown() && (code == 'b' || code == 'B'))
-        return panel.root.commands().key(k, panel.root);
-    if (!mods.isAnyModifierKeyDown() && (code == 'f' || code == 'F')) {
+    if (mappedCommand == AppCommands::DrawMode)
+        return panel.root.commands().key(key, panel.root);
+    if (mappedCommand == AppCommands::FoldToNotes) {
         setFold(!folded_);
         return true;
     }
-    if (!mods.isAnyModifierKeyDown() && (code == 'g' || code == 'G'))
+    if (mappedCommand == AppCommands::FoldToScale)
         return chooseContextItem(kFoldToScale);
-    if (!mods.isAnyModifierKeyDown() && (code == 'k' || code == 'K'))
+    if (mappedCommand == AppCommands::HighlightScales)
         return chooseContextItem(kHighlightScale);
     if (code == juce::KeyPress::pageUpKey || code == juce::KeyPress::pageDownKey) {
         const bool up = code == juce::KeyPress::pageUpKey;
@@ -3338,51 +3376,37 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
         repaint();
         return true;
     }
-    if (mods.isCommandDown() && !mods.isShiftDown() && !mods.isAltDown() && code >= '1' && code <= '5') {
-        gridKey(code - '0');
+    if (mappedCommand >= AppCommands::NarrowGrid && mappedCommand <= AppCommands::FixedGrid) {
+        gridKey(mappedCommand - AppCommands::NarrowGrid + 1);
         return true;
     }
-    if (!mods.isAnyModifierKeyDown() && (code == 'w' || code == 'W')) {
+    if (mappedCommand == AppCommands::OptimizeWidth) {
         fitWidth();
         return true;
     }
-    if (!mods.isAnyModifierKeyDown() && (code == 'h' || code == 'H')) {
+    if (mappedCommand == AppCommands::OptimizeHeight) {
         fitHeight();
         return true;
     }
-    if (!mods.isCommandDown() && !mods.isAltDown() && (code == '+' || code == '=' || code == '-')) {
-        zoomTime(code != '-');
+    if (mappedCommand == AppCommands::TimeZoomIn || mappedCommand == AppCommands::TimeZoomOut) {
+        zoomTime(mappedCommand == AppCommands::TimeZoomIn);
         return true;
     }
-    if (k == juce::KeyPress('e', juce::ModifierKeys::commandModifier | juce::ModifierKeys::altModifier, 0)) {
+    if (mappedCommand == AppCommands::ExpandClipView) {
         // The Clip View at its full height, and back (manual 10.2).
         panel.root.toggleClipViewFull();
         return true;
     }
-    if (!mods.isAnyModifierKeyDown() && (code == 'z' || code == 'Z')) {
+    if (mappedCommand == AppCommands::ZoomToSelection) {
         zoomToNotes();
         return true;
     }
-    if (!mods.isAnyModifierKeyDown() && (code == 'x' || code == 'X')) {
+    if (mappedCommand == AppCommands::ZoomBack) {
         zoomBack();
         return true;
     }
-    if (k == juce::KeyPress('a', juce::ModifierKeys::commandModifier, 0)) {
-        const auto selectAll = [](Selection &selection, const engine::ClipDetails &of) {
-            std::vector<std::uint64_t> ids;
-            ids.reserve(of.notes.size());
-            for (const auto &n : of.notes)
-                ids.push_back(n.id);
-            selection.set(std::move(ids));
-        };
-        selectAll(selected_, *clip);
-        // With several clips shown and Focus off, every clip's notes.
-        otherSelected_.clear();
-        if (!panel.focus())
-            for (const auto &layer : panel.others())
-                if (!layer.details.notes.empty())
-                    selectAll(otherSelection(layer.details.id), layer.details);
-        repaint();
+    if (mappedCommand == AppCommands::SelectAll) {
+        selectAllNotes();
         return true;
     }
     if (code == juce::KeyPress::escapeKey && (anySelected() || timeSelection())) {
@@ -3398,7 +3422,7 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
         panel.showFilters(!panel.filtersShown());
         return true;
     }
-    if (k == juce::KeyPress('a', juce::ModifierKeys::commandModifier | juce::ModifierKeys::shiftModifier, 0)) {
+    if (mappedCommand == AppCommands::InvertSelection) {
         invertSelection();
         return true;
     }
@@ -3468,9 +3492,9 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
             return true;
         }
     }
-    // 0 deactivates the selected notes, or activates them when all are off (manual 10.5.7).
-    if (code == '0' && !mods.isAnyModifierKeyDown() && anySelected()) {
-        commit(across([](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) { return toggleNotesActive(of, ids); }));
+    // 0 (or a remapped Deactivate shortcut) deactivates the selected notes, or activates them when all are off (manual 10.5.7).
+    if (mappedCommand == AppCommands::DeactivateSelected && anySelected()) {
+        (void)deactivateSelectedNotes();
         return true;
     }
     if (mods.isCommandDown() || mods.isAltDown() || !anySelected())

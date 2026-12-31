@@ -26859,6 +26859,54 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
         ed.select({2});
         check(active(C::InvertSelection) && root.command(C::InvertSelection) && ed.selected().size() == 4 && !ed.isSelected(2),
               "Edit > Invert Selection selects the other four notes");
+        {
+            // Remapped shortcuts work in Note Editor and old unbound chords stop hijacking keys.
+            auto *mappings = commands.manager.getKeyMappings();
+            const auto foldKey = juce::KeyPress(juce::KeyPress::F5Key, 0, 0);
+            mappings->clearAllKeyPresses(C::FoldToNotes);
+            mappings->addKeyPress(C::FoldToNotes, foldKey);
+            const bool foldBefore = ed.folded();
+            check(!ed.keyPressed(key('f')) && ed.folded() == foldBefore,
+                  "unmapped default F no longer hijacks Fold to Notes in Note Editor");
+            check(ed.keyPressed(foldKey) && ed.folded() != foldBefore &&
+                      commands.key(foldKey, root) && ed.folded() == foldBefore,
+                  "remapped Fold to Notes shortcut works both in Note Editor and via AppCommands::key");
+            const auto delKey = juce::KeyPress(juce::KeyPress::F6Key, 0, 0);
+            const auto allKey = juce::KeyPress(juce::KeyPress::F7Key, 0, 0);
+            const auto deactKey = juce::KeyPress(juce::KeyPress::F8Key, 0, 0);
+            mappings->clearAllKeyPresses(C::DeleteTrack);
+            mappings->addKeyPress(C::DeleteTrack, delKey);
+            mappings->clearAllKeyPresses(C::SelectAll);
+            mappings->addKeyPress(C::SelectAll, allKey);
+            mappings->clearAllKeyPresses(C::DeactivateSelected);
+            mappings->addKeyPress(C::DeactivateSelected, deactKey);
+            ed.select({2});
+            check(!ed.keyPressed(key('0')) && note(2).active,
+                  "unmapped default 0 no longer hijacks Deactivate in Note Editor");
+            check(ed.keyPressed(deactKey) && !note(2).active &&
+                      ed.chooseContextItem(NoteEditor::kDeactivate) && note(2).active &&
+                      undo() && undo() && note(2).active,
+                  "remapped Deactivate shortcut and context menu item both toggle note activation");
+            ed.select({2});
+            check(!ed.keyPressed(key('a', command)) && ed.selected().size() == 1,
+                  "unmapped default Ctrl+A no longer hijacks Select All in Note Editor");
+            check(root.command(C::SelectAll) && ed.selected().size() == 5,
+                  "Edit > Select All keeps selecting all notes when Select All is remapped");
+            ed.select({2});
+            check(ed.keyPressed(allKey) && ed.selected().size() == 5,
+                  "remapped Select All shortcut selects all notes in Note Editor");
+            ed.select({2});
+            check(!ed.keyPressed(key(juce::KeyPress::deleteKey)) && details().notes.size() == 5,
+                  "unmapped default Delete no longer hijacks Delete in Note Editor");
+            check(root.command(C::DeleteTrack) && details().notes.size() == 4 && note(2).id == 0 &&
+                      undo() && details().notes.size() == 5,
+                  "Edit > Delete keeps deleting selected notes when Delete is remapped");
+            ed.select({2});
+            check(ed.keyPressed(delKey) && details().notes.size() == 4 && note(2).id == 0 &&
+                      undo() && details().notes.size() == 5,
+                  "remapped Delete shortcut deletes selected notes in Note Editor");
+            mappings->resetToDefaultMappings();
+        }
         ed.select({2});
         panel.setToolsTab(0);
         bool requestedQuantizeSettings = false;

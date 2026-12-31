@@ -1836,9 +1836,9 @@ bool AppCommands::key(const juce::KeyPress &pressed, AdiRootComponent &root, boo
     if (id == SwitchDetailView && tabMovesFocus_ &&
         key == juce::KeyPress(juce::KeyPress::tabKey, juce::ModifierKeys::shiftModifier, 0))
         return false;
-    // F, G and K are the Note Editor's own keys: it takes them itself while it has the keyboard.
-    // A key that comes here was pressed elsewhere, where they are no command's.
-    if (id >= FoldToNotes && id <= HighlightScales)
+    // Fold to Notes, Fold to Scale and Highlight Scales only act on keys while the Note Editor
+    // has context; outside it, their keys do not fold or highlight notes.
+    if (id >= FoldToNotes && id <= HighlightScales && !root.noteEditorHasContext())
         return false;
     if ((id == GroupTracks || id == UngroupTracks) && !root.trackGroupingContext())
         return false;
