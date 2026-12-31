@@ -25856,14 +25856,15 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
         ed.selectTime(5 * beat, 5 * beat);
     }
 
-    // Z zooms to the time selection; X goes back.
+    // Z zooms to the time selection. X fits the full clip.
     ed.select({});
     ed.selectTime(5 * beat, 6 * beat);
+    ed.fitWidth();
     const double scaleBefore = ed.time.scale;
     check(ed.keyPressed(key('z')) && std::abs(ed.time.x(5 * beat)) < 1.0 && ed.time.x(6 * beat) > area.getWidth() * 0.9 &&
               ed.time.x(6 * beat) <= area.getWidth(),
           "Z fills the editor with the selected time");
-    check(ed.keyPressed(key('x')) && std::abs(ed.time.scale - scaleBefore) < 1e-9, "and X goes back");
+    check(ed.keyPressed(key('x')) && std::abs(ed.time.scale - scaleBefore) < 1e-9, "and X fits the clip");
 
     // Alt and the arrows walk the notes.
     check(ed.keyPressed(key(juce::KeyPress::escapeKey)) || true, "nothing selected");
@@ -26792,14 +26793,43 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
         ed.mouseDrag(dragAt(ed, piano, {piano.x + 18.f, piano.y - 24.f}));
         ed.mouseUp(dragAt(ed, piano, {piano.x + 18.f, piano.y - 24.f}));
         check(ed.keys.keyHeight == heightBefore + 3, "dragged sideways, the key tracks grow a step every six pixels");
-        // A double-click on either ruler zooms to the notes.
+        // A ruler fits its own axis. X fits the whole clip even after several zooms.
+        ed.select({1});
+        ed.keyPressed(key('w'));
+        const double wholeScale = ed.time.scale, wholeLeft = ed.time.left;
+        ed.keyPressed(key('+'));
+        ed.keyPressed(key('+'));
+        const double horizontal = ed.time.scale, horizontalStart = ed.time.left;
+        ed.keys.keyHeight = 8;
+        ed.keys.scrollY = 0;
+        ed.mouseDoubleClick(pressAt(ed, piano));
+        check(ed.keys.keyHeight > 8 && ed.keys.y(60).value_or(-1) >= 0 &&
+                  ed.keys.y(60).value_or(100000) + ed.keys.keyHeight <= notesView.getHeight() &&
+                  ed.time.scale == horizontal && ed.time.left == horizontalStart,
+              "SC-784: double-clicking the note ruler fits selected pitches without changing time");
+        ed.keys.keyHeight = 11;
+        ed.keys.scrollY = 12;
+        ed.mouseDoubleClick(pressAt(ed, grab));
+        check(ed.time.scale > horizontal && ed.keys.keyHeight == 11 && ed.keys.scrollY == 12,
+              "SC-784: the time ruler fits a selected note without moving the piano");
+        check(ed.keyPressed(key('x')) && std::abs(ed.time.scale - wholeScale) < 1.e-9 &&
+                  std::abs(ed.time.left - wholeLeft) < 1.e-9 && ed.keys.keyHeight == 11 && ed.keys.scrollY == 12,
+              "SC-784: X returns straight to the full clip with pitch zoom intact");
+        ed.select({});
+        ed.keyPressed(key('+'));
+        const double noSelectionZoom = ed.time.scale;
+        ed.mouseDoubleClick(pressAt(ed, piano));
+        check(ed.time.scale == noSelectionZoom && ed.keys.y(60).value_or(-1) >= 0 &&
+                  ed.keys.y(72).value_or(-1) >= 0 &&
+                  ed.keys.y(60).value_or(100000) + ed.keys.keyHeight <= notesView.getHeight(),
+              "SC-784: without a selection the note ruler fits the full pitch range only");
         ed.select({});
         ed.keyPressed(key('h'));
         ed.keyPressed(key('+'));
         ed.mouseDoubleClick(pressAt(ed, grab));
         check(ed.keys.y(60).value_or(-1) >= 0 && ed.keys.y(72).value_or(-1) >= 0 && ed.time.x(bar) >= -0.5 && ed.time.x(bar) < 2.0,
               "a double-click on the time ruler zooms to the notes");
-        check(ed.keyPressed(key('x')), "X goes back");
+        check(ed.keyPressed(key('x')), "X fits the full clip");
         // Full height.
         const int height = root.clipArea().getHeight();
         check(ed.keyPressed(key('e', command | alt)) && root.clipViewFull() && root.clipArea().getHeight() > height + 100 &&
@@ -27843,6 +27873,28 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
                   enabled(NoteEditor::kSelectAll) && enabled(NoteEditor::kQuantize) && enabled(NoteEditor::kCrop) &&
                   named(NoteEditor::kCrop) == "Crop Clip" && !enabled(NoteEditor::kFoldToScale),
               "with nothing selected the menu greys what needs notes or time, and Fold to Scale without a scale of the clip's own");
+        const auto drawEntry = [&]() -> std::optional<juce::PopupMenu::Item> {
+            const auto menu = ed.contextMenu();
+            for (juce::PopupMenu::MenuItemIterator it(menu); it.next();)
+                if (it.getItem().text == "Draw Mode") return it.getItem();
+            return {};
+        };
+        const auto draw = drawEntry();
+        check(draw && draw->isEnabled && !draw->isTicked && ed.chooseContextItem(draw->itemID) &&
+                  ed.drawMode() && drawEntry() && drawEntry()->isTicked && root.transport.draw.getToggleState() &&
+                  ed.chooseContextItem(draw->itemID) && !ed.drawMode() && !root.transport.draw.getToggleState(),
+              "SC-784: Draw Mode in the Note Editor toggles the same switch as the Control Bar");
+        ed.selectTime(song(beat), song(beat));
+        check(!enabled(NoteEditor::kSplit), "SC-784: adjacent note endpoints do not cross the insert marker");
+        ed.selectTime(song(3 * beat), song(3 * beat));
+        check(enabled(NoteEditor::kSplit), "SC-784: an insert inside the long E3 offers Split");
+        ed.selectTime(song(2 * beat), song(4 * beat));
+        check(!enabled(NoteEditor::kSplit), "SC-784: notes ending exactly at the selection edges cannot split");
+        ed.selectTime(song(beat), song(3 * beat));
+        check(enabled(NoteEditor::kSplit), "SC-784: crossing just the right edge is enough for Split");
+        ed.selectTime(song(3 * beat), song(5 * beat));
+        check(enabled(NoteEditor::kSplit), "SC-784: crossing just the left edge is enough for Split");
+        ed.keyPressed(key(juce::KeyPress::escapeKey));
         // A right-click on a note that is not selected selects it.
         if (const auto box = ed.boxOf(note(2))) {
             // The step before the menu opens; the test opens no menu window.
@@ -27924,9 +27976,19 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
         root.frame();
         ed.select({90});
         root.frame();
-        check(ed.spelling == NoteSpelling::Sharps && ed.spellingMenu().getNumItems() == 5 && root.selectionText().contains("Pitch: A#3 (70)") &&
+        check(ed.spelling == NoteSpelling::Sharps && ed.spellingMenu().getNumItems() == 6 && root.selectionText().contains("Pitch: A#3 (70)") &&
                   panel.readings().range == "A#3 - A#3",
               "by default a black key is spelled with a sharp: in the Status Bar and in the Pitch and Time range");
+        const auto pianoAction = [&](const juce::String &text) {
+            const auto menu = ed.spellingMenu();
+            for (juce::PopupMenu::MenuItemIterator it(menu); it.next();)
+                if (it.getItem().text == text && it.getItem().isEnabled) return it.getItem().itemID;
+            return 0;
+        };
+        const auto deactivate = pianoAction("Deactivate Note(s)");
+        check(deactivate == NoteEditor::kDeactivate && ed.chooseContextItem(deactivate) && !note(90).active &&
+                  pianoAction("Activate Note(s)") == deactivate && undo() && note(90).active,
+              "SC-784: the piano ruler can deactivate the selection and offers Activate while it is off");
         check(ed.chooseSpelling(2) && ed.named(70) == "Bb3" && root.selectionText().contains("Pitch: Bb3 (70)") && panel.readings().range == "Bb3 - Bb3" &&
                   kept() == 1,
               "Flats chosen from the piano's menu: the same note reads Bb3 everywhere, and the choice is kept with the window");

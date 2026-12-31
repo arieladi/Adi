@@ -125,7 +125,7 @@ class NoteEditor final : public juce::Component {
     enum ContextItem {
         kCut = 1, kCopy, kPaste, kDuplicate, kDelete, kDeactivate, kSelectAll, kInvertSelection, kQuantize, kQuantizeSettings,
         kSplit, kJoin, kCrop, kDuplicateTime, kDeleteTime, kInsertTime, kDuplicateLoop, kFoldToNotes, kFoldToScale, kHighlightScale,
-        kFitToRange, kPlayAll, kPlayOne, kUngroupNotes, kSwapLane,
+        kFitToRange, kPlayAll, kPlayOne, kUngroupNotes, kSwapLane, kDrawMode,
         kGridItems = 1000
     };
     // Note spelling (manual 10.6): chosen from the piano ruler's own menu, a right-click on the
@@ -216,9 +216,9 @@ class NoteEditor final : public juce::Component {
     bool scaleFolded() const noexcept { return scaleFolded_; }
     void setScaleFold(bool);
     bool highlightScale = false;
-    // Z zooms to the selected notes, or to all of them; X goes back (manual 10.2).
-    void zoomToNotes();
-    void zoomBack();
+    // A ruler fits its own axis. Z fits the selection and X fits the clip (manual 10.2).
+    enum class ZoomAxis { Both, Pitch, Time };
+    void zoomToNotes(ZoomAxis = ZoomAxis::Both);
     // Live's Duplicate on the selected notes (Ctrl/Cmd+D): copies right after them, selected.
     bool duplicate();
     // Whether a drag of notes, let go now, would copy them: Ctrl (Alt/Option on the Mac) is held.

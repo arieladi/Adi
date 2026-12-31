@@ -626,41 +626,47 @@ void NoteEditor::setFold(bool fold) {
     }
     repaint();
 }
-void NoteEditor::zoomToNotes() {
+void NoteEditor::zoomToNotes(ZoomAxis axis) {
     const auto *clip = panel.details();
-    if (clip == nullptr)
-        return;
-    if (const auto span = timeSelection(); span && !anySelected()) {
-        time.fit(span->first, span->second + std::max<std::int64_t>(1, (span->second - span->first) / 24), notesArea().getWidth());
-        panel.repaint(panel.gridBox());
-        repaint();
-        return;
-    }
-    std::vector<engine::ClipNote> shownNotes;
-    for (const auto &n : clip->notes)
-        if (selected_.empty() || isSelected(n.id))
-            shownNotes.push_back(n);
-    const auto range = keyRange(shownNotes);
-    if (!range)
-        return;
-    std::int64_t from = shownNotes.front().startTicks, to = from;
-    for (const auto &n : shownNotes) {
-        from = std::min(from, n.startTicks);
-        to = std::max(to, n.startTicks + n.durationTicks);
-    }
-    const auto window = ClipWindow::of(*clip);
+    if (!clip) return;
     const auto area = notesArea();
-    const auto margin = std::max<std::int64_t>(1, (to - from) / 24);
-    updateTimeBounds();
-    time.fit(std::max(time.minLeftTick(), window.toArrangement(from)), window.toArrangement(to) + margin, area.getWidth());
-    panel.repaint(panel.gridBox());
-    keys.show(range->low, range->high, area.getHeight());
-    panel.repaint(panel.gridBox());
-    repaint();
-}
-void NoteEditor::zoomBack() {
-    time.back();
-    panel.repaint(panel.gridBox());
+    const bool selected = anySelected();
+    const auto span = timeSelection();
+    std::int64_t from = std::numeric_limits<std::int64_t>::max(), to = std::numeric_limits<std::int64_t>::min();
+    int low = 128, high = -1;
+    const auto take = [&](const engine::ClipDetails &of) {
+        const auto *picked = selectionFor(of.id);
+        const auto window = ClipWindow::of(of);
+        for (const auto &n : of.notes) {
+            if (selected && (!picked || !picked->contains(n.id))) continue;
+            const auto start = window.toArrangement(n.startTicks);
+            const auto end = window.toArrangement(n.startTicks + n.durationTicks);
+            from = std::min(from, start);
+            to = std::max(to, end);
+            if (!selected && span && (end <= span->first || start >= span->second)) continue;
+            if (!keys.rowOf(n.key)) continue;
+            low = std::min<int>(low, n.key);
+            high = std::max<int>(high, n.key);
+        }
+    };
+    take(*clip);
+    if (!panel.focus())
+        for (const auto &layer : panel.others()) take(layer.details);
+    if (!selected && span) {
+        from = span->first;
+        to = span->second;
+    }
+    if (axis != ZoomAxis::Pitch && to > from) {
+        updateTimeBounds();
+        time.fit(std::max(time.minLeftTick(), from), to + std::max<std::int64_t>(1, (to - from) / 24), area.getWidth());
+        panel.root.arrangement.followPaused = true;
+        panel.repaint(panel.gridBox());
+    }
+    if (axis != ZoomAxis::Time && low <= high && (axis == ZoomAxis::Pitch || selected || !span)) {
+        const int rows = *keys.rowOf(low) - *keys.rowOf(high) + 1;
+        keys.keyHeight = std::clamp(area.getHeight() / rows, KeyTracks::kMinHeight, KeyTracks::kMaxHeight);
+        keys.show(low, high, area.getHeight());
+    }
     repaint();
 }
 bool NoteEditor::quantize() {
@@ -2195,6 +2201,9 @@ juce::PopupMenu NoteEditor::spellingMenu() const {
             menu.addSeparator();
         menu.addItem(i + 1, kNames[i], true, static_cast<int>(spelling) == i);
     }
+    const auto entry = contextEntry(kDeactivate);
+    menu.addSeparator();
+    menu.addItem(kDeactivate, entry.text, entry.enabled);
     return menu;
 }
 bool NoteEditor::chooseSpelling(int item) {
@@ -2252,9 +2261,21 @@ NoteEditor::ContextEntry NoteEditor::contextEntry(int item) const {
         return {"Quantize", !clip->notes.empty() || anySelected()};
     case kQuantizeSettings:
         return {"Quantize Settings..."};
-    case kSplit:
-        return {notes ? "Chop Notes on Grid" : timed ? "Split Notes at Time Selection" : "Split Notes at Insert Marker",
-                notes || timed || insert_.has_value()};
+    case kDrawMode:
+        return {"Draw Mode", true, drawMode()};
+    case kSplit: {
+        if (notes) return {"Chop Notes on Grid"};
+        const auto window = ClipWindow::of(*clip);
+        const auto crosses = [&](std::int64_t tick) {
+            const auto at = window.toSource(tick);
+            return std::ranges::any_of(clip->notes, [at](const auto &n) {
+                return n.startTicks < at && at < n.startTicks + n.durationTicks;
+            });
+        };
+        if (const auto span = timeSelection())
+            return {"Split Notes at Time Selection", crosses(span->first) || crosses(span->second)};
+        return {"Split Notes at Insert Marker", insert_ && crosses(*insert_)};
+    }
     case kPlayAll:
     case kPlayOne:
         return {item == kPlayOne ? "Group Notes (Play One)" : "Group Notes (Play All)",
@@ -2297,7 +2318,7 @@ juce::PopupMenu NoteEditor::contextMenu() const {
     // 0 is a separator; -1 the Grid submenu.
     static constexpr int kItems[] = {kCut, kCopy, kPaste, kDuplicate, kDelete, 0, kDeactivate, 0, kSelectAll, kInvertSelection, 0,
                                      kQuantize, kQuantizeSettings, kSplit, kJoin, kFitToRange, 0, kPlayAll, kPlayOne, kUngroupNotes, 0, kCrop, kDuplicateTime, kDeleteTime, kInsertTime,
-                                     kDuplicateLoop, 0, -1, kFoldToNotes, kFoldToScale, kHighlightScale};
+                                     kDuplicateLoop, 0, kDrawMode, -1, kFoldToNotes, kFoldToScale, kHighlightScale};
     for (const int item : kItems) {
         if (item >= kPlayAll && item <= kUngroupNotes && !panel.details()->variationsAvailable) continue;
         if (item == 0) {
@@ -2318,6 +2339,8 @@ bool NoteEditor::chooseContextItem(int item) {
     const auto key = [this](int code, int mods = 0) { return keyPressed(juce::KeyPress(code, juce::ModifierKeys(mods), 0)); };
     const int command = juce::ModifierKeys::commandModifier;
     switch (item) {
+    case kDrawMode:
+        return panel.root.command(AppCommands::DrawMode);
     case kSwapLane:
         laneMenu_ = false;
         showNoteLanes(!chanceArea().isEmpty(),chanceArea().isEmpty());
@@ -2713,8 +2736,9 @@ void NoteEditor::mouseDown(const juce::MouseEvent &e) {
             // The piano ruler's own menu: how the notes are spelled.
             juce::Component::SafePointer<NoteEditor> piano(this);
             spellingMenu().showMenuAsync(juce::PopupMenu::Options().withTargetComponent(this).withMousePosition(), [piano](int item) {
-                if (piano != nullptr && item > 0)
-                    piano->chooseSpelling(item);
+                if (!piano || item <= 0) return;
+                if (item == kDeactivate) piano->chooseContextItem(item);
+                else piano->chooseSpelling(item);
             });
             return;
         }
@@ -3443,7 +3467,7 @@ void NoteEditor::mouseDoubleClick(const juce::MouseEvent &e) {
         return;
     }
     if (rulerArea().contains(e.getPosition()) || keysArea().contains(e.getPosition())) {
-        zoomToNotes();
+        zoomToNotes(keysArea().contains(e.getPosition()) ? ZoomAxis::Pitch : ZoomAxis::Time);
         return;
     }
     if (drawMode_)
@@ -3708,7 +3732,7 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
         return true;
     }
     if (!mods.isAnyModifierKeyDown() && (code == 'x' || code == 'X')) {
-        zoomBack();
+        fitWidth();
         return true;
     }
     if (k == juce::KeyPress('a', juce::ModifierKeys::commandModifier, 0)) {
