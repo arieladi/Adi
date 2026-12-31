@@ -1086,7 +1086,7 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
             const auto entry=*at;
             const bool matching=entry->image->faderOnly ? sameFaderImage(*entry->image,*committed,*actual)
                                                          : entry->image->bytes==actual->bytes;
-            if(cleared || !matching || entry->image->cue!=actual->cue || entry->image->transport!=actual->transport) {
+            if(!entry->current || cleared || !matching || entry->image->cue!=actual->cue || entry->image->transport!=actual->transport) {
                 const auto status=adopt(store,base,&receipt);
                 if(status.state!=PresentationState::Current)return status;
                 return clear(token);

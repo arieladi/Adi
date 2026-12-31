@@ -2686,6 +2686,15 @@ class AdiApplication final : public juce::JUCEApplication,
         juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon, "ADI",
                                                juce::String(text));
     }
+    void reopenBackgroundAudioForPlayback() {
+        if (!bridge_ || !settings_ || !backgroundAudio_.released)
+            return;
+        const auto error = backgroundAudio_.reopenForPlayback(manager_, *settings_, juce::Process::isForegroundProcess());
+        if (!backgroundAudio_.released && error.isEmpty())
+            applyInputChannels();
+        if (error.isNotEmpty() && root_)
+            root_->status.setAudioDeviceProblem("Could not reopen the audio device: " + error);
+    }
     void pollBackgroundAudio() {
         if (!bridge_ || !settings_ ||
             (!backgroundAudio_.released && !settings_->stored().contains("audio.releaseDeviceInBackground")))
@@ -2710,6 +2719,7 @@ class AdiApplication final : public juce::JUCEApplication,
     void detachAudio() {
         backgroundAudio_ = {};
         userDeviceChoice_.reset();
+        returnedDeviceGuard_.clear();
         if (bridge_)
             manager_.removeAudioCallback(bridge_.get());
         manager_.closeAudioDevice();
@@ -2724,6 +2734,7 @@ class AdiApplication final : public juce::JUCEApplication,
         if (!document_ && !bridge_ && !noAudio_ && !audioEngineOff_)
             attachAudio();
         if (!noAudio_) {
+            reopenBackgroundAudioForPlayback();
             const auto why = audioPlaybackProblem(manager_.getCurrentAudioDevice(), audioEngineOff_, true);
             if (!why.empty()) {
                 if (root_)
@@ -3502,6 +3513,7 @@ class AdiApplication final : public juce::JUCEApplication,
         root->audioPlaybackUnavailable = [this]() -> std::string {
             if (noAudio_)
                 return {};
+            reopenBackgroundAudioForPlayback();
             return audioPlaybackProblem(manager_.getCurrentAudioDevice(), audioEngineOff_, false);
         };
         root->prepareRecordingInput = [this](std::function<void(bool)> complete) {
@@ -4018,6 +4030,7 @@ class AdiApplication final : public juce::JUCEApplication,
     }
     AdiRootComponent::RecordingInput prepareAudioRecording(std::function<void(bool)> complete) {
         using RecordingInput = AdiRootComponent::RecordingInput;
+        reopenBackgroundAudioForPlayback();
         if (!manager_.getCurrentAudioDevice() ||
             settings_->get("audio.inputDevice").get<std::string>() == kNoInputDevice)
             return RecordingInput::ready;
@@ -6076,10 +6089,13 @@ class AdiApplication final : public juce::JUCEApplication,
                                        "routings, choose In/Out from the View menu.");
                         };
                         page->onSetupChanged = [this](bool applied, bool deviceChanged) {
-                            if (deviceChanged && manager_.getCurrentAudioDevice()) {
-                                // A delayed device notification must match the setup the page actually chose.
-                                userDeviceChoice_ = manager_.getAudioDeviceSetup();
-                                systemRecordingInput_ = false;
+                            if (deviceChanged) {
+                                returnedDeviceGuard_.clear();
+                                if (manager_.getCurrentAudioDevice()) {
+                                    // A delayed device notification must match the setup the page actually chose.
+                                    userDeviceChoice_ = manager_.getAudioDeviceSetup();
+                                    systemRecordingInput_ = false;
+                                }
                             }
                             if (applied && audioEngineOff_ && !bridge_ && manager_.getCurrentAudioDevice() != nullptr) {
                                 audioEngineOff_ = false;
@@ -6266,6 +6282,7 @@ class AdiApplication final : public juce::JUCEApplication,
             };
             switch (settings::deviceChange(watch)) {
             case settings::DeviceChange::Hold:
+                returnedDeviceGuard_.clear();
                 if (!holdingDevice_ && root_) {
                     const auto playing = watch.openOutput.empty() ? std::string("no output")
                                                                   : "“" + watch.openOutput + "”";
@@ -6277,21 +6294,29 @@ class AdiApplication final : public juce::JUCEApplication,
                     settingsWindow_->panel().refreshValues();
                 return;
             case settings::DeviceChange::Return: {
+                if (returnedDeviceGuard_.blocked(watch.chosenOutput, watch.chosenInput))
+                    return;
                 const auto said = missing();
                 holdingDevice_ = false;
                 if (const auto error = reopenReturnedAudioDevice(
                         manager_, *settings_, juce::String::fromUTF8(watch.chosenOutput.c_str()),
                         juce::String::fromUTF8(watch.chosenInput.c_str()), inputPermitted);
-                    error.isNotEmpty())
+                    error.isNotEmpty()) {
+                    returnedDeviceGuard_.noteFailure(watch.chosenOutput, watch.chosenInput);
+                    holdingDevice_ = true;
                     report("The audio device " + said + " is back but did not open: " + error.toStdString());
-                else if (root_) {
-                    root_->status.setAudioDeviceProblem({});
-                    root_->say(said + " is back.");
+                } else {
+                    returnedDeviceGuard_.clear();
+                    if (root_) {
+                        root_->status.setAudioDeviceProblem({});
+                        root_->say(said + " is back.");
+                    }
                 }
                 applyInputChannels();
                 return; // the reopen's own change message saves its grant
             }
             case settings::DeviceChange::Keep:
+                returnedDeviceGuard_.clear();
                 holdingDevice_ = false;
                 break;
             }
@@ -6701,6 +6726,7 @@ class AdiApplication final : public juce::JUCEApplication,
     ScanStatusLine scanLine_; // SC-330: the scan's progress in the Status Bar
     std::unique_ptr<juce::FileChooser> presetChooser_; // SC-329: Load Preset File
     std::optional<juce::AudioDeviceManager::AudioDeviceSetup> userDeviceChoice_;
+    ReturnedDeviceGuard returnedDeviceGuard_;
     bool holdingDevice_ = false; // SC-378
     bool systemRecordingInput_ = false, audioPermissionPending_ = false, launchPermissionsAsked_ = false;
     std::future<void> localNetworkProbe_;

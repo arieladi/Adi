@@ -33,6 +33,23 @@ juce::Rectangle<int> restoreFloating(const FloatingState &s, const std::vector<M
     p.rect = {s.x, s.y, s.width, s.height};
     return fromPlace(window_place::restore(p, asPlaces(screens), 100, 100));
 }
+juce::Point<int> fitPluginPosition(const juce::DocumentWindow &frame, juce::Rectangle<int> bounds,
+                                   const std::vector<MonitorArea> &screens) {
+    if (screens.empty())
+        return bounds.getPosition();
+    const auto rect = toPlace(bounds);
+    const auto places = asPlaces(screens);
+    auto fitted = window_place::wholly(rect, places);
+    const int index = window_place::monitorOf(rect, places);
+    // A fixed-size editor can be wider than the display. Keep the side with Close in reach.
+    const auto *close = frame.getCloseButton();
+    if (index >= 0) {
+        const auto &usable = places[static_cast<std::size_t>(index)].usable;
+        if (fitted.w > usable.w && close && close->getX() > fitted.w / 2)
+            fitted.x = usable.right() - fitted.w;
+    }
+    return {fitted.x, fitted.y};
+}
 juce::Point<int> firstPluginPosition(const juce::DocumentWindow &frame, const std::vector<MonitorArea> &screens,
                                      const std::vector<window_place::Rect> &others) {
     if (screens.empty())
@@ -47,12 +64,7 @@ juce::Point<int> firstPluginPosition(const juce::DocumentWindow &frame, const st
     const auto start = toPlace(frame.getBounds().withPosition(corner));
     // SC-428: the cascade offset can put even the first frame beyond the work area.
     const auto placed = window_place::cascade(start, others, toPlace(home.usable));
-    auto fitted = window_place::wholly(placed, asPlaces({home}));
-    // A fixed-size editor can be wider than the display. Keep the side with Close in reach.
-    const auto *close = frame.getCloseButton();
-    if (fitted.w > home.usable.getWidth() && close && close->getX() > fitted.w / 2)
-        fitted.x = home.usable.getRight() - fitted.w;
-    return {fitted.x, fitted.y};
+    return fitPluginPosition(frame, fromPlace(placed), {home});
 }
 std::vector<MonitorArea> currentMonitors() {
     std::vector<MonitorArea> result;
@@ -332,10 +344,11 @@ bool FloatingHost::install(std::unique_ptr<Entry> e) {
         raw->window->setContentNonOwned(raw->component.getComponent(), true);
         raw->window->setResizable(raw->userResizable, false);
         if (const auto kept = states_.loadFloating(key); !kept.monitor.empty()) {
-            raw->window->setTopLeftPosition(restoreFloating(kept, currentMonitors()).getTopLeft());
+            const auto screens = currentMonitors();
+            raw->window->setTopLeftPosition(restoreFloating(kept, screens).getTopLeft());
             // SC-428: at its kept place but at the plug-in's own size, it could run off the screen: moved,
-            // never resized, to lie on the monitor it stands on.
-            raw->window->setBounds(fromPlace(window_place::wholly(toPlace(raw->window->getBounds()), asPlaces(currentMonitors()))));
+            // never resized, to lie on the monitor it stands on with Close reachable.
+            raw->window->setTopLeftPosition(fitPluginPosition(*raw->window, raw->window->getBounds(), screens));
         }
         else {
             const auto screens = currentMonitors();
@@ -349,7 +362,7 @@ bool FloatingHost::install(std::unique_ptr<Entry> e) {
                 const auto corner = previous->window->getPosition() + juce::Point<int>(7, 12);
                 const auto bounds = raw->window->getBounds().withPosition(corner);
                 raw->window->setTopLeftPosition(screens.empty() ? corner :
-                    fromPlace(window_place::wholly(toPlace(bounds), asPlaces(screens))).getTopLeft());
+                    fitPluginPosition(*raw->window, bounds, screens));
             } else if (!screens.empty()) {
                 std::vector<window_place::Rect> others;
                 for (const auto &[k, other] : entries_)

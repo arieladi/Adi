@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -694,6 +695,20 @@ void rebuildAcrossGesture(Precision precision) {
         check(f.session.error().empty() && f.session.live() && f.session.spec().sampleRate == 96000,
               "device sample-rate change succeeds during a mixer drag with a frozen track");
         f.cancel(*volume, "cancel volume drag after frozen rebuilds");
+        auto delay = f.begin(g::scalarProducer({g::ScalarKind::TrackDelay, 1}), g::Strategy::Structural);
+        f.update(*delay, std::make_unique<g::ScalarInput>(-21), "Track Delay preview with frozen track");
+        check(f.session.graph().currentGraph()->latencySamples() == 21,
+              "Track Delay preview applies latency with a frozen track present");
+        f.session.prepare(48000, 64);
+        check(f.session.error().empty() && f.session.live() && f.session.spec().sampleRate == 48000 &&
+                  f.session.spec().maxFrames == 64 &&
+                  f.session.graph().currentGraph()->latencySamples() == 0,
+              "device format change during Track Delay drag with a frozen track falls back to committed graph");
+        const auto committed = delay->commit();
+        check(committed.status.ok() && committed.durable && committed.durable->ok &&
+                  f.session.graph().currentGraph()->latencySamples() == 21 &&
+                  f.view.current()->findTrack(1)->delaySamples == -21,
+              "committing Track Delay after frozen-track format change publishes the committed latency");
     }
 }
 
@@ -1625,6 +1640,9 @@ void frozenForeignAdoption(Precision precision) {
         loopEdit.payload = {{"id", 4}, {"on", true}, {"start", 0}, {"length", 48048}};
         require(OpJournal(*f.store).commit(loopEdit).ok, "commit clip loop on unfrozen track during drag");
         check(f.coordinator->drain(800).status.ok(), "adopt unfrozen clip loop while another track is frozen");
+        // The running readers keep playing until the new pages are loaded, however long the disk takes.
+        check(f.session.clips() && f.session.clips()->prime(std::chrono::seconds(60)),
+              "the looped clip's pages load before listening");
         f.notes({100, 300, 500}, "looped MIDI is audible while the gesture is still held");
         const auto committed = volume->commit();
         check(committed.status.ok() && committed.durable && committed.durable->ok,

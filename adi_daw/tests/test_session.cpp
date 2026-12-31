@@ -12,6 +12,7 @@
 // a real VST3 behind the loader -- is `adi_play`, and it is checked by ear.
 
 #include "temp_directory.hpp"
+#include "wait_for_event.hpp"
 #include "midi_destinations_fixture.hpp"
 #include "chain_mix_fixture.hpp"
 
@@ -28,10 +29,8 @@
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cmath>
 #include <map>
-#include <thread>
 #include <SQLiteCpp/SQLiteCpp.h>
 
 #include <cstdio>
@@ -39,7 +38,9 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -81,6 +82,8 @@ public:
     [[nodiscard]] std::int64_t tailSamples() const noexcept override { return 0; }
 
     void prepare(double sampleRate, std::int32_t maxFrames) override {
+        if (std::exchange(failNextPrepare, false))
+            throw std::runtime_error("transient prepare failure");
         ++prepares;
         lastRate = sampleRate;
         lastFrames = maxFrames;
@@ -141,6 +144,7 @@ public:
     std::map<std::string, double> values;
     std::vector<engine::RouteChoice> routes;
     bool acceptRoutes = true;
+    bool failNextPrepare = false;
     bool wantsClock = false, sawPlaying = false, sawRecording = false; // SC-333
 
 private:
@@ -502,11 +506,10 @@ void testUnsupportedFormatSilencesAndPreservesState() {
         s.process(badIo);
         streamTime += badFrames;
         std::optional<AudioRecordingResult> settled;
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-        while (!settled && std::chrono::steady_clock::now() < deadline) {
+        (void)adi::test::waitForEvent("refused-format recording settle", [&] {
             settled = s.recording().poll(false);
-            if (!settled) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
+            return settled.has_value();
+        });
         check(settled.has_value() && settled->frames == 512,
               std::string("mid-recording ") + label + " settles poll(false) cleanly with the captured frames");
         if (settled) (void)settled->discard();
@@ -517,6 +520,38 @@ void testUnsupportedFormatSilencesAndPreservesState() {
     };
     verifyMidRecordingRefusal(16000.0, 512, "16 kHz / 512");
     verifyMidRecordingRefusal(48000.0, 8192, "48 kHz / 8192");
+}
+
+void testSameFormatRebuildRecoversAfterPrepareFailure() {
+    const adi::test::TempDirectory scratch("session", "same-format-recovery");
+    section("SC-860 -- a same-format rebuild recovers after a transient prepare failure");
+    auto store = makeProject(scratch.path() / "p.adi");
+    if (!store) return;
+    Loader loader;
+    ToneNode tone(0.5f);
+    Session s;
+    s.setSourcesFor([&](std::int64_t id) {
+        return id == 1 ? std::vector<Node*>{&tone} : std::vector<Node*>{};
+    });
+    SessionSpec spec;
+    spec.sampleRate = 48000.0;
+    spec.maxFrames = 512;
+    check(s.load(*store, loader.fn(), spec), "load: " + s.error());
+    check(!loader.made.empty(), "loaded test device");
+    if (loader.made.empty()) return;
+    s.transport().play();
+    s.release();
+    loader.made[0]->failNextPrepare = true;
+    s.prepare(48000.0, 512);
+    check(!s.deviceFormatReady(), "transient prepare failure keeps released graph muted");
+    Out silent(512);
+    s.process(makeIo(silent, 512));
+    check(silent.first() == 0.0f, "muted while rebuild failed");
+    check(s.rebuild() && s.deviceFormatReady(),
+          "SC-860: subsequent rebuild at the matching supported rate restores deviceFormatReady");
+    Out audible(512);
+    s.process(makeIo(audible, 512));
+    check(audible.first() == 0.25f, "SC-860: audio plays again after same-format rebuild succeeds");
 }
 
 void testBlockSizeChangesWithoutReload() {
@@ -1593,6 +1628,7 @@ int main() {
     testBlockSizeChangesWithoutReload();
     testRateChangeKeepsThePlace();
     testUnsupportedFormatSilencesAndPreservesState();
+    testSameFormatRebuildRecoversAfterPrepareFailure();
     testRefreshFollowsTheRows();
     testStateAndTheMirror();
     testAProjectWithoutAMasterIsRefusedNotCrashed();

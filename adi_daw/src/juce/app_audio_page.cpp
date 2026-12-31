@@ -244,6 +244,10 @@ juce::String BackgroundAudio::update(juce::AudioDeviceManager &manager, const se
         return manager.setAudioDeviceSetup(manager.getAudioDeviceSetup(), false);
     return {};
 }
+juce::String BackgroundAudio::reopenForPlayback(juce::AudioDeviceManager &manager, const settings::AppSettings &store,
+                                                bool foreground) {
+    return released ? update(manager, store, foreground, true) : juce::String{};
+}
 std::string audioStartupDriver(const settings::AppSettings &store) {
 #if JUCE_LINUX
     // Existing ALSA configurations predate the Linux backend setting.
@@ -541,7 +545,9 @@ juce::String openRecordingInput(juce::AudioDeviceManager &manager, const setting
 juce::String reopenReturnedAudioDevice(juce::AudioDeviceManager &manager, const settings::AppSettings &store,
                                        const juce::String &chosenOutput, const juce::String &chosenInput,
                                        bool inputPermitted) {
-    auto back = manager.getAudioDeviceSetup();
+    const bool hadDevice = manager.getCurrentAudioDevice() != nullptr;
+    const auto before = manager.getAudioDeviceSetup();
+    auto back = before;
     const auto saved = audioStartupSetup(store);
     if (chosenOutput.isNotEmpty())
         back.outputDeviceName = chosenOutput;
@@ -564,9 +570,16 @@ juce::String reopenReturnedAudioDevice(juce::AudioDeviceManager &manager, const 
         back.outputChannels.setRange(0, 2, true);
     if (back.inputDeviceName.isNotEmpty())
         back.inputChannels.setRange(0, 2, true);
+    const auto fail = [&](const juce::String &why) {
+        if (hadDevice)
+            (void)manager.setAudioDeviceSetup(before, false);
+        return why;
+    };
     if (const auto error = manager.setAudioDeviceSetup(back, true); error.isNotEmpty())
-        return error;
-    return configureOpenedDevice(manager, store, back.bufferSize, inputPermitted);
+        return fail(error);
+    if (const auto error = configureOpenedDevice(manager, store, back.bufferSize, inputPermitted); error.isNotEmpty())
+        return fail(error);
+    return {};
 }
 AudioDevicePage::ChannelButtons::ChannelButtons() {
     setTitle("Channel Configuration");

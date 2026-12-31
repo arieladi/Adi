@@ -2755,6 +2755,8 @@ bool Session::rebuild() {
     if (!ok) error_ = devices_.lastRebuildError();
     else {
         live_ = true; // durable audio publication; later auxiliary work cannot undo it
+        if (driverFormatMatchesSpec_)
+            formatPlayable_ = true;
         if (sceneTempoBanks_ && !sceneTempoBanks_->periods.empty()) {
             if (retainedSceneBanks) {
                 auto& periods = sceneTempoBanks_->periods;
@@ -4783,6 +4785,7 @@ bool Session::prepareFormat(double sampleRate, std::int32_t maxFrames, bool work
         error_ = "Audio playback needs an integer rate of 44.1 to 768 kHz and a buffer of 1 to 4096 samples.";
         live_ = false;
         formatPlayable_ = false;
+        driverFormatMatchesSpec_ = false;
         return false;
     }
     const auto previousSpec = spec_;
@@ -4814,6 +4817,7 @@ bool Session::prepareFormat(double sampleRate, std::int32_t maxFrames, bool work
         live_ = false;
     }
     formatPlayable_ = !loaded_ || rebuild(); // silent until a project arrives
+    driverFormatMatchesSpec_ = formatPlayable_ || !changed;
     if (!formatPlayable_) {
         spec_ = previousSpec;
         transport_ = previousTransport;

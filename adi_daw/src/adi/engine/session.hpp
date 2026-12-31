@@ -1055,6 +1055,7 @@ private:
     // Written only by prepare, before the stream starts. Publishing edits at the last
     // good rate cannot make the driver's rejected format usable.
     bool formatPlayable_ = true;
+    bool driverFormatMatchesSpec_ = true;
     bool loaded_ = false;
     bool presentationPending_=false; ///< graph already published; owner tick retries auxiliary Cue scene
     bool live_ = false;      ///< a graph is prepared and published for a device

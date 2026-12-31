@@ -17,6 +17,8 @@ struct MonitorArea {
 };
 juce::Rectangle<int> restoreFloating(const FloatingState &, const std::vector<MonitorArea> &);
 std::vector<MonitorArea> currentMonitors();
+juce::Point<int> fitPluginPosition(const juce::DocumentWindow &frame, juce::Rectangle<int> bounds,
+                                   const std::vector<MonitorArea> &screens);
 juce::Point<int> firstPluginPosition(const juce::DocumentWindow &frame, const std::vector<MonitorArea> &screens,
                                      const std::vector<window_place::Rect> &others);
 // Compatibility wrapper. Production views use the document broker; there is no private FFT

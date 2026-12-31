@@ -43191,6 +43191,10 @@ void firstPluginFits() {
                       bounds.getY() == room.getY() && close && !close->getBounds().isEmpty() &&
                       room.contains(close->getBounds().translated(bounds.getX(), bounds.getY())),
                   "SC-428: even an oversized editor keeps its title bar and close button in reach");
+            const auto reopened = fitPluginPosition(frame, bounds, {other, main});
+            check(reopened.y == room.getY() && close &&
+                      room.contains(close->getBounds().translated(reopened.x, reopened.y)),
+                  "SC-428: reopening an oversized editor keeps its close button in reach");
         }
     }
 }
@@ -61359,6 +61363,18 @@ void releaseBackgroundAudio(const std::filesystem::path &dir) {
           "SC-08: When Stopped releases on stop even if focus was already elsewhere");
     check(update(false, false).isEmpty() && !open() && update(false, true).isEmpty() && open(),
           "SC-08: When Stopped reopens for playback requested while still in the background");
+    check(update(false, false).isEmpty() && !open() &&
+              !audioPlaybackProblem(manager.getCurrentAudioDevice(), false, false).empty() &&
+              background.reopenForPlayback(manager, store, false).isEmpty() && open() &&
+              audioPlaybackProblem(manager.getCurrentAudioDevice(), false, false).empty() &&
+              audioPlaybackProblem(manager.getCurrentAudioDevice(), false, true).empty(),
+          "SC-08 / SC-871: playback and audition reopen a background-released device before checking availability");
+    check(store.set(key, "always", {}, why) && update(false, false).isEmpty() && !open() &&
+              background.reopenForPlayback(manager, store, false).isEmpty() && !open() && background.released &&
+              background.reopenForPlayback(manager, store, true).isEmpty() && open() &&
+              audioPlaybackProblem(manager.getCurrentAudioDevice(), false, false).empty() &&
+              store.set(key, "whenStopped", {}, why),
+          "SC-08 / SC-871: Always stays closed while unfocused and reopens immediately on foreground Play");
     check(update(false, false).isEmpty() && !open() && update(true, false).isEmpty() && open() &&
               manager.getAudioDeviceSetup() == before && listed->inputAttempts == 0,
           "SC-08: returning restores the same channels and format without opening the microphone");
@@ -61783,6 +61799,7 @@ void replugRestoresSavedFormatAndChannels(const std::filesystem::path &dir) {
           "SC-378: save interface rate and buffer");
     juce::AudioDeviceManager manager;
     auto driver = std::make_unique<ListedAudioType>(juce::StringArray{"Interface", "USB Mic"}, 0);
+    auto *const fakeDriver = driver.get();
     driver->outs = juce::StringArray{"Speakers", "Interface"};
     manager.addAudioDeviceType(std::move(driver));
     // Fallback Speakers opened output-only at 48 kHz / 512 samples with inputChannels cleared by useChannelConfig.
@@ -61842,6 +61859,22 @@ void replugRestoresSavedFormatAndChannels(const std::filesystem::path &dir) {
               manager.getCurrentAudioDevice() && manager.getAudioDeviceSetup().inputDeviceName.isEmpty() &&
               manager.getCurrentAudioDevice()->getActiveInputChannels().isZero(),
           "SC-863: returning playback does not reopen the input without microphone permission");
+    // A returning device that only offers an unplayable 16 kHz hands-free format must restore
+    // the working fallback output and suppress repeated Return retries until it disappears.
+    fakeDriver->dropRateOnInput = true;
+    check(openAudioDevice(manager, fallback, store, false).isEmpty() &&
+              manager.getAudioDeviceSetup().outputDeviceName == "Speakers",
+          "SC-863: fallback Speakers is running before unplayable return");
+    check(reopenReturnedAudioDevice(manager, store, "Interface", "Interface", true).isNotEmpty() &&
+              manager.getCurrentAudioDevice() != nullptr &&
+              manager.getAudioDeviceSetup().outputDeviceName == "Speakers",
+          "SC-863: a failed return restores the running fallback output instead of leaving silence");
+    ReturnedDeviceGuard guard;
+    check(!guard.blocked("Interface", "Interface"), "SC-863: guard allows first return attempt");
+    guard.noteFailure("Interface", "Interface");
+    check(guard.blocked("Interface", "Interface"), "SC-863: guard suppresses repeat return loop after failure");
+    guard.clear();
+    check(!guard.blocked("Interface", "Interface"), "SC-863: clearing on unplug allows next replug attempt");
 }
 void heldOutputKeepsInput(const std::filesystem::path &dir) {
     settings::AppSettings fresh(appdata::App::Daw, dir / "held-output-audio.json");

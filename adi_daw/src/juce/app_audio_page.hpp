@@ -9,8 +9,10 @@
 #include <array>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <set>
 #include <span>
+#include <utility>
 #include <vector>
 namespace adi::ui {
 // The channels one side of a record keeps in use (1-based), as a device's channel bits (0-based),
@@ -43,6 +45,7 @@ juce::String useChannelConfig(juce::AudioDeviceManager &, const settings::AppSet
 struct BackgroundAudio {
     bool released = false;
     juce::String update(juce::AudioDeviceManager &, const settings::AppSettings &, bool foreground, bool playing);
+    juce::String reopenForPlayback(juce::AudioDeviceManager &, const settings::AppSettings &, bool foreground);
 };
 // SC-393: an empty request permits another driver if the system default fails.
 std::string audioStartupDriver(const settings::AppSettings &);
@@ -76,8 +79,20 @@ juce::String openAudioDevice(juce::AudioDeviceManager &, const juce::AudioDevice
                              const std::function<void(const std::string &)> &openingDevice = {});
 // Opens the configured or default input for recording, beside the running output. Call after permission.
 juce::String openRecordingInput(juce::AudioDeviceManager &, const settings::AppSettings &);
+// SC-378: suppress repeated Return attempts after a returning device fails to open or
+// negotiate a playable format, until the device disappears or the user edits Audio settings.
+struct ReturnedDeviceGuard {
+    std::optional<std::pair<std::string, std::string>> failed;
+    [[nodiscard]] bool blocked(const std::string &output, const std::string &input) const {
+        return failed && failed->first == output && failed->second == input;
+    }
+    void noteFailure(std::string output, std::string input) {
+        failed.emplace(std::move(output), std::move(input));
+    }
+    void clear() noexcept { failed.reset(); }
+};
 // SC-378: reopens a returning device with its saved rate, buffer and Channel Configuration,
-// keeping the active side when only the other side returned.
+// keeping the active side when only the other side returned. Restores the prior device on failure.
 juce::String reopenReturnedAudioDevice(juce::AudioDeviceManager &, const settings::AppSettings &,
                                        const juce::String &chosenOutput, const juce::String &chosenInput,
                                        bool inputPermitted = true);
