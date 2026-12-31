@@ -1494,8 +1494,39 @@ std::int32_t Graph::adoptBypassHistory(const Graph& old) noexcept {
 std::int32_t Graph::adoptNodeHistory(const Graph& old) noexcept {
     if(sampleRate_!=old.sampleRate_)return 0;
     const bool sameFormat = precision_ == old.precision_ && channels_ == old.channels_ && maxFrames_ == old.maxFrames_;
-    std::size_t i=0,j=0;
     std::int32_t carried=0;
+    const auto unownedRelease = [](const Event& e) noexcept {
+        return e.type == EventType::NoteOff &&
+               ((e.paramId != 0u && (e.paramId & 0x80000000u) == 0u) ||
+                (e.noteId & kLiveNoteIdPrefix) != 0u);
+    };
+    const auto pushRelease = [&](Slot& dst, std::int64_t due, const Event& e) noexcept {
+        // releaseMissing already releases an instrument at frame zero if
+        // the route went away, even when the last producer disappeared.
+        if (e.paramId && std::none_of(dst.producers.begin(), dst.producers.end(), [&](NodeId id) {
+                return slots_[static_cast<std::size_t>(id)].output.owner == (e.paramId & 0x7fffffffu);
+            })) return;
+        for (std::int32_t k = 0; k < dst.pendingCount; ++k) {
+            const auto& existing = dst.pending[static_cast<std::size_t>(k)].e;
+            if (existing.type == EventType::NoteOff && existing.noteId == e.noteId &&
+                existing.paramId == e.paramId &&
+                (e.noteId != 0 || (existing.dim == e.dim && existing.channel == e.channel)))
+                return;
+        }
+        if (static_cast<std::size_t>(dst.pendingCount) >= dst.pending.size()) return;
+        dst.pending[static_cast<std::size_t>(dst.pendingCount++)] = {due, e, nullptr};
+        ++carried;
+    };
+    const auto uniqueSlotFor = [](const std::vector<std::pair<Node*, NodeId>>& nodes,
+                                  Node* target) noexcept -> NodeId {
+        if (!target) return kInvalidNode;
+        const auto it = std::lower_bound(nodes.begin(), nodes.end(), target,
+            [](const auto& item, Node* key) noexcept { return std::less<Node*>{}(item.first, key); });
+        if (it == nodes.end() || it->first != target) return kInvalidNode;
+        if (it + 1 != nodes.end() && (it + 1)->first == target) return kInvalidNode;
+        return it->second;
+    };
+    std::size_t i=0,j=0;
     while(i<eventNodes_.size() && j<old.eventNodes_.size()) {
         const auto& a=eventNodes_[i];const auto& b=old.eventNodes_[j];
         if(std::less<Node*>{}(a.first,b.first)){++i;continue;}
@@ -1520,26 +1551,61 @@ std::int32_t Graph::adoptNodeHistory(const Graph& old) noexcept {
             }
             const auto arrival=pdcActiveArrival_[static_cast<std::size_t>(a.second)];
             const auto oldArrival=old.pdcActiveArrival_[static_cast<std::size_t>(b.second)];
-            if(arrival==oldArrival)for(std::int32_t n=0;n<src.pendingCount;++n) {
+            for(std::int32_t n=0;n<src.pendingCount;++n) {
                 if(static_cast<std::size_t>(dst.pendingCount)>=dst.pending.size())break;
                 const auto& pending=src.pending[static_cast<std::size_t>(n)];
                 const auto remaining=pending.due-old.now_;
                 if(remaining<0 || remaining>std::numeric_limits<std::int64_t>::max()-now_)continue;
-                Node* owner=nullptr;
-                for(std::size_t source=0;source<dst.pendingSources.size();++source) {
-                    auto* candidate=dst.pendingSources[source];
-                    if(candidate->canRetainPendingEvent(pending.e)) {
-                        // Ambiguous identities cannot transfer another source's event.
-                        if(owner){owner=nullptr;break;}
-                        owner=candidate;
+                if(arrival==oldArrival) {
+                    Node* owner=nullptr;
+                    for(std::size_t source=0;source<dst.pendingSources.size();++source) {
+                        auto* candidate=dst.pendingSources[source];
+                        if(candidate->canRetainPendingEvent(pending.e)) {
+                            // Ambiguous identities cannot transfer another source's event.
+                            if(owner){owner=nullptr;break;}
+                            owner=candidate;
+                        }
+                    }
+                    if(owner) {
+                        dst.pending[static_cast<std::size_t>(dst.pendingCount++)]={now_+remaining,pending.e,owner};
+                        owner->pendingEventRetained(pending.e);++carried;
+                        continue;
                     }
                 }
-                if(!owner)continue;
-                dst.pending[static_cast<std::size_t>(dst.pendingCount++)]={now_+remaining,pending.e,owner};
-                owner->pendingEventRetained(pending.e);++carried;
+                // Producer and live note-offs have no retaining clip source; keep
+                // them alive across rebuilds so surviving instruments do not hang.
+                if(unownedRelease(pending.e) && dst.track == src.track) {
+                    const std::int64_t due = arrival == oldArrival ? now_ + remaining : now_;
+                    pushRelease(dst, due, pending.e);
+                }
             }
         }
         i=nextI;j=nextJ;
+    }
+    // Transient nodes (such as rebuilt track-head MixNodes) are replaced on
+    // every rebuild. Rehome their pending producer/live releases to any
+    // surviving consumer still holding the note.
+    for (const auto& src : old.slots_) {
+        if (src.pendingCount <= 0) continue;
+        const NodeId matchedDst = uniqueSlotFor(eventNodes_, src.node);
+        if (matchedDst != kInvalidNode &&
+            slots_[static_cast<std::size_t>(matchedDst)].track == src.track)
+            continue;
+        for (std::int32_t n = 0; n < src.pendingCount; ++n) {
+            const auto& pending = src.pending[static_cast<std::size_t>(n)];
+            if (!unownedRelease(pending.e)) continue;
+            const auto remaining = pending.due - old.now_;
+            if (remaining < 0 || remaining > std::numeric_limits<std::int64_t>::max() - now_) continue;
+            for (const NodeId dstId : order_) {
+                auto& dst = slots_[static_cast<std::size_t>(dstId)];
+                if (!dst.node || !dst.node->heldNotes().holds(pending.e)) continue;
+                const NodeId oldDstId = uniqueSlotFor(old.eventNodes_, dst.node);
+                const bool sameArrival = oldDstId != kInvalidNode &&
+                    pdcActiveArrival_[static_cast<std::size_t>(dstId)] ==
+                        old.pdcActiveArrival_[static_cast<std::size_t>(oldDstId)];
+                pushRelease(dst, sameArrival ? now_ + remaining : now_, pending.e);
+            }
+        }
     }
     return carried;
 }
@@ -1984,7 +2050,7 @@ std::int32_t Graph::computeSplits(std::int32_t frames) noexcept {
     for (auto& s : slots_) {
         // Sorted here because `runNode` slices each segment's events as one
         // contiguous run, which is only true of a list in frame order.
-        s.events.sortByFrame();
+        s.events.sortByFrame(s.eventOrigins.data());
         for (const Event& e : s.events)
             if (e.frame > 0 && e.frame < frames)
                 frameMark_[static_cast<std::size_t>(e.frame)] = 1;
