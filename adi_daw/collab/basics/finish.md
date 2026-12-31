@@ -3837,3 +3837,25 @@ For win: codex/plugins-day at 3fd3a3bc5 is ready. Includes main 1d85573d6. Linux
 - SC-1407 · 8c9986e8b · backupsRotateOnVolumesWithoutFlush · planned +55 · final +64/-5 · awaits Windows
 
 For win: codex/plugins-day-window at 8c9986e8b is local on 3fd3a3bc5, unbuilt and unpushed. Please give the eight open rows to the Windows session for the app, hosted plug-ins and the full GUI set.
+
+## Undo, text and keyboards · core-3 · 31 December 2026
+
+CLAIMED SC-1260, core-3, 31 December 2026
+CLAIMED SC-1261, core-3, 31 December 2026
+CLAIMED SC-1381, core-3, 31 December 2026
+CLAIMED SC-1262, core-3, 31 December 2026
+CLAIMED SC-1264, core-3, 31 December 2026
+CLAIMED SC-1263, core-3, 31 December 2026
+CLAIMED SC-1380, core-3, 31 December 2026
+CLAIMED SC-1382, core-3, 31 December 2026
+CLAIMED SC-1383, core-3, 31 December 2026
+CLAIMED SC-1384, core-3, 31 December 2026
+CLAIMED SC-1385, core-3, 31 December 2026
+CLAIMED SC-1265, core-3, 31 December 2026
+CLAIMED SC-1267, core-3, 31 December 2026
+CLAIMED SC-1266, core-3, 31 December 2026
+CLAIMED SC-1268, core-3, 31 December 2026
+CLAIMED SC-1386, core-3, 31 December 2026
+CLAIMED SC-1387, core-3, 31 December 2026
+CLAIMED SC-1269, core-3, 31 December 2026
+CLAIMED SC-1388, core-3, 31 December 2026
