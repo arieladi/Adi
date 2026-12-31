@@ -189,16 +189,73 @@ float LaunchAudioClip::sample(std::int64_t frame, std::int32_t channel) const no
 
 void LaunchAudioClip::prefetchWarp(std::int64_t launchTick, std::int64_t sourceTick) const noexcept {
     if (auto* pages = pagedWarp_.get()) {
-        const auto placement = pages->player().launchAt(static_cast<double>(launchTick),
-                                                        static_cast<double>(sourceTick));
+        auto placement = pages->player().launchAt(static_cast<double>(launchTick),
+                                                   static_cast<double>(sourceTick));
+        LaunchGroove::Cursor cursor{groove_.get()};
+        if (groove_) placement.groove = &cursor;
         if (placement) pages->prefetch(placement);
+    }
+}
+
+// The fixed bank has already synthesized pitch and formants. Read its
+// unshifted PCM on the performed marker clock, retaining the ordinary
+// launch fade law. A page window is reused across all channels and samples.
+static void renderPreparedGroove(const LaunchAudioClip& clip, const LaunchGroove& groove,
+        const AudioIo& io, std::int32_t offset, std::int32_t count, LaunchWarpPosition position,
+        std::int64_t first, double gain, std::int64_t fadeElapsed, bool tail) noexcept {
+    const auto length = static_cast<std::int64_t>(clip.frames());
+    if (length <= 0) return;
+    LaunchGroove::Cursor cursor{&groove};
+    const auto fade = fadeElapsed < 0 ? 0 : launchFadeFrames(clip.rate());
+    auto* pages = clip.pageReader();
+    const auto origin = static_cast<double>(position.anchorTick)-static_cast<double>(position.anchorSourceTick);
+    std::int64_t window = 0, limit = 0;
+    for (std::int32_t n=0; n<count; ++n) {
+        const auto raw = static_cast<double>(first)+n;
+        const auto mapped = cursor.map(raw/groove.framesPerTick(),origin)*groove.framesPerTick();
+        const auto at = std::clamp(mapped,0.,static_cast<double>(length-1));
+        const auto a = static_cast<std::int64_t>(at);
+        const auto b = std::min(a+1,length-1);
+        const auto fraction = static_cast<float>(at-static_cast<double>(a));
+        if (pages && (a < window || b >= limit)) {
+            window = a;
+            const auto frames = static_cast<std::int32_t>(std::min<std::int64_t>(pages->capacity(),length-a));
+            limit = pages->read(clip.clip(),window,frames,false) ? window+frames : window;
+        }
+        auto level = gain;
+        if (fade > 0 && fadeElapsed < fade && n < fade-fadeElapsed) {
+            const auto shape = launchFadeGain(fadeElapsed+n,fade);
+            level *= tail ? 1.-shape : shape;
+        }
+        if (raw < 0 || (!tail && raw >= static_cast<double>(length))) level=0;
+        for (std::int32_t ch=0; ch<io.numOut; ++ch) {
+            float value = 0;
+            if (!pages) value = std::lerp(clip.sample(a,ch),clip.sample(b,ch),fraction);
+            else if (a < limit) {
+                const auto samples = pages->channel(ch);
+                if (!samples.empty())
+                    value = std::lerp(samples.data()[a-window],samples.data()[std::min(b,limit-1)-window],fraction);
+            }
+            if (io.out && io.out[ch]) {
+                auto& dest = io.out[ch][offset+n];
+                dest = (tail ? dest : 0.f)+value*static_cast<float>(level);
+            }
+            if (io.out64 && io.out64[ch]) {
+                auto& dest = io.out64[ch][offset+n];
+                dest = (tail ? dest : 0.)+value*level;
+            }
+        }
     }
 }
 
 bool LaunchAudioClip::renderWarp(const AudioIo& io, std::int32_t offset, std::int32_t count,
                                  LaunchWarpPosition position, double gain, std::int64_t fadeElapsed,
-                                 bool tail) const noexcept {
-    if (!followsTempo()) return false;
+                                 bool tail, std::int64_t firstFrame) const noexcept {
+    if (!followsTempo()) {
+        if (!groove_) return false;
+        renderPreparedGroove(*this,*groove_,io,offset,count,position,firstFrame,gain,fadeElapsed,tail);
+        return true;
+    }
     auto* pages = pagedWarp_.get();
     const auto& player = pages ? pages->player() : warp_->player;
     const auto sourceChannels = pages ? pages->channels() : warp_->channels;
@@ -206,8 +263,10 @@ bool LaunchAudioClip::renderWarp(const AudioIo& io, std::int32_t offset, std::in
     const auto sourceGain = pages ? pages->gain() : warp_->gain;
     const auto volume = pages ? pages->volumeEnvelope() : std::span<const clip_volume::Point>(warp_->volumeEnvelope);
     const auto volumeSourceStart = pages ? pages->volumeSourceStart() : warp_->volumeSourceStart;
-    const auto placement = player.launchAt(static_cast<double>(position.anchorTick),
-                                           static_cast<double>(position.anchorSourceTick));
+    auto placement = player.launchAt(static_cast<double>(position.anchorTick),
+                                     static_cast<double>(position.anchorSourceTick));
+    LaunchGroove::Cursor cursor{groove_.get()};
+    if (groove_) placement.groove = &cursor;
     struct Input { const float* data; std::uint64_t frames; std::uint16_t channels; } input{
         samples_.data(), samples_.size()/sourceChannels, sourceChannels};
     const audio::WarpStreamInput reader{&input, [](void* state, std::int64_t frame, std::uint16_t ch) noexcept {
@@ -281,7 +340,7 @@ void renderLaunchAudio(const AudioIo& io, std::int32_t offset, std::int32_t fram
     if (offset < 0 || offset >= io.frames || frames <= 0)
         return;
     const auto count = std::min(frames, io.frames - offset);
-    if (clip && clip->renderWarp(io,offset,count,warp,velocity,fadeElapsedFrames)) return;
+    if (clip && clip->renderWarp(io,offset,count,warp,velocity,fadeElapsedFrames,false,firstFrame)) return;
     const auto fadeLength = clip && fadeElapsedFrames >= 0 ? launchFadeFrames(clip->rate()) : 0;
     auto* pages = clip ? clip->pageReader() : nullptr;
     const auto pageReady = pages && pages->read(clip->clip(), firstFrame, count, useAuthoredLoop);
@@ -320,7 +379,7 @@ void mixLaunchAudioTail(const AudioIo& io, std::int32_t offset, std::int32_t fra
     auto stopGain = static_cast<double>(velocity);
     if (fadeInFramesAtStop >= 0 && fadeInFramesAtStop < fadeLength)
         stopGain *= launchFadeGain(fadeInFramesAtStop, fadeLength);
-    if (clip.renderWarp(io,offset,static_cast<std::int32_t>(count),warp,stopGain,fadeElapsedFrames,true)) return;
+    if (clip.renderWarp(io,offset,static_cast<std::int32_t>(count),warp,stopGain,fadeElapsedFrames,true,start)) return;
     auto* pages = clip.pageReader();
     const auto pageFrames = start >= lastSource - (count - 1) ? lastSource - start + 1 : count;
     const auto pageReady = pages && pages->read(clip.clip(), start, static_cast<std::int32_t>(pageFrames), false);

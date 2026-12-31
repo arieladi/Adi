@@ -55,10 +55,10 @@ void MidiToolPanel::DiagramButton::paintButton(juce::Graphics& g, bool highlight
 
 bool MidiToolPanel::Parameter::keyPressed(const juce::KeyPress& key) {
     if (resetKey(key)) {
-        setValue(resetValue, juce::sendNotificationSync);
+        setValue(resetSetting, juce::sendNotificationSync);
         return true;
     }
-    return juce::Slider::keyPressed(key);
+    return ValueSlider::keyPressed(key);
 }
 
 MidiToolPanel::MidiToolPanel(ClipViewPanel& owner)
@@ -74,8 +74,8 @@ MidiToolPanel::MidiToolPanel(ClipViewPanel& owner)
     addAndMakeVisible(amount);
     addAndMakeVisible(offset);
     for (auto* control : {&low, &high, &amount, &offset}) control->setWantsKeyboardFocus(true);
-    low.resetValue = 1;
-    high.resetValue = 127;
+    low.resetSetting = 1;
+    high.resetSetting = 127;
     valueBox(low, "Minimum Velocity", 1, 127);
     valueBox(high, "Maximum Velocity", 1, 127);
     low.onValueChange = [this] { shaper_.low = std::min(integer(low), shaper_.high); change(); };
@@ -134,8 +134,8 @@ MidiToolPanel::MidiToolPanel(ClipViewPanel& owner)
         addAndMakeVisible(velocity[i]);
         addAndMakeVisible(rotation[i]);
         for (auto* control : {&pitch[i], &velocity[i], &rotation[i]}) control->setWantsKeyboardFocus(true);
-        pitch[i].resetValue = 36;
-        velocity[i].resetValue = 100;
+        pitch[i].resetSetting = 36;
+        velocity[i].resetSetting = 100;
         valueBox(pitch[i], "Pitch", 0, 127);
         pitch[i].textFromValueFunction = [](double v) {
             return juce::String(noteName(static_cast<int>(v)));
@@ -162,13 +162,39 @@ MidiToolPanel::MidiToolPanel(ClipViewPanel& owner)
         velocity[i].onValueChange = [this, i] { rhythm_.voices[i].velocity = integer(velocity[i]); change(); };
         rotation[i].onValueChange = [this, i] { rhythm_.voices[i].rotation = integer(rotation[i]); change(); };
     }
+    // Settings are shared across panels. Revert only the held field, and
+    // stop its pointer before another movement can recreate a note preview.
+    const auto field = [this](Parameter &box, int &setting, int *generator = nullptr) {
+        box.enableDragEscape();
+        box.onValueFocus = [&box] { focusIfShowing(box); };
+        box.onDragStart = [this, &box, &setting, generator] {
+            auto *target = generate_ && generator ? generator : &setting;
+            box.onDragEnd = [this, &box, target, original = *target, hadPreview = image() != nullptr] {
+                if (!box.isCancellingDrag()) return;
+                *target = original;
+                clearPreview();
+                sync();
+                if (hadPreview) prepare();
+            };
+        };
+    };
+    field(low, shaper_.low);
+    field(high, shaper_.high);
+    field(amount, shaper_.loops, &rhythm_.steps);
+    field(offset, shaper_.rotate, &rhythm_.density);
+    for (std::size_t i = 0; i < pitch.size(); ++i) {
+        auto &voice = rhythm_.voices[i];
+        field(pitch[i], voice.key);
+        field(velocity[i], voice.velocity);
+        field(rotation[i], voice.rotation);
+    }
     showTool(false);
 }
 
 void MidiToolPanel::showTool(bool generate) {
     generate_ = generate;
-    amount.resetValue = generate ? 16 : 1;
-    offset.resetValue = generate ? 8 : 0;
+    amount.resetSetting = generate ? 16 : 1;
+    offset.resetSetting = generate ? 8 : 0;
     division.clear(juce::dontSendNotification);
     if (generate) {
         for (const int d : {4, 8, 16, 32}) {
@@ -237,6 +263,8 @@ const engine::ClipDetails* MidiToolPanel::image() const noexcept {
     return preview_.image ? &*preview_.image : nullptr;
 }
 void MidiToolPanel::cancel() {
+    for (auto *child : getChildren())
+        if (auto *field = dynamic_cast<Parameter *>(child); field && field->cancelValueDrag()) break;
     dragging_.reset(); // A held point must not bring the cancelled notes back.
     clearPreview();
 }
@@ -292,7 +320,11 @@ bool MidiToolPanel::keyPressed(const juce::KeyPress& key) {
         // Buttons have no value to reset. Keep Delete away from the clip and its notes.
         return true;
     }
-    if (key.getKeyCode() == juce::KeyPress::escapeKey && image()) { cancel(); return true; }
+    if (key.getKeyCode() == juce::KeyPress::escapeKey) {
+        for (auto *child : getChildren())
+            if (auto *field = dynamic_cast<Parameter *>(child); field && field->cancelValueDrag()) return true;
+        if (image() || dragging_) { cancel(); return true; }
+    }
     if (key.getKeyCode() == juce::KeyPress::returnKey && key.getModifiers().isCommandDown()) {
         apply();
         return true;

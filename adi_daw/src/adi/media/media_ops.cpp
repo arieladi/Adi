@@ -4,6 +4,7 @@
 #include "publish_file.hpp"
 #include "adi/store.hpp"
 #include "adi/audio/decode.hpp"
+#include "adi/audio/pcm_stream.hpp"
 #include "adi/audio/progressive_decode.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/audio/io_audit.hpp"
@@ -41,6 +42,10 @@
 #endif
 namespace adi::media {
 namespace fs = std::filesystem;
+#if defined(__linux__)
+// The synchronous transfer tests simulate a mount without touching a real share.
+namespace detail { thread_local std::string testNetworkMount; }
+#endif
 namespace {
 constexpr bool isSlash(char c) noexcept { return c == '/' || c == '\\'; }
 constexpr char asciiLower(char c) noexcept {
@@ -140,6 +145,8 @@ MountMatch linuxMountForPath(const fs::path& path) {
     if (path.empty()) return {};
     const auto norm = pathUtf8(path.lexically_normal());
     if (norm.empty() || norm[0] != '/') return {};
+    if (isMountPrefix(detail::testNetworkMount, norm))
+        return {true, true, "fixture", detail::testNetworkMount};
     std::ifstream in("/proc/self/mountinfo");
     if (!in) return {};
     MountMatch best;
@@ -317,13 +324,17 @@ std::optional<AudioInfo> captureAudio(const fs::path& source, Payload& row, audi
         try {
             const auto metadata=audio::inspectPcm(source,stop);
             if(metadata.frames && *metadata.frames && *metadata.frames<=static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
-                AudioInfo info{metadata.sampleRate,metadata.channels,static_cast<std::int64_t>(*metadata.frames)};
-                constexpr std::int64_t billion=1000000000;
-                const auto seconds=info.frames/info.sampleRate;
-                if(seconds>(std::numeric_limits<std::int64_t>::max()-billion)/billion)throw std::runtime_error("audio duration exceeds the supported timeline");
-                row["sample_rate"]=info.sampleRate;row["channels"]=info.channels;row["frames"]=info.frames;
-                row["duration_ns"]=seconds*billion+(info.frames%info.sampleRate)*billion/info.sampleRate;
-                return info;
+                const bool complete = format==audio::SourceFormat::Mp4 || format==audio::SourceFormat::Adts ||
+                                      audio::checkPcmBounds(source,stop)==audio::PcmHeaderCheck::Valid;
+                if(complete) {
+                    AudioInfo info{metadata.sampleRate,metadata.channels,static_cast<std::int64_t>(*metadata.frames)};
+                    constexpr std::int64_t billion=1000000000;
+                    const auto seconds=info.frames/info.sampleRate;
+                    if(seconds>(std::numeric_limits<std::int64_t>::max()-billion)/billion)throw std::runtime_error("audio duration exceeds the supported timeline");
+                    row["sample_rate"]=info.sampleRate;row["channels"]=info.channels;row["frames"]=info.frames;
+                    row["duration_ns"]=seconds*billion+(info.frames%info.sampleRate)*billion/info.sampleRate;
+                    return info;
+                }
             }
         }catch(const audio::DecodeError& e) {
             if(format==audio::SourceFormat::Mp4 && e.problem()==audio::DecodeProblem::NoAudio){row["format"]="mp4";return std::nullopt;}
@@ -374,6 +385,18 @@ bool hasParentComponent(std::string_view raw) noexcept {
 bool isAbsolutePathText(std::string_view raw, const fs::path& parsed) noexcept {
     return parsed.is_absolute() || isUncPath(raw) || isDevicePath(raw) ||
            (hasDrivePrefix(raw) && raw.size() >= 3 && isSlash(raw[2]));
+}
+NetworkMediaAction networkMediaAction(const fs::path& sourceFolder, const fs::path& physicalFolder,
+                                      const fs::path& physicalFile, const fs::path& destination) {
+    // A mapped drive or a referral can resolve to a different share name.
+    // A link from an unrelated share must never authorize the source.
+    const auto raw = rawPathUtf8(physicalFile);
+    std::string error;
+    if (!pathAllowedFromProject(sourceFolder, physicalFile, raw, error) &&
+        !(isProjectNetworkLocation(physicalFolder) && pathAllowedFromProject(physicalFolder, physicalFile, raw, error)))
+        return NetworkMediaAction::Refuse;
+    return pathAllowedFromProject(destination, physicalFile, raw, error)
+        ? NetworkMediaAction::Link : NetworkMediaAction::Copy;
 }
 bool isProjectNetworkLocation(const fs::path& folder) noexcept {
     if (folder.empty()) return false;

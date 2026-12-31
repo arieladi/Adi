@@ -13,6 +13,7 @@
 #include "adi/row_capture.hpp"
 #include "adi/store.hpp"
 #include "temp_directory.hpp"
+#include "replace_operator_new.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
 #include <cmath>
@@ -23,6 +24,11 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+
+namespace {
+thread_local std::size_t allocationCount = 0;
+}
+void adi::test::countReplacedNew() noexcept { ++allocationCount; }
 
 namespace {
 using namespace adi;
@@ -303,6 +309,33 @@ void exactBoundaries(const std::filesystem::path &directory) {
                   history.redo().ok && detail::sameSqlValue(rows(*store), after),
               "exact-boundary Undo and Redo restore identical native rows");
     }
+}
+
+void pasteWork(const std::filesystem::path &directory) {
+    auto store = project(directory / "paste-work.adi", 1);
+    auto &db = store->db();
+    constexpr std::int64_t ms = 1000000;
+    stream(*store, std::vector{point(0, 0.1), point(300 * ms, 0.9)}, 1);
+    const edit::TimeMap time(db);
+    const auto copied = edit::copyAutomationMaterial(*store,time,1,{1,0},{1,100*ms},48000);
+    check(!copied.empty(),"SC-1104: copy a real envelope");
+    const auto measure = [&](int unrelated) {
+        edit::RowEdits edits(db);
+        clip_edit::CopyIds ids(db);
+        for (int i = 1; i <= unrelated; ++i)
+            edits.set("event_streams",i,Payload{{"id",i},{"clip_id",i},{"stream_kind","notes"},
+                                                {"data",Payload::binary(std::vector<std::uint8_t>(4096))}});
+        const auto first = allocationCount;
+        edit::placeAutomationMaterial(*store,edits,ids,time,1,{1,100*ms},{1,200*ms},copied,48000);
+        const auto count = allocationCount-first;
+        check(edits.changes().size() > static_cast<std::size_t>(unrelated),
+              "SC-1104: the paste staged an envelope change alongside the MIDI streams");
+        return count;
+    };
+    const auto empty = measure(0);
+    const auto full = measure(64);
+    std::printf("SC-1104: %zu and %zu allocations with zero and 64 staged streams\n",empty,full);
+    check(full <= empty+16,"SC-1104: pasting automation does not copy staged note streams");
 }
 
 void stagedSplices(const std::filesystem::path &directory) {
@@ -1334,6 +1367,7 @@ int main() {
         faderSliceRefit(temp.path());
         quietSliceRefit(temp.path());
         quietSliceBounds(temp.path());
+        pasteWork(temp.path());
         stagedSplices(temp.path());
         guards(temp.path());
         failuresAndAbsence(temp.path());

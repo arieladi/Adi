@@ -49,6 +49,9 @@ struct CheckReport {
     [[nodiscard]] bool clean() const { return errors == 0; }
 };
 
+// Unique outside locations retained by the live pool, checkpoints or Undo.
+std::vector<std::string> mediaUsedInPlace(const Store&, bool includeHistory = true);
+
 /// Every check. Read-only: it never repairs, because a repair that guesses is
 /// how a corrupt project becomes a plausible-looking wrong one.
 // With verifyMediaFiles, also resolve and hash external files (read-only).

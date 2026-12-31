@@ -549,12 +549,15 @@ class AdiApplication final : public juce::JUCEApplication,
             }
         }
     }
-    void startAfterFirstOpen() {
+    bool startAfterFirstOpen() {
+        // Recovery can leave no document while Settings still owns a MIDI table.
+        if (std::exchange(startedAfterFirstOpen_, true))
+            return false;
         auto &launch = *projectPlugins_.guard;
         if (headlessProbe()) {
             launch.started();
             showStartupNotice();
-            return;
+            return true;
         }
         startLibrary();
         // The catalogue the first project read is listed at once; an Incremental discovery then finds
@@ -641,6 +644,7 @@ class AdiApplication final : public juce::JUCEApplication,
         } else {
             launch.started();
         }
+        return true;
     }
     void startupProblem(const std::string &message) {
         if (diagnosticLog_) diagnosticLog_->write("Startup", message);
@@ -1497,8 +1501,7 @@ class AdiApplication final : public juce::JUCEApplication,
         }
         for (auto &job : jobs) {
             job.playingDevices = playing;
-            job.session.precision = session.graph().precision();
-            job.session.delayCompensation = session.graph().delayCompensation();
+            session.copyRenderSettingsTo(job.session);
         }
         audioExport_->rendering = true;
         auto stateWarning = document_->pluginStateWarning();
@@ -1861,7 +1864,7 @@ class AdiApplication final : public juce::JUCEApplication,
         const auto now = backup::Schedule::Clock::now();
         // A backup is known by its stamp, not by its folder's name: a song kept in a folder named "Backup"
         // (an external drive's, say) is backed up like any other.
-        const bool enabled = !testLaunch() && document_ && !document_->store().readOnly() && root_ &&
+        const bool enabled = (!testLaunch() || probeBackups_) && document_ && !document_->store().readOnly() && root_ &&
             !root_->needsFirstSave && !backup::isBackup(document_->store());
         backupSchedule_.arm(now, enabled);
         backupScheduleSource_ = enabled ? appliedSource(document_->store()) : AppliedSource{};
@@ -2491,6 +2494,19 @@ class AdiApplication final : public juce::JUCEApplication,
             libraryThread_.join();
     }
     void shutdown() override {
+        closeWarning_.close();
+        if (!closing_) {
+            const auto warning = finishShutdown();
+            if (!warning.empty()) {
+                if (diagnosticLog_) diagnosticLog_->write("Alert", warning);
+                std::fprintf(stderr, "ADI: %s\n", warning.c_str());
+            }
+        }
+        commands_.reset();
+        settings_.reset();
+    }
+    std::string finishShutdown() {
+        closing_ = true;
         installingDocument_ = true;
         ++installGeneration_; // invalidate outstanding document callbacks before any window can pump
         // A cancelled open or a normal Quit during discovery is not an interrupted launch.
@@ -2541,13 +2557,38 @@ class AdiApplication final : public juce::JUCEApplication,
         if (window_)
             window_->place.flush(); // a move still settling is kept (WIN-02)
         releaseWindow(window_, root_); // root_ is null before the window's teardown can pump (A27)
-        closeProject(takeSettled);
-        commands_.reset();
-        settings_.reset();
+        return closeProject(takeSettled, false);
+    }
+    void completeQuit() {
+        if (closing_) return;
+        // Let the command or prompt that requested Quit unwind first.
+        if (quitPosted_) return;
+        quitPosted_ = true;
+        juce::MessageManager::callAsync([this] {
+            if (juce::JUCEApplicationBase::getInstance() != this || closing_) return;
+            const auto warning = finishShutdown();
+            if (warning.empty() || testLaunch() || headlessProbe()) {
+                if (!warning.empty()) std::fprintf(stderr, "ADI: %s\n", warning.c_str());
+                quit();
+                return;
+            }
+            if (diagnosticLog_) diagnosticLog_->write("Alert", warning);
+            const auto options = juce::MessageBoxOptions()
+                                     .withIconType(juce::MessageBoxIconType::WarningIcon)
+                                     .withTitle("ADI")
+                                     .withMessage(juce::String::fromUTF8(warning.c_str()))
+                                     .withButton(juce::MessageBoxButtonOptions("OK", 0)
+                                                     .withRole(juce::MessageBoxButtonRole::cancel)
+                                                     .withPreferredAction());
+            closeWarning_ = juce::AlertWindow::showScopedAsync(options, [](int) {
+                juce::JUCEApplicationBase::quit();
+            });
+        });
     }
     // Every edit is already in the file (ADR-0203 d13). Keep the window
     // responsive while an archive finishes before quitting.
     void systemRequestedQuit() override {
+        if (closing_ || quitPosted_) return;
         if (projectSave_) {
             quitAfterProjectSave_ = true;
             return;
@@ -2578,7 +2619,7 @@ class AdiApplication final : public juce::JUCEApplication,
                 return document_->pluginStateWarning();
             report(document_->error());
             return std::nullopt;
-        }, [] { juce::JUCEApplicationBase::quit(); });
+        }, [this] { completeQuit(); });
         if (!warning)
             return;
         const auto options = juce::MessageBoxOptions()
@@ -2593,12 +2634,12 @@ class AdiApplication final : public juce::JUCEApplication,
                                  .withAssociatedComponent(window_.get());
         pluginStateQuitPrompt_ = juce::AlertWindow::showScopedAsync(options, [this](int answer) {
             if (juce::JUCEApplicationBase::getInstance() == this && pluginStateQuit_.answer(answer == 1))
-                quit();
+                completeQuit();
         });
     }
     void anotherInstanceStarted(const juce::String &commandLine) override {
         // A test launch runs on its own (WTS-01); should one reach here, it opens nothing.
-        if (isTestLaunch(commandLine))
+        if (closing_ || quitPosted_ || isTestLaunch(commandLine))
             return;
         for (const auto &argument : launchArguments(commandLine))
             if (!argument.startsWithChar('-')) {
@@ -2645,6 +2686,15 @@ class AdiApplication final : public juce::JUCEApplication,
         juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon, "ADI",
                                                juce::String(text));
     }
+    void reopenBackgroundAudioForPlayback() {
+        if (!bridge_ || !settings_ || !backgroundAudio_.released)
+            return;
+        const auto error = backgroundAudio_.reopenForPlayback(manager_, *settings_, juce::Process::isForegroundProcess());
+        if (!backgroundAudio_.released && error.isEmpty())
+            applyInputChannels();
+        if (error.isNotEmpty() && root_)
+            root_->status.setAudioDeviceProblem("Could not reopen the audio device: " + error);
+    }
     void pollBackgroundAudio() {
         if (!bridge_ || !settings_ ||
             (!backgroundAudio_.released && !settings_->stored().contains("audio.releaseDeviceInBackground")))
@@ -2661,22 +2711,37 @@ class AdiApplication final : public juce::JUCEApplication,
         const auto error = backgroundAudio_.update(manager_, *settings_, foreground, playing);
         if (backgroundAudio_.released && !wasReleased)
             bridge_->acknowledgeDeviceSetup(); // an intentional stop, no device-loss warning
+        if (wasReleased && !backgroundAudio_.released && error.isEmpty())
+            applyInputChannels();
         if (error.isNotEmpty() && root_)
             root_->status.setAudioDeviceProblem("Could not reopen the audio device: " + error);
     }
     void detachAudio() {
         backgroundAudio_ = {};
+        userDeviceChoice_.reset();
+        returnedDeviceGuard_.clear();
         if (bridge_)
             manager_.removeAudioCallback(bridge_.get());
         manager_.closeAudioDevice();
         bridge_.reset();
         live_.reset();
+        if (document_)
+            document_->stopDetachedTransport();
     }
     void auditionSample(std::filesystem::path path, double fraction) {
         if (audioExport_)
             return;
         if (!document_ && !bridge_ && !noAudio_ && !audioEngineOff_)
             attachAudio();
+        if (!noAudio_) {
+            reopenBackgroundAudioForPlayback();
+            const auto why = audioPlaybackProblem(manager_.getCurrentAudioDevice(), audioEngineOff_, true);
+            if (!why.empty()) {
+                if (root_)
+                    root_->say(why);
+                return;
+            }
+        }
         previewError_.clear();
         samplePreview_.play(std::move(path), fraction);
     }
@@ -2697,19 +2762,20 @@ class AdiApplication final : public juce::JUCEApplication,
             root_->say(previewError_);
         }
     }
-    void closeProject(bool takeSettled) {
+    std::string closeProject(bool takeSettled, bool alert = true) {
         if (!document_)
-            return;
+            return {};
         const auto path = document_->store().path();
         const bool mayDiscard = takeSettled && document_->pendingParameterGestures().empty();
-        document_->flushDailyHistory();
-        document_.reset();
+        const auto warning = ProjectDocument::close(std::move(document_));
         if (untitledIdentity_) {
-            finishClosingUntitledProject(path, *untitledIdentity_, untitledFolder_, mayDiscard,
+            finishClosingUntitledProject(path, *untitledIdentity_, untitledFolder_, mayDiscard && warning.empty(),
                                          testLaunch() ? nullptr : commands_.get());
             untitledIdentity_.reset();
             untitledFolder_.clear();
         }
+        if (alert && !warning.empty()) report(warning);
+        return warning;
     }
     // `failure`, when given, receives the plain words of a failure instead of an alert (SC-173).
     bool installNew(const juce::File &file, const std::filesystem::path &templatePath = {},
@@ -2816,8 +2882,11 @@ class AdiApplication final : public juce::JUCEApplication,
         }
         // The timer and posted callbacks read root_; the window's teardown can run them (walk-A A27).
         releaseWindow(window_, root_);
-        if (!afterHistoryReload)
-            closeProject(takeSettled);
+        if (!afterHistoryReload) {
+            yieldProjectBackup();
+            const bool reopening = document_ && next && document_->reopeningSameFile(*next);
+            closeProject(takeSettled, !reopening);
+        }
         document_ = std::move(next);
         startupTakeOpeningNotice_.clear();
         startupScanNotice_.reset();
@@ -2829,6 +2898,7 @@ class AdiApplication final : public juce::JUCEApplication,
         if (appControl_) appControl_->attach(document_.get());
         projectPlugins_ = std::move(plugins);
         document_->devicePresetLibrary = [this] { return userLibraryPath(); };
+        document_->copyImportedMedia = [this] { return importChoicesFrom(*settings_).copyIn; };
         document_->resolvePresetPlugin = [this](const preset::Identity &identity, bool midi) {
             return installedPresetDevice(identity, midi);
         };
@@ -3440,6 +3510,12 @@ class AdiApplication final : public juce::JUCEApplication,
             if (applicationCommand(AppCommands::Settings))
                 settingsWindow_->panel().showPage("Audio");
         };
+        root->audioPlaybackUnavailable = [this]() -> std::string {
+            if (noAudio_)
+                return {};
+            reopenBackgroundAudioForPlayback();
+            return audioPlaybackProblem(manager_.getCurrentAudioDevice(), audioEngineOff_, false);
+        };
         root->prepareRecordingInput = [this](std::function<void(bool)> complete) {
             return prepareAudioRecording(std::move(complete));
         };
@@ -3954,6 +4030,7 @@ class AdiApplication final : public juce::JUCEApplication,
     }
     AdiRootComponent::RecordingInput prepareAudioRecording(std::function<void(bool)> complete) {
         using RecordingInput = AdiRootComponent::RecordingInput;
+        reopenBackgroundAudioForPlayback();
         if (!manager_.getCurrentAudioDevice() ||
             settings_->get("audio.inputDevice").get<std::string>() == kNoInputDevice)
             return RecordingInput::ready;
@@ -4040,9 +4117,12 @@ class AdiApplication final : public juce::JUCEApplication,
     }
     // Microphone access arrived: open the input Settings > Audio keeps, as the startup would have.
     void openInputAfterPermission() {
-        if (!bridge_ || manager_.getCurrentAudioDevice() == nullptr)
+        if (!bridge_)
             return;
         const auto setup = audioStartupSetup(*settings_);
+        if (!manager_.getCurrentAudioDevice() &&
+            (setup.outputDeviceName != kNoOutputDevice || setup.inputDeviceName.isEmpty()))
+            return;
         if (setup.inputDeviceName == kNoInputDevice)
             return;
         if (const auto error = openAudioDevice(manager_, setup, *settings_, true); error.isNotEmpty() && root_)
@@ -4090,6 +4170,11 @@ class AdiApplication final : public juce::JUCEApplication,
                                                     audioInputPermission() == AudioInputPermission::granted, openingDevice);
                  error.isNotEmpty())
             audioProblem(error.toStdString());
+        attachAudioCallback(setup.bufferSize);
+    }
+    void attachAudioCallback(int requestedBufferSize) {
+        if (document_)
+            document_->stopDetachedTransport();
         if (document_)
             document_->configureGraphWorkers([this](std::int32_t granted) -> std::uint32_t {
                 if (!settings::graphWorkersEnabled(settings_->get(settings::kGraphWorkersKey), granted))
@@ -4111,7 +4196,7 @@ class AdiApplication final : public juce::JUCEApplication,
                                                    smokeOutput_ == juce::File{} ? &midiOutputFeed_ : nullptr);
         refreshTestTone();
         bridge_ = std::make_unique<device::DeviceBridge>(*live_);
-        bridge_->setRequestedBlockSize(setup.bufferSize);
+        bridge_->setRequestedBlockSize(requestedBufferSize);
         manager_.addAudioCallback(bridge_.get());
         applyInputChannels(); // the tracks' monitoring inputs (N65)
         // The meters are the session's strips', which outlive a device change; a strip bound
@@ -5467,6 +5552,63 @@ class AdiApplication final : public juce::JUCEApplication,
                 check(openedFallback && trackName(firstTrack) != "Default Lead" && !History(document_->store()).canUndo(),
                       "SC-161: removing Default Set falls back cleanly to the built-in blank song");
             }
+            check(!startAfterFirstOpen(), "reopening after recovery keeps the original startup services");
+            // Restore a kept line, then advance the backup clock on its new connection.
+            const auto reloadFile = exportDoorsProbe_.getSiblingFile("History.adi");
+            std::string reloadError;
+            auto reloadSong = ProjectDocument::open(pathFromUtf8(reloadFile.getFullPathName().toStdString()),
+                                                    true, {}, reloadError);
+            const bool openedHistory = reloadSong && install(reloadFile, false, std::move(reloadSong), projectPlugins_);
+            check(openedHistory, "open a named song for the history backup check");
+            if (openedHistory) {
+                const juce::ScopedValueSetter<bool> backups(probeBackups_, true);
+                requestProjectBackup();
+                const auto beforeReload = appliedSource(document_->store());
+                const auto editName = [this](const char *name) {
+                    OpRequest change;
+                    change.opType = "project.setName";
+                    change.payload = {{"name", name}};
+                    return document_->ops().submit(change).ok && document_->synchronise();
+                };
+                const bool branched = editName("Kept") && document_->ops().undo().ok &&
+                                      document_->synchronise() && editName("Current");
+                const auto lines = History(document_->store()).branches();
+                const auto kept = std::ranges::find_if(lines, [](const auto &line) { return line.keptRedoStateHash.has_value(); });
+                check(branched && kept != lines.end(), "create a kept version on the named song");
+                if (branched && kept != lines.end()) {
+                    pendingHistoryReload_ = {installGeneration_, HistoryKeptRedoTarget{kept->id}};
+                    reloadStoredHistory();
+                    pendingProjectBackups_.clear();
+                    const auto later = backup::Schedule::Clock::now() + backup::Schedule::interval;
+                    queueProjectBackup(later);
+                    check(document_ && !beforeReload.sameConnection(appliedSource(document_->store())) &&
+                              pendingProjectBackups_.size() == 1 &&
+                              pendingProjectBackups_.front().source.sameConnection(appliedSource(document_->store())) &&
+                              backupSchedule_.due(later + backup::Schedule::interval),
+                          "automatic backups follow the restored song and remain scheduled");
+                    // Pin the old connection until install waits for the backup.
+                    backup::Job pinned;
+                    const bool prepared = document_ && !backupJob_.valid() &&
+                        backup::prepare(document_->store(), juce::Time::currentTimeMillis() * 1000, pinned).ok;
+                    check(prepared, "a timed backup can pin the restored song");
+                    if (prepared) {
+                        const auto nextFile = exportDoorsProbe_.getSiblingFile("AfterHistory.adi");
+                        auto nextSong = ProjectDocument::open(pathFromUtf8(nextFile.getFullPathName().toStdString()),
+                                                              true, {}, reloadError);
+                        BackupRequest request{document_->store().path(), appliedSource(document_->store()), {}};
+                        backupJob_ = std::async(std::launch::deferred, [job = std::move(pinned), request]() mutable {
+                            job.file = StoreFileSave{};
+                            return BackupJobResult{std::move(request), {false, "cancelled", {}}, {}, true};
+                        });
+                        const bool switched = nextSong && install(nextFile, false, std::move(nextSong), projectPlugins_);
+                        check(switched && backupJob_.valid() &&
+                                  backupJob_.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready,
+                              "switching songs releases the backup reader before closing the old song");
+                        yieldProjectBackup();
+                        if (backupJob_.valid()) (void)backupJob_.get();
+                    }
+                }
+            }
         }
         setApplicationReturnValue(failed == 0 ? 0 : 1);
         stopTimer();
@@ -5641,7 +5783,7 @@ class AdiApplication final : public juce::JUCEApplication,
         const auto position = selection.insert;
         const juce::Component::SafePointer<AdiRootComponent> root(root_);
         chooser_ = std::make_unique<juce::FileChooser>(exporting ? "Export MIDI Clip" : "Import MIDI File",
-                                                      suggested, exporting ? "*.mid" : "*.mid;*.smf");
+                                                      suggested, exporting ? "*.mid" : kMidiImportFilePatterns);
         if (!showDialog)
             return true;
         const auto mode = exporting ? juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting
@@ -5946,10 +6088,27 @@ class AdiApplication final : public juce::JUCEApplication,
                                 report("This change will disable active track routings. To view and modify track "
                                        "routings, choose In/Out from the View menu.");
                         };
-                        page->onSetupChanged = [this](bool applied) {
-                            userChoseDevice_ = true; // SC-378: the user's own choice, saved as made
-                            systemRecordingInput_ = false; // An input chosen there is the user's.
+                        page->onSetupChanged = [this](bool applied, bool deviceChanged) {
+                            if (deviceChanged) {
+                                returnedDeviceGuard_.clear();
+                                if (manager_.getCurrentAudioDevice()) {
+                                    // A delayed device notification must match the setup the page actually chose.
+                                    userDeviceChoice_ = manager_.getAudioDeviceSetup();
+                                    systemRecordingInput_ = false;
+                                }
+                            }
+                            if (applied && audioEngineOff_ && !bridge_ && manager_.getCurrentAudioDevice() != nullptr) {
+                                audioEngineOff_ = false;
+                                if (root_) {
+                                    root_->status.setAudioDeviceProblem({});
+                                    root_->say("The audio engine is on.");
+                                }
+                                attachAudioCallback(manager_.getAudioDeviceSetup().bufferSize);
+                                return;
+                            }
                             if (applied) {
+                                if (!manager_.getCurrentAudioDevice() && document_)
+                                    document_->stopDetachedTransport();
                                 if (bridge_)
                                     bridge_->acknowledgeDeviceSetup();
                                 if (root_)
@@ -6061,6 +6220,10 @@ class AdiApplication final : public juce::JUCEApplication,
     void applyInputChannels() {
         if (!document_)
             return;
+        // Consume the pending restart flag before reading the physical grant and publishing masks
+        // so a concurrent driver restart cannot have its new flag dropped after we finish writing.
+        if (bridge_)
+            (void)bridge_->takeOutputConfigNeeded();
         document_->setExternalAudioInputs(readExternalAudioInputs(manager_, *settings_));
         const auto outputs = bridge_ ? bridge_->physicalOutputChannels() : std::nullopt;
         if (outputs)
@@ -6085,12 +6248,11 @@ class AdiApplication final : public juce::JUCEApplication,
         }
     }
     void changeListenerCallback(juce::ChangeBroadcaster *) override {
-        if (!settings_ || noAudio_ || reloadingHistory_)
+        if (!settings_ || noAudio_ || reloadingHistory_ || audioEngineOff_ || backgroundAudio_.released)
             return;
         applyInputChannels(); // a device with other inputs, or none
         const auto setup = manager_.getAudioDeviceSetup();
-        if (!manager_.getCurrentAudioDevice())
-            return;
+        const bool hasDevice = manager_.getCurrentAudioDevice() != nullptr;
         const bool inputPermitted = audioInputPermission() == AudioInputPermission::granted;
         // SC-378: an interface unplugged opens the system's device in its place, and plugged back nothing
         // returned to it, the system's device saved over the user's choice. The choice is kept: while its
@@ -6098,13 +6260,18 @@ class AdiApplication final : public juce::JUCEApplication,
         // it is reopened. A change made on the Audio page is the user's, and saved as before.
         {
             settings::DeviceWatch watch;
-            watch.userChose = std::exchange(userChoseDevice_, false);
+            const auto choice = std::exchange(userDeviceChoice_, std::nullopt);
+            watch.userChose = choice && hasDevice && *choice == setup;
             watch.chosenOutput = settings_->get("audio.outputDevice").get<std::string>();
+            if (watch.chosenOutput == kNoOutputDevice)
+                watch.chosenOutput.clear();
             watch.chosenInput = settings_->get("audio.inputDevice").get<std::string>();
             if (!inputPermitted || watch.chosenInput == kNoInputDevice)
                 watch.chosenInput.clear(); // SC-383: No Device holds nothing to come back to
-            watch.openOutput = setup.outputDeviceName.toStdString();
-            watch.openInput = setup.inputDeviceName.toStdString();
+            if (hasDevice) {
+                watch.openOutput = setup.outputDeviceName.toStdString();
+                watch.openInput = setup.inputDeviceName.toStdString();
+            }
             if (auto *kind = manager_.getCurrentDeviceTypeObject()) {
                 for (const auto &n : kind->getDeviceNames(false)) watch.outputs.push_back(n.toStdString());
                 for (const auto &n : kind->getDeviceNames(true)) watch.inputs.push_back(n.toStdString());
@@ -6115,6 +6282,7 @@ class AdiApplication final : public juce::JUCEApplication,
             };
             switch (settings::deviceChange(watch)) {
             case settings::DeviceChange::Hold:
+                returnedDeviceGuard_.clear();
                 if (!holdingDevice_ && root_) {
                     const auto playing = watch.openOutput.empty() ? std::string("no output")
                                                                   : "“" + watch.openOutput + "”";
@@ -6126,36 +6294,49 @@ class AdiApplication final : public juce::JUCEApplication,
                     settingsWindow_->panel().refreshValues();
                 return;
             case settings::DeviceChange::Return: {
-                auto back = setup;
-                back.outputDeviceName = juce::String::fromUTF8(watch.chosenOutput.c_str());
-                back.inputDeviceName = juce::String::fromUTF8(watch.chosenInput.c_str());
+                if (returnedDeviceGuard_.blocked(watch.chosenOutput, watch.chosenInput))
+                    return;
                 const auto said = missing();
                 holdingDevice_ = false;
-                if (const auto error = manager_.setAudioDeviceSetup(back, true); error.isNotEmpty())
+                if (const auto error = reopenReturnedAudioDevice(
+                        manager_, *settings_, juce::String::fromUTF8(watch.chosenOutput.c_str()),
+                        juce::String::fromUTF8(watch.chosenInput.c_str()), inputPermitted);
+                    error.isNotEmpty()) {
+                    returnedDeviceGuard_.noteFailure(watch.chosenOutput, watch.chosenInput);
+                    holdingDevice_ = true;
                     report("The audio device " + said + " is back but did not open: " + error.toStdString());
-                else if (root_) {
-                    root_->status.setAudioDeviceProblem({});
-                    root_->say(said + " is back.");
+                } else {
+                    returnedDeviceGuard_.clear();
+                    if (root_) {
+                        root_->status.setAudioDeviceProblem({});
+                        root_->say(said + " is back.");
+                    }
                 }
+                applyInputChannels();
                 return; // the reopen's own change message saves its grant
             }
             case settings::DeviceChange::Keep:
+                returnedDeviceGuard_.clear();
                 holdingDevice_ = false;
                 break;
             }
         }
+        if (!hasDevice)
+            return;
         // A grant the setting does not offer (WASAPI's 480) keeps the request; the page shows the grant.
         // SC-379: Windows Audio's mode is kept, not folded into shared mode.
         const auto type = juce::String(settings::driverSettingFor(manager_.getCurrentAudioDeviceType().toStdString()));
         std::string why;
         // Keep deferred input choices and leave the system's recording input unnamed.
         const auto keptInput = settings_->get("audio.inputDevice").get<std::string>();
+        const auto keptOutput = settings_->get("audio.outputDevice").get<std::string>();
+        const bool keepOutputChoice = keptOutput == kNoOutputDevice && setup.outputDeviceName.isEmpty();
         const bool keepInputChoice = !inputPermitted || (systemRecordingInput_ && keptInput.empty()) ||
                                      (keptInput == kNoInputDevice && setup.inputDeviceName.isEmpty());
         if (!settings::keepGrant(*settings_,
                                  {type.toStdString(), keepInputChoice ? keptInput : setup.inputDeviceName.toStdString(),
-                                  setup.outputDeviceName.toStdString(), static_cast<int>(setup.sampleRate),
-                                  setup.bufferSize},
+                                  keepOutputChoice ? keptOutput : setup.outputDeviceName.toStdString(),
+                                  static_cast<int>(setup.sampleRate), setup.bufferSize},
                                  {}, why))
             report(why);
         if (!settings_->save(why))
@@ -6235,6 +6416,7 @@ class AdiApplication final : public juce::JUCEApplication,
         window_->setEnabled(false);
         if (history)
             history->setEnabled(false);
+        yieldProjectBackup();
         detachAudio();
         const bool showingSnapshots = root_->undoHistory.snapshotsTab.getToggleState();
         ProjectDocument::HistoryReload result;
@@ -6245,6 +6427,7 @@ class AdiApplication final : public juce::JUCEApplication,
         if (result.document) {
             install(file, false, std::move(result.document), projectPlugins_, true);
             root_->needsFirstSave = needsFirstSave;
+            requestProjectBackup();
             root_->undoHistory.openingHead = openingHead;
             root_->undoHistory.openedUtc = openedUtc;
             root_->undoHistory.rootLabel = openingLabel;
@@ -6264,15 +6447,29 @@ class AdiApplication final : public juce::JUCEApplication,
             root_->undoHistory.refresh();
             root_->say(result.error.empty() ? "Restored project version." : result.error);
         } else {
+            ++installGeneration_;
+            hotSwap_.reset();
+            replaceProjectPrompt_.reset();
+            importStop_.request_stop();
+            stopRender();
+            closeExport();
+            samplePreview_.stop();
             if (appControl_) appControl_->attach(nullptr);
             mainMeterSource_.reset();
             floating_.reset();
             historyWindow_.reset();
             releaseWindow(window_, root_);
-            document_.reset();
+            result.closeAfterFailure(std::move(document_));
             untitledIdentity_.reset();
             untitledFolder_.clear();
-            report(result.error);
+            requestProjectBackup();
+            if (testLaunch()) {
+                report(result.error);
+                quitAfterFailedOpen();
+            } else {
+                chooser_.reset();
+                offerStartupChoices(result.error);
+            }
         }
     }
     void timerCallback() override {
@@ -6311,9 +6508,12 @@ class AdiApplication final : public juce::JUCEApplication,
             root_->refreshMidiControls();
             if (root_->status.setPlaybackProblems(document_->session().problems()))
                 root_->arrangement.canvas.repaint();
-            if (bridge_)
+            if (bridge_) {
+                if (bridge_->takeOutputConfigNeeded())
+                    applyInputChannels();
                 if (auto problem = bridge_->takeDeviceProblem(); problem.isNotEmpty())
                     root_->status.setAudioDeviceProblem(std::move(problem));
+            }
             // SC-384: a rate or buffer the engine cannot use, said; cleared when a usable one runs again.
             if (auto format = document_->takeFormatProblem())
                 root_->status.setAudioDeviceProblem(juce::String::fromUTF8(format->c_str()));
@@ -6516,6 +6716,7 @@ class AdiApplication final : public juce::JUCEApplication,
     juce::Component::SafePointer<juce::AlertWindow> startupPrompt_;
     std::string startupChoices_;
     std::vector<BackupRequest> pendingProjectBackups_;
+    bool probeBackups_ = false;
     backup::Schedule backupSchedule_;
     AppliedSource backupScheduleSource_;
     std::unique_ptr<ProjectDocument> document_;
@@ -6524,7 +6725,9 @@ class AdiApplication final : public juce::JUCEApplication,
     ProjectPluginLoad projectPlugins_;
     ScanStatusLine scanLine_; // SC-330: the scan's progress in the Status Bar
     std::unique_ptr<juce::FileChooser> presetChooser_; // SC-329: Load Preset File
-    bool userChoseDevice_ = false, holdingDevice_ = false; // SC-378
+    std::optional<juce::AudioDeviceManager::AudioDeviceSetup> userDeviceChoice_;
+    ReturnedDeviceGuard returnedDeviceGuard_;
+    bool holdingDevice_ = false; // SC-378
     bool systemRecordingInput_ = false, audioPermissionPending_ = false, launchPermissionsAsked_ = false;
     std::future<void> localNetworkProbe_;
     std::function<void(bool)> afterAudioPermission_;
@@ -6594,7 +6797,8 @@ class AdiApplication final : public juce::JUCEApplication,
     juce::ScopedMessageBox exportInterruptionPrompt_;
     std::function<void()> afterAudioExport_;
     PluginStateQuit pluginStateQuit_;
-    juce::ScopedMessageBox pluginStateQuitPrompt_;
+    juce::ScopedMessageBox pluginStateQuitPrompt_, closeWarning_;
+    bool closing_ = false, quitPosted_ = false, startedAfterFirstOpen_ = false;
     std::thread render_;
     std::shared_ptr<render::HostDispatch> renderHost_;
     std::future<ExportCompletion> renderDone_;

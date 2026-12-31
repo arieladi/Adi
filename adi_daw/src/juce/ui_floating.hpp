@@ -2,6 +2,7 @@
 #pragma once
 #include "adi/dsp/spectrum.hpp"
 #include "adi/engine/scope.hpp"
+#include "adi/ui/window_place.hpp"
 #include "ui_shell.hpp"
 #include <array>
 #include <thread>
@@ -16,6 +17,10 @@ struct MonitorArea {
 };
 juce::Rectangle<int> restoreFloating(const FloatingState &, const std::vector<MonitorArea> &);
 std::vector<MonitorArea> currentMonitors();
+juce::Point<int> fitPluginPosition(const juce::DocumentWindow &frame, juce::Rectangle<int> bounds,
+                                   const std::vector<MonitorArea> &screens);
+juce::Point<int> firstPluginPosition(const juce::DocumentWindow &frame, const std::vector<MonitorArea> &screens,
+                                     const std::vector<window_place::Rect> &others);
 // Compatibility wrapper. Production views use the document broker; there is no private FFT
 // worker or polling clock. analyseOnce is an explicit headless adapter only.
 class AnalyserModel {
@@ -102,6 +107,7 @@ class FloatingHost {
     void ownerMinimised(bool minimised);
     void ownerToFront();
     bool owned(const std::string &key) const;
+    bool blocksSongEditFocused() const;
     bool withOwner(const std::string &key) const; // hidden while the main window is minimised
     bool taskbarButton(const std::string &key) const;
     // Saves now the place of every window still settling after a move (WIN-02; at quit, and for tests).

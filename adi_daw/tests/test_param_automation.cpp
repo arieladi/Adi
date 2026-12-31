@@ -738,6 +738,56 @@ void testDeviceActivator() {
           "Re-Enable chases the authored state");
     check(g_allocations.load() == 0, "Activator playback and parameter chase allocate nothing in a callback");
 
+    struct SlowPass final : device::DeviceInstance {
+        device::DeviceIdentity id{"vst3", "test.slow", "Slow", "", "1"};
+        const device::DeviceIdentity& identity() const noexcept override { return id; }
+        bool loaded() const noexcept override { return true; }
+        std::int32_t latencySamples() const noexcept override { return 256; }
+        void process(const NodeIo& io) noexcept override {
+            for (std::int32_t c = 0; c < io.channels; ++c) {
+                float* dst = io.out[c] + io.blockOffset;
+                const float* src = io.in != nullptr ? io.in[c] + io.blockOffset : nullptr;
+                if (src) std::copy_n(src, io.frames, dst);
+                else std::fill_n(dst, io.frames, 0.0f);
+            }
+        }
+    };
+    Project parked("parked-pdc-activator", 48000.0, 64);
+    parked.session.setSourcesFor([&](std::int64_t track) {
+        return track == 1 ? std::vector<Node*>{&tone} : std::vector<Node*>{};
+    });
+    parked.store->db().exec(
+        "INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(2,'vst3','test.slow','Slow','effect');"
+        "UPDATE devices SET ord = 1, enabled = 0 WHERE id = 1;"
+        "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(10,1,0,2,'Slow')");
+    parked.lane(1, {{0, 0.0, 0}, {512, 1.0, 0}}, "enabled", "enum", 1);
+    parked.lane(2, {{0, 0.2, 0}, {512, 0.8, 0}}, "7", "normalized", 1);
+    {
+        SessionSpec spec;
+        spec.sampleRate = parked.rate;
+        spec.maxFrames = parked.block;
+        const bool loaded = parked.session.load(
+            *parked.store,
+            [&](const DeviceRequest& req, std::string&) -> std::unique_ptr<device::DeviceInstance> {
+                if (req.ref && req.ref->uid == "test.slow") return std::make_unique<SlowPass>();
+                auto r = std::make_unique<Recorder>();
+                r->seen.reserve(1024);
+                r->gain = 2.0;
+                parked.rec = r.get();
+                return r;
+            },
+            spec);
+        check(loaded, "parked PDC activator project loads");
+    }
+    parked.session.transport().play(false);
+    parked.session.transport().locate(512);
+    float parkedWet = 0.0f;
+    for (int i = 0; i < 6; ++i) parkedWet = parked.render(64);
+    check(parked.session.deviceActivatorPlaying(1) == true && parkedWet == 0.5f &&
+              parked.rec && !parked.rec->seen.empty() && parked.rec->seen.front().paramId == 7 &&
+              parked.rec->seen.front().value == 0.8,
+          "parked device behind upstream PDC evaluates Device Activator and chases parameters at the playhead");
+
     Project instrument("instrument-activator", 48000.0, 64);
     instrument.store->db().exec("UPDATE plugin_refs SET subtype = 'instrument' WHERE id = 1");
     instrument.lane(1, {{0, 0.0}}, "enabled", "enum");

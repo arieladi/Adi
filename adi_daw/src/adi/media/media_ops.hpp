@@ -70,6 +70,12 @@ bool isProjectNetworkLocation(const std::filesystem::path& folder) noexcept;
 bool pathAllowedFromProject(const std::filesystem::path& folder,
                             const std::filesystem::path& candidate,
                             std::string_view rawText, std::string& error);
+// The project path may use a different name for its physical server share.
+enum class NetworkMediaAction { Refuse, Copy, Link };
+NetworkMediaAction networkMediaAction(const std::filesystem::path& sourceFolder,
+                                      const std::filesystem::path& physicalFolder,
+                                      const std::filesystem::path& physicalFile,
+                                      const std::filesystem::path& destination);
 // Resolve by content, trying the relative location first. A distinct original
 // location can recover a link when moving the project changes the relative base.
 std::filesystem::path resolveMedia(const std::filesystem::path& folder,

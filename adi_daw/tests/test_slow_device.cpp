@@ -15,6 +15,7 @@
 // T5: a group switched off by its automation shows its meter as off where its beat leaves Main, when
 //     a slow device is in the group (SC-702).
 // T6: that same step releases MIDI on the right sample, direct to a port and through a track (SC-702).
+#include "test_groups.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/media/media_ops.hpp"
@@ -968,14 +969,18 @@ void midiPortBehindSlowDevice(const fs::path &folder, std::int32_t frames, bool 
     }
 }
 
-void runAll(const fs::path &folder, std::string_view only) {
+void runAll(const fs::path &folder, std::string_view only, test::Groups &groups) {
     for (const auto frames : kBlocks) {
-        if (only.empty() || only == "T1") takeBesideSlowDevice(folder, frames);
-        if (only.empty() || only == "T2") volumeStepOnSlowTrack(folder, frames);
-        if (only.empty() || only == "T3") freezeSlowTrack(folder, frames);
-        if (only.empty() || only == "T4") builtinStepBehindSlowDevice(folder, frames);
-        if (only.empty() || only == "T5") groupOffSignBehindSlowDevice(folder, frames);
-        if (only.empty() || only == "T6") {
+        const auto part = std::to_string(frames);
+        const auto selected = [&](const char *id) {
+            return (only.empty() || only == id) && groups.begin(part, std::string(id) + "-" + part);
+        };
+        if (selected("T1")) takeBesideSlowDevice(folder, frames);
+        if (selected("T2")) volumeStepOnSlowTrack(folder, frames);
+        if (selected("T3")) freezeSlowTrack(folder, frames);
+        if (selected("T4")) builtinStepBehindSlowDevice(folder, frames);
+        if (selected("T5")) groupOffSignBehindSlowDevice(folder, frames);
+        if (selected("T6")) {
             midiPortBehindSlowDevice(folder, frames, false);
             midiPortBehindSlowDevice(folder, frames, true);
         }
@@ -988,19 +993,22 @@ void runAll(const fs::path &folder, std::string_view only) {
 int main(int argc, char **argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::string_view only;
-    if (argc >= 2 && std::string_view(argv[1]) != "--slow-device-only") {
+    const bool byPart = argc >= 2 && std::string_view(argv[1]) == "--part";
+    if (argc >= 2 && !byPart && std::string_view(argv[1]) != "--slow-device-only") {
         std::printf("usage: %s [--slow-device-only [T1|T2|T3|T4|T5|T6]]\n", argv[0]);
         return 2;
     }
-    if (argc >= 3) only = argv[2];
-    if (argc > 3 || (argc == 3 && only != "T1" && only != "T2" && only != "T3" && only != "T4" &&
-                       only != "T5" && only != "T6")) {
+    if (!byPart && argc >= 3) only = argv[2];
+    if (!byPart && (argc > 3 || (argc == 3 && only != "T1" && only != "T2" && only != "T3" && only != "T4" &&
+                       only != "T5" && only != "T6"))) {
         std::printf("usage: %s [--slow-device-only [T1|T2|T3|T4|T5|T6]]\n", argv[0]);
         return 2;
     }
     try {
         test::TempDirectory folder("slow_device", "songs");
-        runAll(folder.path(), only);
+        test::Groups groups(argc, argv, checks);
+        runAll(folder.path(), only, groups);
+        if (!groups.complete()) return 2;
     } catch (const std::exception &error) {
         check(false, error.what());
     }

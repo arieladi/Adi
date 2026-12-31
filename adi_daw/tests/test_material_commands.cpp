@@ -2,9 +2,11 @@
 #include "session_schema_fixture.hpp"
 #include "older_minor_fixture.hpp"
 #include "temp_directory.hpp"
+#include "decode_test_cache.hpp"
 #include "adi/check.hpp"
 #include "adi/consolidate.hpp"
 #include "adi/audio/warp_map.hpp"
+#include "adi/audio/decode.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/blob.hpp"
 #include "adi/clip_volume.hpp"
@@ -17,6 +19,10 @@
 #include "adi/digest.hpp"
 #include "adi/history.hpp"
 #include "adi/media/media_ops.hpp"
+#include "adi/media/blake3.hpp"
+#include "adi/media/owned_sample.hpp"
+#include "adi/import_copy.hpp"
+#include "adi/media/publish_file.hpp"
 #include "adi/store.hpp"
 #include "adi/textproj.hpp"
 #include "adi/warp_commands.hpp"
@@ -48,6 +54,20 @@ struct Project {
         result.clipId=7;result.mediaId=8;result.at={1,0};result.copyIn=true;return result;
     }
 };
+void importAfterMove() {
+#if !defined(_WIN32)
+    namespace fs = std::filesystem;
+    Project song;
+    const auto folder = song.temporary.path() / "Open";
+    fs::create_directory(folder);
+    if (!song.store->saveAs(folder / "Song.adi").ok) throw std::runtime_error("moved import fixture");
+    fs::rename(folder, song.temporary.path() / "Moved");
+    fs::create_directory(folder);
+    const auto drop = clip_edit::prepareImportAudio(*song.store, song.options(), 48000);
+    check(!drop.edit.ok && drop.edit.error == kProjectMoved && fs::is_empty(folder),
+          "a drop refuses to stage files at a moved song's old location");
+#endif
+}
 void pasteDeviceEnvelope() {
     Project source,target;
     source.store->db().exec(
@@ -394,6 +414,43 @@ void cropAudioPublication() {
               audio::WavReader(path()).frames() == 1024 && audio::WavReader(path()).channels() == 2,
           "SC-185: repeated crops leave both owned WAVs and the unrelated file in place");
 }
+void cropAudioReleasesDecodePin(bool cancel) {
+    Project p;
+    auto& store = *p.store;
+    const auto encoded = p.temporary.path() / "decoded-source-8bit.wav";
+    test::writeDecodeFixture(encoded, cancel ? 2048u : 1024u);
+    const auto hash = media::blake3File(encoded).hex;
+    auto opts = p.options();
+    opts.source = encoded;
+    opts.copyIn = false;
+    auto imported = clip_edit::prepareImportAudio(store, opts, 48000);
+    check(imported.edit.ok && clip_edit::commitMaterial(store, imported).ok,
+          "import a non-native WAV that decodes through DecodeCache");
+    if (!imported.edit.ok)
+        return;
+    auto pinsFor = [&] {
+        for (const auto& entry : audio::defaultDecodeCache().entries())
+            if (entry.hash == hash)
+                return entry.pins;
+        return -1;
+    };
+    const std::array targets{clip_edit::AudioCropTarget{7, std::nullopt}};
+    if (cancel) {
+        std::stop_source stop;
+        int checkpoints = 0;
+        test::ScopedCheckpoint guard([&] { ++checkpoints; stop.request_stop(); });
+        const auto cancelled = clip_edit::prepareAudioCrops(store, targets, stop.get_token());
+        check(!cancelled.edit.ok && checkpoints == 1 && pinsFor() == -1,
+              "cancelling Crop mid-decode leaves no cached file or pin");
+        return;
+    }
+    auto cropped = clip_edit::prepareAudioCrops(store, targets);
+    check(cropped.edit.ok && pinsFor() == 0,
+          "prepareAudioCrops releases its DecodeCache pin after reading a decoded source");
+    if (cropped.edit.ok)
+        check(clip_edit::commitMaterial(store, cropped).ok && History(store).undo().ok,
+              "cropped non-native audio commits and undoes cleanly");
+}
 void cropAudioBatch() {
     Project p;
     auto& store = *p.store;
@@ -424,6 +481,140 @@ void cropAudioBatch() {
               db.execAndGet("SELECT media_id FROM audio_clips WHERE clip_id=7").getInt64() == 8 &&
               db.execAndGet("SELECT media_id FROM audio_clips WHERE clip_id=8").getInt64() == 8,
           "SC-185: one Undo restores both clips in a batch crop");
+}
+void importFailure() {
+    namespace fs = std::filesystem;
+    Project song, library;
+    auto& store = *song.store;
+    auto options = song.options();
+    options.source = library.options().source;
+    const auto folder = song.temporary.path() / "audio";
+    std::ofstream(folder) << "unrelated";
+    auto blocked = clip_edit::prepareImportAudio(store, options, 48000);
+    check(!blocked.edit.ok && fs::is_regular_file(folder) && fs::exists(options.source),
+          "PD-17: a blocked audio folder refuses the import and preserves both files");
+    fs::remove(folder);
+    auto ready = clip_edit::prepareImportAudio(store, options, 48000);
+    const auto noSpace = std::make_error_code(std::errc::no_space_on_device);
+    media::injectSyncFaultsForTest({noSpace, noSpace});
+    const auto failed = clip_edit::commitMaterial(store, ready);
+    media::injectSyncFaultsForTest({});
+    check(ready.edit.ok && !failed.ok && fs::is_empty(folder) && fs::exists(options.source) &&
+              store.db().execAndGet("SELECT count(*) FROM media_files").getInt() == 0 &&
+              store.db().execAndGet("SELECT count(*) FROM clips").getInt() == 0,
+          "PD-17: a disk-full flush cannot commit a clip, pool row or partial file");
+    check(clip_edit::commitMaterial(store, ready).ok, "PD-17: publication can retry after free space returns");
+}
+void defaultImport() {
+    namespace fs = std::filesystem;
+    Project song, library;
+    auto& store = *song.store;
+    clip_edit::ImportOptions options;
+    options.source = library.options().source;
+    options.track = 21;
+    options.clipId = 7;
+    options.mediaId = 8;
+    auto drop = clip_edit::prepareImportAudio(store, options, 48000);
+    if (!clip_edit::commitMaterial(store, drop).ok) throw std::runtime_error("default drop");
+    check(store.db().execAndGet("SELECT count(*) FROM media_files WHERE rel_path LIKE 'audio/%' "
+                                "AND abs_path_hint IS NULL").getInt() == 1,
+          "PD-17: a core import without a settings provider copies by default");
+    check(History(store).undo().ok, "PD-17: leave the imported sample only in Redo before first save");
+    test::TempDirectory destination{"material_commands", "first-save"};
+    const auto saved = store.saveUntitledAs(destination.path() / "Saved.adi");
+    fs::remove(options.source);
+    std::string why;
+    check(saved.ok && History(store).redo().ok &&
+              !media::resolveMedia(media::projectFolder(store), media::mediaRow(store.db(), 8), why).empty(),
+          "PD-17: first save carries the Redo copy and no longer needs the library");
+}
+void reuseRecordedTake() {
+    namespace fs = std::filesystem;
+    Project song;
+    auto& store = *song.store;
+    const auto folder = media::projectFolder(store);
+    const auto take = folder / "Samples" / "Recorded" / "Take.wav";
+    fs::create_directories(take.parent_path());
+    auto options = song.options();
+    fs::copy_file(options.source, take);
+    const auto noStage = [&] {
+        for (const auto& entry : fs::directory_iterator(folder))
+            if (media::pathUtf8(entry.path().filename()).starts_with(".adi-edit-")) return false;
+        return true;
+    };
+    check(media::importMedia(store, take, 9, 1).ok && History(store).undo().ok && fs::exists(take),
+          "PD-17: a recorded take remains available to the Browser after Undo");
+    const auto hash = media::blake3File(take).hex;
+#if !defined(_WIN32)
+    test::TempDirectory links("material_commands", "aliases");
+    const auto alias = links.path() / "alias";
+    fs::create_directory_symlink(folder, alias);
+    check(media::ownedSampleLocation(alias, take, hash), "PD-17: ownership follows an alias of the project root");
+    fs::create_symlink(take, folder / "Samples" / "link.wav");
+    check(!media::ownedSampleLocation(folder, folder / "Samples" / "link.wav", hash),
+          "PD-17: a symlink below the project root is not an owned sample");
+#endif
+    {
+        OpRequest request;
+        const auto prepared = media::prepareImport(store, take, 10, 2, request);
+        auto pending = clip_edit::stageImportCopy(store, 10, request, take, hash);
+        check(prepared.ok && pending && noStage() && request.payload.at("row").at("rel_path") == "Samples/Recorded/Take.wav",
+              "PD-17: a slot or clip reuses the owned source without a staging copy");
+    }
+    const auto external = options.source;
+    options.source = take;
+    auto drop = clip_edit::prepareImportAudio(store, options, 48000);
+    check(drop.edit.ok && noStage(), "PD-17: a Current Project drop needs no staging space");
+    check(clip_edit::commitMaterial(store, drop).ok && !fs::exists(folder / "audio") &&
+              store.db().execAndGet("SELECT rel_path FROM media_files").getString() == "Samples/Recorded/Take.wav",
+          "PD-17: dropping an unlisted take keeps its one existing location");
+    options.source = external;
+    options.clipId = 12;
+    options.mediaId = 13;
+    auto repeat = clip_edit::prepareImportAudio(store, options, 48000);
+    check(repeat.edit.ok && noStage(), "PD-17: identical library bytes reuse the verified take without staging");
+    std::ofstream(take, std::ios::binary) << "changed";
+    check(!clip_edit::commitMaterial(store, repeat).ok && fs::exists(external) &&
+              store.db().execAndGet("SELECT count(*) FROM clips").getInt() == 1,
+          "PD-17: the owned take is rechecked at commit");
+}
+void importOwnership() {
+    namespace fs = std::filesystem;
+    Project p, outside;
+    auto& store = *p.store;
+    auto options = p.options();
+    options.source = outside.options().source;
+    const auto alternate = outside.temporary.path() / "other.WAV";
+    fs::copy_file(options.source, alternate);
+    auto first = clip_edit::prepareImportAudio(store, options, 48000);
+    fs::remove(options.source);
+    check(clip_edit::commitMaterial(store, first).ok, "PD-17: a finished capture survives removal of the source");
+    const auto local = [&] {
+        return media::projectFolder(store) /
+            media::pathFromUtf8(store.db().execAndGet("SELECT rel_path FROM media_files").getString());
+    };
+    const auto original = local();
+    const auto copies = [&] {
+        return std::distance(fs::directory_iterator(original.parent_path()), fs::directory_iterator{});
+    };
+    options.source = alternate;
+    options.clipId = 12;
+    options.mediaId = 13;
+    auto second = clip_edit::prepareImportAudio(store, options, 48000);
+    check(clip_edit::commitMaterial(store, second).ok && local() == original && copies() == 1,
+          "PD-17: another name and extension spelling share the original copy");
+    check(store.collectAllAndSave().ok && local() == original && copies() == 1,
+          "PD-17: Collect reuses the verified import instead of writing a second copy");
+    check(History(store).undo().ok && History(store).undo().ok && fs::exists(original),
+          "PD-17: Undo keeps the redo file");
+    options.clipId = 14;
+    options.mediaId = 15;
+    const auto renamed = outside.temporary.path() / "renamed.wave";
+    fs::rename(alternate, renamed);
+    options.source = renamed;
+    auto fork = clip_edit::prepareImportAudio(store, options, 48000);
+    check(clip_edit::commitMaterial(store, fork).ok && local() == original && copies() == 1,
+          "PD-17: a new branch with a fresh media id reuses the same bytes");
 }
 void imports() {
     Project p;auto& db=p.store->db();auto options=p.options();
@@ -460,6 +651,30 @@ void imports() {
           "SC-538–542: both default fades use the S-curve");
     options.warp=true;auto unsupported=clip_edit::prepareImportAudio(*p.store,options,48000);
     check(!unsupported.edit.ok && unsupported.edit.error.find("source tempo")!=std::string::npos,"a short sample without a measured beat needs an explicit source tempo");
+    {
+        Project nonAscii;
+        const auto exotic = nonAscii.temporary.path() / media::pathFromUtf8("Loop.\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E");
+        std::filesystem::copy_file(nonAscii.temporary.path() / "source.wav", exotic);
+        auto copyOptions = nonAscii.options();
+        copyOptions.source = exotic;
+        copyOptions.copyIn = true;
+        auto copied = clip_edit::prepareImportAudio(*nonAscii.store, copyOptions, 48000);
+        check(copied.edit.ok && clip_edit::commitMaterial(*nonAscii.store, copied).ok,
+              "Copy-In import accepts valid audio files with non-ASCII extensions without path::string() failure");
+        if (copied.edit.ok) {
+            const auto rel = nonAscii.store->db().execAndGet("SELECT rel_path FROM media_files WHERE id=8").getString();
+            const auto digest = media::blake3File(exotic);
+            const auto local = media::projectFolder(*nonAscii.store) / media::pathFromUtf8(rel);
+            const auto expected = std::filesystem::path("audio") / ("import-" + digest.hex + ".wav");
+            check(digest && media::pathFromUtf8(rel) == expected && media::blake3File(local).hex == digest.hex,
+                  "SC-889: Copy-In uses the detected WAV format and verified bytes for a non-ASCII extension");
+            check(History(*nonAscii.store).undo().ok &&
+                      nonAscii.store->db().execAndGet("SELECT count(*) FROM media_files WHERE id=8").getInt() == 0 &&
+                      std::filesystem::exists(local) && History(*nonAscii.store).redo().ok &&
+                      nonAscii.store->db().execAndGet("SELECT rel_path FROM media_files WHERE id=8").getString() == rel,
+                  "SC-889: Undo removes the media row and Redo reuses the verified copy");
+        }
+    }
 }
 void refusalAndRollback() {
     Project p;auto options=p.options();auto& db=p.store->db();
@@ -1134,4 +1349,6 @@ void bounceInPlaceAndStale() {
 }
 
 }
-int main(){try{dryTempoRegions();dryTracks();dryConsolidation();pasteDeviceEnvelope();pasteBetweenProjects();pasteBeatOriginIntoPlainProject();duplicateAndDeleteWarpRows();pasteStagedTablesIntoPlainProject();imports();cropAudioPublication();cropAudioBatch();cropAudioModulation();refusalAndRollback();externalCopyOwnership();writeFadesIntoAudio();writeFadesRefusals();writeFadesIntoLoopingAudio();writeFadesIntoWarpedAudio();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){test::TempDirectory home{"material_commands","home"};
+    test::useDecodeTestHome(home.path());
+    try{importAfterMove();dryTempoRegions();dryTracks();dryConsolidation();pasteDeviceEnvelope();pasteBetweenProjects();pasteBeatOriginIntoPlainProject();duplicateAndDeleteWarpRows();pasteStagedTablesIntoPlainProject();imports();importFailure();defaultImport();reuseRecordedTake();importOwnership();cropAudioPublication();cropAudioBatch();cropAudioReleasesDecodePin(false);cropAudioReleasesDecodePin(true);cropAudioModulation();refusalAndRollback();externalCopyOwnership();writeFadesIntoAudio();writeFadesRefusals();writeFadesIntoLoopingAudio();writeFadesIntoWarpedAudio();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
