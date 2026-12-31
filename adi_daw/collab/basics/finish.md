@@ -4221,3 +4221,13 @@ CLAIMED SC-780, inspector, 2026-12-31 · Check Q with no device focus, opening t
 ## MIDI tool slider input · Codex Pro inspector · 2026-12-31
 
 CLAIMED SC-782, inspector, 2026-12-31 · Verify individual reset, typing and fine drag on the Velocity Shaper and Euclidean controls. They now derive from ValueSlider but do not enable value edits. Plan 15 source and 75 test lines.
+
+### Plug-in history and sample defaults · checker · 2026-12-31
+
+J11 findings 3 and 5 · pluginWindowStateUndo, trackClipboard, pluginWindows · planned 175 test and 40 source lines, final +214 tests and +39 / -9 source. History and snapshot moves retain the pending edit for Redo. A refused state save blocks Ungroup. A device replacement closes the displaced editor even if it reuses the ID. The separate stored-reload path already calls requirePluginState and is unchanged.
+SC-217 · envelopeDefaults · planned 32 test and 3 source lines, final +33 / -1 tests and +3 source. Save Default Clip refuses one or several audio envelopes and preserves the last default for the next drop.
+SC-219 · importWithChoices · planned 17 test and 2 source lines, final +17 tests and +2 source. RAM mode gives a refusal before writing a sample default, keeps Undo intact and preserves both kinds of drop.
+
+Tests alone failed on 9d1e4946d and db41e4b93. Combined focus passed. The intermediate a1aa2f110 recording failure passed alone in 150.77, 81.06 and 58.85 seconds. It passed in the full run too. No format changes.
+
+For win: codex/clip-defaults at c9fdc51bd59ce46bfd72d3b90c83e249d68866fb is ready under the isolated rerun rule. This includes codex/plugin-window-undo at 0be5237f0. Take the combined head once. Main ab05b07d4 is included and codex/two-songs merges cleanly. Full Windows result FAIL, six validators passed, core 444/1 with optional FFmpeg loudness skipped, UI 18/0, export 4/0, plug 4/0. The single render failure was the host handoff in adi_ui_document_tests_render at 371.70 seconds. Three isolated reruns passed at 130.21, 133.24 and 130.72 seconds. Cause unknown. All 24 extra GUI targets passed on the same head.
