@@ -1148,6 +1148,7 @@ Faults and small gaps found by checking ADI against the Live 12 public manual (c
 | SC-1588 | An agent cannot erase a saved marker prompt by deleting the marker. | A | **Done on branch** | `changeset.cpp` and `test_changeset.cpp` | control | 1 | beside SC-1042 |
 | SC-1589 | Retrying a queued proposal after the recent result cache fills preserves the original request. | B | **Done on branch** | `methods.cpp` and `test_control_mcp.cpp` | control | 2 | beside SC-1048 |
 | SC-1590 | A queued agent tool call respects its deadline even when the application is busy. | B | **Done on branch** | `app_control.cpp` and `test_app_control.cpp` | control | 2 | beside SC-1044 |
+| SC-1591 | Local control tests can connect to the running app when the computer prefers a different address family. | B | **Done on branch** | `test_app_control.cpp` and `testLiveDragAndSyncGuard` | control | 2 | beside SC-1044 |
 
 ### MIDI clips and Note Editor, 30 December 2026
 
