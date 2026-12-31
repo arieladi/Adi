@@ -24,6 +24,7 @@
 #include "adi/clip_image.hpp"
 #include "adi/clip_fade_shapes.hpp"
 #include "adi/edit_rows.hpp"
+#include "adi/row_capture.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/edit_plan.hpp"
 #include "adi/freeze_groups.hpp"
@@ -965,7 +966,7 @@ namespace {
 using CropTick = std::int64_t;
 struct CropWindow {
     CropTick first = 0, last = 0, elapsed = 0, offset = 0, span = 0, phase = 0, phaseNs = 0, endNs = 0;
-    CropTick sourceBegin = 0, sourceEnd = 0, sourceTicks = 0;
+    CropTick fadeShiftNs = 0, sourceBegin = 0, sourceEnd = 0, sourceTicks = 0;
     Payload markers = nullptr;
 };
 CropTick cropFrame(std::span<const WarpMarker> map, CropTick tick) {
@@ -1029,6 +1030,7 @@ CropWindow cropWindow(const rows::Clip& clip, const rows::AudioClip& audioClip, 
         const auto offset = clip.contentOffsetNs ? *clip.contentOffsetNs : physical(clip.contentOffsetTicks);
         auto from = edit::addTime(offset, nanosAt(w.first) - nanosAt(pos));
         auto to = edit::addTime(offset, nanosAt(w.last) - nanosAt(pos));
+        const auto startNs = from;
         if (clip.loopEnabled) {
             const auto begin = clip.loopBeginNs ? *clip.loopBeginNs : physical(w.offset);
             const auto finish = clip.loopEndNs ? *clip.loopEndNs : physical(edit::addTime(w.offset, w.sourceTicks));
@@ -1037,6 +1039,7 @@ CropWindow cropWindow(const rows::Clip& clip, const rows::AudioClip& audioClip, 
             from = begin;
             to = finish;
         }
+        w.fadeShiftNs = w.phaseNs - startNs;
         const double speed = audio::pitchedSampleRate(rate, audioClip.transposeSemis);
         const auto frame = [&](CropTick ns) -> CropTick {
             const auto value = static_cast<double>(ns) * 1e-9 * speed;
@@ -1170,22 +1173,56 @@ void cropRows(Store& store, MaterialEdit& result, const rows::Clip& clip, const 
     const bool cutLeft = w.first != (clip.timeBase == 0 ? *clip.posTicks : *clip.posNs);
     const bool cutRight = w.last != (clip.timeBase == 0 ? edit::addTime(*clip.posTicks, *clip.lengthTicks)
                                                         : edit::addTime(*clip.posNs, *clip.lengthNs));
-    if (cutLeft) core["fade_in_ticks"] = 0;
-    if (cutRight) core["fade_out_ticks"] = 0;
+    const auto clampFade = [&](const char* column, bool cut) {
+        const auto value = cut ? CropTick{0} : std::clamp<CropTick>(detail::signedInteger(core.at(column)), 0, w.span);
+        core[column] = value;
+    };
+    clampFade("fade_in_ticks", cutLeft);
+    clampFade("fade_out_ticks", cutRight);
     changes.set("clips", id, std::move(core));
+    if ((cutLeft || cutRight) && db.tableExists(clip_fade_shapes::kTable)) {
+        if (auto shapes = changes.current(clip_fade_shapes::kTable, id)) {
+            if (cutLeft) (*shapes)["in_shape"] = nullptr;
+            if (cutRight) (*shapes)["out_shape"] = nullptr;
+            if (shapes->at("in_shape").is_null() && shapes->at("out_shape").is_null())
+                changes.set(clip_fade_shapes::kTable, id, std::nullopt);
+            else
+                changes.set(clip_fade_shapes::kTable, id, std::move(*shapes));
+        }
+    }
     auto settings = changes.current("audio_clips", id).value();
     settings.update({{"media_id", mediaId}, {"src_start_frames", 0}, {"src_len_frames", frames},
                      {"warp_markers", w.markers}});
     changes.set("audio_clips", id, std::move(settings));
+    const auto rebaseFade = [](Payload& row, const char* beginKey, const char* endKey, bool drop, CropTick shift) {
+        if (drop || row.at(beginKey).is_null() || row.at(endKey).is_null()) {
+            row[beginKey] = nullptr;
+            row[endKey] = nullptr;
+            return;
+        }
+        const auto begin = edit::addTime(detail::signedInteger(row.at(beginKey)), shift);
+        const auto end = edit::addTime(detail::signedInteger(row.at(endKey)), shift);
+        if (begin >= 0 && end > begin) {
+            row[beginKey] = begin;
+            row[endKey] = end;
+        } else {
+            row[beginKey] = nullptr;
+            row[endKey] = nullptr;
+        }
+    };
     auto clocks = changes.current("clip_playback_details", id);
     if (!clocks && !source.warpEnabled) clocks = edit::defaultRow(db, "clip_playback_details", {{"clip_id", id}});
     if (clocks) {
         clocks->update({{"content_offset_ns", nullptr}, {"source_end_ns", nullptr}, {"loop_begin_ns", nullptr},
-                        {"loop_end_ns", nullptr}, {"in_begin_ns", nullptr}, {"in_end_ns", nullptr},
-                        {"out_begin_ns", nullptr}, {"out_end_ns", nullptr}});
+                        {"loop_end_ns", nullptr}});
         if (!source.warpEnabled) {
             clocks->update({{"content_offset_ns", w.phaseNs}, {"source_end_ns", w.endNs}});
             if (clip.loopEnabled) clocks->update({{"loop_begin_ns", 0}, {"loop_end_ns", w.endNs}});
+            rebaseFade(*clocks, "in_begin_ns", "in_end_ns", cutLeft, w.fadeShiftNs);
+            rebaseFade(*clocks, "out_begin_ns", "out_end_ns", cutRight, w.fadeShiftNs);
+        } else {
+            clocks->update({{"in_begin_ns", nullptr}, {"in_end_ns", nullptr},
+                            {"out_begin_ns", nullptr}, {"out_end_ns", nullptr}});
         }
         changes.set("clip_playback_details", id, std::move(*clocks));
     }
@@ -1193,8 +1230,15 @@ void cropRows(Store& store, MaterialEdit& result, const rows::Clip& clip, const 
         (*props)["end_marker_ticks"] = w.sourceTicks;
         changes.set("clip_properties", id, std::move(*props));
     }
-    if (changes.current("clip_warp_fade_domains", id))
-        changes.set("clip_warp_fade_domains", id, std::nullopt);
+    if (auto domains = changes.current("clip_warp_fade_domains", id)) {
+        const auto shift = w.phase - edit::addTime(clip.contentOffsetTicks, w.elapsed);
+        rebaseFade(*domains, "in_begin_ticks", "in_end_ticks", !source.warpEnabled || cutLeft, shift);
+        rebaseFade(*domains, "out_begin_ticks", "out_end_ticks", !source.warpEnabled || cutRight, shift);
+        if (domains->at("in_begin_ticks").is_null() && domains->at("out_begin_ticks").is_null())
+            changes.set("clip_warp_fade_domains", id, std::nullopt);
+        else
+            changes.set("clip_warp_fade_domains", id, std::move(*domains));
+    }
     if (db.tableExists("clip_beat_origins")) {
         if (auto origin = changes.current("clip_beat_origins", id)) {
             const auto at = origin->at("origin_ticks").get<CropTick>();

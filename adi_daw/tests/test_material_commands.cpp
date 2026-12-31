@@ -10,6 +10,7 @@
 #include "adi/audio/wav_file.hpp"
 #include "adi/blob.hpp"
 #include "adi/clip_volume.hpp"
+#include "adi/clip_fade_shapes.hpp"
 #include "adi/clip_modulation.hpp"
 #include "adi/engine/clip_playback.hpp"
 #include "adi/engine/session.hpp"
@@ -368,6 +369,98 @@ void cropAudioModulation() {
         auto reopened = Store::open(copy, error);
         if (!reopened) throw std::runtime_error(toString(error));
         same(*reopened, "SC-185: saved crop preserves heard Gain");
+    }
+}
+void cropPreservesAndClampsFades() {
+    constexpr std::int64_t beat = textproj::kPPQ;
+    constexpr std::int64_t bar = 4 * beat;
+    // Case A: sub-range crop of a warped clip clamps its surviving fade so follow-up edits still work.
+    {
+        Project p;
+        auto& store = *p.store;
+        auto& db = store.db();
+        auto options = p.options();
+        constexpr std::uint32_t frames = 96000;
+        std::vector<float> pcm(static_cast<std::size_t>(frames) * 2, 0.25f);
+        {
+            audio::WavWriter writer(options.source, 48000, 2, audio::WavFormat::Float32);
+            writer.write(pcm.data(), frames);
+            writer.close();
+        }
+        auto imported = clip_edit::prepareImportAudio(store, options, 48000);
+        check(clip_edit::commitMaterial(store, imported).ok, "crop fade clamp imports warped fixture");
+        db.exec("UPDATE clips SET time_base=0,pos_ticks=0,pos_ns=NULL,length_ticks=" + std::to_string(4 * bar) +
+                ",length_ns=NULL,fade_in_ticks=" + std::to_string(2 * bar) + " WHERE id=7");
+        const auto map = audio::writeWarpMap(std::vector<WarpMarker>{{0, 0}, {static_cast<std::int64_t>(frames), 4 * bar}}, frames);
+        SQLite::Statement warp(db, "UPDATE audio_clips SET warp_enabled=1,warp_mode='beats',warp_markers=? WHERE clip_id=7");
+        warp.bind(1, map.bytes.data(), static_cast<int>(map.bytes.size()));
+        warp.exec();
+
+        db.exec("UPDATE clips SET fade_out_ticks=" + std::to_string(beat) + " WHERE id=7");
+        const engine::FadeShape shape{{0.,0.,0.}, {.5,.7,.25}, {1.,1.,0.}};
+        clip_fade_shapes::write(db, 7, {shape,shape});
+        const auto before = digestProject(store).text;
+        auto crop = clip_edit::prepareAudioCrop(store, 7, std::pair<std::int64_t, std::int64_t>{0, bar});
+        check(crop.edit.ok && clip_edit::commitMaterial(store, crop).ok, "sub-range crop of warped clip commits");
+        check(db.execAndGet("SELECT fade_in_ticks FROM clips WHERE id=7").getInt64() == bar,
+              "sub-range crop clamps surviving fade_in_ticks to the cropped clip span");
+        const auto shapes = clip_fade_shapes::read(db, 7);
+        check(shapes[0] == shape && shapes[1].empty(), "Crop keeps only the surviving manual fade shape");
+        const auto dup = clip_edit::prepareDuplicate(store, 7, 9, 21, {0, bar}, 48000);
+        check(dup.ok && clip_edit::commitPrepared(store, dup).ok,
+              "cropped warped clip can be duplicated without a fade-span refusal");
+        check(History(store).undo().ok && History(store).undo().ok && digestProject(store).text == before,
+              "Undo Duplicate and Crop restores both manual shapes and the original length");
+    }
+    // Case B: whole-clip crop rebases pinned fade domains instead of erasing them.
+    {
+        Project p;
+        auto& store = *p.store;
+        auto& db = store.db();
+        auto options = p.options();
+        constexpr std::uint32_t frames = 96000;
+        std::vector<float> pcm(static_cast<std::size_t>(frames) * 2, 0.25f);
+        {
+            audio::WavWriter writer(options.source, 48000, 2, audio::WavFormat::Float32);
+            writer.write(pcm.data(), frames);
+            writer.close();
+        }
+        auto imported = clip_edit::prepareImportAudio(store, options, 48000);
+        check(clip_edit::commitMaterial(store, imported).ok, "crop pinned domain imports fixture");
+        db.exec("UPDATE clips SET time_base=1,pos_ticks=NULL,length_ticks=NULL,pos_ns=0,length_ns=1000000000,fade_in_ticks=0,fade_out_ticks=0 WHERE id=7;"
+                "INSERT OR REPLACE INTO clip_playback_details(clip_id,content_offset_ns,source_end_ns,in_begin_ns,in_end_ns,out_begin_ns,out_end_ns) "
+                "VALUES(7,500000000,1500000000,600000000,800000000,1200000000,1500000000)");
+        const auto before = digestProject(store).text;
+        auto crop = clip_edit::prepareAudioCrop(store, 7, std::nullopt);
+        check(crop.edit.ok && clip_edit::commitMaterial(store, crop).ok, "whole-clip crop with pinned unwarped fades commits");
+        check(db.execAndGet("SELECT count(*) FROM clip_playback_details WHERE clip_id=7 AND "
+                            "in_begin_ns=100000000 AND in_end_ns=300000000 AND out_begin_ns=700000000 AND out_end_ns=1000000000").getInt() == 1,
+              "whole-clip crop rebases unwarped pinned fade domains onto the cropped source");
+        check(History(store).undo().ok && digestProject(store).text == before, "crop fade-domain undo restores exact rows");
+
+        db.exec("UPDATE clips SET time_base=0,pos_ticks=0,pos_ns=NULL,length_ticks=" + std::to_string(2 * beat) +
+                ",length_ns=NULL,content_offset_ticks=" + std::to_string(beat) + " WHERE id=7");
+        const auto map = audio::writeWarpMap(std::vector<WarpMarker>{{0, 0}, {static_cast<std::int64_t>(frames), bar}}, frames);
+        SQLite::Statement warp(db, "UPDATE audio_clips SET warp_enabled=1,warp_mode='beats',warp_markers=? WHERE clip_id=7");
+        warp.bind(1, map.bytes.data(), static_cast<int>(map.bytes.size()));
+        warp.exec();
+        SQLite::Statement dom(db, "INSERT INTO clip_warp_fade_domains(clip_id,in_begin_ticks,in_end_ticks,out_begin_ticks,out_end_ticks) VALUES(7,?,?,?,?)");
+        dom.bind(1, beat + beat / 4);
+        dom.bind(2, 2 * beat);
+        dom.bind(3, 2 * beat);
+        dom.bind(4, 3 * beat);
+        dom.exec();
+        auto warpedCrop = clip_edit::prepareAudioCrop(store, 7, std::nullopt);
+        check(warpedCrop.edit.ok && clip_edit::commitMaterial(store, warpedCrop).ok,
+              "whole-clip crop with pinned warped fades commits");
+        SQLite::Statement verify(db, "SELECT count(*) FROM clip_warp_fade_domains WHERE clip_id=7 AND "
+                                     "in_begin_ticks=? AND in_end_ticks=? AND out_begin_ticks=? AND out_end_ticks=?");
+        verify.bind(1, beat / 4);
+        verify.bind(2, beat);
+        verify.bind(3, beat);
+        verify.bind(4, 2 * beat);
+        check(verify.executeStep() && verify.getColumn(0).getInt() == 1,
+              "whole-clip crop rebases warped pinned fade domains onto the cropped source");
     }
 }
 void cropAudioPublication() {
@@ -1530,4 +1623,4 @@ void dryQuietAudio() {
 }
 int main(){test::TempDirectory home{"material_commands","home"};
     test::useDecodeTestHome(home.path());
-    try{importAfterMove();dryQuietAudio();dryTempoRegions();dryTracks();dryConsolidation();pasteDeviceEnvelope();pasteBetweenProjects();pasteBeatOriginIntoPlainProject();duplicateAndDeleteWarpRows();pasteStagedTablesIntoPlainProject();imports();importFailure();defaultImport();reuseRecordedTake();importOwnership();cropAudioPublication();cropAudioBatch();cropAudioReleasesDecodePin(false);cropAudioReleasesDecodePin(true);cropAudioModulation();refusalAndRollback();externalCopyOwnership();writeFadesIntoAudio();writeFadesRefusals();writeFadesIntoLoopingAudio();writeFadesIntoWarpedAudio();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+    try{importAfterMove();dryQuietAudio();dryTempoRegions();dryTracks();dryConsolidation();pasteDeviceEnvelope();pasteBetweenProjects();pasteBeatOriginIntoPlainProject();duplicateAndDeleteWarpRows();pasteStagedTablesIntoPlainProject();imports();importFailure();defaultImport();reuseRecordedTake();importOwnership();cropAudioPublication();cropPreservesAndClampsFades();cropAudioBatch();cropAudioReleasesDecodePin(false);cropAudioReleasesDecodePin(true);cropAudioModulation();refusalAndRollback();externalCopyOwnership();writeFadesIntoAudio();writeFadesRefusals();writeFadesIntoLoopingAudio();writeFadesIntoWarpedAudio();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
