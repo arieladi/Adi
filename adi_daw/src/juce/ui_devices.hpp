@@ -46,6 +46,7 @@ class ParameterControl final : public juce::Component, public juce::SettableTool
     // Left and right still move between devices.
     bool keyPressed(const juce::KeyPress &) override;
     bool returnToDefault();
+    void cancelSliderGesture();
     // The parameter's automation commands, from the control or its labels.
     void mouseDown(const juce::MouseEvent &) override;
     void mouseDrag(const juce::MouseEvent &) override;
@@ -129,6 +130,8 @@ class SampleTile final : public juce::Component,
         bool operator==(const CardPlayback &) const = default;
     };
     SampleTile(DeviceChainStrip &, std::int64_t device, std::vector<DeclaredSlot>);
+    bool keyPressed(const juce::KeyPress &) override;
+    bool cancelTrimDrag();
     void paint(juce::Graphics &) override;
     void resized() override;
     void mouseDown(const juce::MouseEvent &) override;
@@ -347,8 +350,9 @@ class DevicePanelView final : public juce::Component,
     bool canCompare() const;
     bool requestHotSwap(DevicePanelData expected, std::optional<std::int32_t> slot, std::uint64_t epoch);
     bool editFunctionParameter(const std::string &, engine::ParamEventKind, double);
-    void endFunctionParameter();
-    void finishEqEdit(bool cancel);
+    void cancelHeldControls();
+    void endFunctionParameter(engine::ParamEventKind);
+    bool finishEqEdit(bool cancel);
     bool validTarget() const { return !targetValid || targetValid(); }
     const bool mixCard_;
     struct EqPreview;
@@ -450,7 +454,7 @@ class DevicePanelView final : public juce::Component,
     bool pressBuiltinGraph(juce::Point<float>);
     bool dragBuiltinGraph(juce::Point<float>);
     void releaseBuiltinGraph(juce::Point<float>);
-    void endBuiltinGraph(bool cancel = false);
+    bool endBuiltinGraph(bool cancel = false);
     friend class DeviceChainStrip;
 };
 class DeviceChainStrip final : public juce::Component,

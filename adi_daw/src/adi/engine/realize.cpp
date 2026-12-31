@@ -394,48 +394,9 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
             r->problems_.push_back("an edge names a node that is not in the plan");
             continue;
         }
+        if(e.keyDevice!=0) continue;
         const std::int64_t srcId = plan.nodes[e.from].trackId;
         const std::int64_t dstId = plan.nodes[e.to].trackId;
-        if(e.keyDevice!=0) {
-            const auto ref="routing#"+std::to_string(e.routingId);
-            const auto srcChain=r->chains_.find(srcId),dstChain=r->chains_.find(dstId);
-            if(srcChain==r->chains_.end() || dstChain==r->chains_.end()) {
-                r->problems_.push_back(ref+": a device key endpoint carries no audio");continue;
-            }
-            Node* target=opts.keyDeviceFor?opts.keyDeviceFor(e.keyDevice):nullptr;
-            const auto targetId=target?r->graph_.find(*target):kInvalidNode;
-            const auto& destination=dstChain->second;
-            const bool inChain=target && std::any_of(destination.nodes.begin(),destination.nodes.end(),
-                [&](const auto& n){return n.first==target;});
-            if(targetId==kInvalidNode || !inChain || !opts.keyTapFor) {
-                r->problems_.push_back(ref+": key device/input or source tap is unavailable");continue;
-            }
-            const auto endpoint=opts.keyTapFor(srcId,e.tap);
-            if(!endpoint) {r->problems_.push_back(ref+": source key tap is unavailable");continue;}
-            Node* tap=*endpoint;
-            const auto source=tap?r->graph_.find(*tap):r->inputFor(srcId);
-            const auto& chain=srcChain->second;
-            const bool sourceHere=!tap || std::any_of(chain.nodes.begin(),chain.nodes.end(),
-                [&](const auto& n){return n.first==tap;});
-            if(source==kInvalidNode || !sourceHere || !std::isfinite(e.keyGainDb) ||
-               !std::isfinite(e.keyPan) || !std::isfinite(faderGain(e.keyGainDb)) ||
-               faderGain(e.keyGainDb)>static_cast<double>(std::numeric_limits<float>::max())/2) {
-                r->problems_.push_back(ref+": invalid key source/tap/gain");continue;
-            }
-            auto gain=std::make_unique<KeyGain>(e.keyGainDb,e.keyPan);
-            const auto gainId=add(*gain,srcId,0);r->owned_.push_back(std::move(gain));
-            if(!r->graph_.connect(source,gainId) || !r->graph_.connectTrackRoute(gainId,targetId,Bus::Sidechain,srcId)) {
-                r->problems_.push_back(ref+": graph refused device key");continue;
-            }
-            // Distinct logical identities survive unrelated rebuilds, while a
-            // changed source, target or tap cannot inherit another key's rings.
-            RealizedGraph::EdgeKey before{srcId,dstId,static_cast<std::uint8_t>(Bus::Main),0,
-                e.routingId,e.keyDevice,static_cast<std::uint8_t>(e.tap)};
-            auto after=before;after.bus=static_cast<std::uint8_t>(Bus::Sidechain);
-            r->planEdges_.push_back({before,source,gainId,Bus::Main});
-            r->planEdges_.push_back({after,gainId,targetId,Bus::Sidechain});
-            continue;
-        }
         const NodeId from = r->outputFor(srcId);
         const NodeId to = r->inputFor(dstId);
 
@@ -598,6 +559,55 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
             key.bus = static_cast<std::uint8_t>(Bus::Main);
             r->planEdges_.push_back({key, gate, to, Bus::Main});
         }
+    }
+    // Resolve keys last so the reachability check includes sends, drum
+    // returns and input monitors. An old song with a cyclic key can still
+    // play and be repaired without rewriting any of its routing rows.
+    for (const PlannedEdge& e : plan.edges) {
+        if (e.from >= plan.nodes.size() || e.to >= plan.nodes.size() || e.keyDevice == 0) continue;
+        const std::int64_t srcId = plan.nodes[e.from].trackId;
+        const std::int64_t dstId = plan.nodes[e.to].trackId;
+        const auto ref="routing#"+std::to_string(e.routingId);
+        const auto srcChain=r->chains_.find(srcId),dstChain=r->chains_.find(dstId);
+        if(srcChain==r->chains_.end() || dstChain==r->chains_.end()) {
+            r->problems_.push_back(ref+": a device key endpoint carries no audio");continue;
+        }
+        Node* target=opts.keyDeviceFor?opts.keyDeviceFor(e.keyDevice):nullptr;
+        const auto targetId=target?r->graph_.find(*target):kInvalidNode;
+        const auto& destination=dstChain->second;
+        const bool inChain=target && std::any_of(destination.nodes.begin(),destination.nodes.end(),
+            [&](const auto& n){return n.first==target;});
+        if(targetId==kInvalidNode || !inChain || !opts.keyTapFor) {
+            r->problems_.push_back(ref+": key device/input or source tap is unavailable");continue;
+        }
+        const auto endpoint=opts.keyTapFor(srcId,e.tap);
+        if(!endpoint) {r->problems_.push_back(ref+": source key tap is unavailable");continue;}
+        Node* tap=*endpoint;
+        const auto source=tap?r->graph_.find(*tap):r->inputFor(srcId);
+        const auto& chain=srcChain->second;
+        const bool sourceHere=!tap || std::any_of(chain.nodes.begin(),chain.nodes.end(),
+            [&](const auto& n){return n.first==tap;});
+        if(source==kInvalidNode || !sourceHere || !std::isfinite(e.keyGainDb) ||
+           !std::isfinite(e.keyPan) || !std::isfinite(faderGain(e.keyGainDb)) ||
+           faderGain(e.keyGainDb)>static_cast<double>(std::numeric_limits<float>::max())/2) {
+            r->problems_.push_back(ref+": invalid key source/tap/gain");continue;
+        }
+        if(r->graph_.wouldCycle(source,targetId)) {
+            r->cyclicKeys_.push_back(e.routingId);
+            r->problems_.push_back(ref+": sidechain would close a feedback cycle");continue;
+        }
+        auto gain=std::make_unique<KeyGain>(e.keyGainDb,e.keyPan);
+        const auto gainId=add(*gain,srcId,0);r->owned_.push_back(std::move(gain));
+        if(!r->graph_.connect(source,gainId) || !r->graph_.connectTrackRoute(gainId,targetId,Bus::Sidechain,srcId)) {
+            r->problems_.push_back(ref+": graph refused device key");continue;
+        }
+        // Distinct logical identities survive unrelated rebuilds, while a
+        // changed source, target or tap cannot inherit another key's rings.
+        RealizedGraph::EdgeKey before{srcId,dstId,static_cast<std::uint8_t>(Bus::Main),0,
+            e.routingId,e.keyDevice,static_cast<std::uint8_t>(e.tap)};
+        auto after=before;after.bus=static_cast<std::uint8_t>(Bus::Sidechain);
+        r->planEdges_.push_back({before,source,gainId,Bus::Main});
+        r->planEdges_.push_back({after,gainId,targetId,Bus::Sidechain});
     }
     // Monitoring is a downstream sink: a sidechain from Main aligns its
     // clock without copying Main audio or running any source/device again.

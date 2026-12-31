@@ -10,6 +10,7 @@
 #include <span>
 namespace adi::groove { struct Pool; }
 namespace adi::engine {
+struct AutomationLaneProgram;
 // Message-thread registry; its per-track note state is used ONLY by the audio
 // consumer. Shared by successive immutable source generations, never copied
 // while the consumer is running. Graph publication decides which one executes.
@@ -46,7 +47,7 @@ public:
               const DeviceChainFn& eventPathFor = {});
     MidiClips(const rows::Model&,Transport&,double rate,std::shared_ptr<MidiClipState>,
               const DeviceChainFn& eventPathFor,const NoteExpressionsRead&,bool honorMonitoring=false,
-              const groove::Pool* grooves=nullptr);
+              const groove::Pool* grooves=nullptr,std::shared_ptr<const AutomationLaneProgram> amount={});
     // A clip edit can retain sources from the same session, format and
     // monitoring policy. The previous generation supplies that policy. The
     // caller supplies the complete playback model and all affected tracks,
@@ -54,10 +55,12 @@ public:
     MidiClips(const rows::Model&,Transport&,double rate,std::shared_ptr<MidiClipState>,
               const DeviceChainFn& eventPathFor,const NoteExpressionsRead&,
               const MidiClips* previous, const std::set<std::int64_t>& changedTracks,
-              const groove::Pool* grooves=nullptr);
+              const groove::Pool* grooves=nullptr,std::shared_ptr<const AutomationLaneProgram> amount={});
     ~MidiClips();
     /// Owner-side wiring on an unpublished source generation.
     void attachLaunchPlayback(std::shared_ptr<const LaunchAudioRuntime>);
+    /// SC-245: silence arrangement MIDI on this track while it appears in `recordingTracks`.
+    void muteWhileRecording(std::int64_t track, const std::span<const std::int64_t>& recordingTracks) noexcept;
     std::vector<Node*> sourcesFor(std::int64_t track);
     // Owned by this generation. Includes empty clips and uses the same sample
     // boundaries as the note scheduler. Overlapping or touching spans merge.
@@ -78,7 +81,7 @@ public:
   private:
     MidiClips(const rows::Model&,Transport&,double rate,std::shared_ptr<MidiClipState>,
               const DeviceChainFn&,const NoteExpressionsRead&,bool honorMonitoring,
-              const MidiClips* previous,const std::set<std::int64_t>& changedTracks,const groove::Pool*);
+              const MidiClips* previous,const std::set<std::int64_t>& changedTracks,const groove::Pool*,std::shared_ptr<const AutomationLaneProgram>);
     struct Impl;
     std::shared_ptr<Impl> impl_;
 };

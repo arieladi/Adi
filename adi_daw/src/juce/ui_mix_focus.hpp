@@ -70,6 +70,7 @@ class MixFocus final : public juce::Component, private juce::ComponentListener {
     FocusScopeChannels scopeChannelView() const noexcept;
     bool showsScopeDifference() const noexcept;
     void updateScopeDifference();
+    void refreshMute(const SnapshotReader &);
     void refreshControls();
     std::array<const Member *, 2> matchMembers() const noexcept;
     bool canLearnMatch(const std::array<const Member *, 2> &) const noexcept;

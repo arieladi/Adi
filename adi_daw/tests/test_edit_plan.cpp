@@ -154,7 +154,7 @@ void anchoredLeftTrim() {
         check(description.ok && description.effects.size()==1 && description.effects.front().kind==EffectKind::Trimmed &&
                   description.effects.front().after.size()==1 && description.effects.front().after.front().nativeSpan==PlacementSpan{6*unit,8*unit},
               "trim preview describes its actual anchored native extent");
-        check(commit(store,prepared) && spanIs(store,7,21,base,6*unit,2*unit,3*q) &&
+        check(commit(store,prepared) && spanIs(store,7,21,base,6*unit,2*unit,audio?3*q:q) &&
                   db.execAndGet("SELECT count(*) FROM clips WHERE fade_in_ticks=11531520 AND fade_out_ticks=11531520 AND loop_enabled=1 AND loop_start_ticks=5765760 AND loop_len_ticks=5765760").getInt()==1,
               "left trim advances source ticks, keeps the exact end/loop and clamps both fade handles");
         if(audio)check(db.execAndGet("SELECT content_offset_ns FROM clip_playback_details WHERE clip_id=7").getInt64()==1500000000 &&
@@ -247,6 +247,9 @@ void trimSourceZeroAndCollapse() {
         store.db().exec("UPDATE clips SET loop_enabled=1,loop_start_ticks=0,loop_len_ticks=46126080");
         check(commit(store,prepareTrim(store,scope(),{7,{0,7*q}},locked())) && spanIs(store,7,21,0,7*q,q,3*q),
               "a looped clip is not bound by its End marker");
+        if(!warped)
+            check(store.db().execAndGet("SELECT end_marker_ticks FROM clip_properties WHERE clip_id=7").getInt64()==46126080,
+                  "left-trimming a looped MIDI clip past its End marker raises End to the loop end");
     }
 }
 void trimPhysicalPinsAndCapture() {

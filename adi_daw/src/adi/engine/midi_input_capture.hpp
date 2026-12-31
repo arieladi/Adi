@@ -79,7 +79,8 @@ private:
     // already held begin the take (Live 12 keeps a note held when recording starts).
     void seed(std::int64_t scheduledSample, std::span<const MidiHeldNote>) noexcept;
     void endSlice() noexcept;
-    [[nodiscard]] bool overdubs(std::int64_t track) const noexcept; // driver, within a slice
+    [[nodiscard]] bool captures(std::int64_t track) const noexcept; // driver, within a slice
+    [[nodiscard]] std::span<const std::int64_t> replacingTracks() const noexcept; // driver, just-captured slice
 
     void finish(MidiCaptureState) noexcept;
     bool append(MidiCapturePacket) noexcept;
@@ -98,7 +99,7 @@ private:
     double sampleRate_ = 0;
 
     std::uint64_t driverEpoch_ = 0;
-    bool active_ = false, started_ = false, seed_ = false, waitedForPunchIn_ = false;
+    bool active_ = false, started_ = false, seed_ = false, waitedForPunchIn_ = false, sliceCaptured_ = false;
     std::uint64_t inputEpoch_ = 0, revision_ = 0, pass_ = 0;
     std::int64_t epochStart_ = 0, expectedStream_ = 0, expectedTimeline_ = 0;
     bool looping_ = false;

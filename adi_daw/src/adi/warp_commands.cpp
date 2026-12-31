@@ -2,6 +2,8 @@
 #include "adi/warp_commands.hpp"
 #include "adi/groove_edit.hpp"
 #include "adi/engine/clip_details.hpp"
+#include "adi/engine/automation.hpp"
+#include "adi/engine/snapshot.hpp"
 #include "adi/note_diff.hpp"
 #include "adi/store_rows.hpp"
 #include "adi/audio/decode.hpp"
@@ -29,7 +31,7 @@ struct Read {
 };
 struct Decoded {
     std::filesystem::path file;bool pinned=false;
-    explicit Decoded(const std::filesystem::path& input):file(audio::playableFile(input)),pinned(file!=input){}
+    Decoded(const std::filesystem::path& input,std::stop_token stop):file(audio::playableFile(input,stop)),pinned(file!=input){}
     ~Decoded(){if(pinned)try{audio::defaultDecodeCache().release(file);}catch(...){}}
 };
 void cancelled(std::stop_token stop){if(stop.stop_requested())throw std::runtime_error("Warp edit cancelled");}
@@ -147,7 +149,7 @@ PreparedEdit prepareWarpChange(Store& store,std::int64_t clipId,const WarpOption
             const auto hash=media::blake3File(file,options.stop);cancelled(options.stop);
             if(!hash)throw std::runtime_error("cannot verify Warp source");
             expectedHash=hash.hex;
-            decoded.emplace(file);
+            decoded.emplace(file,options.stop);
             reader.emplace(decoded->file);
             if(reader->frames()>0x7fffffff || start<0 || storedLength<0 || static_cast<std::uint64_t>(start)>=reader->frames())
                 throw std::runtime_error("Warp source window is outside supported bounds");
@@ -457,13 +459,10 @@ PreparedEdit prepareWarpMapEdit(Store& store,std::int64_t clipId,double referenc
     return result;
 }
 }
-namespace {
-// One map builder for audition and Commit. Retain each authored source frame.
-// A sparse two-anchor loop also needs interior divisions on which to hear swing.
-void applyGroove(std::vector<WarpMarker>& points, const groove::Pattern& pattern,
-                 std::int64_t clip, double amount) {
-    if (points.size()<2) return;
-    const auto grid = pattern.base;
+// Retain each authored source frame. A sparse two-anchor loop also
+// needs interior divisions on which to hear swing.
+std::vector<WarpMarker> grooveGrid(std::span<const WarpMarker> points, std::int64_t grid) {
+    if (points.size()<2 || grid<=0) return {};
     if (points.back().tick / grid > 1000000) throw std::runtime_error("Groove grid exceeds the Warp marker limit");
     std::vector<WarpMarker> expanded;
     expanded.reserve(points.size());
@@ -480,12 +479,19 @@ void applyGroove(std::vector<WarpMarker>& points, const groove::Pattern& pattern
         }
         expanded.push_back(b);
     }
+    return expanded;
+}
+namespace {
+template<class AmountAt>
+void applyGroove(std::vector<WarpMarker>& points, const groove::Pattern& pattern,
+                 std::int64_t clip, AmountAt amountAt) {
+    auto expanded = grooveGrid(points,pattern.base);
     bool moved = false;
     for (std::size_t i=1; i+1<expanded.size(); ++i) {
         auto& marker = expanded[i];
         auto tick = marker.tick;
         std::int64_t unused = 100;
-        pattern.apply(clip,static_cast<std::uint64_t>(marker.sourceFrame),tick,unused,amount);
+        pattern.apply(clip,static_cast<std::uint64_t>(marker.sourceFrame),tick,unused,amountAt(marker.tick));
         const auto newTick = std::clamp(tick,expanded[i-1].tick+1,expanded[i+1].tick-1);
         moved = moved || newTick != marker.tick;
         marker.tick = newTick;
@@ -493,19 +499,77 @@ void applyGroove(std::vector<WarpMarker>& points, const groove::Pattern& pattern
     if (moved) points = std::move(expanded);
 }
 }
-void projectAudioGrooves(rows::Model& model, const groove::Pool& pool) {
-    if (pool.assignments.empty()) return;
+AudioGrooveLaps projectAudioGrooves(rows::Model& model, const groove::Pool& pool,
+                                   const engine::AutomationLaneProgram* amount, double rate) {
+    AudioGrooveLaps changes;
+    if (pool.assignments.empty()) return changes;
+    std::optional<engine::TempoMap> tempo;
+    if (amount) tempo.emplace(engine::TempoMap::fromRows(model.tempo));
     for (auto& row : model.audioClips) {
         const auto* pattern = pool.forClip(row.clipId);
         if (!pattern || !row.warpEnabled || !row.warpMarkers || row.srcLenFrames<=0) continue;
         const auto frames = static_cast<std::uint64_t>(row.srcLenFrames);
         auto map = audio::readWarpMap(*row.warpMarkers,frames);
         if (!map || map.futureLayout) continue;
-        applyGroove(map.markers,*pattern,row.clipId,pool.amount);
+        const auto clip = amount ? std::ranges::find(model.clips,row.clipId,&rows::Clip::id) : model.clips.end();
+        // A slot has no song origin until launch. Leave the authored map
+        // intact for the launch clock instead of applying the pool twice.
+        if (amount && clip == model.clips.end() &&
+            std::ranges::find(model.slotClips,row.clipId,&rows::Clip::id) != model.slotClips.end()) continue;
+        if (clip == model.clips.end()) {
+            applyGroove(map.markers,*pattern,row.clipId,[&](std::int64_t) { return pool.amount; });
+        } else {
+            constexpr auto limit = std::int64_t{1} << 50;
+            const auto beginNs = clip->posNs.value_or(0);
+            const auto origin = clip->timeBase == 0 ? clip->posTicks.value_or(0) :
+                tempo->storedNanosecondsToTicks(beginNs);
+            if (origin < 0 || origin > limit || clip->contentOffsetTicks < 0 ||
+                clip->contentOffsetTicks > limit || map.markers.back().tick > limit) continue;
+            const auto sourceOrigin = origin - clip->contentOffsetTicks;
+            const auto original = map.markers;
+            const auto frameAt = [&](std::int64_t tick) {
+                const auto frame = tempo->ticksToSeconds(std::clamp<std::int64_t>(tick,0,limit)) * rate;
+                if (!std::isfinite(frame) || frame >= static_cast<double>(INT64_MAX))
+                    throw std::runtime_error("Groove amount is outside the playback clock");
+                return std::llround(frame);
+            };
+            const auto project = [&](auto& markers, std::int64_t start) {
+                applyGroove(markers,*pattern,row.clipId,[&](std::int64_t tick) {
+                    const auto local = row.reverse ? original.back().tick - tick : tick;
+                    return std::clamp(engine::valueAt(*amount,frameAt(start+local)),0.,130.);
+                });
+            };
+            project(map.markers,sourceOrigin);
+            const auto loop = clip->loopLenTicks.value_or(0);
+            if (clip->loopEnabled && loop > 0 && loop <= limit && clip->loopStartTicks >= 0 &&
+                clip->loopStartTicks <= limit && amount->points.size() > 1) {
+                auto length = clip->lengthTicks.value_or(0);
+                const auto duration = clip->lengthNs.value_or(0);
+                if (clip->timeBase != 0 && beginNs >= 0 && duration > 0 && beginNs <= INT64_MAX-duration)
+                    length = tempo->storedNanosecondsToTicks(beginNs+duration)-origin;
+                const auto end = origin + std::clamp<std::int64_t>(length,0,limit);
+                engine::WarpLaps laps;
+                std::size_t budget = 1'000'000;
+                // A trimmed placement can start many laps into the source. Skip those laps in one step.
+                const auto firstLap = std::max<std::int64_t>(1,(clip->contentOffsetTicks-clip->loopStartTicks)/loop);
+                for (auto lap = firstLap, start = sourceOrigin+firstLap*loop;
+                     start+clip->loopStartTicks < end; ++lap, start+=loop) {
+                    if ((lap == 1 || lap > firstLap) && frameAt(start-loop) >= amount->points.back().sample) break;
+                    auto next = original;
+                    project(next,start);
+                    if (next.size() > budget) throw std::runtime_error("Groove repeats exceed the Warp marker budget");
+                    budget -= next.size();
+                    if (next != (laps.empty() ? map.markers : laps.back().second))
+                        laps.emplace_back(static_cast<double>(lap),std::move(next));
+                }
+                if (!laps.empty()) changes.emplace(row.clipId,std::move(laps));
+            }
+        }
         auto bytes = audio::writeWarpMap(map.markers,frames);
         if (!bytes) throw std::runtime_error("Invalid groove Warp map");
         row.warpMarkers = std::move(bytes.bytes);
     }
+    return changes;
 }
 groove::Pattern extractGroove(const engine::ClipDetails& clip, std::int64_t length,
                               std::span<const GrooveHit> hits) {
@@ -581,7 +645,7 @@ PreparedEdit prepareCommitGroove(Store& store,std::int64_t clip,double reference
         if (row->at("kind")=="audio") {
             result = prepareWarpMapEdit(store,clip,referenceRate,"Commit Groove",
                 [&](auto& markers,const Payload&,Payload&,edit::RowEdits&) {
-                    applyGroove(markers,*pattern,clip,pool.amount);
+                    applyGroove(markers,*pattern,clip,[&](std::int64_t) { return pool.amount; });
                 });
             if (!result.ok) return result;
         } else {
