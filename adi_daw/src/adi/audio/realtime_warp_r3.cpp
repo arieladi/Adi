@@ -136,6 +136,10 @@ std::int32_t RealtimeWarpR3::latencySamples() const noexcept {
     return static_cast<std::int32_t>(impl_->latency);
 }
 
+std::int32_t RealtimeWarpR3::discardSamples() const noexcept {
+    return static_cast<std::int32_t>(impl_->discard);
+}
+
 std::int64_t RealtimeWarpR3::nextInputFrame() const noexcept { return impl_->next; }
 
 bool RealtimeWarpR3::restart(std::int64_t firstSourceFrame, double ratio) {

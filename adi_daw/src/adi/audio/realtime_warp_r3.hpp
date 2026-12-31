@@ -42,6 +42,8 @@ public:
     /// samples after trimming R3's start pad. Schedule them at this delay from
     /// the undelayed timeline when the other graph paths need to align with it.
     [[nodiscard]] std::int32_t latencySamples() const noexcept;
+    /// Start-delay output still to be dropped before delivering the first sample.
+    [[nodiscard]] std::int32_t discardSamples() const noexcept;
     [[nodiscard]] std::int64_t nextInputFrame() const noexcept;
 
     /// Clear history at a seek or loop discontinuity. The caller supplies the

@@ -119,12 +119,11 @@ struct Project {
     std::unique_ptr<Store> store;
     std::vector<WarpMarker> markers;
 
-    explicit Project(std::string_view mode) {
+    explicit Project(std::string_view mode, std::uint32_t pulseHalfWidth = 48) {
         StoreError error{};
         store = Store::createEmpty(temporary.path() / "song.adi", error);
         if (!store) throw std::runtime_error(toString(error));
         std::vector<float> samples(sourceFrames * 2);
-        constexpr auto pulseHalfWidth = 48u;
         for (std::uint32_t frame = 0; frame < sourceFrames - pulseHalfWidth; ++frame) {
             // Center each pulse on its source beat. The source contains no attack
             // before its end, so the final clip cutoff does not count as a beat.
@@ -236,7 +235,8 @@ void render(Session& session, Precision width, std::span<StereoFrame> output, st
 
 template<class SecondsAtBeat>
 std::int64_t beatLandmarks(std::span<const StereoFrame> output, std::uint32_t rate,
-                          SecondsAtBeat secondsAtBeat, const char* label) {
+                          SecondsAtBeat secondsAtBeat, const char* label,
+                          std::vector<std::int64_t>* positions = nullptr) {
     std::vector<std::int64_t> peaks;
     float peak = 0;
     std::int64_t last = -static_cast<std::int64_t>(rate), peakFrame = 0;
@@ -259,6 +259,7 @@ std::int64_t beatLandmarks(std::span<const StereoFrame> output, std::uint32_t ra
         last = at;
     }
     if (peak > 0) peaks.push_back(peakFrame);
+    if (positions) *positions = peaks;
     auto worst = std::int64_t{0};
     for (std::size_t beat = 0; beat < std::min<std::size_t>(arrangementBeats, peaks.size()); ++beat) {
         const auto expected = std::llround(rate * secondsAtBeat(static_cast<double>(beat)));
@@ -352,6 +353,101 @@ std::vector<StereoFrame> compensatedPlayback(Session& session, std::size_t frame
     std::vector<StereoFrame> raw(frames + latency);
     render(session, Precision::Float32, raw, blockFrames);
     return {raw.begin() + static_cast<std::ptrdiff_t>(latency), raw.end()};
+}
+
+void r3TilePrerollTempoStep() {
+    // Query the live streaming R3 latency, then place each tempo step inside a
+    // dynamic tile's discard preroll (tileFirst - 2*latency, tileFirst - latency)
+    // so a post-step beat pulse lands cleanly inside that same tile.
+    std::int64_t latency = 0;
+    {
+        Project probe("complex");
+        Session session;
+        probe.load(session, Precision::Float32, sourceRate);
+        const auto* graph = session.graph().currentGraph();
+        latency = graph ? graph->latencySamples() : 0;
+    }
+    check(latency > 0, "streaming R3 reports nonzero latency");
+    if (latency <= 0) return;
+
+    constexpr std::int64_t tileSpan = 16384;
+    constexpr std::int64_t beatFrames = static_cast<std::int64_t>(framesPerBeat);
+    constexpr std::int64_t ticksPer25Frames = quarter / (beatFrames / 25); // exact: 5,765,760 / 960 = 6,006
+    struct Case { double nextBpm; std::int64_t tolerance; std::uint32_t width; const char* label; };
+    constexpr std::array<Case, 3> cases{{
+        {180.0, 160, 48, "complex tile-preroll step 120->180"},
+        {60.0, 384, 1, "complex tile-preroll impulse 120->60"},
+        {60.0, 384, 48, "complex tile-preroll step 120->60"},
+    }};
+    for (const auto& item : cases) {
+        std::int64_t stepFrame = -1;
+        for (std::int64_t tileIdx = 2; tileIdx < 15 && stepFrame < 0; ++tileIdx) {
+            const auto tileFirst = tileIdx * tileSpan;
+            const auto tileEnd = tileFirst + tileSpan;
+            const auto candidate = ((tileFirst - latency - std::max<std::int64_t>(25, latency / 8)) / 25) * 25;
+            if (candidate <= tileFirst - 2 * latency || candidate >= tileFirst - latency || candidate <= 0)
+                continue;
+            const auto beatOffset = candidate % beatFrames;
+            if (std::min(beatOffset, beatFrames - beatOffset) < 256)
+                continue;
+            const double stepBeat = static_cast<double>(candidate) / static_cast<double>(beatFrames);
+            for (std::uint32_t beat = 1; beat < arrangementBeats; ++beat) {
+                if (static_cast<double>(beat) <= stepBeat) continue;
+                const double beatFrame = static_cast<double>(candidate) +
+                    (static_cast<double>(beat) - stepBeat) * (static_cast<double>(sourceRate) * 60.0 / item.nextBpm);
+                if (beatFrame >= static_cast<double>(tileFirst + 512) &&
+                    beatFrame <= static_cast<double>(tileEnd - 512)) {
+                    stepFrame = candidate;
+                    break;
+                }
+            }
+        }
+        check(stepFrame > 0, "found dynamic R3 tile with preroll step and in-tile post-step beat");
+        if (stepFrame <= 0) continue;
+
+        const std::int64_t stepTick = (stepFrame / 25) * ticksPer25Frames;
+        const double stepBeat = static_cast<double>(stepFrame) / static_cast<double>(beatFrames);
+        Project project("complex", item.width);
+        project.tempo(0, stepTick, item.nextBpm);
+        Session session;
+        project.load(session, Precision::Float32, sourceRate);
+        check(session.graph().currentGraph()->latencySamples() == latency,
+              "tile-preroll tempo step stays on streaming R3");
+        const auto secondsAtBeat = [stepBeat, bpm = item.nextBpm](double beat) {
+            return beat <= stepBeat ? beat / 2.0 : stepBeat / 2.0 + (beat - stepBeat) * 60.0 / bpm;
+        };
+        const auto frames = static_cast<std::size_t>(std::llround(sourceRate * secondsAtBeat(arrangementBeats))) + sourceRate / 10;
+        const auto heard = compensatedPlayback(session, frames, 257);
+        std::vector<std::int64_t> peaks;
+        check(beatLandmarks(heard, sourceRate, secondsAtBeat, item.label, &peaks) <= item.tolerance,
+              "R3 tile preroll keeps attacks on the grid through a tempo step");
+        if (item.nextBpm == 60.0) {
+            // Doubling duration can shift a transient even at steady tempo.
+            // Reach the same grid before preroll: two tenths of a beat at
+            // 240 BPM and a tenth at 60 take three tenths at 120 BPM.
+            Project control("complex", item.width);
+            control.tempo(0, stepTick - 3 * quarter / 10, 240.0);
+            SQLite::Statement row(control.store->db(),
+                                  "INSERT INTO tempo_map(pos_ticks,bpm,curve,tension) VALUES(?,60,0,0)");
+            row.bind(1, stepTick - quarter / 10);
+            row.exec();
+            auto settled = std::make_unique<Session>();
+            control.load(*settled, Precision::Float32, sourceRate);
+            const auto baseline = compensatedPlayback(*settled, frames, 257);
+            std::vector<std::int64_t> reference;
+            const auto* label = item.width == 1 ? "complex 60 BPM impulse control" : "complex 60 BPM pulse control";
+            check(beatLandmarks(baseline, sourceRate, secondsAtBeat, label, &reference) <= item.tolerance,
+                  "stretched pulse stays within 8 ms on the settled grid");
+            std::int64_t extra = 0;
+            for (std::size_t beat = 0; beat < std::min(peaks.size(), reference.size()); ++beat)
+                if (static_cast<double>(beat) > stepBeat)
+                    extra = std::max(extra, std::abs(peaks[beat] - reference[beat]));
+            std::printf("complex preroll vs settled 60 BPM: %lld samples max difference\n", static_cast<long long>(extra));
+            check(extra <= 160, "a step within preroll moves attacks at most 160 samples from the settled grid");
+        }
+        check(session.clips()->underrunSamples() == 0 && session.clips()->readErrors() == 0,
+              "tile-preroll tempo step finishes without underruns or read errors");
+    }
 }
 
 void r3UsesLocalTempoDomain() {
@@ -1104,6 +1200,7 @@ int main(int argc, char **argv) {
         // Real-time and offline R3 use different spectral histories around
         // transients. Compare at -22 dBFS peak and -48 dBFS RMS error.
         if (groups.begin("steady", "steady-complex")) steadyTempo("complex", 120.0, 0.08f, 0.004);
+        if (groups.begin("steady", "r3-tile-preroll")) r3TilePrerollTempoStep();
         if (groups.begin("steady", "fallback")) preparedFallbackNotice();
         if (groups.begin("export", "export-complex")) playbackExportAndReopen("complex", false);
         if (groups.begin("steady", "export-beats")) playbackExportAndReopen("beats", true);

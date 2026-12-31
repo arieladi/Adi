@@ -403,9 +403,16 @@ WarpR3Pages::RenderTile* WarpR3Pages::renderTile(std::int64_t first, const WarpR
         WarpR3Pages& pages;
         const WarpR3Source& reader;
         const decltype(ratioAt)& ratioAtFrame;
+        const audio::RealtimeWarpR3& voice;
         const std::int64_t& frame;
         std::int64_t latency;
-    } inputs{*this, reader, ratioAt, frame, latency};
+
+        // During the first pull, the output clock advances as the voice
+        // consumes its start delay, before the caller advances frame.
+        [[nodiscard]] std::int64_t scheduledFrame() const noexcept {
+            return frame + latency - voice.discardSamples();
+        }
+    } inputs{*this, reader, ratioAt, tileVoice, frame, latency};
     audio::R3WarpInput input{&inputs,
         [](void* context, std::int64_t sourceFrame, std::span<float> pcm) {
             const auto& i = *static_cast<const Inputs*>(context);
@@ -418,12 +425,12 @@ WarpR3Pages::RenderTile* WarpR3Pages::renderTile(std::int64_t first, const WarpR
             return true;
         }, [](void* context, std::int64_t) noexcept {
             const auto& i = *static_cast<const Inputs*>(context);
-            return i.ratioAtFrame(i.frame + i.latency);
+            return i.ratioAtFrame(i.scheduledFrame());
         }};
     if (modulation_) input.pitchFactor=[](void* context) noexcept {
         const auto& i=*static_cast<const Inputs*>(context);
         const auto& pages=i.pages;
-        const auto at=std::min(pages.firstOutputFrame_+i.frame+i.latency,pages.endOutputFrame_-1);
+        const auto at=std::min(pages.firstOutputFrame_+i.scheduledFrame(),pages.endOutputFrame_-1);
         return pages.modulation_->pitch(pages.originTick_+pages.relativeTickAt(at));
     };
     std::array<float, 64> history{};
