@@ -1189,6 +1189,42 @@ void slotsStayInTheirSong() {
                   "Duplicate Track in the same song keeps the slots" + with + ": " + result.error);
             check(result.ok && undone(*from, source), "Undo of Duplicate Track gives the song back exactly" + with);
         });
+        attempt("paste a copied track after deleting scenes" + with, [&] {
+            // The arrangement clip was linked to the slot clip when copied.
+            db.exec("UPDATE clips SET alias_of=12 WHERE id=11");
+            if (launch) db.exec("UPDATE clip_launch SET follow_b=9,follow_b_scene_id=8 WHERE clip_id=12");
+            const auto copied = detail::captureTrackForCopy(db, 1);
+            db.exec("UPDATE clips SET alias_of=NULL WHERE id=11");
+            if (launch) db.exec("UPDATE clip_launch SET follow_b=0,follow_b_scene_id=NULL WHERE clip_id=12");
+            check(OpJournal(*from).commit(op("scene.delete", {{"id", 8}})).ok,
+                  "delete scene 8 referenced by a copied Stop-disabled slot and Follow Action" + with);
+            const auto contents = detail::copyTrackContents(db, copied, 0, 1);
+            const auto id = std::to_string(contents.at("root").get<std::int64_t>());
+            const auto result = OpJournal(*from).commit(op("track.create", {{"id", contents.at("root")}, {"kind", "audio"}, {"contents", contents}}));
+            check(result.ok && db.execAndGet("SELECT count(*) FROM pragma_foreign_key_check").getInt() == 0 &&
+                      db.execAndGet("SELECT count(*) FROM clip_slots WHERE scene_id=8 AND track_id=" + id).getInt() == 0 &&
+                      db.execAndGet("SELECT count(*) FROM clips c JOIN clip_slots s ON c.alias_of=s.clip_id "
+                                    "WHERE s.track_id=c.track_id AND c.track_id=" + id).getInt() == 1 &&
+                      db.execAndGet("SELECT count(*) FROM clip_slots WHERE scene_id=7 AND clip_id IS NOT NULL AND track_id=" + id).getInt() == 1 &&
+                      db.execAndGet("SELECT count(*) FROM clip_launch l JOIN clips c ON c.id=l.clip_id "
+                                    "WHERE c.track_id=" + id + " AND l.follow_a=0 AND l.follow_a_scene_id IS NULL "
+                                    "AND l.follow_b=0 AND l.follow_b_scene_id IS NULL").getInt() == (launch ? 1 : 0),
+                  "pasting after deleting scene 8 drops the missing slot and clears the dangling Jump" + with + ": " + result.error);
+            check(OpJournal(*from).commit(op("scene.delete", {{"id", 7}})).ok,
+                  "delete scene 7 referenced by a copied occupied slot" + with);
+            const auto withoutBoth = detail::copyTrackContents(db, copied, 0, 2);
+            const auto id2 = std::to_string(withoutBoth.at("root").get<std::int64_t>());
+            const auto result2 = OpJournal(*from).commit(op("track.create", {{"id", withoutBoth.at("root")}, {"kind", "audio"}, {"contents", withoutBoth}}));
+            check(result2.ok && db.execAndGet("SELECT count(*) FROM pragma_foreign_key_check").getInt() == 0 &&
+                      db.execAndGet("SELECT count(*) FROM clip_slots WHERE track_id=" + id2).getInt() == 0 &&
+                      db.execAndGet("SELECT alias_of IS NULL FROM clips WHERE track_id=" + id2).getInt() == 1 &&
+                      onlyPlacedClip(db, withoutBoth.at("root").get<std::int64_t>(), 400),
+                  "pasting after deleting scene 7 omits its slot clip instead of placing it at bar 1" + with + ": " + result2.error);
+            History history(*from);
+            check(history.undo().ok && history.undo().ok && history.undo().ok && history.undo().ok &&
+                      digestProject(*from).text == source,
+                  "undoing scene deletions and pastes restores the song exactly" + with);
+        });
         check(digestProject(*from).text == source, "the source song remains untouched" + with);
     }
 }

@@ -3937,6 +3937,11 @@ bool AdiRootComponent::setMixView(bool open, bool detached) {
         mixViewPanel.song.cancelSeek();
         mixViewPanel.stack.cancelInteractions(); devices.cancelFunctionInteractions();
     }
+    if (open && !detached) {
+        if (!alive) return false;
+        arrangement.clearHiddenTakeState();
+        if (!alive) return false;
+    }
     mixViewPanel.stack.suspendParameters(!open || (!detached && devices.parametersSuspended()));
     resized();
     return true;
@@ -6491,6 +6496,8 @@ void AdiRootComponent::selectClip(std::int64_t clip) {
         if (t)
             for (const auto &c : t->clips)
                 if (c->id == clip) {
+                    arrangement.releaseTakeSelection();
+                    arrangement.takeHeaderTarget.reset();
                     auto &sel = arrangement.geometry.selection;
                     sel.track = t->id;
                     sel.toTrack = 0;
@@ -6503,6 +6510,81 @@ void AdiRootComponent::selectClip(std::int64_t clip) {
                     publishSelection();
                     return;
                 }
+    for (const auto &t : now->tracks)
+        if (t)
+            for (const auto &c : t->takeClips)
+                if (c && c->id == clip && c->laneId && *c->laneId != 0) {
+                    auto &geo = arrangement.geometry;
+                    auto &sel = geo.selection;
+                    sel.track = t->id;
+                    sel.toTrack = 0;
+                    sel.picked.clear();
+                    sel.clip = 0;
+                    sel.pickedClips.clear();
+                    sel.start = c->posTicks;
+                    sel.end = c->posTicks + c->lengthTicks;
+                    const bool supported = ArrangementView::supportsTakeLanes(t.get());
+                    if (supported) {
+                        geo.shownTakeLanes.insert(t->id);
+                        if (geo.foldedTracks.erase(t->id) != 0) {
+                            state_.foldedTracks = geo.foldedTracks;
+                            deferPersist(false);
+                        }
+                    }
+                    arrangement.takeHeaderTarget.reset();
+                    const auto lanes = geo.takeLanes(*t);
+                    const auto lane = std::ranges::find(lanes, *c->laneId, &engine::TakeLaneNode::id);
+                    if (supported && lane != lanes.end() && !(state_.mixView && !state_.mixViewDetached)) {
+                        arrangement.takeSelection = ArrangementView::TakeSelection{
+                            t->id, *c->laneId, c->posTicks, c->posTicks + c->lengthTicks};
+                        if (geo.lanesHeight > 0) {
+                            const SnapshotReader next(now);
+                            geo.reveal(next, t->id);
+                            const int rowTop = geo.rowTop(next, t->id);
+                            if (rowTop >= 0) {
+                                const int laneCount = static_cast<int>(lane - lanes.begin()) + 1;
+                                const int bottom = rowTop + geo.stackHeightFor(t->id) +
+                                                   laneCount * ArrangementGeometry::takeLaneHeight;
+                                geo.scrollY = std::min(geo.scrollY + std::max(0, bottom - geo.footTop(next)),
+                                                       geo.maxScroll(next));
+                            }
+                        }
+                    } else {
+                        arrangement.takeSelection.reset();
+                    }
+                    arrangement.locate();
+                    dirty_.mark(DirtySet::Layout | DirtySet::Status);
+                    publishSelection();
+                    return;
+                }
+}
+void AdiRootComponent::selectLandedClips(std::span<const std::int64_t> clips) {
+    if (clips.empty())
+        return;
+    if (const auto now = view_.current(); now && clips.size() > 1) {
+        auto &geo = arrangement.geometry;
+        const auto others = clips.subspan(1);
+        bool revealed = false, unfolded = false;
+        for (const auto &t : now->tracks) {
+            if (!ArrangementView::supportsTakeLanes(t.get()))
+                continue;
+            if (!std::ranges::any_of(t->takeClips, [others](const auto &c) {
+                    return c && c->laneId && *c->laneId != 0 && std::ranges::find(others, c->id) != others.end();
+                }))
+                continue;
+            if (geo.shownTakeLanes.insert(t->id).second)
+                revealed = true;
+            if (geo.foldedTracks.erase(t->id) != 0)
+                unfolded = true;
+        }
+        if (unfolded) {
+            state_.foldedTracks = geo.foldedTracks;
+            deferPersist(false);
+        }
+        if (revealed || unfolded)
+            dirty_.mark(DirtySet::Layout | DirtySet::Status);
+    }
+    selectClip(clips.front());
 }
 TrackRecordState AdiRootComponent::recordState(std::int64_t track) const {
     return ::adi::ui::recordState(recordStates_, track);
@@ -6943,10 +7025,20 @@ bool AdiRootComponent::beginArrangementRecording(std::int64_t takeStart, bool ro
     if (!startRecording(insertTick, rolling, midiOverdub()))
         return false;
     setRecordPending(false);
-    // The armed audio tracks' lanes show the take as it grows.
-    if (!capturingAudioTake || capturingAudioTake())
-        if (const auto *current = reader().get())
-            arrangement.beginLiveTake(takeStart, armedTracks(current->tracks, freshRecordStates()).audio);
+    if (const auto *current = reader().get()) {
+        const auto armed = armedTracks(current->tracks, freshRecordStates());
+        const auto clearUiAudition = [this](const std::vector<std::int64_t> &tracks) {
+            for (const auto id : tracks)
+                if (const auto active = arrangement.auditionedTakes.find(id);
+                    active != arrangement.auditionedTakes.end())
+                    arrangement.toggleTakeAudition(id, active->second);
+        };
+        clearUiAudition(armed.audio);
+        clearUiAudition(armed.midi);
+        // The armed audio tracks' lanes show the take as it grows.
+        if (!capturingAudioTake || capturingAudioTake())
+            arrangement.beginLiveTake(takeStart, armed.audio);
+    }
     // A recording start plays the transport: the same op Play writes, so the history's transport state
     // agrees.
     if (!rolling) {

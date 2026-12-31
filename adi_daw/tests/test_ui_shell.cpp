@@ -31376,6 +31376,88 @@ void arrangementTakeLanes(AppCommands &commands, const std::filesystem::path &di
     const auto *restored = root.reader().findTrack(1);
     check(restored && restored->takeLanes.size() == 3 && restored->takeClips.size() == 2,
           "SC-253: one Undo restores the deleted lane and its take");
+
+    // Folding a track, folding its group, or switching Project View hides its take lanes:
+    // audition turns off and take selection/header focus clear without losing shownTakeLanes.
+    check(arrangement.toggleTakeAudition(1, 31) && arrangement.takeAuditioned(1, 31),
+          "audition a take lane before folding the track");
+    arrangement.takeSelection = ArrangementView::TakeSelection{1, 31, 0, bar};
+    arrangement.takeHeaderTarget = ArrangementView::TakeHeaderTarget{1, 31};
+    arrangement.toggleFold(1);
+    check(!arrangement.takeAuditioned(1, 31) && auditions.back() == std::pair<std::int64_t, std::int64_t>{1, 0} &&
+              !arrangement.takeSelection && !arrangement.takeHeaderTarget && !arrangement.canDeleteTakeHeader(),
+          "folding a track clears its take audition, take selection and take header target");
+    arrangement.toggleFold(1);
+    check(geo.takeLanesOpen(*root.reader().findTrack(1)), "unfolding the track still restores its open take lanes");
+
+    store->db().exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(40,'group','Bus A',2),(41,'group','Bus B',3);"
+                     "UPDATE tracks SET parent_id=40,index_in_parent=0 WHERE id=1;");
+    view.refresh(*store);
+    root.frame();
+    arrangement.applyView();
+    check(arrangement.toggleTakeAudition(1, 31) && arrangement.takeAuditioned(1, 31),
+          "audition a take lane inside a group before folding the group");
+    arrangement.takeSelection = ArrangementView::TakeSelection{1, 31, 0, bar};
+    arrangement.takeHeaderTarget = ArrangementView::TakeHeaderTarget{1, 31};
+    arrangement.toggleFold(40);
+    check(!arrangement.takeAuditioned(1, 31) && auditions.back() == std::pair<std::int64_t, std::int64_t>{1, 0} &&
+              !arrangement.takeSelection && !arrangement.takeHeaderTarget && !arrangement.canDeleteTakeHeader(),
+          "folding a group clears take audition, selection and header target on hidden child tracks");
+    arrangement.toggleFold(40);
+    check(arrangement.toggleTakeAudition(1, 32) && arrangement.takeAuditioned(1, 32),
+          "audition a take lane before switching Project View away from its group");
+    arrangement.takeSelection = ArrangementView::TakeSelection{1, 32, 0, bar};
+    arrangement.takeHeaderTarget = ArrangementView::TakeHeaderTarget{1, 32};
+    arrangement.chooseView(41);
+    check(!arrangement.takeAuditioned(1, 32) && auditions.back() == std::pair<std::int64_t, std::int64_t>{1, 0} &&
+              !arrangement.takeSelection && !arrangement.takeHeaderTarget && !arrangement.canDeleteTakeHeader(),
+          "switching Project View clears take audition, selection and header target on tracks outside the view");
+
+    // Hiding a track via a project model change (moving into a folded group or Redo) runs applyView()
+    // on the next frame and must also clear hidden take audition, selection and header target.
+    arrangement.chooseView(0);
+    arrangement.toggleFold(41);
+    check(arrangement.toggleTakeAudition(1, 31) && arrangement.takeAuditioned(1, 31),
+          "audition a take lane before moving its track into a folded group");
+    arrangement.takeSelection = ArrangementView::TakeSelection{1, 31, 0, bar};
+    arrangement.takeHeaderTarget = ArrangementView::TakeHeaderTarget{1, 31};
+    check(root.submitEdit("track.setParent", {{"id", 1}, {"parent", 41}}, "Move Track"),
+          "move the track into the folded group");
+    root.frame();
+    check(!arrangement.takeAuditioned(1, 31) && auditions.back() == std::pair<std::int64_t, std::int64_t>{1, 0} &&
+              !arrangement.takeSelection && !arrangement.takeHeaderTarget && !arrangement.canDeleteTakeHeader() &&
+              geo.shownTakeLanes.contains(1),
+          "moving a track into a folded group clears hidden take state on frame while keeping shownTakeLanes");
+    check(root.command(AppCommands::Undo), "undo moving the track into the folded group");
+    root.frame();
+    check(geo.takeLanesOpen(*root.reader().findTrack(1)) &&
+              arrangement.toggleTakeAudition(1, 31) && arrangement.takeAuditioned(1, 31),
+          "undoing the move restores open take lanes so audition can be re-enabled");
+    arrangement.takeSelection = ArrangementView::TakeSelection{1, 31, 0, bar};
+    arrangement.takeHeaderTarget = ArrangementView::TakeHeaderTarget{1, 31};
+    check(root.command(AppCommands::Redo), "redo moving the track back into the folded group");
+    root.frame();
+    check(!arrangement.takeAuditioned(1, 31) && auditions.back() == std::pair<std::int64_t, std::int64_t>{1, 0} &&
+              !arrangement.takeSelection && !arrangement.takeHeaderTarget && !arrangement.canDeleteTakeHeader(),
+          "redoing the move back into a folded group clears hidden take state again");
+    // Deleting an auditioned track must prune UI audition silently without calling setTakeLaneAudition.
+    check(root.command(AppCommands::Undo), "restore track to unfolded group before deletion check");
+    root.frame();
+    root.setTakeLaneAudition = [&](std::int64_t track, std::int64_t lane) {
+        if (root.reader().findTrack(track) == nullptr)
+            return false;
+        auditions.emplace_back(track, lane);
+        return true;
+    };
+    check(arrangement.toggleTakeAudition(1, 31) && arrangement.takeAuditioned(1, 31),
+          "audition a take lane before deleting its track");
+    const auto auditionCallsBeforeDelete = auditions.size();
+    root.say({});
+    check(root.submitEdit("track.delete", {{"id", 1}}, "Delete Track"), "delete the auditioned track");
+    root.frame();
+    check(!arrangement.takeAuditioned(1, 31) && auditions.size() == auditionCallsBeforeDelete &&
+              root.error().empty(),
+          "deleting an auditioned track clears UI take state without invoking audition failure");
 }
 
 void arrangementAudioCompGestures(AppCommands &commands, const std::filesystem::path &dir) {
@@ -31584,6 +31666,55 @@ void arrangementAudioCompGestures(AppCommands &commands, const std::filesystem::
     canvas.mouseUp(dragAt(canvas, from, to));
     check(renamed != original && head() == renamed && initial(),
           "CT-04: releasing a swipe captured against an earlier project generation makes no comp edit");
+
+    {
+        if (root->drawMode())
+            root->command(AppCommands::DrawMode);
+        root->unavailableClipMedia = [](std::int64_t id) { return id == 12; };
+        std::int64_t locatedClip = 0;
+        root->locateClipMedia = [&](std::int64_t id) { locatedClip = id; };
+        std::vector<juce::String> menuLabels;
+        std::function<void()> locateAction;
+        arrangement.onContextMenu = [&](juce::Point<int>, bool, const engine::AutomationLaneNode *,
+                                        const juce::PopupMenu &menu) {
+            menuLabels.clear();
+            locateAction = {};
+            for (juce::PopupMenu::MenuItemIterator it(menu); it.next();) {
+                menuLabels.push_back(it.getItem().text);
+                if (it.getItem().text == "Locate Missing Sample...")
+                    locateAction = it.getItem().action;
+            }
+        };
+        const auto right = juce::ModifierKeys::rightButtonModifier;
+        canvas.mouseDown(pressAt(canvas, from, right));
+        canvas.mouseUp(pressAt(canvas, from));
+        check(menuLabels.size() == 2 && !locateAction,
+              "a healthy take-lane clip context menu omits Locate Missing Sample");
+        canvas.mouseDown(pressAt(canvas, earlier, right));
+        canvas.mouseUp(pressAt(canvas, earlier));
+        check(static_cast<bool>(locateAction), "an offline take-lane clip context menu offers Locate Missing Sample");
+        if (locateAction)
+            locateAction();
+        check(locatedClip == 12, "Locate Missing Sample on an offline take clip targets that take clip's ID");
+        locatedClip = 0;
+        locateAction = {};
+        const auto earlierFrom = point(bar / 4, laneY(1, 0));
+        const auto earlierTo = point(3 * bar / 4, laneY(1, 0));
+        canvas.mouseDown(pressAt(canvas, earlierFrom, left));
+        canvas.mouseDrag(dragAt(canvas, earlierFrom, earlierTo, left));
+        canvas.mouseUp(dragAt(canvas, earlierFrom, earlierTo));
+        canvas.mouseDown(pressAt(canvas, earlier, right));
+        canvas.mouseUp(pressAt(canvas, earlier));
+        check(locateAction && arrangement.takeSelection && arrangement.takeSelection->start == begin &&
+                  arrangement.takeSelection->end == end,
+              "an offline take-lane clip keeps Locate Missing Sample when right-clicking inside a selected take range");
+        if (locateAction)
+            locateAction();
+        check(locatedClip == 12, "Locate Missing Sample inside a selected take range targets the take clip");
+        arrangement.onContextMenu = {};
+        root->locateClipMedia = {};
+        root->unavailableClipMedia = {};
+    }
 }
 
 void trackRenderMenu(AppCommands &commands, const std::filesystem::path &dir) {
@@ -40836,6 +40967,70 @@ void fadeEditorCrossfades(AppCommands &commands, const std::filesystem::path &di
     check(editor && !editor->crossfadeAvailable() && editor->crossfadeOnlyTouches() && editor->showCrossfade() &&
               !editor->done() && head() == beforeTouching,
           "clips that only touch are never crossfaded");
+    // Touching clips with audio handles past the cut: editing Fade In and Crossfade in one Done opens
+    // the overlap via arranger.splice before clip.setFades, and validates overlap against post-splice length.
+    if (place(60 * q, "Touching join with handles", false)) {
+        const auto joinLeft = clipsNow().back()->id;
+        const auto joinRight = store.db().execAndGet("SELECT COALESCE(MAX(id),0)+1 FROM clips").getInt64();
+        const bool split = root.commitEdit(clip_edit::prepareSplit(store, joinLeft, joinRight, {0, 61 * q}, 48000));
+        root.frame();
+        check(split && node(joinLeft).lengthTicks == q && node(joinRight).posTicks == 61 * q &&
+                  node(joinRight).lengthTicks == q,
+              "touching join fixture splits a two-beat audio clip into two touching one-beat halves with handles");
+        if (split) {
+            const auto runCombined = [&](const char *fadeInMs, bool needsExtension, const char *label) {
+                const auto before = head();
+                root.arrangement.showFadeEditor({joinLeft, joinRight}, true);
+                editor = root.arrangement.fadeEditorPanel();
+                check(editor && editor->crossfadeAvailable(), label);
+                if (!editor || !editor->crossfadeAvailable())
+                    return;
+                editor->lengthUnit.setSelectedId(1, juce::sendNotificationSync);
+                editor->lengthBox.setText(fadeInMs, false);
+                editor->lengthBox.onReturnKey();
+                check(editor->showCrossfade(), "switch to the Crossfade tab after editing Fade In");
+                editor->equalPowerSwitch.setToggleState(false, juce::dontSendNotification);
+                editor->equalPowerSwitch.onClick();
+                check(editor->done(), label);
+                root.frame();
+                const auto leftEnd = node(joinLeft).posTicks + node(joinLeft).lengthTicks;
+                const auto rightBegin = node(joinRight).posTicks;
+                const auto peaks = fadeHandles(node(joinLeft), true).peakTicks + fadeHandles(node(joinLeft), false).peakTicks;
+                check((peaks > q) == needsExtension && peaks <= node(joinLeft).lengthTicks,
+                      "the longer fade fits only after extending the left clip");
+                const bool applied = head() > before && leftEnd > 61 * q && rightBegin < 61 * q &&
+                                     fadeHandles(node(joinLeft), true).peakTicks > 0 &&
+                                     fadeHandles(node(joinLeft), false).peakTicks > 0 &&
+                                     fadeHandles(node(joinRight), true).peakTicks > 0 &&
+                                     node(joinLeft).fadeOutCurve == 1 && node(joinRight).fadeInCurve == 1;
+                check(applied, label);
+                if (!applied)
+                    return;
+                check(undoesInOne(
+                          [&] {
+                              return head() == before && node(joinLeft).lengthTicks == q &&
+                                     node(joinRight).posTicks == 61 * q &&
+                                     fadeHandles(node(joinLeft), true).peakTicks == 0 &&
+                                     fadeHandles(node(joinLeft), false).peakTicks == 0 &&
+                                     fadeHandles(node(joinRight), true).peakTicks == 0;
+                          },
+                          [&] {
+                              return node(joinLeft).posTicks + node(joinLeft).lengthTicks > 61 * q &&
+                                     node(joinRight).posTicks < 61 * q &&
+                                     fadeHandles(node(joinLeft), true).peakTicks > 0 &&
+                                     fadeHandles(node(joinLeft), false).peakTicks > 0 &&
+                                     fadeHandles(node(joinRight), true).peakTicks > 0;
+                          }),
+                      "combined Fade In and opened touching Crossfade undo and redo cleanly in one step");
+                check(root.command(AppCommands::Undo), "restore touching join before next check");
+                root.frame();
+            };
+            runCombined("100", false, "Fade In plus opened touching Crossfade commits arranger.splice before clip.setFades");
+            runCombined("497", true, "Fade In plus opened touching Crossfade validates overlap against post-splice clip length");
+        }
+    } else {
+        check(false, "place the touching join fixture");
+    }
     commands.detach(root);
 }
 
@@ -48582,6 +48777,132 @@ void midiTakePreview(AppCommands &commands, const std::filesystem::path &dir) {
     takes.clear();
     root.frame();
     check(snapshot().getPixelAt(firstNote, top) != look::record, "the preview disappears when the take ends");
+    {
+        root.liveMidiTakes = {};
+        const auto submitOp = [&](const char *type, Payload payload) {
+            OpRequest request;
+            request.opType = type;
+            request.payload = std::move(payload);
+            return document->ops().submit(std::move(request)).ok;
+        };
+        check(submitOp("clip.create", {{"id", 50}, {"track", 2}, {"kind", "midi"}, {"name", "Loop"},
+                                       {"pos", 0}, {"length", 4 * beat}}) &&
+                  submitOp("clip.setLoop", {{"id", 50}, {"on", true}, {"start", 0}, {"length", beat}}) &&
+                  submitOp("track.setArm", {{"id", 2}, {"armed", true}}) &&
+                  submitOp("track.setRecordQuantize", {{"id", 2}, {"on", false}}) &&
+                  document->synchronise(),
+              "prepare a looped main-lane MIDI clip so overdub recording falls back to a Take Lane");
+        root.frame();
+        root.arrangement.toggleFold(2);
+        check(geo.foldedTracks.contains(2) && !geo.shownTakeLanes.contains(2),
+              "start with the MIDI track folded and its take lanes closed");
+        constexpr int block = 64;
+        document->prepare(48000, block);
+        const bool started = document->startRecording(0, 0, false, 0, {}, audio::WavFormat::Float32, true, false);
+        check(started, "start MIDI overdub recording over the looped main-lane clip");
+        if (!started) {
+            document->release();
+        } else {
+            std::array<float, block> outLeft{}, outRight{};
+            float *outputs[]{outLeft.data(), outRight.data()};
+            engine::AudioIo io{outputs, nullptr, 2, 0, block, 0};
+            document->process(io);
+            io.streamTimeSamples += block;
+            check(document->session().enqueueMidiInput(block + 8, {0, engine::EventType::NoteOn, 0, 60, 1, 0, .75},
+                                                       block + 8) &&
+                      document->session().enqueueMidiInput(block + 24, {0, engine::EventType::NoteOff, 0, 60, 1, 0, 0.},
+                                                           block + 24),
+                  "queue a MIDI note during overdub recording");
+            document->process(io);
+            document->tick(2 * block);
+            document->release();
+            const bool settled = document->settleRecording();
+            const auto landed = document->takeLanded();
+            check(settled && landed && landed->ok && landed->clips.size() == 1 &&
+                      landed->message.find("Take Lane") != std::string::npos,
+                  "MIDI overdub over a looped clip lands in a Take Lane");
+            if (settled && landed && landed->ok && !landed->clips.empty()) {
+                const auto landedClip = landed->clips.front();
+                root.selectClip(landedClip);
+                root.frame();
+                const auto *midiTrack = root.reader().findTrack(2);
+                const engine::ClipNode *takeClip =
+                    midiTrack && midiTrack->takeClips.size() == 1 ? midiTrack->takeClips.front().get() : nullptr;
+                check(midiTrack && takeClip && takeClip->id == landedClip && geo.takeLanesOpen(*midiTrack) &&
+                          !geo.foldedTracks.contains(2) && geo.selection.track == 2 && geo.selection.clip == 0 &&
+                          geo.selection.start == takeClip->posTicks &&
+                          geo.selection.end == takeClip->posTicks + takeClip->lengthTicks &&
+                          root.arrangement.takeSelection && root.arrangement.takeSelection->track == 2 &&
+                          takeClip->laneId && root.arrangement.takeSelection->lane == *takeClip->laneId &&
+                          root.arrangement.takeSelection->start == takeClip->posTicks &&
+                          root.arrangement.takeSelection->end == takeClip->posTicks + takeClip->lengthTicks,
+                      "selectClip unfolds the track, opens take lanes and selects the landed MIDI overdub take");
+                root.selectClip(50);
+                root.frame();
+                check(geo.selection.clip == 50 && !root.arrangement.takeSelection,
+                      "selecting a main-lane clip via selectClip clears the take selection");
+                geo.shownTakeLanes.erase(2);
+                check(root.setMixView(true, false), "enter docked Mix View before selecting a take clip");
+                root.selectClip(landedClip);
+                root.frame();
+                check(geo.shownTakeLanes.contains(2) && !root.arrangement.takeSelection,
+                      "selecting a take clip while docked Mix View is active remembers shownTakeLanes without a hidden take selection");
+                check(root.setMixView(false, false) && geo.takeLanesOpen(*root.reader().findTrack(2)),
+                      "returning to Arrangement reveals the take lanes opened during docked Mix View");
+
+                // Multi-track overdub: Track 2 merges onto its main lane (clips[0]) while folded Track 3
+                // falls back to a Take Lane (clips[1]). selectLandedClips must still reveal and unfold Track 3.
+                const auto secondLoop = document->store().db().execAndGet("SELECT MAX(id)+1 FROM clips").getInt64();
+                check(submitOp("clip.setLoop", {{"id", 50}, {"on", false}}) &&
+                          submitOp("clip.create", {{"id", secondLoop}, {"track", 3}, {"kind", "midi"}, {"name", "Loop 3"},
+                                                   {"pos", 0}, {"length", 4 * beat}}) &&
+                          submitOp("clip.setLoop", {{"id", secondLoop}, {"on", true}, {"start", 0}, {"length", beat}}) &&
+                          submitOp("track.setArm", {{"id", 3}, {"armed", true}}) &&
+                          submitOp("track.setRecordQuantize", {{"id", 3}, {"on", false}}) &&
+                          document->synchronise(),
+                      "prepare a second armed MIDI track whose overdub falls back to a Take Lane while Track 2 merges");
+                root.frame();
+                root.arrangement.toggleFold(3);
+                check(geo.foldedTracks.contains(3) && !geo.shownTakeLanes.contains(3),
+                      "fold the second MIDI track with its take lanes closed before multi-track overdub");
+                document->prepare(48000, block);
+                const bool multiStarted = document->startRecording(0, 0, false, 0, {}, audio::WavFormat::Float32, true, false);
+                check(multiStarted, "start multi-track MIDI overdub recording");
+                if (!multiStarted) {
+                    document->release();
+                } else {
+                    engine::AudioIo multiIo{outputs, nullptr, 2, 0, block, 0};
+                    document->process(multiIo);
+                    multiIo.streamTimeSamples += block;
+                    check(document->session().enqueueMidiInput(block + 8, {0, engine::EventType::NoteOn, 0, 64, 2, 0, .75},
+                                                               block + 8) &&
+                              document->session().enqueueMidiInput(block + 24, {0, engine::EventType::NoteOff, 0, 64, 2, 0, 0.},
+                                                                   block + 24),
+                          "queue a MIDI note during multi-track overdub recording");
+                    document->process(multiIo);
+                    document->tick(4 * block);
+                    document->release();
+                    const bool multiSettled = document->settleRecording();
+                    const auto multiLanded = document->takeLanded();
+                    check(multiSettled && multiLanded && multiLanded->ok && multiLanded->clips.size() == 2 &&
+                              multiLanded->clips.front() == 50 &&
+                              multiLanded->message.find("Take Lane") != std::string::npos,
+                          "multi-track overdub merges on Track 2 and places Track 3's fallback take second in landed clips");
+                    if (multiSettled && multiLanded && multiLanded->ok && multiLanded->clips.size() == 2) {
+                        root.selectLandedClips(multiLanded->clips);
+                        root.frame();
+                        const auto *midiTrack3 = root.reader().findTrack(3);
+                        const engine::ClipNode *takeClip3 =
+                            midiTrack3 && midiTrack3->takeClips.size() == 1 ? midiTrack3->takeClips.front().get() : nullptr;
+                        check(geo.selection.track == 2 && geo.selection.clip == 50 && !root.arrangement.takeSelection &&
+                                  midiTrack3 && takeClip3 && takeClip3->id == multiLanded->clips[1] &&
+                                  geo.takeLanesOpen(*midiTrack3) && !geo.foldedTracks.contains(3),
+                              "selectLandedClips unfolds and opens secondary fallback Take Lanes while selecting the first landed clip");
+                    }
+                }
+            }
+        }
+    }
 }
 void computerMidiKeyboard(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
@@ -57658,6 +57979,81 @@ void mixStackViewReopen(AppCommands &commands, const std::filesystem::path &dir)
     if (unrelated) {
         unrelated->db().exec("INSERT INTO project(id,name) VALUES(1,'Another project')");
         exercise(*unrelated, false, false);
+    }
+    {
+        StoreError takeError{};
+        auto takeStore = Store::createEmpty(dir / "mixview-take-audition.adi", takeError);
+        check(static_cast<bool>(takeStore), "open Mix View take-lane fixture");
+        if (takeStore) {
+            const auto bar = 4 * textproj::kPPQ;
+            takeStore->db().exec(
+                "INSERT INTO project(id,name) VALUES(1,'Mix Takes');"
+                "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'audio','Vocal',0),(2,'master','Main',1);"
+                "INSERT INTO lanes(id,track_id,ord,kind,name) VALUES(31,1,0,'take','Pass 1');");
+            const auto addTakeClip = [&](std::int64_t id, std::optional<std::int64_t> lane, const char *name) {
+                SQLite::Statement insert(takeStore->db(),
+                                         "INSERT INTO clips(id,track_id,lane_id,kind,name,pos_ticks,length_ticks) "
+                                         "VALUES(?,1,?,'audio',?,0,?)");
+                insert.bind(1, id);
+                if (lane)
+                    insert.bind(2, *lane);
+                insert.bind(3, name);
+                insert.bind(4, bar);
+                insert.exec();
+            };
+            addTakeClip(11, {}, "Main");
+            addTakeClip(12, 31, "Take 1");
+            engine::ProjectView takeView;
+            takeView.refresh(*takeStore);
+            OpSubmitter takeSubmitter(*takeStore, takeView);
+            TransportMailbox takeMailbox;
+            ViewStateStore takePersistence(*takeStore);
+            SessionState takeSession(*takeStore);
+            AdiRootComponent takeRoot(takeView, takeSubmitter, takeMailbox, commands, takePersistence, takeSession,
+                                      "mixview-takes");
+            takeRoot.setSize(1200, 760);
+            takeRoot.frame();
+            auto &arr = takeRoot.arrangement;
+            auto &geo = arr.geometry;
+            std::vector<std::pair<std::int64_t, std::int64_t>> auditions;
+            takeRoot.setTakeLaneAudition = [&](std::int64_t track, std::int64_t lane) {
+                auditions.emplace_back(track, lane);
+                return true;
+            };
+            check(arr.toggleTakeLanes(1) && geo.takeLanesOpen(*takeRoot.reader().findTrack(1)),
+                  "open take lanes before entering Mix View");
+            check(arr.toggleTakeAudition(1, 31) && arr.takeAuditioned(1, 31),
+                  "audition a take lane before opening Mix View");
+            arr.takeSelection = ArrangementView::TakeSelection{1, 31, 0, bar};
+            arr.takeHeaderTarget = ArrangementView::TakeHeaderTarget{1, 31};
+            check(arr.canDeleteTakeHeader() && takeRoot.selectionText().startsWith("Time Selection"),
+                  "take selection and take header target are active while Arrangement is visible");
+            check(takeRoot.setMixView(true, true) && arr.takeAuditioned(1, 31) && arr.takeSelection &&
+                      arr.takeHeaderTarget && arr.canDeleteTakeHeader(),
+                  "detached Mix View keeps Arrangement visible and preserves take audition and selection");
+            check(takeRoot.setMixView(true, false) && !arr.takeAuditioned(1, 31) && !auditions.empty() &&
+                      auditions.back() == std::pair<std::int64_t, std::int64_t>{1, 0} && !arr.takeSelection &&
+                      !arr.takeHeaderTarget && !arr.canDeleteTakeHeader() &&
+                      !takeRoot.selectionText().startsWith("Time Selection") && geo.shownTakeLanes.contains(1),
+                  "docking Mix View clears take audition, selection and header target while keeping shownTakeLanes");
+            check(takeRoot.setMixView(false, false) && geo.takeLanesOpen(*takeRoot.reader().findTrack(1)),
+                  "returning from Mix View keeps take lanes open without restarting audition");
+            check(arr.toggleTakeAudition(1, 31) && arr.takeAuditioned(1, 31),
+                  "re-audition the take lane in Arrangement before opening docked Mix View");
+            arr.takeSelection = ArrangementView::TakeSelection{1, 31, 0, bar};
+            arr.takeHeaderTarget = ArrangementView::TakeHeaderTarget{1, 31};
+            check(takeRoot.setMixView(true, false) && !arr.takeAuditioned(1, 31) && !auditions.empty() &&
+                      auditions.back() == std::pair<std::int64_t, std::int64_t>{1, 0} && !arr.takeSelection &&
+                      !arr.takeHeaderTarget && !arr.canDeleteTakeHeader(),
+                  "opening docked Mix View directly from Arrangement clears take audition, selection and header target");
+            arr.takeHeaderTarget = ArrangementView::TakeHeaderTarget{1, 31};
+            check(!arr.canDeleteTakeHeader() && !takeRoot.command(AppCommands::DeleteTrack),
+                  "Delete cannot remove a take lane while docked Mix View covers Arrangement");
+            takeRoot.frame();
+            check(takeRoot.reader().findTrack(1) && takeRoot.reader().findTrack(1)->takeLanes.size() == 1,
+                  "blocked Delete in docked Mix View leaves the hidden take lane intact");
+            takeRoot.setTakeLaneAudition = {};
+        }
     }
 }
 

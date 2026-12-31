@@ -1725,6 +1725,82 @@ void loopPartialEdgesAndPriorComp() {
         check(digestProject(*fixture.store).text==before && fixture.play(Precision::Float32)==heardBefore,"undo restores original comp identities, source windows and exact PCM");
     }
 }
+void loopArchivesPreviousTake() {
+    Fixture fixture;
+    auto previous=fixture.capture(false,Precision::Float32,false,256,{},448);
+    const std::array<recording::ClipIds,1> oldIds={{{7,8,"Original"}}};
+    auto old=recording::prepareCommit(*fixture.store,previous,oldIds);
+    check(old.ok && recording::commit(*fixture.store,old).ok,"establish a main-lane clip before loop recording");
+    const auto heardBefore=fixture.play(Precision::Float32);
+    const auto before=digestProject(*fixture.store).text;
+    auto recorded=fixture.capture(false,Precision::Float32,true,256,{},512);
+    const auto ids=loopIds(recorded);
+    auto prepared=recording::prepareLoopCommit(*fixture.store,recorded,ids);
+    const auto committed=recording::commit(*fixture.store,prepared);
+    auto& db=fixture.store->db();
+    check(prepared.ok && committed.ok && committed.groupTxnIds.size()==2,
+          "loop recording over an existing main-lane clip commits both passes");
+    if(!committed.ok)return;
+    const auto archivedCount=db.execAndGet(
+        "SELECT count(*) FROM clips c JOIN lanes l ON l.id=c.lane_id JOIN audio_clips a ON a.clip_id=c.id "
+        "WHERE c.track_id=21 AND l.name='Previous Take' AND c.name='Original' "
+        "AND a.media_id=8 AND a.src_start_frames=0 AND a.src_len_frames=256").getInt();
+    check(archivedCount==1 && db.execAndGet("SELECT count(*) FROM lanes WHERE track_id=21").getInt()==3,
+          "loop recording archives the displaced main-lane clip whole onto a Previous Take lane");
+    if(archivedCount!=1)return;
+    check(db.execAndGet("SELECT name FROM lanes WHERE track_id=21 ORDER BY ord,id LIMIT 1 OFFSET 2").getString()=="Previous Take",
+          "the original follows the two newly recorded passes");
+    const auto archivedClip=db.execAndGet(
+        "SELECT c.id FROM clips c JOIN lanes l ON l.id=c.lane_id "
+        "WHERE c.track_id=21 AND l.name='Previous Take' AND c.name='Original'").getInt64();
+    const auto after=digestProject(*fixture.store).text;
+    History history(*fixture.store);
+    const auto chose=clip_edit::prepareChooseTake(*fixture.store,archivedClip,48000);
+    check(chose.ok && clip_edit::commitPrepared(*fixture.store,chose).ok &&
+          fixture.play(Precision::Float32)==heardBefore,
+          "choosing the archived Previous Take restores the original main-lane audio");
+    check(history.undo().ok && digestProject(*fixture.store).text==after,
+          "undoing Choose Take returns to the loop passes and archived Previous Take");
+    check(history.undo().ok && db.execAndGet("SELECT count(*) FROM lanes WHERE track_id=21").getInt()==2 &&
+          db.execAndGet("SELECT count(*) FROM lanes WHERE name='Previous Take'").getInt()==1,
+          "undoing the second pass retains the first pass and the original clip");
+    check(history.undo().ok && digestProject(*fixture.store).text==before &&
+          fixture.play(Precision::Float32)==heardBefore,
+          "undoing every loop pass removes Previous Take and restores the exact pre-recording project");
+    check(history.redo().ok && history.redo().ok && digestProject(*fixture.store).text==after,
+          "redoing both passes restores the archive, comp and lane order");
+    for (bool covered : {false, true}) {
+        auto seeded = std::make_unique<Fixture>();
+        auto& owned = *seeded;
+        auto prevOwned=owned.capture(false,Precision::Float32,false,covered ? 128 : 256,{},covered ? 512 : 448);
+        const std::array<recording::ClipIds,1> ownedOldIds={{{7,8,"Original"}}};
+        auto oldEdit=recording::prepareCommit(*owned.store,prevOwned,ownedOldIds);
+        check(oldEdit.ok && recording::commit(*owned.store,oldEdit).ok,"seed main-lane clip before owned-lane loop record");
+        owned.store->db().exec(
+            "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref) VALUES(301,'clip',7,'gain');"
+            "INSERT INTO automation_data(id,lane_id,clip_id,data) VALUES(401,301,7,X'00');");
+        const auto ownedBefore=digestProject(*owned.store).text;
+        auto loopRec=owned.capture(false,Precision::Float32,true,256,{},512);
+        const auto loopRecIds=loopIds(loopRec);
+        auto loopPrepared=recording::prepareLoopCommit(*owned.store,loopRec,loopRecIds);
+        const auto loopCommitted=recording::commit(*owned.store,loopPrepared);
+        const int remaining = covered ? 0 : 1;
+        check(loopPrepared.ok && loopCommitted.ok &&
+              owned.store->db().execAndGet("SELECT count(*) FROM pragma_foreign_key_check").getInt()==0 &&
+              owned.store->db().execAndGet("SELECT count(*) FROM automation_lanes WHERE id=301 AND owner_id=7").getInt()==remaining &&
+              owned.store->db().execAndGet("SELECT count(*) FROM automation_data WHERE lane_id=301").getInt()==remaining &&
+              owned.store->db().execAndGet("SELECT count(*) FROM clips JOIN lanes ON lanes.id=clips.lane_id "
+                                          "WHERE lanes.name='Previous Take' AND clips.name='Original'").getInt()==1,
+              covered ? "replacing the entire clip archives the take without dangling automation"
+                      : "a partial splice keeps automation on the surviving original alone");
+        if(loopCommitted.ok) {
+            History ownedHistory(*owned.store);
+            check(ownedHistory.undo().ok && ownedHistory.undo().ok &&
+                  digestProject(*owned.store).text==ownedBefore,
+                  "undoing loop recording restores the original clip and its clip-owned automation");
+        }
+    }
+}
 void loopSinglePassBoundaries() {
     for(const auto frames:{32,128,448}) {
         const std::int64_t loopEnd=frames==448?960:640;
@@ -2729,7 +2805,7 @@ int main(int argc,char** argv){try{
     publicationStagingOwnership();forcedCrossDevicePublication();heardPlacementAndHistory();numberedRecordingFiles();linearTakeReplacesWhatItCovers();rollbackNeverDeletesLaterWriter();lateSqlAndOwnedReuse();existingMediaAndHistoryPaths();groupDedupAndGuards();loopPublicationRefusesFlattening();
     stagedPublicationAndRefresh();stagedPublicationRefusesChangedContent();
     unwarpedRecordingTempoChanges();
-    loopPassesAndHistory();loopPartialEdgesAndPriorComp();loopSinglePassBoundaries();loopEmptyCorrectedTrack();loopAtomicRefusalAndDedup();
+    loopPassesAndHistory();loopPartialEdgesAndPriorComp();loopArchivesPreviousTake();loopSinglePassBoundaries();loopEmptyCorrectedTrack();loopAtomicRefusalAndDedup();
     mixedAudioAndMidiLoopUndo();mixedAudioAndMidiLoopUndo(-128);mixedAudioAndMidiLoopUndo(128);mixedAudioAndMidiLoopUndo(256);
     mixedAudioAndMidiLoopUndo(256,true);
     loopReusesOrderedLanes();loopNamesAcrossRecordings();loopMixedReuseAndFallback();loopReuseRefusesUnprovedExtents();

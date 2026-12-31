@@ -1229,6 +1229,8 @@ class AdiRootComponent final : public juce::Component,
     bool toggleRecord(bool alternate = false);
     // Selects clip `clip` as a click on it would (a recorded take, once it lands).
     void selectClip(std::int64_t clip);
+    // Reveals take lanes for every landed fallback take clip and selects the first landed clip.
+    void selectLandedClips(std::span<const std::int64_t> clips);
     // Clips moved, each to a track and a position (DF-W28, ED-03; Live 12 manual 6.7): one placement by the
     // engine's planner (`edit_plan::prepareMove`), which clears what each clip lands on in its track as
     // Live does (the covered part goes, a clip crossing the edge is trimmed or split) under the user's

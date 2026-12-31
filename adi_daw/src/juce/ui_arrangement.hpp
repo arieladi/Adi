@@ -1455,6 +1455,7 @@ class ArrangementView final : public juce::Component {
     juce::PopupMenu projectViewMenu();
     // A selected track left out gives the selection to the first track shown.
     void firstShownIfHidden();
+    void clearHiddenTakeState();
 
   private:
     juce::Component::SafePointer<AutoFadesPanel> autoFades_;

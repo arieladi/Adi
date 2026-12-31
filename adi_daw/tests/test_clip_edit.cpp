@@ -2603,6 +2603,98 @@ void consolidateMidiLeavesSlotClips() {
           "the slot clip keeps its slot and its notes");
 }
 
+void consolidateCompedMidi() {
+    Project project;
+    auto& store = *project.store;
+    auto& db = store.db();
+    constexpr std::int64_t beat = 5765760;
+    constexpr int pressure = static_cast<int>(ExpressionDim::Pressure);
+    constexpr int timbre = static_cast<int>(ExpressionDim::Timbre);
+    db.exec("DELETE FROM clips;"
+            "INSERT INTO tracks(id,kind,name) VALUES(22,'midi','Keys');"
+            "INSERT INTO lanes(id,track_id,ord,kind,name) VALUES(301,22,0,'take','Take 1'),(302,22,1,'take','Take 2');"
+            "INSERT INTO clips(id,track_id,lane_id,kind,pos_ticks,length_ticks) VALUES"
+            "(81,22,301,'midi',0,11531520),(82,22,302,'midi',0,11531520);");
+    const auto takeOne = writeStream<NoteRecord>(FourCC::Notes, std::array{
+        NoteRecord{beat / 4, beat / 4, 1, 60, 100, 64, 1, NoteFlags::HasExpression, 10000, 0.f, 0},
+        NoteRecord{beat + beat / 4, beat / 4, 2, 62, 100, 64, 1, NoteFlags::HasExpression, 10000, 0.f, 0},
+    });
+    const auto takeTwo = writeStream<NoteRecord>(FourCC::Notes, std::array{
+        NoteRecord{beat / 4, beat / 4, 1, 64, 100, 64, 1, NoteFlags::HasExpression, 10000, 0.f, 0},
+        NoteRecord{beat / 2, beat / 2, 3, 65, 100, 64, 1, 0, 10000, 0.f, 0},
+        NoteRecord{beat + beat / 2, beat / 4, 2, 67, 105, 64, 1, NoteFlags::HasExpression, 10000, 0.f, 0},
+    });
+    ExpressionPoint point{};
+    point.value = 0.25f;
+    const auto keptPressure = writeStream<ExpressionPoint>(FourCC::Expression, std::array{point});
+    point.value = 0.50f;
+    const auto droppedPressure = writeStream<ExpressionPoint>(FourCC::Expression, std::array{point});
+    point.value = 0.75f;
+    const auto droppedTimbre = writeStream<ExpressionPoint>(FourCC::Expression, std::array{point});
+    point.value = 0.875f;
+    const auto keptTimbre = writeStream<ExpressionPoint>(FourCC::Expression, std::array{point});
+    check(store.putEventStream(81, "notes", takeOne) && store.putEventStream(82, "notes", takeTwo) &&
+              store.putNoteExpression(81, 1, pressure, keptPressure) &&
+              store.putNoteExpression(81, 2, pressure, droppedPressure) &&
+              store.putNoteExpression(82, 1, timbre, droppedTimbre) &&
+              store.putNoteExpression(82, 2, timbre, keptTimbre),
+          "comped MIDI fixture populates two full takes with notes and expression outside each comp slice");
+    const auto firstSlice = clip_edit::prepareTakeToMain(store, 22, 301, {0, 0}, {0, beat}, 48000);
+    const bool firstCommitted = firstSlice.ok && clip_edit::commitPrepared(store, firstSlice).ok;
+    check(firstCommitted, "comp the first MIDI slice onto the main lane");
+    if (!firstCommitted) return;
+    const auto secondSlice = clip_edit::prepareTakeToMain(store, 22, 302, {0, beat}, {0, 2 * beat}, 48000);
+    const bool secondCommitted = secondSlice.ok && clip_edit::commitPrepared(store, secondSlice).ok;
+    check(secondCommitted, "comp the second MIDI slice onto the main lane");
+    if (!secondCommitted) return;
+    const clip_edit::RangeSelection range{{22}, {0, 0}, {0, 2 * beat}};
+    const edit_plan::Options options{48000, {}};
+    const auto prepared = clip_edit::prepareMidiConsolidation(store, range, {}, options);
+    check(prepared.edit.ok && prepared.edit.requests.size() == 1,
+          ("Consolidate accepts comped MIDI clips whose out-of-window notes lie outside the clip slice: " +
+           prepared.edit.error).c_str());
+    if (!prepared.edit.ok)
+        return;
+    const auto rowsBefore = digestProject(store).text;
+    const auto committed = clip_edit::commitPrepared(store, prepared.edit);
+    const auto rowsAfter = digestProject(store).text;
+    check(committed.ok, ("Consolidate commits comped MIDI slices: " + committed.error).c_str());
+    if (!committed.ok)
+        return;
+    const auto merged = notes::captureNotes(store, prepared.clip);
+    std::string error;
+    const auto records = merged.records();
+    const auto first = records.size() == 2 ? notes::values(records[0], error) : std::nullopt;
+    const auto second = records.size() == 2 ? notes::values(records[1], error) : std::nullopt;
+    check(merged.ok && first && second && first->key == 60 && first->start == beat / 4 &&
+              second->key == 67 && second->start == beat + beat / 2,
+          "Consolidate keeps only audible notes inside each comp slice and drops outside take notes");
+    SQLite::Statement exprCount(db, "SELECT count(*) FROM note_expression WHERE clip_id=?");
+    exprCount.bind(1, prepared.clip);
+    const bool twoExpressions = exprCount.executeStep() && exprCount.getColumn(0).getInt() == 2;
+    check(first && second && twoExpressions && store.getNoteExpression(prepared.clip, first->id, pressure) == keptPressure &&
+              store.getNoteExpression(prepared.clip, second->id, timbre) == keptTimbre,
+          "Consolidate keeps expression only for retained notes and drops out-of-window expression");
+    check(History(store).undo().ok && digestProject(store).text == rowsBefore,
+          "one Undo of comped MIDI Consolidate restores every project row");
+    check(History(store).redo().ok && digestProject(store).text == rowsAfter,
+          "one Redo of comped MIDI Consolidate repeats every project row");
+    const bool restored = History(store).undo().ok;
+    check(restored, "restore the comped MIDI slices to verify boundary-straddling refusal");
+    if (!restored)
+        return;
+    const auto secondCompId = db.execAndGet("SELECT id FROM clips WHERE track_id=22 AND lane_id IS NULL AND pos_ticks=5765760").getInt64();
+    const auto straddling = writeStream<NoteRecord>(FourCC::Notes, std::array{
+        NoteRecord{beat / 4, beat / 4, 1, 64, 100, 64, 1, NoteFlags::HasExpression, 10000, 0.f, 0},
+        NoteRecord{beat / 2, beat, 9, 69, 100, 64, 1, 0, 10000, 0.f, 0},
+        NoteRecord{beat + beat / 2, beat / 4, 2, 67, 105, 64, 1, NoteFlags::HasExpression, 10000, 0.f, 0},
+    });
+    check(store.putEventStream(secondCompId, "notes", straddling), "add a note straddling the comp slice start");
+    const auto refused = clip_edit::prepareMidiConsolidation(store, range, {}, options);
+    check(!refused.edit.ok && refused.edit.error.find("trim notes at a source boundary") != std::string::npos,
+          "Consolidate still refuses a note that crosses a comp slice boundary");
+}
+
 void consolidateMidi() {
     Project project;
     auto &store = *project.store;
@@ -2947,4 +3039,4 @@ void loopedMidiSplitWrapsStartMarker() {
 }
 } // namespace
 
-int main(){try{pasteGrooveAndModulation();loopedMidiSplitWrapsStartMarker();authoredClipVolumeEnvelope();authoredManualFadeShapes();clipVolumeThroughFirstBeatWarp();selectedClipVolumeLevelMove();copyClipVolumeWindows();rawMoveOverlap();nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();manualFadeCommands();manualCrossfades();clipboardAndSplits();edgeFadesOnSplit();edgeFadesOnNewClips();edgeFadesOnTimeEdits();silenceAndCurves();rangeCommands();copySchemaWork();copyLinkWork();selectedTrackWork();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();consolidateMidiLeavesSlotClips();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();clipOwnedLaneDeletion();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{pasteGrooveAndModulation();loopedMidiSplitWrapsStartMarker();authoredClipVolumeEnvelope();authoredManualFadeShapes();clipVolumeThroughFirstBeatWarp();selectedClipVolumeLevelMove();copyClipVolumeWindows();rawMoveOverlap();nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();manualFadeCommands();manualCrossfades();clipboardAndSplits();edgeFadesOnSplit();edgeFadesOnNewClips();edgeFadesOnTimeEdits();silenceAndCurves();rangeCommands();copySchemaWork();copyLinkWork();selectedTrackWork();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();consolidateCompedMidi();consolidateMidiLeavesSlotClips();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();clipOwnedLaneDeletion();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

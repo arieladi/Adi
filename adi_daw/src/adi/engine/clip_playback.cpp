@@ -1481,10 +1481,15 @@ public:
         launchWide.resize(samples);
         launchReplaces.resize(static_cast<std::size_t>(maxFrames));
     }
+    [[nodiscard]] bool isRecording() const noexcept {
+        return recordingTracks && !recordingTracks->empty() &&
+            std::binary_search(recordingTracks->data(), recordingTracks->data() + recordingTracks->size(), track);
+    }
     void process(const NodeIo& io) noexcept override {
-        if(io.wide()) play<double>(io,io.out64);
-        else play<float>(io,io.out);
-        if (!launchAudio) return;
+        const bool recording = isRecording();
+        if(io.wide()) play<double>(io,io.out64,recording);
+        else play<float>(io,io.out,recording);
+        if (!launchAudio || recording) return;
         if (!launchDelay) {
             launchAudio->overlay(track, io);
         } else if (io.channels == channels && io.blockOffset >= 0 && io.frames >= 0 &&
@@ -1511,12 +1516,10 @@ public:
         launchDelay->mix(transport, io.blockOffset, io.frames, channelsOut.data(), launchReplaces.data(), output);
     }
     template <typename T>
-    void play(const NodeIo& io, T* const* out) noexcept {
+    void play(const NodeIo& io, T* const* out, bool recording) noexcept {
         SnapshotPublisher<PitchComparison>::AudioRead comparison(pitchComparisons);
         const auto* activeComparison = io.exporting ? nullptr : comparison.get();
         for(std::int32_t c=0;c<io.channels;++c) std::fill_n(out[c]+io.blockOffset,io.frames,T{0});
-        const bool recording = recordingTracks && !recordingTracks->empty() &&
-            std::binary_search(recordingTracks->data(), recordingTracks->data() + recordingTracks->size(), track);
         if(!transport.playing() || recording || (!clips.empty() && clips.front()->monitorInputOnly)){
             if(io.blockOffset==0) {
                 // Keep looking ahead while output is suppressed so playback can resume.
@@ -1871,10 +1874,16 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
         if (!known->second) impl_->unavailableMedia.insert(clipId);
     };
     auto ramBudget = kSessionResidentPcmBudget;
-    for(const auto& row:timelineClips(project->rows)) {
+    // The timeline is an ordered subsequence of the arrangement. Check skipped
+    // audio for the offline banner without opening a reader or blocking export.
+    const auto timeline = timelineClips(project->rows);
+    auto playing = timeline.begin();
+    for(const auto& row:project->rows.clips) {
+        const bool onTimeline = playing != timeline.end() && playing->id == row.id;
+        if (onTimeline) ++playing;
         if(row.kind!="audio") continue;
         const auto a=std::find_if(project->rows.audioClips.begin(),project->rows.audioClips.end(),[&](const auto& x){return x.clipId==row.id;});
-        if (row.muted) {
+        if (!onTimeline || row.muted) {
             if (a != project->rows.audioClips.end()) checkSkippedMedia(row.id, a->mediaId);
             continue;
         }

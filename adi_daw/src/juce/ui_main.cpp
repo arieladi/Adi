@@ -6543,7 +6543,7 @@ class AdiApplication final : public juce::JUCEApplication,
                     projectSave_->takeWarning = landed->message + " ";
                 root_->say(withWarning(std::exchange(startupTakeOpeningNotice_, {}), landed->message));
                 if (landed->ok && !landed->clips.empty())
-                    root_->selectClip(landed->clips.front());
+                    root_->selectLandedClips(landed->clips);
             }
             if (auto rendered = document_->takeTrackRenderStatus())
                 root_->say(std::move(*rendered));

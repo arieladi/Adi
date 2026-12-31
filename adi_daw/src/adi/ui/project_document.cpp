@@ -6853,7 +6853,6 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
                 timing.layout = node->controllerLayout.value_or(ControllerLayout::All);
                 timing.quantizeGrid = recordQuantizeGrids(node->recording);
             }
-            timing.monitor = session_.midiRecordMonitor(track);
         }
     }
     if ((!armed.audio.empty() || (midi && recordingRecoveryEnabled_ && recordFolder.empty())) &&
@@ -6874,14 +6873,6 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
             return false;
         }
     }
-    // A loop pass is corrected too: it reads the shared file the round trip later (loopPassPlacement).
-    // Delay compensation sends Main out the song's delay late (a slow device anywhere), and the player
-    // plays to what they hear: the input arrives that much later too (SC-694).
-    const auto *realized = session_.graph().current();
-    const auto *graph = session_.graph().currentGraph();
-    const std::int64_t songDelay = (graph && graph->delayCompensation()) ? graph->latencySamples() : 0;
-    spec.placementOffsetSamples = deviceLatencySamples + songDelay;
-    spec.songDelaySamples = songDelay; // it moves the audio, never the clip's start (recordingPlacementRange)
     spec.sampleRate = static_cast<std::uint32_t>(std::lround(engineRate_));
     spec.maxFrames = static_cast<std::uint32_t>(std::max<std::int32_t>(1, engineFrames_));
     spec.format = format;
@@ -6889,17 +6880,14 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
     spec.ringFrames = std::max<std::uint32_t>(spec.sampleRate * 2, spec.maxFrames * 8);
     for (const auto id : armed.audio) {
         if (const auto* input = stagedAudioInput(id)) {
-            const auto tap = realized ? realized->recordingTapFor(id, *input) : engine::kInvalidNode;
-            const std::int64_t tapDelay = (graph && graph->delayCompensation() && tap != engine::kInvalidNode)
-                ? graph->outputLatencyOf(tap).value_or(std::int64_t{0}) : 0;
-            spec.targets.push_back({id, {0, 1}, tapDelay, engine::RecordingSource::TrackTap, *input});
+            spec.targets.push_back({id, {0, 1}, std::nullopt, engine::RecordingSource::TrackTap, *input});
             continue;
         }
         const auto *track = current->findTrack(id);
         if (track && track->inputRef == kResamplingInput) {
             // Main is on the project's callback clock, the song's delay late. The hardware
             // input's round-trip correction does not apply to this stereo bus.
-            spec.targets.push_back({id, {0, 1}, songDelay, engine::RecordingSource::MainMix});
+            spec.targets.push_back({id, {0, 1}, std::nullopt, engine::RecordingSource::MainMix});
             continue;
         }
         const auto channels = track ? channelsForInput(track->inputRef, inputs) : std::span<const std::uint32_t>{};
@@ -6937,7 +6925,51 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
             spec.midi = std::move(mp);
         }
     }
+    std::vector<std::pair<std::int64_t, std::int64_t>> clearedAuditions;
+    clearedAuditions.reserve(armed.audio.size() + armed.midi.size());
+    const auto restoreAuditions = [&] {
+        for (const auto &[trackId, laneId] : clearedAuditions)
+            (void)session_.auditionTakeLane(*store_, trackId, laneId);
+    };
+    const auto clearAudition = [&](const std::vector<std::int64_t> &tracks) {
+        for (const auto id : tracks)
+            if (const auto lane = session_.auditionedTakeLane(id)) {
+                if (!session_.auditionTakeLane(*store_, id, 0))
+                    return false;
+                clearedAuditions.emplace_back(id, *lane);
+            }
+        return true;
+    };
+    if (!clearAudition(armed.audio) || !clearAudition(armed.midi)) {
+        error_ = "Recording did not start: " + session_.error();
+        restoreAuditions();
+        return false;
+    }
+    // Clearing a take audition can rebuild the graph. Read all recording
+    // clocks from that graph, after the last audition change.
+    // A loop pass is corrected too: it reads the shared file the round trip later (loopPassPlacement).
+    // Delay compensation sends Main out the song's delay late (a slow device anywhere), and the player
+    // plays to what they hear: the input arrives that much later too (SC-694).
+    const auto *realized = session_.graph().current();
+    const auto *graph = session_.graph().currentGraph();
+    const std::int64_t songDelay = (graph && graph->delayCompensation()) ? graph->latencySamples() : 0;
+    spec.placementOffsetSamples = deviceLatencySamples + songDelay;
+    spec.songDelaySamples = songDelay; // it moves the audio, never the clip's start (recordingPlacementRange)
+    for (auto &target : spec.targets) {
+        if (target.source == engine::RecordingSource::MainMix) {
+            target.placementOffsetSamples = songDelay;
+        } else if (target.source == engine::RecordingSource::TrackTap && target.trackTap) {
+            const auto tap = realized ? realized->recordingTapFor(target.trackId, *target.trackTap) : engine::kInvalidNode;
+            target.placementOffsetSamples = graph && graph->delayCompensation() && tap != engine::kInvalidNode
+                ? graph->outputLatencyOf(tap).value_or(std::int64_t{0}) : 0;
+        }
+    }
+    if (midi) {
+        for (std::size_t i = 0; i < armed.midi.size(); ++i)
+            midi->tracks[i].monitor = session_.midiRecordMonitor(armed.midi[i]);
+    }
     if (!spec.targets.empty() && !session_.startRecording(spec, why)) {
+        restoreAuditions();
         error_ = "Recording did not start: " + why;
         return false;
     }
@@ -6957,6 +6989,7 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
                 midi->recoveryOwnership = std::move(owned.owned.ownership);
                 midi->ownsRecoveryDir = true;
             } catch (const std::exception &failure) {
+                restoreAuditions();
                 error_ = std::string("Recording recovery could not be prepared. ") + failure.what();
                 return false;
             }
@@ -6970,6 +7003,7 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
             landing_ = true;
             captureReady_.store(true, std::memory_order_release);
         }
+        restoreAuditions();
         error_ = "MIDI recording did not start: " + why;
         return false;
     }
@@ -6984,6 +7018,7 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
         }
         cancelTake_ = true;
         landing_ = true;
+        restoreAuditions();
         error_ = "Transport command queue is full";
         return false;
     }

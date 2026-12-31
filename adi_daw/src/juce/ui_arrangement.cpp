@@ -1550,6 +1550,7 @@ void ArrangementView::applyView() {
     geometry.meters = &reader().meters();
     refreshTree();
     leaveOut();
+    clearHiddenTakeState();
     // A title being renamed stays on its track, wherever the new rows put it.
     if (headers.renaming() != 0)
         headers.beginRename(headers.renaming(), false);
@@ -1631,6 +1632,30 @@ void ArrangementView::firstShownIfHidden() {
             break;
         }
 }
+void ArrangementView::clearHiddenTakeState() {
+    const bool arrangementHidden = root.state().mixView && !root.state().mixViewDetached;
+    const auto open = [this, arrangementHidden](std::int64_t track) {
+        if (arrangementHidden)
+            return false;
+        const auto *target = reader().findTrack(track);
+        return target != nullptr && geometry.takeLanesOpen(*target);
+    };
+    if (takeSelection && !open(takeSelection->track))
+        takeSelection.reset();
+    if (takeHeaderTarget && !open(takeHeaderTarget->track))
+        takeHeaderTarget.reset();
+    std::vector<std::int64_t> hidden;
+    for (const auto &entry : auditionedTakes)
+        if (!open(entry.first))
+            hidden.push_back(entry.first);
+    for (const auto track : hidden)
+        if (const auto audition = auditionedTakes.find(track); audition != auditionedTakes.end()) {
+            if (reader().findTrack(track) == nullptr)
+                auditionedTakes.erase(audition);
+            else
+                toggleTakeAudition(track, audition->second);
+        }
+}
 void ArrangementView::chooseView(std::int64_t group) {
     root.state().viewGroup = group;
     applyView();
@@ -1708,6 +1733,7 @@ void ArrangementView::toggleFold(std::int64_t track) {
         auto &folded = geometry.foldedTracks;
         if (folded.erase(track) == 0)
             folded.insert(track);
+        clearHiddenTakeState();
         geometry.scrollY = std::min(geometry.scrollY, geometry.maxScroll(reader()));
         changed();
         return;
@@ -1716,6 +1742,7 @@ void ArrangementView::toggleFold(std::int64_t track) {
     if (folded.erase(track) == 0)
         folded.insert(track);
     leaveOut();
+    clearHiddenTakeState();
     // Live keeps the selection in sight: a track folded away gives it to its group.
     if (!geometry.shown(geometry.selection.track) && geometry.shown(track)) {
         geometry.selection.track = track;
@@ -3572,7 +3599,12 @@ bool FadeEditorPanel::done() {
         std::erase_if(prepared->requests, [](const OpRequest &request) {
             return request.opType == "clip.setFades" && !request.payload.contains("in") && !request.payload.contains("out");
         });
+        std::vector<OpRequest> splices;
         for (auto &op : cross) {
+            if (op.opType == "arranger.splice") {
+                splices.push_back(std::move(op));
+                continue;
+            }
             const auto same = std::ranges::find_if(prepared->requests, [&op](const OpRequest &kept) {
                 return kept.opType == op.opType && kept.payload.contains("id") && kept.payload.at("id") == op.payload.at("id");
             });
@@ -3584,6 +3616,13 @@ bool FadeEditorPanel::done() {
                 if (op.payload.contains(key))
                     same->payload[key] = std::move(op.payload[key]);
         }
+        const bool hasSplice = !splices.empty();
+        if (hasSplice) {
+            splices.reserve(splices.size() + prepared->requests.size());
+            for (auto &request : prepared->requests)
+                splices.push_back(std::move(request));
+            prepared->requests = std::move(splices);
+        }
         // A clip's fade in and fade out never overlap: the fades written together are checked against each
         // other and the clip's length (each part was fitted against the other side as it was stored).
         if (const auto now = r->current())
@@ -3593,6 +3632,17 @@ bool FadeEditorPanel::done() {
                 const auto *clip = fadeEditorClip(*now, request.payload.at("id").get<std::int64_t>());
                 if (clip == nullptr)
                     continue;
+                auto clipStart = clip->posTicks;
+                auto clipEnd = clip->posTicks + clip->lengthTicks;
+                if (hasSplice) {
+                    for (const auto &pair : pairs_) {
+                        if (pair.earlier == clip->id)
+                            clipEnd = std::max(clipEnd, pair.window.end);
+                        if (pair.later == clip->id)
+                            clipStart = std::min(clipStart, pair.window.begin);
+                    }
+                }
+                const auto clipLength = clipEnd - clipStart;
                 const auto peak = [&](bool sideIn) -> std::int64_t {
                     const char *key = sideIn ? "in" : "out";
                     if (request.payload.contains(key) && request.payload.at(key).contains("ticks") &&
@@ -3600,7 +3650,7 @@ bool FadeEditorPanel::done() {
                         return request.payload.at(key).at("ticks").get<std::int64_t>();
                     return fadeHandles(*clip, sideIn).peakTicks;
                 };
-                if (peak(true) + peak(false) > clip->lengthTicks) {
+                if (peak(true) + peak(false) > clipLength) {
                     r->say(cross.empty() ? "The fade in and the fade out would overlap on one clip: shorten one of them."
                                          : "The fade and the crossfade would overlap on one clip: shorten the fade or the crossfade.");
                     return false;
@@ -4118,11 +4168,12 @@ void ArrangementView::showAutoFades(std::optional<std::int64_t> track) {
         heldAutoFades_ = std::move(panel); // no window to call out from (a test): kept here until the next
 }
 bool ArrangementView::canDeleteTakeHeader() const {
-    if (!takeHeaderTarget || takeHeaderTarget->lane <= 0)
+    if (!takeHeaderTarget || takeHeaderTarget->lane <= 0 ||
+        (root.state().mixView && !root.state().mixViewDetached))
         return false;
     const auto snapshot = root.current();
     const auto *track = snapshot ? snapshot->findTrack(takeHeaderTarget->track) : nullptr;
-    return supportsTakeLanes(track) && !track->frozen && track->frozenByGroup == 0 &&
+    return supportsTakeLanes(track) && geometry.takeLanesOpen(*track) && !track->frozen && track->frozenByGroup == 0 &&
            std::ranges::any_of(track->takeLanes, [lane = takeHeaderTarget->lane](const auto &candidate) {
                return candidate.id == lane;
            });
@@ -10566,16 +10617,19 @@ void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
         const bool primary = e.mods == juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier) &&
                              e.getNumberOfClicks() == 1;
         const bool drawing = view.root.drawMode();
+        const engine::ClipNode *hitClip = nullptr;
+        for (const auto &clip : take->track->takeClips)
+            if (clip->laneId == take->lane->id && anchor >= clip->posTicks &&
+                anchor - clip->posTicks < clip->lengthTicks)
+                hitClip = clip.get();
         if (!keepRange) {
             view.takeSelection = ArrangementView::TakeSelection{take->track->id, take->lane->id, anchor, anchor};
-            for (const auto &clip : take->track->takeClips)
-                if (clip->laneId == take->lane->id && anchor >= clip->posTicks &&
-                    anchor - clip->posTicks < clip->lengthTicks) {
-                    view.takeSelection->start = clip->posTicks;
-                    view.takeSelection->end = clip->posTicks + clip->lengthTicks;
-                    if (primary && !drawing && clip->audio)
-                        wholeAudioClip = clip->id;
-                }
+            if (hitClip) {
+                view.takeSelection->start = hitClip->posTicks;
+                view.takeSelection->end = hitClip->posTicks + hitClip->lengthTicks;
+                if (primary && !drawing && hitClip->audio)
+                    wholeAudioClip = hitClip->id;
+            }
         }
         if (!contextMenuPress_)
             takeGesture_ = TakeGesture{take->track->id, take->lane->id, anchor,
@@ -10595,6 +10649,14 @@ void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
                     if (safe)
                         safe->view.copyTakeSelectionToMain();
                 });
+            if (hitClip && hitClip->audio && view.root.clipMediaOffline(*hitClip) &&
+                hitClip->audio->mediaInfo && view.root.locateClipMedia) {
+                const auto clipId = hitClip->id;
+                menu.addItem("Locate Missing Sample...", [safe = SafePointer<ArrangementCanvas>(this), clipId] {
+                    if (safe && safe->view.root.locateClipMedia)
+                        safe->view.root.locateClipMedia(clipId);
+                });
+            }
             view.presentContextMenu(localPointToGlobal(e.getPosition()), false, nullptr, std::move(menu));
         }
         view.root.mark(DirtySet::Status);
