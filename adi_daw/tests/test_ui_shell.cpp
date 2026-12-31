@@ -47386,6 +47386,17 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
         interruption.answer(true);
         interruption.answer(true);
         check(proceeded == 2, "cancelling the export proceeds exactly once");
+        check(!interruption.request(true, proceed) && proceeded == 2,
+              "repeating Quit or Open while export cancellation unwinds does not ask a second time");
+        interruption.settled();
+        check(interruption.request(true, proceed) && proceeded == 2,
+              "after the export finishes, a later export can ask again");
+        interruption.settled();
+        interruption.answer(true);
+        check(proceeded == 2, "a stale prompt answer after export completion does not run the deferred action");
+        check(!interruption.request(true, true, proceed) && proceeded == 3,
+              "an export already cancelling from its own Cancel button queues the action without asking Keep Exporting");
+        interruption.settled();
 
         PluginStateQuit stateQuit;
         int captures = 0, exits = 0;

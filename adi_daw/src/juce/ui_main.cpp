@@ -1670,6 +1670,8 @@ class AdiApplication final : public juce::JUCEApplication,
             }
             audioExport_.reset();
         }
+        exportInterruption_.settled();
+        exportInterruptionPrompt_.close();
         if (exportPage_) {
             if (!completion.output.empty())
                 exportPage_->showWritten(completion);
@@ -1686,6 +1688,8 @@ class AdiApplication final : public juce::JUCEApplication,
     void stopRender() {
         requestAudioExportCancel();
         afterAudioExport_ = {};
+        exportInterruption_.settled();
+        exportInterruptionPrompt_.close();
         renderAlive_->store(false);
         if (render_.joinable()) {
             renderHost_->wait(renderDone_);
@@ -1697,11 +1701,14 @@ class AdiApplication final : public juce::JUCEApplication,
     }
     void confirmExportInterruption(const juce::String &action, std::function<void()> proceed) {
         const std::weak_ptr<render::HeavyJobLease> interrupted = audioExport_ ? audioExport_->lease : nullptr;
-        if (!exportInterruption_.request(audioExport_.has_value(), [this, interrupted, proceed = std::move(proceed)]() mutable {
+        const bool cancelling = audioExport_ && audioExport_->lease->stopToken().stop_requested();
+        if (!exportInterruption_.request(audioExport_.has_value(), cancelling,
+                                         [this, interrupted, proceed = std::move(proceed)]() mutable {
                 if (audioExport_ && audioExport_->lease == interrupted.lock()) {
                     afterAudioExport_ = std::move(proceed);
                     requestAudioExportCancel();
                 } else {
+                    exportInterruption_.settled();
                     proceed();
                 }
             }))
@@ -1716,8 +1723,8 @@ class AdiApplication final : public juce::JUCEApplication,
                                  .withButton(juce::MessageBoxButtonOptions("Cancel Export and Continue", 1)
                                                  .withRole(juce::MessageBoxButtonRole::destroy))
                                  .withAssociatedComponent(exportWindow_.get());
-        exportInterruptionPrompt_ = juce::AlertWindow::showScopedAsync(options, [this](int answer) {
-            if (juce::JUCEApplicationBase::getInstance() == this)
+        exportInterruptionPrompt_ = juce::AlertWindow::showScopedAsync(options, [this, interrupted](int answer) {
+            if (juce::JUCEApplicationBase::getInstance() == this && audioExport_ && audioExport_->lease == interrupted.lock())
                 exportInterruption_.answer(answer == 1);
         });
     }
@@ -2527,7 +2534,7 @@ class AdiApplication final : public juce::JUCEApplication,
         importStop_.request_stop();
         if (import_.joinable())
             import_.join();
-        exportInterruption_.answer(false);
+        exportInterruption_.settled();
         exportInterruptionPrompt_.close();
         pluginStateQuit_.answer(false);
         pluginStateQuitPrompt_.close();
