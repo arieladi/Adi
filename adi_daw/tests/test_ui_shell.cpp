@@ -58408,6 +58408,28 @@ void settingsAvailabilityAndTestTone(const std::filesystem::path &dir) {
               "SC-08: library.maxResults = 0 restores all matching Browser search results");
         sc08Commands.detach(sc08Root);
     }
+    // SC-08: live settings with working consumers are active and editable in Settings.
+    panel.find("Value box");
+    const auto *valueBoxSetting = settings::find("lookfeel.valueBoxMode");
+    check(valueBoxSetting && available("lookfeel.valueBoxMode") &&
+              panel.change(*valueBoxSetting, "text") && settings.get("lookfeel.valueBoxMode") == "text" &&
+              panel.change(*valueBoxSetting, "drag") && settings.get("lookfeel.valueBoxMode") == "drag",
+          "SC-08: lookfeel.valueBoxMode is active and editable in Settings");
+    panel.find("Loop/Warp Short Samples");
+    const auto *shortSampleSetting = settings::find("record.shortSampleMode");
+    check(shortSampleSetting && available("record.shortSampleMode") &&
+              panel.change(*shortSampleSetting, "warpedLoop") &&
+              settings.get("record.shortSampleMode") == "warpedLoop" &&
+              panel.change(*shortSampleSetting, "auto") && settings.get("record.shortSampleMode") == "auto",
+          "SC-08: record.shortSampleMode is active and editable in Settings");
+    panel.find("Transient sensitivity");
+    const auto *transientSetting = settings::find("editing.transientSensitivity");
+    check(transientSetting && available("editing.transientSensitivity") &&
+              panel.change(*transientSetting, std::int64_t{75}) &&
+              settings.get("editing.transientSensitivity") == 75 &&
+              panel.change(*transientSetting, std::int64_t{50}) &&
+              settings.get("editing.transientSensitivity") == 50,
+          "SC-08: editing.transientSensitivity is active and editable in Settings");
 }
 // The keyboard into the session (N60's window half): the feed drains every port's ring on the
 // audio thread, in time order across ports, each event stamped in the block's stream samples.
