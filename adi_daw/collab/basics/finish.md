@@ -4190,3 +4190,7 @@ CLAIMED SC-734, recorder, 2026-12-31 · Edit the tempo inside a ramp at the play
 ## Clip View loop and shared properties · Codex Pro inspector · 2026-12-31
 
 CLAIMED SC-776, inspector, 2026-12-31 · Check Set Loop Length while off, loop eligibility, mixed selection and shared Start, End, Position, Length, Warp, Gain and Pitch edits. Live 12 §§8.2.1, 8.9 and 8.13. Plan 210 source and 200 test lines.
+
+## Arrangement automation lanes · Codex Pro inspector · 2026-12-31
+
+CLAIMED SC-778, inspector, 2026-12-31 · Check inactive envelopes, lane controls and menus, resizing and folding, drag readouts, envelope shortcuts and Undo feedback against Live 12 §§25.3–25.5 and 41.7. Plan 310 source and 230 test lines.
