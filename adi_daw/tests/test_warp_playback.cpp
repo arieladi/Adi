@@ -900,15 +900,65 @@ void audioClipEnvelopeHistory() {
     check(save() && saved(7).points.empty() && history.undo().ok && saved(7).id==before.id,
           "SC-217: clearing and undoing an envelope restores its row");
 }
+void reversedGroovePhase() {
+    // An odd number of divisions puts the audible offbeat on an even
+    // division in the file. Its frame is deliberately far from the grid.
+    Fixture f;
+    const auto& swing = groove::swings().at(-5);
+    const std::vector<WarpMarker> original{{0,0},{1800,q/4},{7750,q/2},{12000,3*q/4}};
+    auto expected = original;
+    expected[2].tick = 3*q/4 - swing.notes.back().start_ticks;
+    {
+        auto& db = f.store->db();
+        test::applyGrooves(db);
+        const auto bytes = audio::writeWarpMap(original,12000).bytes;
+        SQLite::Statement update(db,"UPDATE audio_clips SET reverse=1,warp_markers=?");
+        update.bind(1,bytes.data(),static_cast<int>(bytes.size()));
+        update.exec();
+        OpRequest add;
+        add.opType = "groove.set";
+        add.payload = groove::edit(1,swing);
+        if (!OpJournal(*f.store).commit(add).ok) throw std::runtime_error("add reverse groove");
+        db.exec("INSERT INTO clip_grooves VALUES(7,1)");
+    }
+    const auto markers = [](const rows::Model& model) {
+        return audio::readWarpMap(*model.audioClips.at(0).warpMarkers,12000).markers;
+    };
+    auto projected = rows::readModel(*f.store);
+    auto pool = groove::read(f.store->db());
+    pool.amount = 0;
+    clip_edit::projectAudioGrooves(projected,pool);
+    check(markers(projected)==original,"SC-755: zero swing preserves both axes of an asymmetric file map");
+    clip_edit::projectAudioGrooves(projected,groove::read(f.store->db()));
+    check(markers(projected)==expected,"SC-755: the first audible offbeat controls swing on an odd division count");
+    const auto edit = clip_edit::prepareCommitGroove(*f.store,7,48000);
+    if (!edit.ok || !clip_edit::commitPrepared(*f.store,edit).ok || !f.store->close())
+        throw std::runtime_error("commit reversed groove");
+    f.store.reset();
+    StoreError error{};
+    f.store = Store::open(f.temporary.path()/"song.adi",error);
+    if (!f.store) throw std::runtime_error("reopen reversed groove");
+    check(markers(rows::readModel(*f.store))==expected && groove::read(f.store->db()).assignments.empty(),
+          "SC-755: Commit reopens with the exact projected anchors in file order");
+    check(History(*f.store).undo().ok && groove::read(f.store->db()).forClip(7) &&
+          markers(rows::readModel(*f.store))==original && History(*f.store).redo().ok &&
+          markers(rows::readModel(*f.store))==expected,
+          "SC-755: Undo and Redo after reopen preserve the reversed groove phase");
+}
 void grooveAudio() {
-    const auto render = [](bool assign, bool written, bool warp, bool sparse = false) {
+    reversedGroovePhase();
+    const auto render = [](bool assign, bool written, bool warp, bool sparse = false, bool reverse = false) {
         Fixture f;
         auto& db = f.store->db();
         test::applyGrooves(db);
         db.exec("UPDATE audio_clips SET warp_mode='re-pitch'");
         if (!warp) db.exec("UPDATE audio_clips SET warp_enabled=0");
         const auto& swing = groove::swings().at(-5);
-        const auto odd = written ? swing.notes.back().start_ticks : q/4;
+        if (reverse) db.exec("UPDATE audio_clips SET reverse=1");
+        const auto swung = swing.notes.back().start_ticks;
+        // The stored map runs in file order. Its last offbeat is the first one played in reverse.
+        const auto fileOffbeat = reverse ? q/2-swung : swung;
+        const auto odd = written ? fileOffbeat : q/4;
         const auto map = audio::writeWarpMap(sparse ? std::vector<WarpMarker>{{0,0},{12000,q}} :
             std::vector<WarpMarker>{{0,0},{3000,odd},{6000,q/2},{9000,q/2+odd},{12000,q}},12000);
         SQLite::Statement update(db,"UPDATE audio_clips SET warp_markers=?");
@@ -932,8 +982,11 @@ void grooveAudio() {
                   "SC-240: audio Commit assigns None");
             const auto audioRows = rows::readModel(*f.store).audioClips;
             const auto changed = audio::readWarpMap(*audioRows.at(0).warpMarkers,12000);
-            check(changed && changed.markers.size()==5 && changed.markers[1].tick==swing.notes.back().start_ticks &&
-                  History(*f.store).undo().ok && groove::read(db).forClip(7) &&
+            check(changed && changed.markers.size()==5 && changed.markers[1].tick==fileOffbeat &&
+                  changed.markers[3].tick==q/2+fileOffbeat,
+                  reverse ? "SC-755: Commit stores reversed swing in file order"
+                          : "SC-240: Commit writes both forward offbeats");
+            check(History(*f.store).undo().ok && groove::read(db).forClip(7) &&
                   db.execAndGet("SELECT hex(warp_markers) FROM audio_clips").getString()==before,
                   "SC-240: audio Commit writes heard anchors and Undo restores both");
         }
@@ -945,6 +998,11 @@ void grooveAudio() {
     check(straight != expected && expected == heard,
           "SC-240: a live groove sounds like moving the two offbeat Warp markers");
     check(render(true,false,true,true)==expected, "SC-240: a two-anchor source gains offbeat Warp markers");
+    const auto backward = render(false,true,true,false,true);
+    check(backward != render(false,false,true,false,true) && render(true,false,true,false,true)==backward,
+          "SC-755: swing delays the audible offbeats on a reversed clip");
+    check(render(true,false,true,true,true)==backward,
+          "SC-755: the two-anchor reversed clip also swings from its first audible beat");
     check(render(true,false,false) == render(false,false,false),
           "SC-240: Warp off bypasses the assignment");
 }

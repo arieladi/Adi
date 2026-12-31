@@ -458,11 +458,20 @@ PreparedEdit prepareWarpMapEdit(Store& store,std::int64_t clipId,double referenc
 }
 }
 namespace {
+// SC-755. The stored map runs from the head of the file. Reflect both
+// axes before finding the first audible division, then reflect back for storage.
+void reflectGrooveMap(std::vector<WarpMarker>& points) {
+    const auto last = points.back();
+    std::reverse(points.begin(),points.end());
+    for (auto& marker : points)
+        marker = {last.sourceFrame-marker.sourceFrame,last.tick-marker.tick};
+}
 // One map builder for audition and Commit. Retain each authored source frame.
 // A sparse two-anchor loop also needs interior divisions on which to hear swing.
 void applyGroove(std::vector<WarpMarker>& points, const groove::Pattern& pattern,
-                 std::int64_t clip, double amount) {
+                 std::int64_t clip, double amount, bool reverse) {
     if (points.size()<2) return;
+    if (reverse) reflectGrooveMap(points);
     const auto grid = pattern.base;
     if (points.back().tick / grid > 1000000) throw std::runtime_error("Groove grid exceeds the Warp marker limit");
     std::vector<WarpMarker> expanded;
@@ -491,6 +500,7 @@ void applyGroove(std::vector<WarpMarker>& points, const groove::Pattern& pattern
         marker.tick = newTick;
     }
     if (moved) points = std::move(expanded);
+    if (reverse) reflectGrooveMap(points);
 }
 }
 void projectAudioGrooves(rows::Model& model, const groove::Pool& pool) {
@@ -501,7 +511,7 @@ void projectAudioGrooves(rows::Model& model, const groove::Pool& pool) {
         const auto frames = static_cast<std::uint64_t>(row.srcLenFrames);
         auto map = audio::readWarpMap(*row.warpMarkers,frames);
         if (!map || map.futureLayout) continue;
-        applyGroove(map.markers,*pattern,row.clipId,pool.amount);
+        applyGroove(map.markers,*pattern,row.clipId,pool.amount,row.reverse);
         auto bytes = audio::writeWarpMap(map.markers,frames);
         if (!bytes) throw std::runtime_error("Invalid groove Warp map");
         row.warpMarkers = std::move(bytes.bytes);
@@ -580,8 +590,8 @@ PreparedEdit prepareCommitGroove(Store& store,std::int64_t clip,double reference
         if (!row || !row->at("alias_of").is_null()) throw std::runtime_error("Choose an independent clip.");
         if (row->at("kind")=="audio") {
             result = prepareWarpMapEdit(store,clip,referenceRate,"Commit Groove",
-                [&](auto& markers,const Payload&,Payload&,edit::RowEdits&) {
-                    applyGroove(markers,*pattern,clip,pool.amount);
+                [&](auto& markers,const Payload& source,Payload&,edit::RowEdits&) {
+                    applyGroove(markers,*pattern,clip,pool.amount,integer(source,"reverse")!=0);
                 });
             if (!result.ok) return result;
         } else {
