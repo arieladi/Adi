@@ -420,7 +420,8 @@ void Launcher::applyUser(const LaunchRequest& request, const LaunchBlock& block,
     // boundary must remain paired with that published timing generation.
     if (userScene_ && userScene_->preparedToken &&
         (request.kind == LaunchRequestKind::ScenePress || request.kind == LaunchRequestKind::CancelScene ||
-         (request.kind == LaunchRequestKind::BackToArrangement && !request.track)))
+         (request.kind == LaunchRequestKind::BackToArrangement && !request.track &&
+          request.preparedSceneToken < userScene_->preparedToken)))
         return;
     switch (request.kind) {
     case LaunchRequestKind::CancelScene:
@@ -456,17 +457,29 @@ void Launcher::applyUser(const LaunchRequest& request, const LaunchBlock& block,
     case LaunchRequestKind::BackToArrangement: {
         const auto grid = backToArrangementIsImmediate ? LaunchQuantization::None : block.global;
         const Pending back{Action::Arrangement,gridForPress(block,grid,now),0,0,1.0f,grid,false,0,false,admission_};
+        const auto preparedThrough = request.track
+            ? std::max({request.preparedSceneToken,
+                        block.preparedScene ? block.preparedScene->token : std::uint64_t{0},
+                        userScene_ ? userScene_->preparedToken : std::uint64_t{0}})
+            : request.preparedSceneToken;
         const auto handBack = [&](Track& track) {
             track.user.reset();
             track.gateStop.reset();
+            track.follow.reset();
+            track.repeat.reset();
+            track.sceneFollow.reset();
+            track.dueScene.reset();
+            track.stoppedPreparedThrough = std::max(track.stoppedPreparedThrough,preparedThrough);
             // A later, quantized slot press must leave Arrangement audible
             // from this immediate hand-back until its own due sample.
             track.back = back;
         };
         if (request.track) handBack(*findTrack(*request.track));
         else {
-            userScene_.reset();
+            if (userScene_ && !userScene_->preparedToken) userScene_.reset();
+            stoppedPreparedAllThrough_ = std::max(stoppedPreparedAllThrough_,preparedThrough);
             cancelSceneFollow();
+            if (preparedThrough) stopAllSuppressesSceneFollow_ = true;
             for (auto& track : std::span(activeTracks_,trackCount_)) handBack(track);
         }
         return;

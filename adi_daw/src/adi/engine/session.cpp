@@ -5637,17 +5637,18 @@ bool Session::postLaunchGesture(std::span<const LaunchRequest> requests) noexcep
     for (const auto& request : requests)
         if (request.kind == LaunchRequestKind::ScenePress && request.scene && timing->launchAudio->sceneClock(*request.scene))
             return false;
-    const auto stops = [](const LaunchRequest& request) {
-        return request.kind == LaunchRequestKind::StopTrack || request.kind == LaunchRequestKind::StopAll;
+    const auto cancelsPrepared = [](const LaunchRequest& request) {
+        return request.kind == LaunchRequestKind::StopTrack || request.kind == LaunchRequestKind::StopAll ||
+            request.kind == LaunchRequestKind::BackToArrangement;
     };
     if (timing->preparedScene && timing->preparedScene->token > launchAudioDriver_->performedSceneToken() &&
-        std::ranges::any_of(requests, stops)) {
+        std::ranges::any_of(requests, cancelsPrepared)) {
         std::array<LaunchRequest, LaunchGestureQueue::capacity> stamped;
         if (requests.size() > stamped.size()) return false;
         const auto gesture = std::span(stamped).first(requests.size());
         std::ranges::copy(requests, gesture.begin());
         for (auto& request : gesture)
-            if (stops(request)) request.preparedSceneToken = timing->preparedScene->token;
+            if (cancelsPrepared(request)) request.preparedSceneToken = timing->preparedScene->token;
         return launchAudioDriver_->post(gesture);
     }
     return launchAudioDriver_->post(requests);
@@ -5658,10 +5659,13 @@ bool Session::submitLaunchGesture(std::span<const LaunchRequest> requests) {
     const auto* timing = dynamic_cast<const TimingView*>(graph_.currentTransportState());
     if (!launchAudioDriver_ || !timing || !timing->launchAudio) return false;
     const auto* store = adi::detail::appliedSourceStore(appliedSource_);
-    if (requests.size() == 1 && requests.front().kind == LaunchRequestKind::StopAll && sceneClockPending()) {
+    const bool cancelAllPrepared = requests.size() == 1 &&
+        (requests.front().kind == LaunchRequestKind::StopAll ||
+         (requests.front().kind == LaunchRequestKind::BackToArrangement && !requests.front().track));
+    if (cancelAllPrepared && sceneClockPending()) {
         if (requests.front().incarnation != timing->launchAudio->incarnation() ||
             !postLaunchGesture(requests)) return false;
-        // Keep the stop queued even when the clock has reached its publish deadline.
+        // Keep the stop or hand-back queued even when the clock has reached its publish deadline.
         if (store) (void)cancelPreparedScene(*store, preparedScene_->scene);
         return true;
     }
