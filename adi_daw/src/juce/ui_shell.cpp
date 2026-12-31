@@ -4726,17 +4726,13 @@ bool AdiRootComponent::deleteTempoSpan(std::int64_t begin, std::int64_t end, con
     if (!snapshot || !snapshot->songTempo)
         return false;
     std::vector<std::uint64_t> remove;
-    std::vector<engine::AutomationPointNode> join;
     for (const auto &point : snapshot->songTempo->envelopes.front()->points) {
         if (point.time >= end)
             break;
-        if (point.time < begin) {
-            if (point.id)
-                join.assign(1, {point.id, point.time, point.value});
-        } else if (point.id)
+        if (point.time >= begin && point.id)
             remove.push_back(point.id);
     }
-    return remove.empty() || editSongTempo(std::move(join), std::move(remove), label);
+    return remove.empty() || editSongTempo({}, std::move(remove), label);
 }
 
 bool AdiRootComponent::deleteAutomationRange() {

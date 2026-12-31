@@ -53253,6 +53253,18 @@ void songTempoEnvelope(AppCommands &commands, const std::filesystem::path &dir) 
               root.current()->tempo->events.front().curve == 2 && root.current()->tempo->events.front().tension != 0. &&
               root.current()->automationLanes.size() == count,
           "SC-547: a fitted freehand bend uses the map's own curve and tension with no automation row");
+    // Deleting a Song Tempo selection must not overwrite the preceding breakpoint's Step/Bezier shape.
+    check(root.setTempoChange(4 * beat, "120") && root.setTempoChange(8 * beat, "140") &&
+              root.setTempoChange(12 * beat, "100") && selectTempo(),
+          "author stepped Song Tempo events across bars 2, 3 and 4");
+    canvas.selectAutomationSpan(7 * beat, 9 * beat);
+    check(root.deleteAutomationRange() && !pointAt(8 * beat) &&
+              root.current()->tempo->bpmAt(6 * beat) == 120. &&
+              root.current()->tempo->bpmAt(8 * beat) == 120. &&
+              root.current()->tempo->bpmAt(10 * beat) == 120. &&
+              root.current()->tempo->bpmAt(12 * beat) == 100. &&
+              undoTempo() && pointAt(8 * beat),
+          "deleting a Song Tempo span preserves the preceding Step curve instead of creating a ramp");
 }
 void automationChooserControls(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
