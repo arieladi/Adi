@@ -151,13 +151,24 @@ std::int64_t wrapSource(const LaunchSlot& slot, std::int64_t position) noexcept 
     return position;
 }
 
+// A Start marker inside the loop can follow the current position after a wrap.
+// Count the elapsed part on each side of that wrap in ticks or source frames.
+std::int64_t legatoElapsed(std::int64_t position, std::int64_t start,
+                           std::int64_t loopBegin, std::int64_t loopEnd) noexcept {
+    if (position >= start) return position - start;
+    if (loopBegin < 0 || position < loopBegin || start >= loopEnd) return 0;
+    return (loopEnd - start) + (position - loopBegin);
+}
+
 std::int64_t launchSourceTick(const LaunchSlot& target, const LaunchSlot* previous,
                              std::int64_t previousSourceTick) noexcept {
     auto position = target.startTick;
     if (previous && target.legato && previous->clip != target.clip) {
         const auto previousPosition = wrapSource(*previous,previousSourceTick);
         position = legatoUsesPreviousClipRelativePosition
-            ? add(target.startTick,std::max<std::int64_t>(0,previousPosition - previous->startTick)) : previousPosition;
+            ? add(target.startTick,legatoElapsed(previousPosition, previous->startTick,
+                                                 previous->loopStartTick, previous->loopEndTick))
+            : previousPosition;
     }
     position = wrapSource(target,position);
     return position < sourceEnd(target) ? position : target.startTick;
@@ -176,7 +187,8 @@ LaunchSourceCue launchSourceCue(const LaunchSlot& target, const LaunchSlot* prev
     auto frame = first.startFrame;
     if (previousFrame >= 0 && previous->physicalStartFrame >= 0) {
         frame = legatoUsesPreviousClipRelativePosition
-            ? add(first.startFrame,std::max<std::int64_t>(0,previousFrame - previous->physicalStartFrame))
+            ? add(first.startFrame,legatoElapsed(previousFrame, previous->physicalStartFrame,
+                                                 previous->physicalLoopBeginFrame, previous->physicalLoopEndFrame))
             : std::max(first.startFrame,previousFrame);
         if (frame >= first.endFrame)
             frame = target.physicalLoopEndFrame ? loop.startFrame + (frame - loop.endFrame) % loop.length() : first.startFrame;
