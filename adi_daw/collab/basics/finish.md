@@ -3778,3 +3778,22 @@ CLAIMED SC-1302, core-1, 31 December 2026. Plan 95 lines on codex/session-day-wi
 CLAIMED SC-1305, core-1, 31 December 2026. Plan 95 lines on codex/session-day-window.
 CLAIMED SC-1306, core-1, 31 December 2026. Plan 205 lines on codex/session-day-window.
 CLAIMED SC-1307, core-1, 31 December 2026. Plan 110 lines on codex/session-day-window.
+
+## Sound cards and MIDI devices · Codex Pro recorder · 31 December 2026
+J138 planned +1150 / -110 together. Per-row plans below count the incoming patches before the register. Final counts include the row and tests in each commit.
+SC-860 · testUnsupportedFormatSilencesAndPreservesState and unusableFormatSaid · planned +153 / -9, final +197 / -15. Silence until a valid prepare, preserve the clock and finish stopped takes.
+SC-861 · deviceOutputGrantPublication · planned +27 / -5, final +36 / -4. Restore selected outputs after a driver restart.
+SC-862 · adi_ui_shell_tests MIDI port table · planned +17 / -7, final +33 / -7. Enable input Remote and retain output and Sync restrictions.
+SC-863 · replugRestoresSavedFormatAndChannels · planned +101 / -9, final +119 / -9. Restore a returned input or output even when no device is open.
+SC-864 · combinedDriverPreservesInputsAndConfig · planned +83 / -4, final +115 / -12. Keep combined inputs, labels and permission through setup edits.
+SC-865 · detachedTransportStopsPlayback · planned +64 / -1, final +77 / -1. Stop at detachment and discard queued playback before reconnect.
+SC-866 · failedOrNoOpAudioEditDoesNotArmUserChoice · planned +68 / -22, final +77 / -24. Only a matching successful change can count as a user choice.
+SC-867 · rateChangePreservesContinueAndSelection · planned +79 / -4, final +98 / -5. Preserve Continue and Play Selection time, including last-sample rounding.
+SC-868 · midiPortsCore and the shell port host · planned +57 / -5, final +78 / -7. A reused identifier no longer transfers MIDI roles to a different name.
+SC-869 · midiPortsReconcileDisplaced · planned +56 / -2, final +47 / -2. Retain displaced settings when a port moves or a new input takes its place.
+SC-870 · savedRateNegotiationAndInputFormatGuard · planned +117 / -4, final +118 / -35. Check actual grants and restore playback after an unsupported recording grant.
+SC-871 · noAudioDeviceGuardsAndOutputNoDevice · planned +171 / -9, final +250 / -21. Honour No Device across launch and return, guard playback and preview, and check both input-only paths.
+Net +1233 / -130 against 1d85573d6 across 21 files. Source +479 / -120, tests +737 / -10, register +17. No song format change. Simulated devices only. Reviewed the rendered controls and messages, shortened the format warning to fit and rechecked it.
+Tests before repairs failed on 6b5e98670 (8 session and 2 document), 5b8bd90a9 (14 shell), 8b20e469a (9 document and 2 shell) and c4bf1804a (7 window state and 18 shell). The pause interrupted both suites on 8b20e469a after 16944 s. Running them again on that commit reproduced the expected failures, including the new SC-378 assertion for SC-866. Each group passed after repair.
+6371828f5 passed before landing 39. Merged 1d85573d6 and moved the seven new registrations into the devices, transport and settings groups. On ec1657714 with warnings as errors the full run passed all six validators, 444 core entries (optional FFmpeg skipped), all 18 window, four export and four plug-in tests with zero failures. All 27 GUI targets and the additional SC-506 native export passed.
+For win: codex/sound-cards at ec1657714 is ready. Windows gate should check restart and output routing, device return with and without fallback, Engine Off and Settings reconnect, rejected grants, Continue and sample preview. codex/recording-faults SC-737 in codex/landing-40-core and codex/plugins-day overlaps SC-860 in audio_recording.cpp/.hpp and session.cpp. Keep one stop acknowledgement on both early exits and dropout (use observeStopped throughout if retaining SC-737), preserve formatPlayable_ through ordinary edits, and run both rows. Keep both register additions. The separate codex/mixer-day shell and register overlap is already joined in landing-40-core. For a person with hardware later, check USB or ASIO restart and unplug/return, headset mic rollback to 48 kHz and two MIDI devices trading identifiers with Remote enabled.
