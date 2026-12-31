@@ -569,7 +569,53 @@ void midiOutputFollowsTrackLifecycle() {
                                   "AND a.name='Keys' AND b.name='Synth' AND o.channel=1").getInt() == 1,
           "SC-277: pasting a group into a staged song remaps both endpoints inside the group");
 }
+void pluginOutputsFollowDevice() {
+    test::TempDirectory directory{"track_delete", "move-outputs"};
+    StoreError error{};
+    auto store = Store::createEmpty(directory.path() / "outputs.adi", error);
+    if (!store) throw std::runtime_error("create output move project");
+    auto& db = store->db();
+    std::ifstream schema(ADI_TRACK_ROUTING_SCHEMA, std::ios::binary);
+    db.exec(std::string{std::istreambuf_iterator<char>(schema), std::istreambuf_iterator<char>()});
+    db.exec("INSERT INTO tracks(id,kind,name) VALUES(1,'midi','Drums'),(2,'midi','New'),"
+            "(3,'audio','Kick'),(4,'audio','Snare'),(5,'audio','Bus');"
+            "INSERT INTO device_chains(id,track_id) VALUES(10,1),(20,2);"
+            "INSERT INTO plugin_refs(id,format,uid,subtype) VALUES(1,'clap','multi','instrument');"
+            "INSERT INTO devices(id,chain_id,plugin_ref_id) VALUES(11,10,1);"
+            "INSERT INTO devices(id,chain_id,is_rack,rack_kind) VALUES(12,20,1,'effect');"
+            "INSERT INTO device_chains(id,parent_device_id) VALUES(21,12);"
+            "INSERT INTO devices(id,chain_id,name) VALUES(13,21,'Effect')");
+    OpJournal journal(*store);
+    using engine::Tap;
+    using rows::TrackAudioInput;
+    check(journal.commit(setTrackAudioInput(3, TrackAudioInput{1, Tap::PluginOutput, 11, 37})).ok &&
+              journal.commit(setTrackAudioInput(4, TrackAudioInput{1, Tap::PluginOutput, 11, 11})).ok &&
+              journal.commit(setTrackAudioInput(5, TrackAudioInput{1, Tap::PostFx})).ok,
+          "SC-724: connect two separate ports and an ordinary track tap");
+    const auto attached = [&](std::int64_t source) {
+        SQLite::Statement ports(db, "SELECT count(*) FROM track_inputs i JOIN devices d ON d.id=i.source_device_id "
+            "JOIN device_chains c ON c.id=d.chain_id AND c.track_id=i.source_track_id "
+            "WHERE c.track_id=? AND d.id=11 AND i.tap='plugin_output' AND "
+            "((i.track_id=3 AND i.output_index=37) OR (i.track_id=4 AND i.output_index=11))");
+        ports.bind(1, source);
+        return ports.executeStep() && ports.getColumn(0).getInt() == 2 &&
+               db.execAndGet("SELECT count(*) FROM track_inputs WHERE track_id=5 AND tap='post_fx' "
+                             "AND source_track_id=1").getInt() == 1;
+    };
+    const auto move = prepareDeviceMove(*store, DeviceMoveSource{11, 1, 10}, 2, 12);
+    check(move.ok && attached(1) && commitDeviceMove(*store, move).ok && attached(2),
+          "SC-724: both port routes follow the instrument and the track tap stays behind");
+    History history(*store);
+    check(history.undo().ok && attached(1) && history.redo().ok && attached(2),
+          "SC-724: one Undo and Redo restore the device and both port bindings together");
+    check(journal.commit(op("device.move", {{"id",11},{"chain",10},{"ord",0}})).ok && attached(1),
+          "SC-724: a direct move also reconnects both ports");
+    check(!journal.commit(op("device.move", {{"id",11},{"chain",21},{"ord",0}})).ok && attached(1),
+          "SC-724: a rack cannot hide a directly tapped instrument from playback");
+}
+
 void audioInputFollowsReceiverLifecycle() {
+    pluginOutputsFollowDevice();
     test::TempDirectory directory{"track_delete", "audio-input"};
     const auto path = directory.path() / "song.adi";
     StoreError error{};
