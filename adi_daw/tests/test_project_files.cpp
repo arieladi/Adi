@@ -1612,6 +1612,107 @@ void firstSaveRetryKeepsPublishedAudio() {
               "first-save retry: the replacement contains the latest edit and reuses the unchanged audio");
     }
 }
+
+void movedSongBackupRecoveryReachesRecordedMedia() {
+    Fixture fixture("Samples/Recorded/Vocal-01.wav");
+    constexpr std::int64_t stamp = 1'800'000'000'000'000;
+    backup::Job timedJob;
+    check(backup::prepare(*fixture.store, stamp, timedJob).ok, "moved backup: prepare timed backup");
+    const auto timed = backup::write(timedJob);
+    check(timed.file.ok && fs::is_regular_file(timed.path), "moved backup: write timed backup");
+    fs::path syncedBackup;
+    const auto synced = Store::writeProjectBackup(fixture.source, stamp + 1'000'000, {}, &syncedBackup);
+    check(synced.ok && fs::is_regular_file(syncedBackup), "moved backup: write synced backup");
+    fixture.store.reset();
+
+    const auto movedFolder = fixture.temp.path() / "renamed-song";
+    fs::rename(fixture.folder, movedFolder);
+    check(!fs::exists(fixture.folder) && fs::is_regular_file(movedFolder / "Samples/Recorded/Vocal-01.wav"),
+          "moved backup: the whole song folder moved to a new path");
+
+    const auto movedProject = movedFolder / fixture.source.filename();
+    const auto movedTimed = movedFolder / "Backup" / timed.path.filename();
+    const auto movedSynced = movedFolder / "Backup" / syncedBackup.filename();
+
+    fs::path restoredSynced;
+    const auto syncedResult = Store::restoreProjectBackup(movedProject, movedSynced, restoredSynced);
+    check(syncedResult.ok && fs::is_regular_file(restoredSynced),
+          "moved backup: restoreProjectBackup succeeds after folder move");
+    StoreError error{};
+    if (auto reopened = syncedResult.ok ? Store::open(restoredSynced, error, true) : nullptr) {
+        const auto row = media::mediaRow(reopened->db(), 10);
+        check(resolves(*reopened) && row.at("rel_path") == "Samples/Recorded/Vocal-01.wav" &&
+                  row.at("abs_path_hint").is_null() &&
+                  reopened->db().execAndGet("SELECT count(*) FROM adi_meta WHERE key='backup_source_folder'").getInt() == 0 &&
+                  checkProject(*reopened, true).clean(),
+              "moved backup: restoreProjectBackup rebinds Samples/Recorded media cleanly");
+    } else {
+        check(false, "moved backup: open restored synced backup");
+    }
+
+    const auto recoveredTimed = movedFolder / "Recovered Timed.adi";
+    const auto timedResult = backup::recover(movedTimed, recoveredTimed);
+    check(timedResult.ok && fs::is_regular_file(recoveredTimed),
+          "moved backup: backup::recover succeeds after folder move");
+    if (auto reopened = timedResult.ok ? Store::open(recoveredTimed, error, true) : nullptr) {
+        const auto row = media::mediaRow(reopened->db(), 10);
+        check(resolves(*reopened) && row.at("rel_path") == "Samples/Recorded/Vocal-01.wav" &&
+                  row.at("abs_path_hint").is_null() && checkProject(*reopened, true).clean(),
+              "moved backup: backup::recover rebinds Samples/Recorded media cleanly");
+    } else {
+        check(false, "moved backup: open recovered timed backup");
+    }
+
+    // Externally edited relocated recording surfaces SC-678 warning and drops dead old abs_path_hint.
+    {
+        std::ofstream editFile(movedFolder / "Samples/Recorded/Vocal-01.wav", std::ios::binary | std::ios::app);
+        editFile << "LIST";
+        check(editFile.good(), "moved backup: alter relocated recording");
+    }
+    const auto recoveredEdited = movedFolder / "Recovered Edited.adi";
+    const auto editedResult = backup::recover(movedTimed, recoveredEdited);
+    check(editedResult.ok && editedResult.warning.find("changed") != std::string::npos &&
+              editedResult.warning.find("Vocal-01.wav") != std::string::npos,
+          "moved backup: recovering an externally edited relocated recording warns and succeeds");
+    if (auto reopened = editedResult.ok ? Store::open(recoveredEdited, error, true) : nullptr) {
+        const auto row = media::mediaRow(reopened->db(), 10);
+        check(row.at("rel_path") == "Samples/Recorded/Vocal-01.wav" && row.at("abs_path_hint").is_null(),
+              "moved backup: externally edited relocated recording rebinds rel_path instead of keeping a dead hint");
+    } else {
+        check(false, "moved backup: open recovered edited backup");
+    }
+}
+
+void changedLocalMediaWarnsOnSave() {
+    const auto retag = [](const fs::path& file) {
+        std::ofstream out(file, std::ios::binary | std::ios::app);
+        out << "LIST";
+        return out.good();
+    };
+    const auto namesTake = [](const StoreFileResult& res) {
+        return res.ok && res.warning.find("changed") != std::string::npos &&
+               res.warning.find("take.wav") != std::string::npos;
+    };
+    {
+        Fixture f("Samples/Recorded/take.wav");
+        check(retag(f.folder / "Samples/Recorded/take.wav"), "changed local media: alter in-project recording");
+        check(namesTake(f.store->saveCopy(f.folder / "Sibling.adi")),
+              "changed local media: Save a Copy beside the song names the changed file");
+        check(namesTake(f.store->saveCopy(f.target("other-copy"))),
+              "changed local media: Save a Copy to another folder names the changed file");
+        const auto backup = Store::writeProjectBackup(f.source, 1'800'000'000'000'000);
+        check(backup.ok && backup.warning.empty(),
+              "changed local media: timed backup stays silent so backup rotation continues");
+        check(namesTake(f.store->saveAs(f.target("other-save-as"))),
+              "changed local media: Save As names the changed in-project file");
+    }
+    {
+        Fixture f("Samples/Recorded/take.wav", true);
+        check(retag(f.folder / "Samples/Recorded/take.wav"), "changed local media: alter untitled recording");
+        check(namesTake(f.store->saveUntitledAs(f.target("first-save", "Named.adi"))),
+              "changed local media: First Save names the changed in-project file");
+    }
+}
 }
 
 int main(int argc, char** argv) {
@@ -1653,6 +1754,8 @@ int main(int argc, char** argv) {
             failedFirstSaveRollsBackPublishedMedia();
             stagedFileSaves();
             firstSaveRetryKeepsPublishedAudio();
+            movedSongBackupRecoveryReachesRecordedMedia();
+            changedLocalMediaWarnsOnSave();
         }
     } catch (const std::exception& error) {
         check(false, error.what());

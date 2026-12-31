@@ -933,6 +933,121 @@ void testPitchExtractionMarker() {
           "unreadable provenance leaves a deterministic marker on the project");
 }
 
+void testReadModelNeverThrowsOnFutureOrCorruptAuxiliaryTables() {
+    section("readModel records auxiliary reader failures in problems instead of throwing");
+    adi::test::TempDirectory temp("textproj_store", "guarded-readmodel");
+    const auto hasProblem = [](const rows::Model& model, const char* needle) {
+        for (const auto& problem : model.problems)
+            if (problem.find(needle) != std::string::npos) return true;
+        return false;
+    };
+
+    const auto readChecked = [](const Store& song) {
+        try {
+            return rows::readModel(song);
+        } catch (const std::exception& failure) {
+            check(false, std::string("readModel threw: ") + failure.what());
+            return rows::Model{};
+        }
+    };
+
+    // 1. Future/unknown manual fade shape version and unknown controller layout name.
+    {
+        const auto path = temp.path() / "aux.adi";
+        StoreError error{};
+        auto store = Store::create(path, error);
+        check(store != nullptr, "create auxiliary-guard song");
+        if (!store) return;
+        OpJournal journal(*store);
+        OpRequest tr;
+        tr.opType = "track.create";
+        tr.payload = {{"id", 1}, {"kind", "midi"}, {"name", "Keys"}};
+        commits(journal, tr, "create MIDI track");
+        OpRequest cl;
+        cl.opType = "clip.create";
+        cl.payload = {{"id", 10}, {"track", 1}, {"kind", "midi"}, {"name", "Lead"}, {"pos", 0}, {"length", 5765760}};
+        commits(journal, cl, "create MIDI clip");
+
+        const auto futureFade = encodePayload({{"version", 2}, {"points", Payload::array()}});
+        SQLite::Statement insertFade(store->db(), "INSERT INTO clip_fade_shapes(clip_id,in_shape) VALUES(10,?)");
+        insertFade.bind(1, futureFade.data(), static_cast<int>(futureFade.size()));
+        insertFade.exec();
+        store->db().exec("CREATE TABLE track_controller_layouts(track_id INTEGER PRIMARY KEY, layout TEXT NOT NULL);"
+                         "INSERT INTO track_controller_layouts(track_id,layout) VALUES(1,'isomorphic');");
+
+        const auto model = readChecked(*store);
+        check(model.tracks.size() == 1 && model.clips.size() == 1 &&
+                  hasProblem(model, "clip_fade_shapes") && hasProblem(model, "track_controller_layouts"),
+              "unknown fade shape version and controller layout report into problems without throwing");
+    }
+
+    // 2. SchemaTooNew (2.0) project opened read-only without clip_properties or routing.pre_fader.
+    {
+        const auto path = temp.path() / "future-major.adi";
+        StoreError error{};
+        auto store = Store::create(path, error);
+        check(store != nullptr, "create 2.0 fixture");
+        if (!store) return;
+        OpJournal journal(*store);
+        OpRequest tr;
+        tr.opType = "track.create";
+        tr.payload = {{"id", 1}, {"kind", "audio"}, {"name", "Vocal"}};
+        commits(journal, tr, "create audio track");
+        OpRequest cl;
+        cl.opType = "clip.create";
+        cl.payload = {{"id", 20}, {"track", 1}, {"kind", "audio"}, {"name", "Take"}, {"pos", 0}, {"length", 5765760}};
+        commits(journal, cl, "create audio clip");
+        store->db().exec("DROP TABLE clip_properties;"
+                         "DROP TABLE routing;"
+                         "CREATE TABLE routing(id INTEGER PRIMARY KEY, src_kind TEXT);"
+                         "PRAGMA user_version = 2000;");
+        check(store->close(), "close 2.0 fixture");
+        store.reset();
+
+        auto future = Store::open(path, error);
+        check(future && error == StoreError::SchemaTooNew && future->readOnly(),
+              "2.0 fixture opens read-only with SchemaTooNew");
+        if (!future) return;
+        const auto model = readChecked(*future);
+        check(model.project.name == "Untitled" && model.tracks.size() == 1 && model.clips.size() == 1 &&
+                  hasProblem(model, "return_send_taps"),
+              "readModel still returns project, tracks and clips on 2.0 schema without throwing");
+    }
+
+    // 3. Partial clip_properties table (only clip_id and end_marker_ticks) must not drop clips.
+    {
+        const auto path = temp.path() / "partial-clip-props.adi";
+        StoreError error{};
+        auto store = Store::create(path, error);
+        check(store != nullptr, "create partial clip_properties fixture");
+        if (!store) return;
+        OpJournal journal(*store);
+        OpRequest tr;
+        tr.opType = "track.create";
+        tr.payload = {{"id", 1}, {"kind", "midi"}, {"name", "Bass"}};
+        commits(journal, tr, "create MIDI track for partial clip_properties");
+        OpRequest cl;
+        cl.opType = "clip.create";
+        cl.payload = {{"id", 30}, {"track", 1}, {"kind", "midi"}, {"name", "Line"}, {"pos", 0}, {"length", 5765760}};
+        commits(journal, cl, "create MIDI clip for partial clip_properties");
+        store->db().exec("DROP TABLE clip_properties;"
+                         "CREATE TABLE clip_properties(clip_id INTEGER PRIMARY KEY, end_marker_ticks INTEGER);"
+                         "INSERT INTO clip_properties(clip_id,end_marker_ticks) VALUES(30,960);"
+                         "PRAGMA user_version = 2000;");
+        check(store->close(), "close partial clip_properties fixture");
+        store.reset();
+
+        auto future = Store::open(path, error);
+        check(future && error == StoreError::SchemaTooNew && future->readOnly(),
+              "partial clip_properties fixture opens read-only");
+        if (!future) return;
+        const auto model = readChecked(*future);
+        check(model.clips.size() == 1 && model.clips.front().id == 30 &&
+                  model.clips.front().endMarkerTicks == 960,
+              "partial clip_properties preserves all clips and readable end_marker_ticks");
+    }
+}
+
 int main() {
     // Unbuffered, so the last line before a crash survives. On Windows a
     // crashing test binary loses its whole block-buffered stdout, and the
@@ -954,6 +1069,7 @@ int main() {
         testRemarksEndToEnd();
         testPitchEdits();
         testPitchExtractionMarker();
+        testReadModelNeverThrowsOnFutureOrCorruptAuxiliaryTables();
     } catch (const std::exception& ex) {
         // A modal abort dialog on Windows is a worse failure than the failure.
         std::printf("\nFAILED -- exception escaped: %s\n", ex.what());

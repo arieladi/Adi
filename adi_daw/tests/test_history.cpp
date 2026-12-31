@@ -21,6 +21,7 @@
 #include "adi/transport_settings.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
+#include <sqlite3.h>
 
 #include <algorithm>
 #include <array>
@@ -29,6 +30,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -1019,6 +1021,149 @@ void testReadOnlyRefuses() {
     check(!r.ok, "but refuses to perform it");
 }
 
+void testNavigationReadsInsideWriteTransaction() {
+    section("history write operations read atomically inside IMMEDIATE write transactions");
+    Scratch sc("atomic-nav");
+    const auto p = sc / "p.adi";
+    auto a = project(p);
+    if (!a) return;
+    StoreError err = StoreError::Ok;
+    auto b = Store::open(p, err);
+    check(b != nullptr, "open second writer handle");
+    if (!b) return;
+
+    // 1. Concurrent writer commits during Redo's pre-transaction read window.
+    OpJournal ja(*a), jb(*b);
+    History ha(*a);
+    check(ja.commit(mkTrack(1, "One")).ok && ja.commit(mkTrack(2, "Two")).ok, "seed two tracks");
+    check(ha.undo().ok, "undo second track so Redo is available");
+
+    struct Probe {
+        sqlite3* handle = nullptr;
+        OpJournal* other = nullptr;
+        const char* triggerNeedle = nullptr;
+        std::int64_t nextTrackId = 90;
+        int unlockedReads = 0;
+        bool triggered = false;
+    };
+    const auto installProbe = [](Probe& probe) {
+        sqlite3_trace_v2(probe.handle, SQLITE_TRACE_PROFILE,
+            [](unsigned, void* ctx, void* stmt, void*) -> int {
+                auto& state = *static_cast<Probe*>(ctx);
+                const auto* rawSql = sqlite3_sql(static_cast<sqlite3_stmt*>(stmt));
+                if (!rawSql || sqlite3_get_autocommit(state.handle) == 0) return 0;
+                const std::string_view sql(rawSql);
+                if (sql.find("FROM ops") == std::string_view::npos &&
+                    sql.find("FROM op_branches") == std::string_view::npos &&
+                    sql.find("FROM history_snapshots") == std::string_view::npos)
+                    return 0;
+                ++state.unlockedReads;
+                if (!state.triggered && state.other && state.triggerNeedle &&
+                    sql.find(state.triggerNeedle) != std::string_view::npos) {
+                    state.triggered = true;
+                    (void)state.other->commit(mkTrack(state.nextTrackId++, "Concurrent"));
+                }
+                return 0;
+            }, &probe);
+    };
+
+    {
+        Probe probe{a->db().getHandle(), &jb, "FROM ops", 90, 0, false};
+        installProbe(probe);
+        const auto redo = ha.redo();
+        sqlite3_trace_v2(a->db().getHandle(), 0, nullptr, nullptr);
+        check(probe.unlockedReads == 0 && redo.ok && trackCount(*a) == 2 && trackName(*a, 90) == "<gone>",
+              "Redo performs no unlocked reads and cannot be raced by a concurrent commit");
+    }
+
+    // 2. Concurrent writer commits during revertToSnapshot's pre-transaction read window.
+    const auto snap = ha.takeSnapshot("AtTwo", 100, 0);
+    check(snap.ok, "take snapshot at current head");
+    {
+        Probe probe{a->db().getHandle(), &jb, "is_current = 1", 91, 0, false};
+        installProbe(probe);
+        const auto rev = ha.revertToSnapshot(snap.id, 200);
+        sqlite3_trace_v2(a->db().getHandle(), 0, nullptr, nullptr);
+        check(probe.unlockedReads == 0 && rev.ok && trackCount(*a) == 2 && trackName(*a, 91) == "<gone>",
+              "revertToSnapshot performs no unlocked reads and never skips a concurrent commit");
+    }
+
+    // 3. Concurrent writer commits during switchToBranch's pre-transaction read window.
+    check(ha.undo().ok && ja.commit(mkTrack(3, "Fork")).ok, "fork a second branch");
+    const auto branches = ha.branches();
+    std::int64_t otherBranch = 0;
+    for (const auto& br : branches)
+        if (!br.isCurrent) { otherBranch = br.id; break; }
+    check(otherBranch != 0, "found non-current branch");
+    if (otherBranch != 0) {
+        Probe probe{a->db().getHandle(), &jb, "is_current = 1", 92, 0, false};
+        installProbe(probe);
+        const auto sw = ha.switchToBranch(otherBranch);
+        sqlite3_trace_v2(a->db().getHandle(), 0, nullptr, nullptr);
+        check(probe.unlockedReads == 0 && sw.ok && trackName(*a, 92) == "<gone>" &&
+                  trackName(*a, 2) == "Two" && trackName(*a, 3) == "<gone>",
+              "switchToBranch performs no unlocked reads and keeps live state aligned with the branch");
+    }
+
+    // 4. All remaining history write transactions use BEGIN IMMEDIATE rather than DEFERRED.
+    struct TxnProbe {
+        int immediate = 0;
+        int deferred = 0;
+    };
+    const auto traceTxns = [](SQLite::Database& db, auto&& fn) {
+        TxnProbe counts;
+        sqlite3_trace_v2(db.getHandle(), SQLITE_TRACE_STMT,
+            [](unsigned, void* ctx, void* stmt, void*) -> int {
+                const auto* raw = sqlite3_sql(static_cast<sqlite3_stmt*>(stmt));
+                if (!raw) return 0;
+                const std::string_view sql(raw);
+                auto& c = *static_cast<TxnProbe*>(ctx);
+                if (sql.starts_with("BEGIN IMMEDIATE")) ++c.immediate;
+                else if (sql.starts_with("BEGIN")) ++c.deferred;
+                return 0;
+            }, &counts);
+        fn();
+        sqlite3_trace_v2(db.getHandle(), 0, nullptr, nullptr);
+        return counts;
+    };
+
+    History::SnapshotResult extraSnap;
+    const auto snapTxns = traceTxns(a->db(), [&] { extraSnap = ha.takeSnapshot("", 300, 0); });
+    check(extraSnap.ok && snapTxns.immediate > 0 && snapTxns.deferred == 0,
+          "takeSnapshot uses an IMMEDIATE transaction");
+    const auto removeTxns = traceTxns(a->db(), [&] { check(ha.removeSnapshot(extraSnap.id).ok, "remove snapshot"); });
+    check(removeTxns.immediate > 0 && removeTxns.deferred == 0,
+          "removeSnapshot uses an IMMEDIATE transaction");
+
+    std::int64_t dropId = 0;
+    for (const auto& br : ha.branches())
+        if (!br.isCurrent) { dropId = br.id; break; }
+    check(dropId != 0, "found non-current branch to drop");
+    if (dropId != 0) {
+        const auto dropTxns = traceTxns(a->db(), [&] { check(ha.dropBranch(dropId).ok, "drop saved branch"); });
+        check(dropTxns.immediate > 0 && dropTxns.deferred == 0,
+              "dropBranch uses an IMMEDIATE transaction");
+    }
+
+    UndoRetentionPolicy policy;
+    policy.maxTransactions = 50;
+    const auto policyTxns = traceTxns(a->db(), [&] { check(ha.setUndoRetentionPolicy(policy).ok, "set retention policy"); });
+    check(policyTxns.immediate > 0 && policyTxns.deferred == 0,
+          "setUndoRetentionPolicy uses an IMMEDIATE transaction");
+    const auto compactTxns = traceTxns(a->db(), [&] { check(ha.compactUndo().ok, "compact undo"); });
+    check(compactTxns.immediate > 0 && compactTxns.deferred == 0,
+          "compactUndo uses an IMMEDIATE transaction");
+
+    auto replayTarget = project(sc / "replay-target.adi");
+    if (replayTarget) {
+        const auto replayTxns = traceTxns(replayTarget->db(), [&] {
+            check(History::restoreReplayBase(*a, *replayTarget).ok, "restore replay base");
+        });
+        check(replayTxns.immediate > 0 && replayTxns.deferred == 0,
+              "restoreReplayBase uses an IMMEDIATE transaction");
+    }
+}
+
 }  // namespace
 
 int runAll() {
@@ -1041,6 +1186,7 @@ int runAll() {
     testReplayRollbackCount();
     testReadOnlyRefuses();
     testUndoPastForkOnOlderBranchKeepsRedoLine();
+    testNavigationReadsInsideWriteTransaction();
     std::printf("\n%s -- %d checks, %d failure(s)\n", g_failures ? "FAILED" : "PASS", g_checks,
                 g_failures);
     return g_failures ? 1 : 0;

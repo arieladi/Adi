@@ -744,6 +744,78 @@ void offlineRouteAdmission() {
     const auto armed = renderWav(monitor, loader, background);
     check(armed.state == JobState::Failed && armed.error.find("Hardware Return") != std::string::npos,
           "armed Auto contributes live input to a background tap");
+
+    // MIDI To and Drum Rack internal Return -> Song Return sends participate in offline admission.
+    {
+        std::ifstream routingSchema(ADI_TRACK_ROUTING_SCHEMA);
+        f.store->db().exec(std::string{std::istreambuf_iterator<char>(routingSchema), {}});
+    }
+    f.store->db().exec(
+        "CREATE TABLE midi_track_outputs("
+        "track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,"
+        "destination_track_id INTEGER NOT NULL REFERENCES tracks(id),"
+        "channel INTEGER NOT NULL CHECK (channel BETWEEN 1 AND 16),"
+        "CHECK (track_id <> destination_track_id)) STRICT;"
+        "CREATE TABLE rack_drum_chains("
+        "chain_id INTEGER PRIMARY KEY REFERENCES device_chains(id) ON DELETE CASCADE,"
+        "receive_note INTEGER,play_note INTEGER,choke_group INTEGER,"
+        "is_return INTEGER NOT NULL DEFAULT 0 CHECK (is_return IN (0,1))) STRICT;"
+        "CREATE TABLE rack_chain_sends("
+        "id INTEGER PRIMARY KEY,"
+        "chain_id INTEGER NOT NULL REFERENCES rack_drum_chains(chain_id) ON DELETE CASCADE,"
+        "return_chain_id INTEGER REFERENCES rack_drum_chains(chain_id) ON DELETE CASCADE,"
+        "return_track_id INTEGER REFERENCES tracks(id) ON DELETE CASCADE,"
+        "gain_db REAL NOT NULL DEFAULT 0.0 CHECK (gain_db BETWEEN -150.0 AND 6.0)) STRICT;"
+        "UPDATE tracks SET monitor_mode=0,record_armed=0 WHERE id=6;"
+        "INSERT INTO tracks(id,kind,name,index_in_parent,monitor_mode) VALUES"
+        "(10,'midi','MIDI Feeder',10,1),(11,'instrument','Synth Receiver',11,0),"
+        "(12,'instrument','Drum Kit',12,1),(13,'return','Drum Reverb',13,0);"
+        "INSERT INTO midi_track_outputs(track_id,destination_track_id,channel) VALUES(10,11,1);"
+        "INSERT INTO track_outputs(track_id,mode,output_ref) VALUES(12,'sends_only',NULL);"
+        "INSERT INTO device_chains(id,track_id,ord,name) VALUES(20,12,0,'Main');"
+        "INSERT INTO devices(id,chain_id,ord,name,enabled,is_rack,rack_kind) VALUES(20,20,0,'Kit',1,1,'drum');"
+        "INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES(21,20,0,'Return');"
+        "INSERT INTO rack_drum_chains(chain_id,is_return) VALUES(21,1);"
+        "INSERT INTO rack_chain_sends(id,chain_id,return_track_id,gain_db) VALUES(20,21,13,0.0);");
+    const std::array synthSource{Source{11, OfflineTap::PostFader}};
+    const std::array drumReturnSource{Source{13, OfflineTap::PostFader}};
+    const auto midiFeedError = offlineAdmissionError(rows::readModel(*f.store), synthSource);
+    const auto drumReturnError = offlineAdmissionError(rows::readModel(*f.store), drumReturnSource);
+    const auto drumMainError = offlineAdmissionError(rows::readModel(*f.store), mainSource);
+    check(midiFeedError.find("MIDI Feeder monitors live MIDI input") != std::string::npos,
+          "exporting an instrument stem refuses a live-monitored MIDI To feeder");
+    check(drumReturnError.find("Drum Kit monitors live MIDI input") != std::string::npos &&
+              drumMainError.find("Drum Kit monitors live MIDI input") != std::string::npos,
+          "exporting a Song Return or Main refuses a Sends-Only Drum Rack feeding it through a drum return send");
+
+    // The editor refuses two MIDI destinations. Exercise the reader's precedence
+    // for an existing model containing both by reusing the fixture's hardware route.
+    {
+        auto model = rows::readModel(*f.store);
+        const auto hw = std::find_if(model.routing.begin(), model.routing.end(),
+                                     [](const auto& route) { return route.id == 41 && route.midiOutput; });
+        check(hw != model.routing.end(), "the fixture keeps the hardware MIDI route");
+        if (hw != model.routing.end()) {
+            hw->srcId = 10;
+            hw->enabled = true;
+            check(offlineAdmissionError(model, synthSource).empty(),
+                  "an active hardware MIDI output supersedes the internal receiver stem");
+        }
+    }
+
+    // Muting the Drum Rack return chain or freezing the Drum Rack track excludes its drum return send.
+    f.store->db().exec("UPDATE device_chains SET muted=1 WHERE id=21;");
+    check(offlineAdmissionError(rows::readModel(*f.store), drumReturnSource).empty(),
+          "muting the Drum Rack return chain excludes its drum return send from offline admission");
+    f.store->db().exec("UPDATE device_chains SET muted=0 WHERE id=21; UPDATE tracks SET frozen=1 WHERE id=12;");
+    check(offlineAdmissionError(rows::readModel(*f.store), drumReturnSource).empty(),
+          "freezing the Drum Rack track excludes its drum return send from offline admission");
+    f.store->db().exec("UPDATE tracks SET frozen=0 WHERE id=12;");
+
+    f.store->db().exec("UPDATE tracks SET muted=1 WHERE id=10; UPDATE rack_chain_sends SET gain_db=-150.0 WHERE id=20;");
+    check(offlineAdmissionError(rows::readModel(*f.store), synthSource).empty() &&
+              offlineAdmissionError(rows::readModel(*f.store), drumReturnSource).empty(),
+          "muting the MIDI feeder or silencing the drum return send clears the refusal");
 }
 void foregroundRealtimeAdmission() {
     Fixture f;
@@ -1821,6 +1893,55 @@ void aiffExports() {
                   reader.read(actual.data(), 866) == 866 && actual == expected,
               "AIFF/AIFF-C decodes to the same stereo samples as WAV, including dither and normalization");
         cache.release(decoded);
+    }
+
+    Queue aiffQueue;
+    auto queuedAiff = f.job("aiff-manifest");
+    queuedAiff.container = PcmContainer::Aiff;
+    aiffQueue.add(queuedAiff);
+    aiffQueue.run();
+    const auto aiffDoc = nlohmann::json::parse(serializeRunManifest(aiffQueue.lastRun()));
+    check(aiffDoc["members"][0]["job"]["requested_profile"]["container"] == "aiff" &&
+              aiffDoc["members"][0]["job"]["delivery_suffix"] == ".aiff",
+          "run manifest records container aiff for AIFF exports");
+
+    {
+        auto longAiff = f.job("aiff-service-progress");
+        longAiff.container = PcmContainer::Aiff;
+        longAiff.beginSample = 0;
+        longAiff.endSample = 8192;
+        HostDispatch host;
+        const auto owner = std::this_thread::get_id();
+        auto lease = tryStartHeavyJob("AIFF export");
+        check(lease != nullptr, "acquire heavy job lease for AIFF conversion check");
+        if (lease) {
+            double maxBeforeFinalizing = 0.0;
+            bool sawFinalizingProgress = false;
+            bool sawFinalizingService = false;
+            bool wrongThread = false;
+            Control control;
+            control.heavyJob = lease;
+            control.onHost = [&](std::function<void()> action) { host.invoke(std::move(action)); };
+            control.serviceHost = [&] {
+                if (std::this_thread::get_id() != owner) wrongThread = true;
+                if (lease->status().phase == HeavyJobPhase::finalizing) sawFinalizingService = true;
+            };
+            control.wavProgress = [&](JobId, double fraction) {
+                if (lease->status().phase == HeavyJobPhase::finalizing) {
+                    if (fraction > maxBeforeFinalizing && fraction < 0.99)
+                        sawFinalizingProgress = true;
+                } else
+                    maxBeforeFinalizing = (std::max)(maxBeforeFinalizing, fraction);
+            };
+            std::packaged_task<Result()> task([&] { return renderWav(longAiff, {}, std::move(control)); });
+            auto done = task.get_future();
+            std::jthread worker(std::move(task));
+            host.wait(done);
+            const auto res = done.get();
+            check(res.state == JobState::Completed && maxBeforeFinalizing < 0.75 &&
+                      sawFinalizingProgress && sawFinalizingService && !wrongThread && f.noStage(),
+                  "AIFF conversion budgets progress and dispatches serviceHost on the host owner thread");
+        }
     }
 
     job.container = PcmContainer::Aiff;

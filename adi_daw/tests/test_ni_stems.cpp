@@ -7,18 +7,22 @@
 #include "adi/media/blake3.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/stem_import.hpp"
+#include "adi/render/host_dispatch.hpp"
 #include "adi/render/queue.hpp"
 #include "adi/store.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <stdexcept>
 #include <stop_token>
+#include <thread>
 namespace {
 using namespace adi;
 namespace fs = std::filesystem;
@@ -346,6 +350,37 @@ void callbackRefusal() {
     audio::CallbackScope callback;
     const auto refused = media::prepareStemImport(*song, source, guarded);
     check(!serviced && !refused.ready(), "PD-17: refuse a stem import before work on the sound thread");
+}
+void serviceHostRunsOnOwnerThread() {
+    test::TempDirectory dir{"ni_stems", "service-host-owner"};
+    render::Job job;
+    job.project = dir.path() / "song.adi";
+    job.directory = dir.path();
+    job.nameTemplate = "HostOwner";
+    job.endSample = 128;
+    job.session = {2, 48000, 64};
+    job.niStems = render::NiStems{{{{1, engine::OfflineTap::PostFader}, "Drums", "#fd4a4a"}}, 256000};
+    render::HostDispatch host;
+    const auto ownerThread = std::this_thread::get_id();
+    std::atomic<unsigned> serviceCalls{0};
+    std::atomic<bool> wrongThread{false};
+    render::Control workerControl;
+    workerControl.onHost = [&](std::function<void()> action) { host.invoke(std::move(action)); };
+    workerControl.serviceHost = [&] {
+        ++serviceCalls;
+        if (std::this_thread::get_id() != ownerThread)
+            wrongThread.store(true);
+    };
+    std::packaged_task<render::Result()> task([&] {
+        return render::renderNiStems(job, {}, std::move(workerControl));
+    });
+    auto done = task.get_future();
+    std::thread worker(std::move(task));
+    host.wait(done);
+    worker.join();
+    (void)done.get();
+    check(serviceCalls.load() > 0 && !wrongThread.load(),
+          "NI Stems dispatches Control::serviceHost through Control::onHost on the host owner thread");
 }
 void integration() {
     if (!audio::aacEncoderAvailable()) {
@@ -682,6 +717,27 @@ void integration() {
     check(cancelled.snapshot().front().result.state == render::JobState::Cancelled &&
               !fs::exists(dir.path() / "Cancelled.stem.mp4") && clean(dir.path()),
           "cancellation during AAC pipeline publishes nothing");
+
+    // Exercise the name collisions independently of the unused pool entry.
+    for (const std::string stemName : {"stem-0", "unused-1", "Missing unused media"}) {
+        if (stemName == "Missing unused media")
+            store->db().exec("INSERT INTO media_files(id,hash_blake3,rel_path,format,orig_name) "
+                             "VALUES(99,'deadbeef','deleted-unused.wav','wav','deleted-unused.wav');");
+        auto named = job;
+        named.nameTemplate = stemName;
+        const auto delivered = render::renderNiStems(named, {});
+        check(delivered.state == render::JobState::Completed &&
+                  delivered.output.filename() == stemName + ".stem.mp4" &&
+                  audio::readAacMovie(delivered.output).tracks.size() == 5 && clean(dir.path()),
+              ("five tracks and clean staging for " + stemName + ": " + delivered.error).c_str());
+    }
+    store->db().exec("UPDATE audio_clips SET media_id=99 WHERE clip_id=1");
+    auto missing = job;
+    missing.nameTemplate = "Missing source";
+    const auto refused = render::renderNiStems(missing, {});
+    check(refused.state == render::JobState::Failed && refused.error.find("deleted-unused.wav") != std::string::npos &&
+              !fs::exists(dir.path() / "Missing source.stem.mp4") && clean(dir.path()),
+          "a missing recording referenced by a clip still prevents delivery");
     check(id > 0, "NI uses ordinary queue identities");
 }
 } // namespace
@@ -693,6 +749,7 @@ int main() {
         collisionPublication();
         deliveryMediaVerification();
         callbackRefusal();
+        serviceHostRunsOnOwnerThread();
         integration();
     } catch (const std::exception &error) {
         check(false, error.what());

@@ -261,6 +261,16 @@ void publication(){
     write(source,"new complete bytes");write(target,"old complete bytes");
     media::ReplaceHooks hooks;hooks.syncFile=fail;
     check(media::replaceFile(source,target,hooks).status==media::PublishStatus::failed && read(target)=="old complete bytes" && fs::exists(source),"prepublication sync failure preserves old file and stage");
+    hooks={};hooks.syncFile=[](const fs::path&){return std::make_error_code(std::errc::no_space_on_device);};
+    const auto fullSync=media::replaceFile(source,target,hooks);
+    check(fullSync.status==media::PublishStatus::failed && fullSync.diskFull && read(target)=="old complete bytes" && fs::exists(source),"out-of-space sync failure reports diskFull and preserves old bytes");
+    hooks={};hooks.syncFile=[](const fs::path&){return std::make_error_code(std::errc::not_supported);};
+    const auto unflushedReplace=media::replaceFile(source,target,hooks,media::ReplacePolicy::PortableSettings);
+    check(unflushedReplace.status==media::PublishStatus::published && !unflushedReplace.durabilityConfirmed &&
+          unflushedReplace.flushUnsupported && unflushedReplace.warning.find("cannot flush")!=std::string::npos &&
+          read(target)=="new complete bytes" && !fs::exists(source),
+          "replaceFile publishes with flushUnsupported warning on volumes whose file flush is unsupported");
+    write(source,"new complete bytes");write(target,"old complete bytes");
     hooks={};hooks.rename=refuse;
     check(media::replaceFile(source,target,hooks).status==media::PublishStatus::failed && read(target)=="old complete bytes","rename failure preserves old bytes");
     hooks={};hooks.validateTarget=fail;
@@ -434,6 +444,39 @@ void publicationRetries(){
     const auto copy=media::publishFile(source,target,hooks,media::PublishPolicy::VerifiedCopyFallback);
     check(copy.status==media::PublishStatus::published && copy.usedFallback && copy.identity && waits.empty() && !fs::exists(source) && read(target)=="stage","explicit verified-copy policy retains its prior private-copy publication behavior");
     check(!copy.durabilityConfirmed && !copy.warning.empty(),"verified copy reports the post-publication directory sync failure");
+    {
+        struct ScopedSyncFaults {
+            explicit ScopedSyncFaults(media::SyncFaults f) { media::injectSyncFaultsForTest(f); }
+            ~ScopedSyncFaults() { media::injectSyncFaultsForTest({}); }
+        };
+        const auto noFlushTarget = temp.path() / "VerifiedCopyNoFlush";
+        write(source, "copy-no-flush");
+        media::PublishHooks copyHooks;
+        copyHooks.rename = refuse;
+        {
+            ScopedSyncFaults faults{{std::make_error_code(std::errc::not_supported),
+                                     std::make_error_code(std::errc::not_supported)}};
+            const auto unflushedCopy = media::publishFile(source, noFlushTarget, copyHooks,
+                                                          media::PublishPolicy::VerifiedCopyFallback);
+            check(unflushedCopy.status == media::PublishStatus::published && unflushedCopy.usedFallback &&
+                      !unflushedCopy.durabilityConfirmed && unflushedCopy.flushUnsupported &&
+                      unflushedCopy.warning.find("cannot flush") != std::string::npos &&
+                      read(noFlushTarget) == "copy-no-flush" && !fs::exists(source),
+                  "VerifiedCopyFallback publishes with flushUnsupported warning on volumes that cannot flush");
+        }
+        const auto fullCopyTarget = temp.path() / "VerifiedCopyDiskFull";
+        write(source, "copy-disk-full");
+        copyHooks.syncFile = [](const fs::path&) { return std::error_code{}; };
+        {
+            ScopedSyncFaults faults{{std::make_error_code(std::errc::no_space_on_device),
+                                     std::make_error_code(std::errc::no_space_on_device)}};
+            const auto fullCopy = media::publishFile(source, fullCopyTarget, copyHooks,
+                                                     media::PublishPolicy::VerifiedCopyFallback);
+            check(fullCopy.status == media::PublishStatus::failed && fullCopy.usedFallback && fullCopy.diskFull &&
+                      !fs::exists(fullCopyTarget) && fs::exists(source),
+                  "VerifiedCopyFallback reports diskFull when flushing the private copy runs out of space");
+        }
+    }
     write(source,"next stage");hooks.rename=nullptr;waits.clear();
     check(media::publishFile(source,target,hooks,media::PublishPolicy::AtomicOnly).status==media::PublishStatus::exists && waits.empty() && read(source)=="next stage" && read(target)=="stage","actual existing destination returns exists immediately without a retry");
 #if defined(_WIN32)

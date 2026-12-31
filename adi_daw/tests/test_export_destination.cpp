@@ -18,6 +18,12 @@
 #if defined(__linux__) || defined(__APPLE__)
 #include <sys/xattr.h>
 #endif
+#if !defined(_WIN32)
+#include <algorithm>
+#include <fcntl.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
 #if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -887,6 +893,82 @@ void sweepAbandonedStages(const fs::path& executable) {
     check(!fs::exists(recoveryStage / "0" / "Previous.wav"),
           "a recovery-bearing stage does not keep its abandoned rendered file");
 }
+
+#if !defined(_WIN32)
+int runBatchUnderLowDescriptorLimit(const fs::path& directory) {
+    struct rlimit limit{};
+    if (::getrlimit(RLIMIT_NOFILE, &limit) != 0)
+        return 2;
+    int openFds = 0, highestFd = 0;
+    for (int fd = 0; fd < 4096; ++fd) {
+        if (::fcntl(fd, F_GETFD) != -1) {
+            ++openFds;
+            highestFd = fd;
+        }
+    }
+    const auto desired = static_cast<rlim_t>(std::max(highestFd + 1, openFds) + 48);
+    if (limit.rlim_max != RLIM_INFINITY && desired > limit.rlim_max)
+        return 3;
+    const struct rlimit tight{desired, limit.rlim_max};
+    if (::setrlimit(RLIMIT_NOFILE, &tight) != 0)
+        return 4;
+
+    const std::size_t fileCount = static_cast<std::size_t>(desired) + 32;
+    Job base;
+    base.directory = directory;
+    base.collision = Collision::Fail;
+    std::vector<Job> jobs(fileCount, base);
+    ExportDestinationTransaction delivery(directory);
+    delivery.prepare(jobs, {}, {});
+    std::vector<Entry> files;
+    files.reserve(fileCount);
+    for (std::size_t i = 0; i < fileCount; ++i) {
+        const auto name = "Batch-" + std::to_string(i) + ".wav";
+        const auto payload = "stem-bytes-" + std::to_string(i);
+        files.push_back(staged(jobs[i], name.c_str(), payload.c_str()));
+    }
+    (void)delivery.publish(files);
+    if (!delivery.commit() || hasStage(directory))
+        return 5;
+    for (std::size_t i = 0; i < fileCount; ++i) {
+        const auto name = "Batch-" + std::to_string(i) + ".wav";
+        const auto payload = "stem-bytes-" + std::to_string(i);
+        if (contents(directory / name) != payload)
+            return 6;
+    }
+    return 0;
+}
+#endif
+
+void batchDoesNotExhaustDescriptors(const fs::path& executable) {
+    adi::test::TempDirectory tmp("export_destination", "batch-fd-limit");
+#if !defined(_WIN32)
+    const auto child = adi::scan::runProcess(executable, {"--batch-fd-limit", adi::media::pathUtf8(tmp.path())});
+    check(child.succeeded(),
+          "publishing more batch files than RLIMIT_NOFILE succeeds without holding one descriptor per file");
+#else
+    (void)executable;
+    constexpr std::size_t fileCount = 260;
+    Job base;
+    base.directory = tmp.path();
+    base.collision = Collision::Fail;
+    std::vector<Job> jobs(fileCount, base);
+    ExportDestinationTransaction delivery(tmp.path());
+    delivery.prepare(jobs, {}, {});
+    std::vector<Entry> files;
+    files.reserve(fileCount);
+    for (std::size_t i = 0; i < fileCount; ++i) {
+        const auto name = "Batch-" + std::to_string(i) + ".wav";
+        const auto payload = "stem-bytes-" + std::to_string(i);
+        files.push_back(staged(jobs[i], name.c_str(), payload.c_str()));
+    }
+    (void)delivery.publish(files);
+    check(delivery.commit() && !hasStage(tmp.path()) &&
+              contents(tmp.path() / "Batch-0.wav") == "stem-bytes-0" &&
+              contents(tmp.path() / "Batch-259.wav") == "stem-bytes-259",
+          "large batch export publishes and commits all files cleanly");
+#endif
+}
 }
 
 #if defined(_WIN32)
@@ -901,6 +983,10 @@ int main(int argc, char** argv) {
     }
     if (argc == 3 && fs::path(argv[1]) == "--leave-abandoned-stages")
         leaveAbandonedStages(fs::path(argv[2]));
+#if !defined(_WIN32)
+    if (argc == 3 && fs::path(argv[1]) == "--batch-fd-limit")
+        return runBatchUnderLowDescriptorLimit(fs::path(argv[2]));
+#endif
     cancelledReplacement(false);
     cancelledReplacement(true);
 #if !defined(_WIN32)
@@ -920,6 +1006,7 @@ int main(int argc, char** argv) {
     batch();
     failedBatchWithReader();
     sweepAbandonedStages(fs::absolute(fs::path(argv[0])));
+    batchDoesNotExhaustDescriptors(fs::absolute(fs::path(argv[0])));
     std::printf("%d export destination checks, %d failures\n", checks, failures);
     return failures != 0;
 }

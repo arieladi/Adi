@@ -50938,18 +50938,48 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
         }
         {
             // Sheet 2: the list of what was exported, beside the files, under a name of its own.
+            entries.front().id = 1;
             render::RunReport run;
+            run.plannedCount = 1;
+            render::RunMember stagedMember;
+            stagedMember.id = 1;
+            stagedMember.started = true;
+            stagedMember.state = render::JobState::Completed;
+            stagedMember.job = entries.front().job;
+            stagedMember.job->directory = dir / ".adi-export-files-1-0" / "0";
+            stagedMember.result = entries.front().result;
+            stagedMember.result->output = stagedMember.job->directory / "Song {mix}.wav";
+            run.members.push_back(std::move(stagedMember));
             const auto text = exportListText(entries, run, dir / "Norway.adi");
             std::string listError;
             const auto first = writeExportList(dir, "Norway", text, listError);
             const auto second = writeExportList(dir, "Norway", text, listError);
+            std::string sanitizedError;
+            const auto sanitized = writeExportList(dir, "Mix: 1/2", text, sanitizedError);
             std::ifstream in(first, std::ios::binary);
             const std::string read((std::istreambuf_iterator<char>(in)), {});
             check(first == dir / "Norway - what was exported.txt" && second == dir / "Norway - what was exported (2).txt" &&
                       read == text && text.find("Song {mix}.wav") != std::string::npos &&
+                      text.find(".adi-export-files-") == std::string::npos &&
                       text.find("the song's state: journal head") != std::string::npos && listError.empty() &&
                       !std::filesystem::exists(dir / "Norway - what was exported.txt.part"),
-                  "sheet 2: a text file lists each file written and the state of the song, without taking another's name");
+                  "sheet 2: a text file lists delivered paths and never overwrites");
+            check(sanitizedError.empty() && sanitized == dir / "Mix_ 1_2 - what was exported.txt",
+                  "sheet 2: list names sanitize reserved characters and separators");
+
+            // When 999 lists already exist, writeExportList refuses instead of overwriting (999).txt.
+            const auto fullDir = dir / "full-export-lists";
+            std::filesystem::create_directories(fullDir);
+            std::ofstream(fullDir / "Full - what was exported.txt", std::ios::binary) << "keep-1";
+            for (int n = 2; n <= 999; ++n)
+                std::ofstream(fullDir / ("Full - what was exported (" + std::to_string(n) + ").txt"), std::ios::binary)
+                    << (n == 999 ? "keep-999" : "x");
+            std::string fullErr;
+            const auto refused = writeExportList(fullDir, "Full", text, fullErr);
+            std::ifstream in999(fullDir / "Full - what was exported (999).txt", std::ios::binary);
+            const std::string kept999((std::istreambuf_iterator<char>(in999)), {});
+            check(refused.empty() && !fullErr.empty() && kept999 == "keep-999",
+                  "sheet 2: writeExportList refuses past 999 lists without overwriting (999).txt");
         }
         root.status.finishExport(completion.message, completion.output);
         root.frame();

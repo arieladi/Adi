@@ -36,6 +36,7 @@
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -2472,6 +2473,222 @@ void testUpgradeOnAFullDisk() {
     }
 }
 
+void testUpgradeOnExhaustedDiskQuota() {
+    section("a disk quota error (SQLITE_IOERR + EDQUOT/ERROR_DISK_QUOTA_EXCEEDED) opens an older song read-only");
+    struct QuotaFile {
+        sqlite3_file base;
+        bool failWrites;
+        int* lastErrno;
+    };
+    static constexpr std::size_t kInnerOffset = sizeof(QuotaFile);
+    static const auto innerOf = [](sqlite3_file* file) -> sqlite3_file* {
+        return reinterpret_cast<sqlite3_file*>(reinterpret_cast<unsigned char*>(file) + kInnerOffset);
+    };
+    struct QuotaVfs {
+        sqlite3_vfs vfs{};
+        sqlite3_vfs* base = nullptr;
+        std::string folder;
+        bool roomForCopy = true;
+        int injected = 0;
+        sqlite3_io_methods methodsV1{};
+        sqlite3_io_methods methodsV2{};
+
+        static int xClose(sqlite3_file* f) { auto* in = innerOf(f); return in->pMethods->xClose(in); }
+        static int xRead(sqlite3_file* f, void* buf, int amt, sqlite3_int64 off) {
+            auto* in = innerOf(f); return in->pMethods->xRead(in, buf, amt, off);
+        }
+        static int xWrite(sqlite3_file* f, const void* buf, int amt, sqlite3_int64 off) {
+            auto* self = reinterpret_cast<QuotaFile*>(f);
+            if (self->failWrites) {
+                *self->lastErrno = quotaUsedUp({}).value();
+                return SQLITE_IOERR_WRITE;
+            }
+            auto* in = innerOf(f);
+            return in->pMethods->xWrite(in, buf, amt, off);
+        }
+        static int xTruncate(sqlite3_file* f, sqlite3_int64 sz) {
+            auto* in = innerOf(f); return in->pMethods->xTruncate(in, sz);
+        }
+        static int xSync(sqlite3_file* f, int flags) {
+            auto* in = innerOf(f); return in->pMethods->xSync(in, flags);
+        }
+        static int xFileSize(sqlite3_file* f, sqlite3_int64* sz) {
+            auto* in = innerOf(f); return in->pMethods->xFileSize(in, sz);
+        }
+        static int xLock(sqlite3_file* f, int lvl) {
+            auto* in = innerOf(f); return in->pMethods->xLock(in, lvl);
+        }
+        static int xUnlock(sqlite3_file* f, int lvl) {
+            auto* in = innerOf(f); return in->pMethods->xUnlock(in, lvl);
+        }
+        static int xCheckReservedLock(sqlite3_file* f, int* out) {
+            auto* in = innerOf(f); return in->pMethods->xCheckReservedLock(in, out);
+        }
+        static int xFileControl(sqlite3_file* f, int op, void* arg) {
+            auto* self = reinterpret_cast<QuotaFile*>(f);
+            if (op == SQLITE_FCNTL_LAST_ERRNO && self->failWrites && *self->lastErrno != 0) {
+                *static_cast<int*>(arg) = *self->lastErrno;
+                return SQLITE_OK;
+            }
+            auto* in = innerOf(f);
+            return in->pMethods->xFileControl(in, op, arg);
+        }
+        static int xSectorSize(sqlite3_file* f) {
+            auto* in = innerOf(f); return in->pMethods->xSectorSize(in);
+        }
+        static int xDeviceCharacteristics(sqlite3_file* f) {
+            auto* in = innerOf(f); return in->pMethods->xDeviceCharacteristics(in);
+        }
+        static int xShmMap(sqlite3_file* f, int pg, int sz, int ext, void volatile** pp) {
+            auto* in = innerOf(f); return in->pMethods->xShmMap(in, pg, sz, ext, pp);
+        }
+        static int xShmLock(sqlite3_file* f, int off, int n, int flags) {
+            auto* in = innerOf(f); return in->pMethods->xShmLock(in, off, n, flags);
+        }
+        static void xShmBarrier(sqlite3_file* f) {
+            auto* in = innerOf(f); in->pMethods->xShmBarrier(in);
+        }
+        static int xShmUnmap(sqlite3_file* f, int del) {
+            auto* in = innerOf(f); return in->pMethods->xShmUnmap(in, del);
+        }
+
+        static int xOpen(sqlite3_vfs* v, const char* name, sqlite3_file* f, int flags, int* outFlags) {
+            auto* state = static_cast<QuotaVfs*>(v->pAppData);
+            auto* self = reinterpret_cast<QuotaFile*>(f);
+            self->base.pMethods = nullptr;
+            self->failWrites = false;
+            self->lastErrno = &state->injected;
+            auto* in = innerOf(f);
+            const int rc = state->base->xOpen(state->base, name, in, flags, outFlags);
+            if (rc != SQLITE_OK || !in->pMethods) return rc;
+            if (name) {
+                const std::string_view path(name);
+                if (path.find(state->folder) != std::string_view::npos &&
+                    (!state->roomForCopy || path.find(".adi-save-") == std::string_view::npos))
+                    self->failWrites = true;
+            }
+            self->base.pMethods = (in->pMethods->iVersion >= 2 && in->pMethods->xShmMap &&
+                                   in->pMethods->xShmLock && in->pMethods->xShmBarrier &&
+                                   in->pMethods->xShmUnmap)
+                                      ? &state->methodsV2
+                                      : &state->methodsV1;
+            return SQLITE_OK;
+        }
+        static int xDelete(sqlite3_vfs* v, const char* name, int syncDir) {
+            auto* b = static_cast<QuotaVfs*>(v->pAppData)->base; return b->xDelete(b, name, syncDir);
+        }
+        static int xAccess(sqlite3_vfs* v, const char* name, int flags, int* res) {
+            auto* b = static_cast<QuotaVfs*>(v->pAppData)->base; return b->xAccess(b, name, flags, res);
+        }
+        static int xFullPathname(sqlite3_vfs* v, const char* name, int nOut, char* out) {
+            auto* b = static_cast<QuotaVfs*>(v->pAppData)->base; return b->xFullPathname(b, name, nOut, out);
+        }
+        static void* xDlOpen(sqlite3_vfs* v, const char* f) {
+            auto* b = static_cast<QuotaVfs*>(v->pAppData)->base; return b->xDlOpen ? b->xDlOpen(b, f) : nullptr;
+        }
+        static void xDlError(sqlite3_vfs* v, int n, char* msg) {
+            auto* b = static_cast<QuotaVfs*>(v->pAppData)->base; if (b->xDlError) b->xDlError(b, n, msg);
+        }
+        static void (*xDlSym(sqlite3_vfs* v, void* p, const char* sym))(void) {
+            auto* b = static_cast<QuotaVfs*>(v->pAppData)->base; return b->xDlSym ? b->xDlSym(b, p, sym) : nullptr;
+        }
+        static void xDlClose(sqlite3_vfs* v, void* p) {
+            auto* b = static_cast<QuotaVfs*>(v->pAppData)->base; if (b->xDlClose) b->xDlClose(b, p);
+        }
+        static int xRandomness(sqlite3_vfs* v, int n, char* out) {
+            auto* b = static_cast<QuotaVfs*>(v->pAppData)->base; return b->xRandomness(b, n, out);
+        }
+        static int xSleep(sqlite3_vfs* v, int us) {
+            auto* b = static_cast<QuotaVfs*>(v->pAppData)->base; return b->xSleep(b, us);
+        }
+        static int xCurrentTime(sqlite3_vfs* v, double* out) {
+            auto* b = static_cast<QuotaVfs*>(v->pAppData)->base; return b->xCurrentTime(b, out);
+        }
+        static int xGetLastError(sqlite3_vfs* v, int n, char* msg) {
+            auto& state = *static_cast<QuotaVfs*>(v->pAppData);
+            if (state.injected) {
+                if (msg && n > 0) msg[0] = '\0';
+                return state.injected;
+            }
+            return state.base->xGetLastError ? state.base->xGetLastError(state.base, n, msg) : 0;
+        }
+        static int xCurrentTimeInt64(sqlite3_vfs* v, sqlite3_int64* out) {
+            auto* b = static_cast<QuotaVfs*>(v->pAppData)->base; return b->xCurrentTimeInt64(b, out);
+        }
+
+        QuotaVfs(std::string targetFolder, bool allowCopy)
+            : base(sqlite3_vfs_find(nullptr)), folder(std::move(targetFolder)), roomForCopy(allowCopy) {
+            if (!base) throw std::runtime_error("no default SQLite VFS");
+            std::memset(&methodsV1, 0, sizeof(methodsV1));
+            methodsV1.iVersion = 1;
+            methodsV1.xClose = xClose;
+            methodsV1.xRead = xRead;
+            methodsV1.xWrite = xWrite;
+            methodsV1.xTruncate = xTruncate;
+            methodsV1.xSync = xSync;
+            methodsV1.xFileSize = xFileSize;
+            methodsV1.xLock = xLock;
+            methodsV1.xUnlock = xUnlock;
+            methodsV1.xCheckReservedLock = xCheckReservedLock;
+            methodsV1.xFileControl = xFileControl;
+            methodsV1.xSectorSize = xSectorSize;
+            methodsV1.xDeviceCharacteristics = xDeviceCharacteristics;
+            methodsV2 = methodsV1;
+            methodsV2.iVersion = 2;
+            methodsV2.xShmMap = xShmMap;
+            methodsV2.xShmLock = xShmLock;
+            methodsV2.xShmBarrier = xShmBarrier;
+            methodsV2.xShmUnmap = xShmUnmap;
+            vfs.iVersion = (base->iVersion >= 2 && base->xCurrentTimeInt64) ? 2 : 1;
+            vfs.szOsFile = static_cast<int>(kInnerOffset) + base->szOsFile;
+            vfs.mxPathname = base->mxPathname;
+            vfs.zName = "adi_quota_test";
+            vfs.pAppData = this;
+            vfs.xOpen = xOpen;
+            vfs.xDelete = xDelete;
+            vfs.xAccess = xAccess;
+            vfs.xFullPathname = xFullPathname;
+            vfs.xDlOpen = xDlOpen;
+            vfs.xDlError = xDlError;
+            vfs.xDlSym = xDlSym;
+            vfs.xDlClose = xDlClose;
+            vfs.xRandomness = xRandomness;
+            vfs.xSleep = xSleep;
+            vfs.xCurrentTime = xCurrentTime;
+            vfs.xGetLastError = xGetLastError;
+            vfs.xCurrentTimeInt64 = vfs.iVersion >= 2 ? xCurrentTimeInt64 : nullptr;
+            if (sqlite3_vfs_register(&vfs, 1) != SQLITE_OK)
+                throw std::runtime_error("could not register quota test VFS");
+        }
+        ~QuotaVfs() { sqlite3_vfs_unregister(&vfs); }
+        QuotaVfs(const QuotaVfs&) = delete;
+        QuotaVfs& operator=(const QuotaVfs&) = delete;
+    };
+
+    for (const bool roomForCopy : {false, true}) {
+        adi::test::TempDirectory temp("migrate", "quota-disk");
+        const auto song = buildSongAt24(temp.path(), "song.adi");
+        QuotaVfs quota(media::pathUtf8(temp.path().filename()), roomForCopy);
+        checkOpensWithoutUpgrade(song, roomForCopy ? StoreError::MigrationFailed : StoreError::MigrationBackupFailed,
+                                 roomForCopy ? "a disk quota exhausted during upgrade"
+                                             : "a disk quota exhausted during safety copy");
+    }
+
+    adi::test::TempDirectory source("migrate", "quota-source"), dest("migrate", "quota-copy");
+    const auto original = buildSongAt24(source.path(), "Source.adi");
+    StoreError error{};
+    auto opened = Store::open(original, error);
+    check(opened && !opened->readOnly(), "open the source before exhausting the copy destination quota");
+    if (!opened) return;
+    for (auto policy : {StoreCopyPolicy::preserve, StoreCopyPolicy::share}) {
+        QuotaVfs quota(media::pathUtf8(dest.path().filename()), false);
+        const auto result = opened->saveCopy(dest.path() / "Copy.adi", StoreFileCollision::Fail, policy);
+        check(quota.injected != 0 && !result.ok && !result.error.empty() && fs::is_empty(dest.path()) &&
+                  opened->db().execAndGet("SELECT count(*) FROM clips").getInt() == 5,
+              "quota refusal preserves the original and leaves no staged or published copy");
+    }
+}
+
 void testSaveAsUpgradeActivatesSessionLaunch() {
     section("Save As upgrading a read-only 1.24 song activates Session launch without reopen");
     adi::test::TempDirectory temp("migrate", "saveas-session");
@@ -2567,6 +2784,7 @@ int runAll(int argc, char **argv) {
     groups.run("warp", "testDeletedSongsLease", testDeletedSongsLease);
     groups.run("warp", "testSafetyCopyFlush", testSafetyCopyFlush);
     groups.run("warp", "testUpgradeOnAFullDisk", testUpgradeOnAFullDisk);
+    groups.run("warp", "testUpgradeOnExhaustedDiskQuota", testUpgradeOnExhaustedDiskQuota);
     groups.run("files", "testReadOnlySaveAs", testReadOnlySaveAs);
     groups.run("session", "testSaveAsUpgradeActivatesSessionLaunch", testSaveAsUpgradeActivatesSessionLaunch);
     if (!groups.complete()) return 2;

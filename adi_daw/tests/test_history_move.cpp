@@ -20,6 +20,7 @@
 #include <sqlite3.h>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 namespace {
 using namespace adi;
 int checks = 0, failures = 0;
@@ -582,6 +583,69 @@ void legacyOrigin() {
               !h.canUndo() && h.redo().ok && p.name() == "After checkpoint",
           "the legacy checkpoint and its retained suffix remain navigable");
 }
+
+void moveBetweenReadsOnlyTraversedOpBlobs() {
+    Project p;
+    History h(*p.store);
+    std::vector<std::int64_t> seqs;
+    for (int i = 1; i <= 30; ++i)
+        seqs.push_back(p.names({"step-" + std::to_string(i)}));
+    const auto snap = h.takeSnapshot("Early", 1, 0);
+    require(snap.ok, snap.error);
+
+    auto countPayloadReads = [&](auto&& fn) {
+        unsigned reads = 0;
+        sqlite3_trace_v2(p.store->db().getHandle(), SQLITE_TRACE_STMT,
+            [](unsigned, void* ctx, void* stmt, void*) -> int {
+                const auto* sql = sqlite3_sql(static_cast<sqlite3_stmt*>(stmt));
+                if (sql) {
+                    const std::string_view text(sql);
+                    if (text.find("payload, inverse") != std::string_view::npos &&
+                        text.find("WHERE seq = ?") != std::string_view::npos)
+                        ++*static_cast<unsigned*>(ctx);
+                }
+                return 0;
+            }, &reads);
+        const auto result = fn();
+        sqlite3_trace_v2(p.store->db().getHandle(), 0, nullptr, nullptr);
+        return std::pair{result, reads};
+    };
+
+    const auto [back, backReads] = countPayloadReads([&] { return h.moveTo(seqs[28], 2); });
+    check(back.ok && h.head() == seqs[28] && p.name() == "step-29" && backReads == 1,
+          "one-step backward moveTo loads only the single traversed op blob");
+
+    const auto [fwd, fwdReads] = countPayloadReads([&] { return h.moveTo(seqs[29], 3); });
+    check(fwd.ok && h.head() == seqs[29] && p.name() == "step-30" && fwdReads == 1,
+          "one-step forward moveTo loads only the single traversed op blob");
+
+    // restoreReplayBase also walks the history chain without loading non-restore op payloads.
+    {
+        test::TempDirectory replayDir{"history_move", "replay-stream"};
+        StoreError error{};
+        auto target = Store::create(replayDir.path() / "replay.adi", error);
+        require(target != nullptr, "create replay target");
+        const auto [replayed, replayReads] = countPayloadReads([&] {
+            return History::restoreReplayBase(*p.store, *target);
+        });
+        check(replayed.ok && replayed.retainedSeqs.size() == 30 && replayReads == 0,
+              "restoreReplayBase walks parent links without loading ordinary op blobs");
+    }
+
+    // Compact so `Early` becomes its own stored root, add 20 more steps, then jump across roots.
+    UndoRetentionPolicy tight;
+    tight.maxTransactions = 5;
+    require(h.setUndoRetentionPolicy(tight).ok, "set tight policy");
+    for (int i = 31; i <= 50; ++i)
+        seqs.push_back(p.names({"step-" + std::to_string(i)}));
+    require(h.compactUndo().ok, "compact history");
+
+    const auto [cross, crossReads] = countPayloadReads([&] {
+        return h.revertToSnapshot(snap.id, 4, History::StoredRestore::SessionReloadPrepared);
+    });
+    check(cross.ok && cross.sessionReloadRequired && p.name() == "step-30" && crossReads == 0,
+          "cross-root jump skips reading the departing chain's op blobs");
+}
 } // namespace
 int main() {
     try {
@@ -596,6 +660,7 @@ int main() {
         forwardRollback();
         captureAdmission();
         invalidBoundaries();
+        moveBetweenReadsOnlyTraversedOpBlobs();
     } catch (const std::exception &error) {
         ++failures;
         std::printf("EXCEPTION %s\n", error.what());
