@@ -76,8 +76,9 @@ std::int64_t playDelay(const LiveMidiInput::Route& route, const LiveMidiInput::P
 }
 
 bool LiveMidiInput::push(std::int64_t sample, const Event& event, std::int64_t inputSample,
-                         std::uint64_t port) noexcept {
-    if (sample < 0 || inputSample < 0 || inputSample > sample || !isNoteStream(event.type) || event.channel > 15 || !std::isfinite(event.value))
+                         std::uint64_t port, std::int64_t lateFrames) noexcept {
+    if (sample < 0 || inputSample < 0 || inputSample > sample || lateFrames < 0 || lateFrames > sample - inputSample ||
+        !isNoteStream(event.type) || event.channel > 15 || !std::isfinite(event.value))
         return false;
     if (event.type == EventType::ProgramChange) return false; // playback only
     if (event.type == EventType::Controller &&
@@ -92,7 +93,7 @@ bool LiveMidiInput::push(std::int64_t sample, const Event& event, std::int64_t i
         reset();
         return false;
     }
-    ring_[next % capacity] = {sample, inputSample, epoch_.load(std::memory_order_acquire), event, port};
+    ring_[next % capacity] = {sample, inputSample, epoch_.load(std::memory_order_acquire), event, port, lateFrames};
     written_.store(next + 1, std::memory_order_release);
     return true;
 }
@@ -373,7 +374,7 @@ void LiveMidiInput::render(const GraphHost::RenderBlock& block, const AudioIo& i
                     attack[i] = {mapped->key, mapped->tuningCents};
         }
         hold(item, attack);
-        if (capture) capture->record(item.sample, item.inputSample, event, item.port, attack);
+        if (capture) capture->record(item.sample, item.inputSample, event, item.port, attack, item.lateFrames);
         for (const auto& input : histories) {
             const auto& history = input.history;
             if (!history->filter.matches(item.port, event.channel)) continue;

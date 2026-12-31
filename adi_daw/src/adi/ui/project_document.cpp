@@ -354,7 +354,9 @@ struct ProjectDocument::MidiRecording {
                 ? monitorsAt(track)
                 : held != track.held.end() && held->second.monitored;
             // Live input goes directly to the instrument. A replayed clip passes through the upstream nodes first.
-            const auto sample = monitored ? packet.timelineSample - track.monitor->instrumentArrival : playedSample;
+            // Keep the monitoring buffer, but undo any extra delay from late delivery.
+            const auto sample = monitored ? packet.timelineSample - packet.lateFrames - track.monitor->instrumentArrival
+                                          : playedSample;
             const auto tick = monitored ? tickAt(sample) : played;
             const auto at = std::clamp(tick, capturedStart, capturedEnd - 1);
             if (control) {

@@ -491,11 +491,13 @@ public:
     /// physical stream samples (AudioIo::streamTimeSamples), preserving wire
     /// order at equal samples. Use zero-based channels for all events. Note
     /// on/off IDs must be nonzero and unique across ports. An unaddressed
-    /// expression event may use ID zero.
+    /// expression event may use ID zero. For monitored recording, lateFrames
+    /// is the delay added to bring a late event into the current block,
+    /// excluding the producer's normal buffer latency.
     /// Returns false for invalid events or a full queue. Rebind the producer
     /// when the driver restarts its sample clock.
     bool enqueueMidiInput(std::int64_t streamSample, const Event&, std::int64_t inputSample = -1,
-                          std::uint64_t port = 0) noexcept;
+                          std::uint64_t port = 0, std::int64_t lateFrames = 0) noexcept;
     /// Discard queued events and release held live notes on the next callback.
     /// Call when the producer disconnects or replaces its port configuration.
     void resetMidiInput() noexcept;

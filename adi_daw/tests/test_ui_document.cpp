@@ -34,6 +34,7 @@
 #include "adi/ui/plugin_hold_off.hpp"
 #include "adi/ui/project_backup_schedule.hpp"
 #include "adi/ui/project_document.hpp"
+#include "adi/ui/midi_input_feed.hpp"
 #include "adi/ui/recording_edits.hpp"
 #include "adi/ui/arrangement_geometry.hpp"
 #include "adi/ui/automation_mode.hpp"
@@ -10227,6 +10228,100 @@ void arrangementMidiAutoTiming(const std::filesystem::path &path, bool overdub) 
 }
 // SC-50. Both tracks receive the same key. The release was played before the wrap but
 // reaches the instrument just after it. Monitor Off records the played time, In the heard time.
+void lateMonitoredMidi(const std::filesystem::path &path) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(path, true,
+        [](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
+            if (request.ref->uid == "record.test.keys")
+                return std::make_unique<SurfaceKnobs>(0, engine::EventFlow::Consume);
+            return nullptr;
+        }, error);
+    if (!doc) throw std::runtime_error(error);
+    const auto set = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        return doc->ops().submit(request).ok;
+    };
+    doc->store().db().exec("INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES"
+                           "(31,'clap','record.test.keys','Keys','instrument')");
+    check(set("chain.create", {{"id", 20}, {"track", 2}, {"ord", 0}, {"name", "Devices"}}) &&
+              set("device.insert", {{"id", 21}, {"chain", 20}, {"ord", 0}, {"ref", 31}, {"name", "Keys"}, {"latency", 0}}) &&
+              set("track.setArm", {{"id", 2}, {"armed", true}}) &&
+              set("track.setArm", {{"id", 3}, {"armed", true}}) &&
+              set("track.setRecordQuantize", {{"id", 2}, {"on", false}}) &&
+              set("track.setRecordQuantize", {{"id", 3}, {"on", false}}) &&
+              set("track.setMonitorMode", {{"id", 2}, {"mode", 1}}) &&
+              set("track.setMonitorMode", {{"id", 3}, {"mode", 0}}) && doc->synchronise(),
+          "SC-761: record the same port with Monitor In and Off");
+    doc->prepare(48000, 100);
+    if (!doc->startRecording(0, 0, false)) throw std::runtime_error(doc->error());
+    std::array<float, 100> left{}, right{};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io{outputs, nullptr, 2, 0, 100, 0};
+    const auto block = [&] {
+        doc->process(io);
+        io.streamTimeSamples += io.frames;
+        doc->tick(io.streamTimeSamples);
+    };
+    block();
+    block();
+    block();
+    auto feed = std::make_unique<ui::MidiInputFeed>();
+    ui::MidiInputFeed::Ring port;
+    const std::array sources{ui::MidiInputFeed::Source{&port, 0, true, false, false, 1}};
+    feed->publish(sources);
+    // The driver delivers three late events and one on time in the same callback.
+    const auto wire = [&](int sample, std::uint8_t key, bool on) {
+        ui::MidiPortEvent event;
+        event.timeMs = 1000. + (sample - 300) / 48.;
+        event.size = 3;
+        event.bytes = {static_cast<std::uint8_t>(on ? 0x90 : 0x80), key, 90};
+        return port.push(event);
+    };
+    check(wire(75, 60, true) && wire(125, 60, false) && wire(150, 64, true) && wire(250, 64, false),
+          "SC-761: feed two timestamped notes");
+    std::array<std::int64_t, 4> schedule{};
+    std::size_t count = 0;
+    feed->pump(io.streamTimeSamples, io.frames, 48000, 1000.,
+               [&](std::int64_t sample, const engine::Event &event, std::int64_t input,
+                   std::uint64_t key, std::int64_t lateFrames) noexcept {
+                   if (count >= schedule.size()) return false;
+                   schedule[count++] = sample;
+                   return doc->session().enqueueMidiInput(sample, event, input, key, lateFrames);
+               });
+    check(count == 4 && schedule == std::array<std::int64_t, 4>{300, 300, 300, 350},
+          "SC-761: live playback stays inside the current block and keeps wire order");
+    block();
+    const auto ticks = [](int sample) { return sample * textproj::kPPQ / 24000; };
+    const auto preview = doc->liveMidiTakes();
+    check(preview.size() == 2, "SC-761: both takes are visible during recording");
+    for (const auto &take : preview) {
+        const int delay = take.track == 2 ? 100 : 0;
+        check(take.notes.size() == 2 && take.notes[0].start == ticks(75 + delay) &&
+                  take.notes[0].end == ticks(125 + delay) && take.notes[1].start == ticks(150 + delay) &&
+                  take.notes[1].end == ticks(250 + delay),
+              take.track == 2 ? "SC-761: monitored preview keeps the original spacing plus one buffer"
+                              : "SC-761: unmonitored preview retains raw port timestamps");
+    }
+    doc->stopRecording();
+    block();
+    doc->release();
+    check(doc->settleRecording(), "SC-761: late MIDI recording settles");
+    const auto landed = doc->takeLanded();
+    check(landed && landed->ok && landed->clips.size() == 2, "SC-761: both MIDI tracks land");
+    if (!landed || !landed->ok) return;
+    for (const auto id : landed->clips) {
+        const auto clip = engine::readClipDetails(doc->store(), id, true, true).clip;
+        if (!clip) throw std::runtime_error("read late MIDI clip");
+        const int delay = clip->trackId == 2 ? 100 : 0;
+        check(clip->notes.size() == 2 && clip->notes[0].startTicks == ticks(75 + delay) &&
+                  clip->notes[0].durationTicks == ticks(50) && clip->notes[1].startTicks == ticks(150 + delay) &&
+                  clip->notes[1].durationTicks == ticks(100),
+              delay != 0 ? "SC-761: monitored clip keeps both late attacks and durations"
+                         : "SC-761: Monitor Off records both physical attacks and durations");
+    }
+}
 void arrangementMidiReleaseTiming(const std::filesystem::path &path) {
     std::string error;
     auto doc = ui::ProjectDocument::open(path, true,
@@ -16877,6 +16972,7 @@ int main(int argc, char **argv) {
         arrangementMidiLoopRecord(midiLoopDir.path() / "midi-only.adi", false);
         arrangementMidiLoopRecord(midiLoopDir.path() / "mixed.adi", true);
         arrangementMidiReleaseTiming(midiLoopDir.path() / "late-release.adi");
+        lateMonitoredMidi(midiLoopDir.path() / "late-monitored.adi");
         test::TempDirectory tripletDir("ui_document", "record-quantize-triplets");
         arrangementMidiRecordTriplets(tripletDir.path(), false);
         arrangementMidiRecordTriplets(tripletDir.path(), true);
