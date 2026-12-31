@@ -413,6 +413,21 @@ void restoredMtimeKeepsDistinctWarpResults() {
     const auto retained = originalTask->result();
     check(retained == original && read(*retained->prepared) == originalPcm,
         "the original task still exposes its pinned PCM to the earlier consumer");
+
+    // A cache cleanup can remove a completed result before the last consumer
+    // lets go. The same source revision now needs fresh work.
+    const auto expected = read(*replacement->prepared);
+    const auto cached = replacement->prepared->file;
+    std::error_code removeError;
+    check(fs::remove(cached, removeError) && !removeError && !fs::exists(cached),
+          "remove the prepared WAV while the completed Warp task is retained");
+    const auto restoredTask = audio::requestWarp(plan);
+    check(restoredTask && restoredTask != replacementTask, "a missing prepared WAV requires a fresh Warp task");
+    const auto restored = wait(restoredTask);
+    const bool available = restored && *restored && fs::is_regular_file(restored->prepared->file);
+    check(available, "a fresh Warp request restores the missing WAV");
+    if (available)
+        check(read(*restored->prepared) == expected, "the restored Warp render matches every original sample");
 }
 void decodeCancellation() {
     test::TempDirectory temporary{"warp", "decode-cancel"};
