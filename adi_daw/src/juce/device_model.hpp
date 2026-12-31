@@ -500,6 +500,13 @@ public:
     /// pushes a value the log has already recorded into the live plugin.
     virtual bool setParam(const std::string& paramId, const ParamValue& v);
 
+    /// Message/owner thread. True for live listening-only switches (ADR-0272 d7)
+    /// that are never saved in project state, never recorded in Undo, and
+    /// always suppressed in offline renders.
+    [[nodiscard]] virtual bool listeningOnlyParam(const std::string& /*paramId*/) const noexcept {
+        return false;
+    }
+
     using ParameterPair = std::array<std::pair<std::string, double>, 2>;
     /// Owner thread, normalized values. A supported pair is accepted together
     /// or refused with neither value changed. Single-parameter devices keep

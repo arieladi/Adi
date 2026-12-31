@@ -125,6 +125,9 @@ public:
     /// A live session stopped reading a file playable() returned. Pins count:
     /// each playable() needs its own release before the file can be evicted.
     void release(const std::filesystem::path& cached);
+    /// Replaces the checkpoint for subsequent cache misses. In-flight decodes
+    /// retain their callback copy. Call only off the audio thread.
+    std::function<void()> exchangeCheckpoint(std::function<void()>);
 
     void setLimits(DecodeCacheLimits);
     [[nodiscard]] DecodeCacheLimits limits() const;
@@ -186,8 +189,8 @@ private:
 /// until the application applies its settings with setLimits.
 [[nodiscard]] DecodeCache& defaultDecodeCache();
 
-/// defaultDecodeCache().playable(source), except that a WAV the reader plays
+/// defaultDecodeCache().playable(source, stop), except that a WAV the reader plays
 /// is returned without constructing the cache: the clip worker's one call.
-[[nodiscard]] std::filesystem::path playableFile(const std::filesystem::path& source);
+[[nodiscard]] std::filesystem::path playableFile(const std::filesystem::path& source, std::stop_token = {});
 
 }  // namespace adi::audio

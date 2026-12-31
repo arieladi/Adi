@@ -789,6 +789,8 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
     // Endpoint ids and the filtered send list cannot supply routing identity.
     // Keep this root observation coherent with the rows in this same frame.
     snap->maxRoutingId=std::max(std::int64_t{0},db.execAndGet("SELECT COALESCE(MAX(id),0) FROM routing").getInt64());
+    // Session slot clips live in clips but are excluded from TrackNode::clips.
+    snap->maxClipId=std::max(std::int64_t{0},db.execAndGet("SELECT COALESCE(MAX(id),0) FROM clips").getInt64());
 
     // --- sends ------------------------------------------------------------------
     // Snapshot construction is off the audio thread; every control value is
