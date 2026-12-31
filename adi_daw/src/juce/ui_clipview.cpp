@@ -86,8 +86,14 @@ juce::String sourceClockText(std::int64_t milliseconds) {
 }
 std::optional<std::int64_t> parseSourceClock(const juce::String &text) {
     const std::string_view clock(text.toRawUTF8());
-    const auto colon = clock.find(':'), point = clock.find('.');
-    if (colon == clock.npos || point == clock.npos || colon == 0 || point <= colon + 1 || point + 1 >= clock.size())
+    const auto colon = clock.find(':');
+    if (colon == clock.npos || colon == 0)
+        return std::nullopt;
+    const auto dot = clock.find('.', colon + 1), comma = clock.find(',', colon + 1);
+    if ((dot != clock.npos) == (comma != clock.npos))
+        return std::nullopt;
+    const auto point = dot != clock.npos ? dot : comma;
+    if (point <= colon + 1 || point + 1 >= clock.size())
         return std::nullopt;
     const auto fraction = clock.substr(point + 1);
     if (fraction.size() > 3)
@@ -5886,7 +5892,7 @@ class QuantizeDialogContent final : public juce::Component {
         amount_.applyInputSettings(settings);
         amount_.valueFromTextFunction = [this](const juce::String &entered) {
             const auto text = entered.trim().trimCharactersAtEnd("%").trimEnd().toStdString();
-            return decimal::parse(text).value_or(amount_.getValue());
+            return decimal::parseEntry(text).value_or(amount_.getValue());
         };
         amount_.valueEntryBounds = [this] {
             return amount_.getLocalBounds().removeFromRight(54).withSizeKeepingCentre(54, 22);
@@ -7619,14 +7625,14 @@ bool ClipViewPanel::typeField(Field field, const juce::String &typed) {
     if (field == Field::Name)
         return rename(typed);
     if (const auto control = warpControl(field)) {
-        const auto number = decimal::parse(typed.trim().toStdString());
+        const auto number = decimal::parseEntry(typed.trim().toStdString());
         if (!number || !(*number >= control->low && *number <= control->high) ||
             (control->wholeSteps && std::round(*number) != *number))
             return false;
         return *number == control->value || commitWarpValue(control->key, *number);
     }
     if (field == Field::SourceTempo) {
-        const auto bpm = decimal::parse(typed.trim().toStdString());
+        const auto bpm = decimal::parseEntry(typed.trim().toStdString());
         if (!bpm || !(*bpm > 0 && *bpm < 1000)) {
             root.say("Type a source BPM greater than 0 and below 1000.");
             return false;
@@ -7641,7 +7647,7 @@ bool ClipViewPanel::typeField(Field field, const juce::String &typed) {
         std::string_view number(value);
         if (number.starts_with('+') && !number.starts_with("+-"))
             number.remove_prefix(1);
-        const auto db = decimal::parse(number);
+        const auto db = decimal::parseEntry(number);
         if (!db) {
             root.say("Type a gain in dB, for example -6.5.");
             return false;

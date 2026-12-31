@@ -2,6 +2,7 @@
 #include "ui_settings.hpp"
 #include "ui_controls.hpp"
 #include "ui_look.hpp"
+#include "ui_value_entry.hpp"
 #include "adi/store.hpp"
 #include "adi/ui/library_folder_settings.hpp"
 #include "adi/ui/recording_edits.hpp"
@@ -170,7 +171,10 @@ SettingRow::SettingRow(SettingsPanel &panel, const settings::Setting &s)
                 commit(static_cast<std::int64_t>(raw->getText().getLargeIntValue()));
                 break;
             case Type::Real:
-                commit(raw->getText().getDoubleValue());
+                if (const auto parsed = valueNumber(raw->getText()))
+                    commit(*parsed);
+                else
+                    refresh();
                 break;
             case Type::PathList:
                 commit(list(raw->getText()));

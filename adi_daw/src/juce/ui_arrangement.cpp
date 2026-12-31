@@ -2579,10 +2579,13 @@ void AutoFadesPanel::commitLength(juce::TextEditor &field, double AutoFadeSettin
     // The field still showing the value kept (Return, then the focus leaving it): nothing to commit.
     if (field.getText() == autoFadeLengthText(settings_.*length))
         return;
-    const auto typed = field.getText().retainCharacters("0123456789.").getDoubleValue();
+    auto raw = field.getText().trim();
+    if (raw.endsWithIgnoreCase("ms"))
+        raw = raw.dropLastCharacters(2).trimEnd();
+    const auto typed = valueNumber(raw);
     auto next = settings_;
-    if (typed > 0. && std::isfinite(typed))
-        next.*length = std::min(typed, 10000.);
+    if (typed && *typed > 0. && std::isfinite(*typed))
+        next.*length = std::min(*typed, 10000.);
     commit(next);
 }
 void AutoFadesPanel::paint(juce::Graphics &g) {
@@ -3268,9 +3271,16 @@ void FadeEditorPanel::commitLength(bool evenUnchanged) {
     // Focus leaving the box calls this too: the length shown, untouched, is no length typed.
     if (!evenUnchanged && lengthBox.getText().trim() == lengthShown_.trim())
         return;
-    const auto typed = lengthBox.getText().retainCharacters("0123456789.").getDoubleValue();
+    auto raw = lengthBox.getText().trim();
+    for (const char *unit : {"beats", "beat", "ms"})
+        if (raw.endsWithIgnoreCase(unit)) {
+            raw = raw.dropLastCharacters(static_cast<int>(std::string_view(unit).size())).trimEnd();
+            break;
+        }
+    const auto parsed = valueNumber(raw);
+    const double typed = parsed ? *parsed : 0.;
     // A minus sign is not a length (it is not dropped to make one).
-    if (lengthBox.getText().containsChar('-') || !(typed > 0.) || !std::isfinite(typed) || typed > 1e7) {
+    if (lengthBox.getText().containsChar('-') || !parsed || !(typed > 0.) || !std::isfinite(typed) || typed > 1e7) {
         showLength(); // not a length: the box says the one there is
         return;
     }
@@ -6889,7 +6899,7 @@ std::optional<double> parseAutomationValue(juce::String text,const AutomationTar
     const auto bytes=text.toStdString();
     std::string_view input(bytes);
     if(!input.empty() && input.front()=='+')input.remove_prefix(1);
-    return decimal::parse(input);
+    return decimal::parseEntry(input);
 }
 } // namespace
 std::optional<ArrangementCanvas::AutomationPick> ArrangementCanvas::automationPointAt(juce::Point<float> at) const {

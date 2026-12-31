@@ -6,10 +6,12 @@
 #include "ui_controls.hpp"
 #include "ui_controlbar.hpp"
 #include "ui_look.hpp"
+#include "ui_value_entry.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <string_view>
 namespace adi::ui {
 namespace {
 void fill(juce::ComboBox &box, const std::vector<juce::String> &items, int current) {
@@ -868,14 +870,19 @@ void ExportPage::read() {
         choices_.normalization.targetLufs = targets_[static_cast<std::size_t>(level - 2)];
     }
     // The ceiling as typed, with or without its unit; the renderer takes -12 to 0 dBTP.
-    const auto typed = truePeak.getText().trim();
-    const double ceiling = typed.getDoubleValue();
-    peakOk_ = typed.containsAnyOf("0123456789") && ceiling >= -12 && ceiling <= 0;
+    auto raw = truePeak.getText().trim();
+    for (const char *unit : {"dBTP", "dB"})
+        if (raw.endsWithIgnoreCase(unit)) {
+            raw = raw.dropLastCharacters(static_cast<int>(std::string_view(unit).size())).trimEnd();
+            break;
+        }
+    const auto ceiling = valueNumber(raw);
+    peakOk_ = ceiling && *ceiling >= -12 && *ceiling <= 0;
     if (truePeak.getText() == shownPeak_) {
         peakOk_ = true;
         choices_.normalization.truePeakCeilingDb = exactPeak_;
     } else if (peakOk_)
-        choices_.normalization.truePeakCeilingDb = ceiling;
+        choices_.normalization.truePeakCeilingDb = *ceiling;
 }
 void setExportEncodingChoices(OneOfChoice &depths, juce::ComboBox &rates, juce::ComboBox &dithers,
                               juce::ComboBox &levels, bool mp3, bool flac, int bits, int projectRate, bool setup) {

@@ -14,6 +14,8 @@
 #include "../src/juce/ui_export.hpp"
 #include "../src/juce/ui_export_advanced.hpp"
 #include "../src/juce/ui_controls.hpp"
+#include "../src/juce/ui_decimal.hpp"
+#include "../src/juce/ui_value_entry.hpp"
 #include "../src/juce/ui_builtin_cards.hpp"
 #include "../src/juce/builtin_cards/vocoder.hpp"
 #include "adi/dsp/multiband_dynamics.hpp"
@@ -20088,6 +20090,19 @@ void midiMapMode(AppCommands &, const std::filesystem::path &dir) {
               "SC-59: the mapping endpoint is editable and reversible");
         root.frame();
         root.refreshMidiControls();
+        list->getListBoxModel()->listBoxItemDoubleClicked(
+            0, pressAt(*list, {static_cast<float>(line.getRight() - 16), static_cast<float>(line.getCentreY())}));
+        entry->setText("12,5,1%");
+        entry->onReturnKey();
+        check(History(store).head() == prior && entry->isVisible(),
+              "MIDI Map range field rejects multiple decimal commas");
+        entry->setText("12,5%");
+        entry->onReturnKey();
+        check(std::abs(store.db().execAndGet("SELECT range_max FROM controller_maps").getDouble() - .125) < 1e-9 &&
+                  document->ops().undo().ok && History(store).head() == prior,
+              "MIDI Map range field accepts a decimal comma (12,5% -> 0.125)");
+        root.frame();
+        root.refreshMidiControls();
     }
     check(root.armMidiMap(volumeTarget(40)) && root.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)),
           "SC-59: Escape cancels the armed control");
@@ -38535,6 +38550,15 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
             song->refresh();
             check(readAutoFades(store).project.inMilliseconds == 12. && song->in.getText() == "12 ms",
                   "one Undo takes the typed length back");
+            // Decimal comma must parse as 4.5 ms, never strip the comma into 45 ms.
+            song->in.setText("4,5", false);
+            song->in.onReturnKey();
+            root.frame();
+            check(std::abs(readAutoFades(store).project.inMilliseconds - 4.5) < 1e-9 && song->in.getText() == "4.5 ms",
+                  "decimal comma in Auto Fades length commits 4.5 ms instead of 45 ms");
+            check(root.command(AppCommands::Undo), "Undo the decimal-comma Auto Fades length");
+            root.frame();
+            song->refresh();
         }
         song->law.setSelectedId(2, juce::sendNotificationSync);
         root.frame();
@@ -49045,6 +49069,17 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
               "the ceiling shows one decimal");
         check(ceiling.choices().normalization.truePeakCeilingDb == -1.25 && ceiling.exportButton.isEnabled(),
               "and keeps -1.25 dBTP exact until it is typed");
+        ceiling.truePeak.setText("-0,5 dBTP", false);
+        ceiling.truePeak.onTextChange();
+        check(std::abs(ceiling.choices().normalization.truePeakCeilingDb - (-0.5)) < 1e-9 && ceiling.exportButton.isEnabled(),
+              "decimal comma in true-peak ceiling sets -0.5 dBTP instead of truncating to 0.0");
+        check(valueNumber("-6,5") && std::abs(*valueNumber("-6,5") - (-6.5)) < 1e-9 && !valueNumber("1,2,3").has_value() &&
+                  decimal::parseEntry("-6,5") && std::abs(*decimal::parseEntry("-6,5") - (-6.5)) < 1e-9 &&
+                  !decimal::parseEntry("1,2.3").has_value() && !decimal::parse("-6,5").has_value() &&
+                  device::parameterNumber("1,5 kHz", "kHz") &&
+                  std::abs(*device::parameterNumber("1,5 kHz", "kHz") - 1.5) < 1e-9 &&
+                  valueEntryStart(juce::KeyPress(',', 0, ',')) == ',',
+              "shared numeric parsers and entry starters accept a single decimal comma and reject mixed separators");
     }
     check(page.dither.getItemText(3) == "Shaped 1" && page.dither.getItemText(4) == "Shaped 2" &&
               page.dither.getItemText(5) == "Shaped 3",
@@ -49736,6 +49771,12 @@ void exportAdvanced(const std::filesystem::path &dir) {
     side.cardType.setChoice(1, juce::sendNotificationSync);
     side.cardDepth.setChoice(0, juce::sendNotificationSync);
     side.cardLoudness.setSelectedId(3, juce::sendNotificationSync);
+    side.cardPeak.setText("-0,5 dBTP", false);
+    side.cardPeak.onTextChange();
+    check(std::abs(b.formats[1].normalization.truePeakCeilingDb - (-0.5)) < 1e-9,
+          "decimal comma in advanced export card ceiling sets -0.5 dBTP instead of 0.0");
+    side.cardPeak.setText("-1.0 dBTP", false);
+    side.cardPeak.onTextChange();
     side.cardDone.onClick();
     const auto &aiff = b.formats[1];
     check(side.editing() == -1 && aiff.name == "AIFF to send" && aiff.container == "AIFF" && aiff.bitDepth == 16 &&

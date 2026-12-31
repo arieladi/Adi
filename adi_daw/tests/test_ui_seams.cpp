@@ -2759,6 +2759,7 @@ void tempoField() {
     section("the control bar's Tempo field: 20 to 999 BPM, at the play location (Live 12 manual 9.1.1)");
     for (const auto &[text, ok, bpm] :
          {std::tuple<const char *, bool, double>{"128", true, 128}, {"97.5", true, 97.5}, {" 97.55 ", true, 97.55},
+          {"97,5", true, 97.5}, {" 128,25 ", true, 128.25}, {"97,5,1", false, 0}, {"97.5,1", false, 0}, {",5", false, 0},
           {"20", true, 20}, {"999", true, 999}, {"97.555", false, 0}, {"19.99", false, 0}, {"1000", false, 0},
           {"12a", false, 0}, {".5", false, 0}, {"", false, 0}, {"-120", false, 0}}) {
         const auto value = ui::parseTempo(text);

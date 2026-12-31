@@ -31,7 +31,7 @@ inline std::optional<double> parseTempo(std::string_view text) {
     std::size_t i = from, digits = 0, decimals = 0;
     for (; i < to && std::isdigit(static_cast<unsigned char>(text[i])); ++i, ++digits)
         whole = whole * 10 + (text[i] - '0');
-    if (i < to && text[i] == '.')
+    if (i < to && (text[i] == '.' || text[i] == ','))
         for (++i; i < to && std::isdigit(static_cast<unsigned char>(text[i])); ++i, ++decimals) {
             scale /= 10;
             fraction += (text[i] - '0') * scale;
