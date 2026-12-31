@@ -2183,6 +2183,21 @@ void clearKeyBinding(Store& store,edit::RowEdits& plan,std::int64_t id) {
     while(degrees.executeStep())plan.setKey("key_map_degrees",{{"key_map_id",id},{"degree",degrees.getColumn(0).getInt64()}},std::nullopt);
     if(plan.current("key_map_tunings",id))plan.set("key_map_tunings",id,std::nullopt);
 }
+bool sameMapState(std::string_view table,const Payload& left,const Payload& right) {
+    auto a=left.at("row"),b=right.at("row");
+    a.erase("id");a.erase("pos_ticks");b.erase("id");b.erase("pos_ticks");
+    if(table=="tempo_map" && (detail::signedInteger(a.at("curve"))!=0 || detail::signedInteger(b.at("curve"))!=0))return false;
+    if(a!=b)return false;
+    if(table!="key_map")return true;
+    auto ta=left.at("tuning"),tb=right.at("tuning");
+    if(ta.is_object())ta.erase("key_map_id");
+    if(tb.is_object())tb.erase("key_map_id");
+    if(ta!=tb)return false;
+    auto da=left.at("degrees"),db=right.at("degrees");
+    for(auto& degree:da)degree.erase("key_map_id");
+    for(auto& degree:db)degree.erase("key_map_id");
+    return da==db;
+}
 void placeMap(edit::RowEdits& plan,const Payload& image,std::int64_t id,std::int64_t position) {
     const auto table=image.at("table").get<std::string>();auto row=image.at("row");row["id"]=id;row["pos_ticks"]=position;
     plan.set(table,id,row);
@@ -2322,13 +2337,17 @@ PreparedEdit preparePasteTime(Store& store,const TimeCopy& copy,std::int64_t atT
             }
         }
         for(const char* table:{"tempo_map","time_signature_map","key_map"}) {
-            const auto target=mapContext(store,table,atTicks);bool restored=false;
+            const auto target=mapContext(store,table,atTicks);
+            const auto incoming=atTicks>0?mapContext(store,table,atTicks-1):target;
+            const Payload* active=&incoming;
+            bool restored=false;
             // A real boundary event (except the protected root) moved to the
             // far join. Its original binding already restores the destination.
             SQLite::Statement boundary(db,"SELECT id FROM "+std::string(table)+" WHERE pos_ticks=? AND pos_ticks<>0");boundary.bind(1,atTicks);restored=boundary.executeStep();
             for(const auto& image:copy.timeline.at("maps"))if(image.at("table")==table) {
                 const auto relative=detail::signedInteger(image.at("row").at("pos_ticks"));
                 if(relative<0 || relative>=copy.ticks)throw std::runtime_error("copied map point exceeds the clipboard span");
+                if(relative==0 && sameMapState(table,image,incoming))continue;
                 std::optional<std::int64_t> id;
                 if(atTicks==0 && relative==0) {
                     SQLite::Statement root(db,"SELECT id FROM "+std::string(table)+" WHERE pos_ticks=0");
@@ -2336,8 +2355,9 @@ PreparedEdit preparePasteTime(Store& store,const TimeCopy& copy,std::int64_t atT
                 }
                 if(!id)id=ids.next(table);else if(std::string(table)=="key_map")clearKeyBinding(store,plan,*id);
                 placeMap(plan,image,*id,edit::addTime(atTicks,relative));
+                active=&image;
             }
-            if(!restored)placeMap(plan,target,ids.next(table),endTicks);
+            if(!restored && !sameMapState(table,*active,target))placeMap(plan,target,ids.next(table),endTicks);
         }
         for(const auto& marker:copy.timeline.at("markers")) {
             const auto id=ids.next("markers");auto row=marker.at("row");

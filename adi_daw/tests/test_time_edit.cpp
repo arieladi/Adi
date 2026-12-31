@@ -294,6 +294,35 @@ void timeClipboards() {
         check(History(*p.store).undo().ok && digestProject(*p.store).text==before,
               "SC-556: one Undo restores clips and the original envelope");
     }
+    {
+        Project p;auto& db=p.store->db();
+        db.exec("INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(7,21,'midi',0,23063040)");
+        const auto before=digestProject(*p.store).text;
+        const auto tempoBefore=p.integer("SELECT count(*) FROM tempo_map");
+        const auto sigBefore=p.integer("SELECT count(*) FROM time_signature_map");
+        const auto keyBefore=p.integer("SELECT count(*) FROM key_map");
+        check(p.commit(clip_edit::prepareDuplicateTime(*p.store,0,2*q,48000)),"Duplicate Time of a mid-bar span commits");
+        check(p.integer("SELECT count(*) FROM tempo_map")==tempoBefore &&
+              p.integer("SELECT count(*) FROM time_signature_map")==sigBefore &&
+              p.integer("SELECT count(*) FROM key_map")==keyBefore,
+              "Duplicate Time on a uniform tempo/meter/key song inserts no redundant map rows or fragmentary bars");
+        const auto copy=clip_edit::copyTime(*p.store,0,4*q,48000);
+        check(copy.ok && p.commit(clip_edit::preparePasteTime(*p.store,copy,4*q,48000)),"Paste Time on a uniform song commits");
+        check(p.integer("SELECT count(*) FROM tempo_map")==tempoBefore &&
+              p.integer("SELECT count(*) FROM time_signature_map")==sigBefore &&
+              p.integer("SELECT count(*) FROM key_map")==keyBefore,
+              "Paste Time into matching context omits redundant boundary map rows");
+        History history(*p.store);
+        check(history.undo().ok && history.undo().ok && digestProject(*p.store).text==before,
+              "Undo after uniform Paste/Duplicate Time restores the exact original Set");
+        // Pasting a different tempo right on top of a real boundary event must still insert the carry event.
+        db.exec("INSERT INTO tempo_map(id,pos_ticks,bpm) VALUES(11,23063040,140)");
+        const auto fast=clip_edit::copyTime(*p.store,4*q,8*q,48000);
+        check(fast.ok && p.commit(clip_edit::preparePasteTime(*p.store,fast,4*q,48000)) &&
+              p.integer("SELECT CAST(bpm AS INTEGER) FROM tempo_map WHERE pos_ticks=23063040")==140 &&
+              p.integer("SELECT CAST(bpm AS INTEGER) FROM tempo_map WHERE pos_ticks=46126080")==140,
+              "Paste Time at a boundary event compares against the preceding tempo before the shifted boundary");
+    }
 }
 void copiedTempoAndTuning() {
     Project p;auto& db=p.store->db();
