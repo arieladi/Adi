@@ -19494,6 +19494,24 @@ void midiLearnModes(const std::filesystem::path &dir) {
     check(document->ops().undo().ok && document->synchronise() && !document->view().current()->findAutomationLane(91),
           "remove the refused-turn pan lane before testing pickup");
     root.frame();
+    {
+        auto inactive = automationLaneSpec(panTarget(40), pan(), 92);
+        inactive.enabled = false;
+        check(document->ops().submit(automation::createLane(inactive)).ok && document->synchronise(),
+              "SC-1608: a mapped pan with a disabled lane");
+        root.frame();
+        const auto beforeDisabled = History(store).head();
+        const auto savedPan = pan();
+        input(32, savedPan < 0 ? 110 : 17);
+        check(document->mixerDragging() && std::abs(pan() - savedPan) > .01 && document->error().empty() &&
+                  !document->session().overriddenLanes().contains(92),
+              "SC-1608: a mapped mixer preview does not try to override an unavailable lane");
+        root.settleRemoteMidi();
+        check(document->ops().undo().ok && document->synchronise() && History(store).head() == beforeDisabled &&
+                  document->ops().undo().ok && document->synchronise() && !document->view().current()->findAutomationLane(92),
+              "SC-1608: undo the accepted mixer move and remove the disabled test lane");
+        root.frame();
+    }
     // MIDI-mapped controls follow playing automation for before-value comparison and takeover.
     {
         root.overrideLane = [&](std::int64_t id) { return document->overrideAutomationLane(id); };
