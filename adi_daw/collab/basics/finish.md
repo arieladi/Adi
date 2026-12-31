@@ -3758,3 +3758,23 @@ CLAIMED SC-1026, repairs, 2026-12-31 · Remapped Note Editor actions and menus, 
 CLAIMED SC-1027, repairs, 2026-12-31 · Computer MIDI Keyboard layouts and shortcuts, 25/75.
 CLAIMED SC-1028, repairs, 2026-12-31 · Remapped Sample Editor, Arrangement and track header shortcuts, 27/89.
 CLAIMED SC-1029, repairs, 2026-12-31 · Editable settings with active readers, part of SC-08, 3/22.
+
+## Session View and comping · core-1 · 31 December 2026
+
+CLAIMED SC-1300, core-1, 31 December 2026. Plan 85 lines on codex/session-day.
+CLAIMED SC-1220, core-1, 31 December 2026. Plan 85 lines on codex/session-day.
+CLAIMED SC-1221, core-1, 31 December 2026. Plan 135 lines on codex/session-day.
+CLAIMED SC-1304, core-1, 31 December 2026. Plan 130 lines on codex/session-day.
+CLAIMED SC-1231, core-1, 31 December 2026. Plan 130 lines on codex/session-day.
+CLAIMED SC-1222, core-1, 31 December 2026. Plan 75 lines on codex/session-day.
+CLAIMED SC-1223, core-1, 31 December 2026. Plan 60 lines on codex/session-day.
+CLAIMED SC-1225, core-1, 31 December 2026. Plan 95 lines on codex/session-day.
+CLAIMED SC-1226, core-1, 31 December 2026. Plan 160 lines on codex/session-day.
+CLAIMED SC-1224, core-1, 31 December 2026. Plan 30 lines on codex/session-day.
+CLAIMED SC-1227, core-1, 31 December 2026. Plan 50 lines on codex/session-day.
+CLAIMED SC-1303, core-1, 31 December 2026. Plan 100 lines on codex/session-day-window.
+CLAIMED SC-1301, core-1, 31 December 2026. Plan 115 lines on codex/session-day-window.
+CLAIMED SC-1302, core-1, 31 December 2026. Plan 95 lines on codex/session-day-window.
+CLAIMED SC-1305, core-1, 31 December 2026. Plan 95 lines on codex/session-day-window.
+CLAIMED SC-1306, core-1, 31 December 2026. Plan 205 lines on codex/session-day-window.
+CLAIMED SC-1307, core-1, 31 December 2026. Plan 110 lines on codex/session-day-window.
