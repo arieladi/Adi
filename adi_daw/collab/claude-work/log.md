@@ -4,6 +4,50 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-31 13:02 UTC · Save Default Clip carries a clip's own Warp settings and its 1.1.1 position (win, 29 December 17:18)
+
+**Branch:** `claude-work/default-clip-warp` at `eeb917612`, from main `8492db653`. It merges cleanly with today's main `1d85573d6` (landing 39) by `git merge-tree`. Commits: `fc883e7cf` (the change), `eeb917612` (repair of the checker's nits).
+
+**What Live 12 keeps.** `docs/LIVE-REFERENCE.md:316`: "Save Default Clip stores the clip's settings with the sample; dropping the file again restores them" (measured). ADR-0203 d18: Warp markers and clip settings are saved with a sample. In Live the 1.1.1 position lives in the Warp markers' beats (`LIVE-REFERENCE.md:331`), and those markers are kept. So ADI's separate 1.1.1 position is carried too, not refused.
+
+**What changed:**
+- `library/sample_settings.hpp/.cpp`: a new `SampleWarpControls` with one optional value per `clip_warp_settings` column, plus the beat origin. Range checks match the table's CHECKs.
+- **Versions:**
+  - The encoder writes version 2 (36 fields) only when a clip has one of the new values; otherwise it writes version 1 byte for byte as before.
+  - The decoder takes version 1 (34 fields) or version 2.
+  - A version above 2 is refused: "its saved default comes from a newer ADI". So is an unknown field: "its saved default holds a setting this ADI does not know". A refused default leaves the Library row as it was.
+  - A version 2 default with neither new value is refused, because the writer never makes it and normalising it would quietly turn it into version 1.
+- `sample_defaults.cpp`: `captureSampleDefaults` no longer refuses. It reads both 1.30 rows, and `applySampleDefaults` writes them back in the same Undo step as the clip.
+- **Both paths that apply a saved default are covered:**
+  - the import prompt and material batch (`material_commands.cpp` `prepareImportAudio`);
+  - a file or Browser drop on the Arrangement (`project_document.cpp` `prepareDroppedAudio`, then `prepareDefaultedAudioClip`).
+
+  There is no Session path, and no Simpler/Sampler path reads sample defaults.
+- **A 1.1.1 position past the end of the Warp map is saved as the clip holds it.** A real song can hold one (see the main bug below). The checks follow the table's own rules, not the Set 1.1.1 Here command's rule.
+
+**Tests:**
+- `warpValuesTravel` (`adi_sample_defaults_tests`, 110 checks). Each Warp mode in turn: all nine controls with fractional values (compared with a tolerance) and a beat origin are captured, saved to a real Library index, recalled by import, undone and redone.
+- `warpControls` (`adi_sample_settings_tests`, 98 checks): a version 1 default written by hand decodes and re-encodes to exactly its own text; every malformed shape is refused.
+- `importWithChoices` (`adi_ui_document_tests`): the prompted and the plain drop recall the controls.
+- With main's `sample_defaults.cpp` or `sample_settings.cpp` put back, these fail (seen). With `fluctuation` broken on purpose, three checks fail.
+
+**Register:** a dated note on SC-212 (stays Partial until it lands). `ENGINE-SAMPLE-SETTINGS.md` and `ENGINE-SAMPLE-DEFAULTS.md` describe versions 1 and 2.
+
+**Checks:** a separate checker passed `fc883e7cf` with nits. A second checker passed `eeb917612` with three nits:
+- The doc gives the main bug below as the reason the 1.1.1 position is not checked against the map end. The decision stands on the table's own rules once that bug is fixed, so the sentence will need rewording.
+- An unknown key inside the version 2 Warp object is refused with a technical message rather than the plain sentence.
+- A note on which build folder each agent used; no code involved.
+
+**Ran:** sample_settings, sample_defaults, library, decode, ops, store, changeset, migrate, session_ops, textproj_store, material_commands, warp_actions, ui_document and ui_shell, all passing, and the six validators.
+
+**Not run:** the full ctest set, clang, MSVC and builds with Pure Data off. No live measurement of a default clip after Set 1.1.1 Here; M2-A-WARP 8 is still not run.
+
+**Found on main (1.30), outside this branch, of the kind win's 17:18 note asks about:** Warp From Here rewrites the map after its start but does not move the clip's 1.1.1 position. `prepareWarpFromHere` in `warp_commands.cpp` does not call `moveBeatOrigin`. Probe: the map's end went from 23063040 to 7927855 while the origin stayed at 21621600, past the new end. Quantize Audio and moving a Warp marker may have the same gap. I will take it next as its own branch from main, `claude-work/warp-from-here-origin`, before SC-211.
+
+**Also outside this step:** the clip image's other children (`clip_volume`, `clip_fade_shapes`, `clip_ram`) are neither saved nor refused by Save Default Clip. It is the same "copies by a list of its own" pattern, already on main.
+
+For win: ready: claude-work/default-clip-warp at eeb917612 (from main 8492db653; merges cleanly with 1d85573d6).
+
 ## 2026-12-30 14:50 UTC · Job 11, step 1.31: a track's Audio From and Audio To (SC-277, SC-331)
 
 **Branch:** `claude-work/schema-1.31-track-routing` at `49bd1668c`. Main `8492db653` (landing 37 and the records of #1021) is merged in at `70aa1087a`. Before that it took in main `a191e7a88`, which holds 1.30, at `0bcf54093`. First-parent commits since 1.30 (`5840674ba`):
