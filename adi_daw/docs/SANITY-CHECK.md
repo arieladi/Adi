@@ -1118,6 +1118,7 @@ Faults and small gaps found by checking ADI against the Live 12 public manual (c
 | SC-1575 | A MIDI-mapped switch that the song refuses leaves its automation lane alone. | B | Fixed · landing 40 | `src/juce/ui_midi_map.cpp` | window | 1 | New cases in `adi_ui_shell_tests`. |
 | SC-1576 | After Escape on a send the song refused, the next send drag on that strip works. | B | Fixed · landing 40 | `src/juce/ui_mixer.cpp` | window | 1 | New cases in `adi_ui_shell_tests`. |
 | SC-1577 | A setting that only affects listening does not count as a change of a device's controls. | B | Fixed · landing 40 | `src/adi/engine/param_ops.cpp` | engine | 1 | New cases in `adi_mix_document_tests`. |
+| SC-1586 | Applying routing edits rejects a feedback cycle before saving and reports failures to update playback. A valid new device and its sidechain can be added together. | A | **Done on branch** | `LiveProject::applyChangeset` and `test_app_control.cpp` | control | 1 | beside SC-804 |
 
 ### MIDI clips and Note Editor, 30 December 2026
 

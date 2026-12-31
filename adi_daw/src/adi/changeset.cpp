@@ -427,7 +427,8 @@ Changeset begin(const Store& store, std::string request, std::string actorDetail
     return cs;
 }
 
-Preview preview(Store& store, const Changeset& cs, const Limits& limits) {
+Preview preview(Store& store, const Changeset& cs, const Limits& limits,
+                const CandidateValidator& validate) {
     Preview p;
     if ((p.refusal = screen(cs, limits, p.error)) != Refusal::None) return p;
     if (store.readOnly()) {
@@ -475,6 +476,11 @@ Preview preview(Store& store, const Changeset& cs, const Limits& limits) {
         }
         rows::Model after = rows::readModel(store);
         dropReadTransactionNote(after);
+        if (validate && !validate(after, p.error)) {
+            p.refusal = Refusal::Invalid;
+            p.changes.clear();
+            return p;
+        }
         p.textAfter = textproj::project(textproj::buildTree(after)).text;
         if (limits.measureClipImpact) {
             const auto touched = db.execAndGet("SELECT COUNT(*) FROM temp.adi_agent_touched_clips").getInt64();
@@ -494,7 +500,8 @@ Preview preview(Store& store, const Changeset& cs, const Limits& limits) {
     return p;
 }
 
-ApplyResult apply(Store& store, const Changeset& cs, const Limits& limits) {
+ApplyResult apply(Store& store, const Changeset& cs, const Limits& limits,
+                  const CandidateValidator& validate) {
     ApplyResult r;
     if ((r.refusal = screen(cs, limits, r.error)) != Refusal::None) return r;
     if (store.readOnly()) {
@@ -524,7 +531,9 @@ ApplyResult apply(Store& store, const Changeset& cs, const Limits& limits) {
         }
         CommitOptions options;
         options.expectHead = cs.baseHead;
-        options.beforeCommit = [&cs](SQLite::Database& tx, std::int64_t txnId, std::string& err) {
+        options.beforeCommit = [&cs, &store, &validate](SQLite::Database& tx, std::int64_t txnId,
+                                                        std::string& err) {
+            if (validate && !validate(rows::readModel(store), err)) return false;
             try {
                 // No "unless a row exists" guard: a row already there for this
                 // txn id must fail the insert, and with it every op.

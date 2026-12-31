@@ -3,10 +3,15 @@
 #include "adi/control/live_project.hpp"
 
 #include "adi/control/headless_project.hpp"
+#include "adi/engine/plan.hpp"
+#include "adi/store_rows.hpp"
 #include "adi/ui/project_document.hpp"
+#include "adi/ui/op_submitter.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <utility>
 
 namespace adi::control {
@@ -84,6 +89,26 @@ bool touchesFrozenTrack(SQLite::Database& db, const agent::Changeset& changeset)
     }
     return false;
 }
+
+agent::CandidateValidator routingValidator(ui::ProjectDocument& document, const agent::Changeset& changeset) {
+    if (std::none_of(changeset.ops.begin(), changeset.ops.end(), ui::changesRouting)) return {};
+    auto prior = engine::planGraph(rows::readModel(document.store())).problems;
+    return [&document, prior = std::move(prior)](const rows::Model& candidate, std::string& error) {
+        const auto plan = engine::planGraph(candidate);
+        if (plan.cycle) {
+            error = "That edit would create a routing loop.";
+            return false;
+        }
+        for (const auto& problem : plan.problems) {
+            if (std::find(prior.begin(), prior.end(), problem) == prior.end()) {
+                error = problem;
+                return false;
+            }
+        }
+        // Devices inserted in this transaction have no live input yet.
+        return document.session().validateRouting(candidate, error, true);
+    };
+}
 }
 
 LiveProject::LiveProject(ui::ProjectDocument& document, std::shared_ptr<HeadlessProject> reader)
@@ -140,7 +165,14 @@ agent::Preview LiveProject::preview(const agent::Changeset& changeset, const age
             result.error = kExportEditRefusal;
             return result;
         }
-        return agent::preview(document->store(), changeset, limits);
+        try {
+            return agent::preview(document->store(), changeset, limits, routingValidator(*document, changeset));
+        } catch (const std::exception& e) {
+            agent::Preview result;
+            result.refusal = agent::Refusal::Invalid;
+            result.error = e.what();
+            return result;
+        }
     }
     agent::Preview result;
     result.refusal = agent::Refusal::ReadOnly;
@@ -165,12 +197,19 @@ agent::ApplyResult LiveProject::applyChangeset(const agent::Changeset& changeset
     if (document->playbackHoldsFreeze() && touchesFrozenTrack(document->store().db(), changeset))
         return {false, agent::Refusal::ReadOnly, kStopPlaybackFirst};
 
+    agent::CandidateValidator validateRouting;
+    try {
+        validateRouting = routingValidator(*document, changeset);
+    } catch (const std::exception& e) {
+        return {false, agent::Refusal::Invalid, e.what()};
+    }
+
     ui::OpSubmitter submitter(document->store(), document->view(), Actor::Agent, changeset.actorDetail);
     submitter.followOverrides(document->session().overriddenLanes());
     agent::ApplyResult applied;
     try {
         (void)submitter.commitPrepared([&](Store& store, Actor) {
-            applied = agent::apply(store, changeset, limits);
+            applied = agent::apply(store, changeset, limits, validateRouting);
             CommitResult journal;
             journal.ok = applied.ok;
             journal.txnId = applied.txnId;
@@ -183,9 +222,11 @@ agent::ApplyResult LiveProject::applyChangeset(const agent::Changeset& changeset
     }
     if (applied.ok) {
         try {
-            (void)document->synchronise();
+            if (!document->synchronise())
+                applied.error = "Edit saved, but playback could not update. " + document->error();
         } catch (...) {
-            // Keep the durable commit result even if session sync throws.
+            // The durable transaction must never be retried as a refusal.
+            applied.error = "Edit saved, but playback could not update.";
         }
     }
     return applied;

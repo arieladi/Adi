@@ -8,6 +8,7 @@
 #include "adi/ui/project_document.hpp"
 #include "adi/control/live_project.hpp"
 #include "juce/app_control.hpp"
+#include "juce/builtin_host.hpp"
 #include "temp_directory.hpp"
 
 #include <SQLiteCpp/Database.h>
@@ -464,7 +465,7 @@ void testLiveDragAndSyncGuard() {
     test::TempDirectory temp("app_control", "drag_sync");
     useTestHome(temp.path() / "home");
     std::string error;
-    auto document = ui::ProjectDocument::open(temp.path() / "Drag guard.adi", true, {}, error);
+    auto document = ui::ProjectDocument::open(temp.path() / "Drag guard.adi", true, device::withBuiltinDevices(), error);
     if (!document) throw std::runtime_error("open drag guard document: " + error);
     OpRequest create;
     create.opType = "track.create";
@@ -620,6 +621,59 @@ void testLiveDragAndSyncGuard() {
     require(document->mailbox().post(ui::TransportMailbox::Command::Stop), "stop playback after frozen guard");
     document->release();
     document->store().db().exec("DELETE FROM frozen_renders WHERE track_id = 102");
+    require(document->synchronise(), "resynchronise after clearing frozen fixture");
+
+    // A device inserted in the same batch has no live key input yet.
+    document->store().db().exec("INSERT INTO plugin_refs(id,format,uid,name) "
+                                "VALUES(910,'internal','org.adidaw.builtin.compressor','Compressor')");
+    document->prepare(48000., 256);
+    auto keyEdit = agent::begin(document->store(), "Add keyed compressor", "test", 0);
+    const auto append = [&](const char* type, Payload payload) {
+        OpRequest op;
+        op.opType = type;
+        op.payload = std::move(payload);
+        keyEdit.ops.push_back(std::move(op));
+    };
+    append("chain.create", {{"id", 910}, {"track", 104}, {"ord", 0}, {"name", "Devices"}});
+    append("device.insert", {{"id", 910}, {"chain", 910}, {"ord", 0}, {"ref", 910},
+                             {"name", "Compressor"}, {"latency", 0}});
+    append("routing.connect", {{"id", 909}, {"srcKind", "track"}, {"src", 101},
+                               {"dstKind", "device"}, {"dst", 910}, {"kind", "sidechain"}});
+    const auto keyPreview = live->preview(keyEdit, {});
+    if (!keyPreview.ok) throw std::runtime_error("new sidechain preview: " + keyPreview.error);
+    const auto inserted = live->applyChangeset(keyEdit, {});
+    if (!inserted.ok) throw std::runtime_error("new sidechain apply: " + inserted.error);
+    require(document->synchronise() && document->session().instanceFor(910) != nullptr,
+            "an inserted device accepts a sidechain in the same edit");
+    const auto requestsBefore = document->store().db().execAndGet("SELECT count(*) FROM agent_requests").getInt64();
+
+    // SC-800/SC-804 parity: LiveProject must refuse routing loops before
+    // committing so the running session never desynchronises from the store.
+    const auto beforeLoop = OpJournal(document->store()).headSeq();
+    auto loopEdit = agent::begin(document->store(), "Create audio routing loop", "test", 0);
+    {
+        OpRequest a;
+        a.opType = "routing.connect";
+        a.payload = {{"id", 910}, {"srcKind", "track"}, {"src", 101},
+                     {"dstKind", "track"}, {"dst", 104}, {"kind", "main"}};
+        OpRequest b;
+        b.opType = "routing.connect";
+        b.payload = {{"id", 911}, {"srcKind", "track"}, {"src", 104},
+                     {"dstKind", "track"}, {"dst", 101}, {"kind", "main"}};
+        loopEdit.ops.push_back(std::move(a));
+        loopEdit.ops.push_back(std::move(b));
+    }
+    const auto loopPreview = live->preview(loopEdit, {});
+    const auto loopResult = live->applyChangeset(loopEdit, {});
+    const bool caughtUp = document->synchronise();
+    if (loopResult.ok)
+        throw std::runtime_error(caughtUp ? "audio cycle was committed" : "audio cycle was committed and playback failed to refresh");
+    require(!loopResult.ok && loopResult.refusal == agent::Refusal::Invalid &&
+            loopResult.error.find("routing loop") != std::string::npos &&
+            !loopPreview.ok && loopPreview.refusal == agent::Refusal::Invalid &&
+            OpJournal(document->store()).headSeq() == beforeLoop && caughtUp &&
+            document->store().db().execAndGet("SELECT count(*) FROM agent_requests").getInt64() == requestsBefore,
+            "live changeset apply refuses an Audio To loop without desynchronising the session");
     app.stop();
 }
 
