@@ -536,13 +536,22 @@ void SettingsPanel::restoreDefaults() {
     }
     // The tab's own settings, the application's (a project's are its ops', a device's its own).
     const settings::ChangeContext who{settings::Actor::User, {}, juce::Time::currentTimeMillis() * 1000};
+    bool anyReset = false;
+    std::string resetError;
     if (const auto *tab = settingsTab(page_))
         for (const auto &group : tab->groups)
             for (const auto *setting : group.settings)
                 if (setting->scope == settings::Scope::App && settingAvailable(setting->key)) {
-                    std::string ignored;
-                    store.reset(setting->key, who, ignored);
+                    std::string refused;
+                    if (store.reset(setting->key, who, refused))
+                        anyReset = true;
+                    else if (resetError.empty())
+                        resetError = std::move(refused);
                 }
+    if (!anyReset && !resetError.empty()) {
+        setHelp("Not saved: " + juce::String::fromUTF8(resetError.c_str()));
+        return;
+    }
     if (page_ == "Audio")
         testTone_ = false;
     if (onChange)

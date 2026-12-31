@@ -1150,7 +1150,11 @@ PublishResult replaceFile(const fs::path& selectedSource,const fs::path& selecte
 #else
                     error = classicReplace(source, target);
 #endif
-                    if (error) return {PublishStatus::failed, true, "Portable publication: " + error.message()};
+                    if (error) {
+                        PublishResult failed{PublishStatus::failed, true, "Portable publication: " + error.message()};
+                        failed.busy = transientRename(error) || transientLease(error);
+                        return failed;
+                    }
                     return portableResult(target, *sourceId, hooks, std::move(warning), std::move(digest));
                 }
                 if (policy == ReplacePolicy::PortableSettings) {
@@ -1170,7 +1174,11 @@ PublishResult replaceFile(const fs::path& selectedSource,const fs::path& selecte
                     std::string warning = "Saved with portable rename. Destination validation and publication were separate.";
                     if (hooks.stop.stop_requested()) return {PublishStatus::cancelled, false, {}};
                     error = classicReplace(source, target);
-                    if (error) return {PublishStatus::failed, true, "Portable replacement: " + error.message()};
+                    if (error) {
+                        PublishResult failed{PublishStatus::failed, true, "Portable replacement: " + error.message()};
+                        failed.busy = transientRename(error) || transientLease(error);
+                        return failed;
+                    }
                     return portableResult(target, *sourceId, hooks, std::move(warning), std::move(digest));
                 }
                 return {PublishStatus::failed, false, "This volume cannot replace the bundle atomically. Choose a new name."};
