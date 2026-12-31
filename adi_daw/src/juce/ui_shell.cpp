@@ -7809,6 +7809,69 @@ bool AdiRootComponent::replaceAutomationRange(std::int64_t lane, std::int64_t be
         return fail(std::move(edit.error));
     return edited(submitter_.submit(std::move(edit.requests)));
 }
+bool AdiRootComponent::moveAutomationRange(std::int64_t lane, std::int64_t sourceBegin, std::int64_t sourceEnd,
+                                           std::int64_t begin, std::int64_t end,
+                                           std::span<const automation::NativeSpliceKnot> knots, const char *label) {
+    if (sourceBegin == begin && sourceEnd == end)
+        return replaceAutomationRange(lane, begin, end, knots, label);
+    const auto current = view_.current();
+    if (current && current->songTempo && lane == current->songTempo->id) {
+        if (!current->tempo || knots.empty() || sourceBegin < 0 || sourceEnd <= sourceBegin ||
+            begin < 0 || end <= begin)
+            return false;
+        std::vector<std::uint64_t> remove;
+        std::map<std::int64_t, engine::AutomationPointNode> placed;
+        engine::AutomationPointNode resumeEnd{0, end, current->tempo->bpmAt(end), 0.f, 0};
+        engine::AutomationPointNode resumeSource{0, sourceEnd, current->tempo->bpmAt(sourceEnd), 0.f, 0};
+        bool atEnd = false, atSourceEnd = false;
+        for (const auto &old : current->songTempo->envelopes.front()->points) {
+            if (old.time < end) {
+                resumeEnd.curve = old.curve;
+                resumeEnd.tension = old.tension;
+            } else if (old.time == end)
+                atEnd = true;
+            if (old.time < sourceEnd) {
+                resumeSource.curve = old.curve;
+                resumeSource.tension = old.tension;
+            } else if (old.time == sourceEnd)
+                atSourceEnd = true;
+            if (old.id && ((old.time >= sourceBegin && old.time < sourceEnd) ||
+                           (old.time >= begin && old.time < end)))
+                remove.push_back(old.id);
+        }
+        const double beforeVal = current->tempo->bpmAt(sourceBegin);
+        const double afterVal = resumeSource.value;
+        if (sourceBegin < begin || sourceBegin >= end)
+            placed[sourceBegin] = {0, sourceBegin, beforeVal, 0.f, 1};
+        if ((sourceEnd < begin || sourceEnd >= end) && !atSourceEnd)
+            placed[sourceEnd] = resumeSource;
+        if (end > sourceBegin && end < sourceEnd) {
+            const double phase = static_cast<double>(end - sourceBegin) / static_cast<double>(sourceEnd - sourceBegin);
+            resumeEnd = {0, end, std::lerp(beforeVal, afterVal, phase), 0.f, 1};
+            atEnd = false;
+        }
+        for (const auto &knot : knots) {
+            const auto &p = knot.point;
+            if (p.time >= begin && p.time < end)
+                placed[p.time] = {0, p.time, p.value, p.tension, p.curve};
+        }
+        if (!atEnd && !placed.contains(end))
+            placed[end] = resumeEnd;
+        std::vector<engine::AutomationPointNode> points;
+        points.reserve(placed.size());
+        for (auto &[tick, point] : placed) {
+            (void)tick;
+            points.push_back(point);
+        }
+        return editSongTempo(std::move(points), std::move(remove), label);
+    }
+    auto edit = automation::prepareEnvelopeMove(submitter_.store(), lane, sourceBegin, sourceEnd, begin, end, knots,
+                                                editRate(), automation::kSplicePointBudget, label, session_.advisory(),
+                                                true);
+    if (!edit.ok)
+        return fail(std::move(edit.error));
+    return edited(submitter_.submit(std::move(edit.requests)));
+}
 bool AdiRootComponent::insertAutomationKnot(std::int64_t track, const AutomationTarget &target, std::int64_t tick) {
     const auto current = view_.current();
     if (current == nullptr || current->findTrack(track) == nullptr)
@@ -7876,18 +7939,49 @@ bool AdiRootComponent::transformAutomationRange(std::int64_t lane, const edit::A
         const auto begin = transform.destinationBegin, end = transform.destinationEnd;
         if (from < 0 || begin < 0 || to <= from || end <= begin)
             return false;
+        const auto leftShift = begin - from;
+        const bool pushEarlier = transform.pushLater && leftShift != 0;
         const auto delta = end - to;
         std::vector<std::uint64_t> remove;
         std::vector<engine::AutomationPointNode> points;
         const auto first = std::min(from, begin), last = std::max(to, end);
         engine::AutomationPointNode resume{0, end, snapshot->tempo->bpmAt(last), 0.f, 0};
         bool atEnd = false;
+        const bool clipAtZero = pushEarlier && leftShift < 0 && -leftShift < from;
+        engine::AutomationPointNode cutZero{0, 0, clipAtZero ? snapshot->tempo->bpmAt(-leftShift) : 120., 0.f, 0};
+        bool hasAuthoredBeforeCut = false, exactAtCut = false;
         for (auto point : snapshot->songTempo->envelopes.front()->points) {
             if (end >= to && point.time < end) {
                 resume.curve = point.curve;
                 resume.tension = point.tension;
             } else if (end >= to && point.time == end)
                 atEnd = true;
+            if (clipAtZero && point.time <= -leftShift) {
+                cutZero.curve = point.curve;
+                cutZero.tension = point.tension;
+                if (point.id)
+                    hasAuthoredBeforeCut = true;
+                if (point.time == -leftShift)
+                    exactAtCut = true;
+            }
+            if (pushEarlier && point.time < from) {
+                if (!point.id)
+                    continue;
+                if (leftShift > 0) {
+                    if (point.time > std::numeric_limits<std::int64_t>::max() - leftShift)
+                        return false;
+                    if (point.time == 0)
+                        points.push_back({0, 0, point.value, 0.f, 0});
+                    point.time += leftShift;
+                    points.push_back(point);
+                } else if (point.time < -leftShift) {
+                    remove.push_back(point.id);
+                } else {
+                    point.time += leftShift;
+                    points.push_back(point);
+                }
+                continue;
+            }
             if (point.time < first || !point.id)
                 continue;
             if (transform.pushLater && point.time >= to) {
@@ -7898,6 +7992,8 @@ bool AdiRootComponent::transformAutomationRange(std::int64_t lane, const edit::A
             } else if (point.time < last)
                 remove.push_back(point.id);
         }
+        if (clipAtZero && !exactAtCut && (hasAuthoredBeforeCut || cutZero.curve != 0 || cutZero.value != 120.))
+            points.push_back(cutZero);
         for (const auto &knot : tempoSpan(*snapshot, from, to)) {
             const auto &p = knot.point;
             const auto phase = static_cast<double>(p.time) / static_cast<double>(to - from);
@@ -7915,7 +8011,7 @@ bool AdiRootComponent::transformAutomationRange(std::int64_t lane, const edit::A
                 const auto level = std::clamp((value - v.minimum) / (v.maximum - v.minimum), 0., 1.);
                 value = std::clamp(std::lerp(low, high, level), kMinTempo, kMaxTempo);
             }
-            if (p.time == 0 && first < begin)
+            if (p.time == 0 && !pushEarlier && first < begin)
                 points.push_back({0, first, value, 0.f, 0});
             if (!points.empty() && points.back().time == tick)
                 points.pop_back();

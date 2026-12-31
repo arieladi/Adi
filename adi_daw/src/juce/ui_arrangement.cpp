@@ -7087,6 +7087,32 @@ void ArrangementCanvas::paintAutomation(juce::Graphics &g) const {
             strokeEnvelope(projection.path(draft, left, std::max(rightEdge, left + 1.f)));
         };
         if (dragLane && drag->spliceBounds && (drag->valueDelta != 0 || drag->timeDelta != 0)) {
+            if (drag->timeDelta != 0 && env.data) {
+                const auto [begin, end] = *drag->spliceBounds;
+                const auto &stored = env.data->points;
+                const auto floor = automationFloor(target);
+                const auto first = std::lower_bound(stored.begin(), stored.end(), begin,
+                                                    [](const auto &p, auto tick) { return p.time < tick; });
+                const double beforeVal = first == stored.begin()
+                    ? (stored.empty() ? view.root.automationCurrent(target) : stored.front().value)
+                    : first != stored.end() && first->time == begin ? first->value
+                    : envelopeValue(*env.data, begin, target.stepped, floor).value_or(stored.front().value);
+                const auto atEnd = std::lower_bound(stored.begin(), stored.end(), end,
+                                                    [](const auto &p, auto tick) { return p.time < tick; });
+                const bool exactEnd = atEnd != stored.end() && atEnd->time == end;
+                const double afterVal = exactEnd ? atEnd->value
+                    : envelopeValue(*env.data, end, target.stepped, floor).value_or(beforeVal);
+                std::erase_if(points, [&](const auto &p) { return p.time >= begin && p.time < end; });
+                points.push_back(projection.mark(begin, beforeVal, kAutomationLinear));
+                if (!exactEnd) {
+                    const auto prevEnd = atEnd == stored.begin() ? stored.end() : std::prev(atEnd);
+                    const auto endCurve = prevEnd != stored.end() ? prevEnd->curve : kAutomationLinear;
+                    const auto endTension = prevEnd != stored.end() ? prevEnd->tension : 0.f;
+                    points.push_back(projection.mark(end, afterVal, endCurve, endTension));
+                }
+                std::stable_sort(points.begin(), points.end(),
+                                 [](const auto &a, const auto &b) { return a.time < b.time; });
+            }
             std::vector<AutomationMark> draft;
             draft.reserve(dragLane->points.size());
             for (const auto &point : dragLane->points) {
@@ -8222,6 +8248,15 @@ void ArrangementCanvas::updateOverwrittenAutomationPoints(AutomationDrag &drag, 
         const auto low = lane.pointTimes.front() + std::min<std::int64_t>(0, delta);
         const auto high = lane.pointTimes.back() + std::max<std::int64_t>(0, delta);
         const auto &points = envelope.data->points;
+        std::optional<std::size_t> leftIndex, rightIndex;
+        if (drag.segment && !drag.spliceBounds) {
+            for (std::size_t i = 0; i < points.size(); ++i) {
+                if (points[i].id == drag.segment->left.point)
+                    leftIndex = i;
+                if (points[i].id == drag.segment->right.point)
+                    rightIndex = i;
+            }
+        }
         auto point = std::lower_bound(points.begin(), points.end(), low, [](const auto &entry, auto tick) {
             return entry.time < tick;
         });
@@ -8229,15 +8264,21 @@ void ArrangementCanvas::updateOverwrittenAutomationPoints(AutomationDrag &drag, 
             if (std::ranges::binary_search(lane.points, point->id, {}, &AutomationDragPoint::id))
                 continue;
             const auto &times = lane.pointTimes;
-            // Erase only stationary points swept by at least one moved point,
-            // including its destination but excluding its original tick.
+            // Erase stationary points swept by a moved point, plus any coincident step point
+            // on the side a horizontally dragged segment crosses over.
             bool crossed;
             if (delta > 0) {
                 const auto after = std::lower_bound(times.begin(), times.end(), point->time);
                 crossed = after != times.begin() && point->time - *std::prev(after) <= delta;
+                if (!crossed && rightIndex && static_cast<std::size_t>(point - points.begin()) > *rightIndex &&
+                    point->time <= points[*rightIndex].time + delta)
+                    crossed = true;
             } else {
                 const auto next = std::upper_bound(times.begin(), times.end(), point->time);
                 crossed = next != times.end() && *next - point->time <= -delta;
+                if (!crossed && leftIndex && static_cast<std::size_t>(point - points.begin()) < *leftIndex &&
+                    point->time >= points[*leftIndex].time + delta)
+                    crossed = true;
             }
             if (crossed)
                 lane.overwritten.push_back(point->id);
@@ -8370,7 +8411,10 @@ bool ArrangementCanvas::commitAutomationDrag(const AutomationDrag &drag) {
                 knots.push_back({{point.time + drag.timeDelta, value, point.tension, point.curve, 0, 0, 0}, {}});
             }
             const auto from = begin + drag.timeDelta, to = end + drag.timeDelta;
-            if (!view.root.replaceAutomationRange(lane.lane, from, to, knots, "Move Automation Segment"))
+            const bool movedRange = drag.timeDelta != 0
+                ? view.root.moveAutomationRange(lane.lane, begin, end, from, to, knots, "Move Automation Segment")
+                : view.root.replaceAutomationRange(lane.lane, from, to, knots, "Move Automation Segment");
+            if (!movedRange)
                 return false;
             if (drag.timeDelta != 0)
                 selectAutomationSpan(from, to);
@@ -11394,7 +11438,8 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
         return;
     }
     if (automationAddDrag_) {
-        if (pressMoved(e)) {
+        const bool moved = pressMoved(e);
+        if (moved) {
             updateAutomationAddDrag(e);
             clearAutomationValueReadout();
         }
@@ -11406,12 +11451,14 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
             repaint();
             return;
         }
-        if (current && view.root.addAutomationPoint(draft.track, draft.target, draft.tick, draft.value))
+        if (current && view.root.addAutomationPoint(draft.track, draft.target, draft.tick, draft.value)) {
+            suppressAutomationDoubleClick_ = !moved;
             if (const auto snapshot = view.root.current())
                 if (const auto env = envelopeOf(*snapshot, draft.target); env.lane && env.data)
                     for (const auto &point : env.data->points)
                         if (point.time == draft.tick && (!chosenPoint_ || point.id > chosenPoint_->point))
                             chosenPoint_ = AutomationPick{draft.track, point.id, draft.target, env.lane->id, env.data->id};
+        }
         repaint();
         return;
     }

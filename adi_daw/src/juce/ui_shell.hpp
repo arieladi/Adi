@@ -1301,6 +1301,9 @@ class AdiRootComponent final : public juce::Component,
     bool submitAutomationMove(std::vector<OpRequest> requests, std::span<const TrackEnvelope> envelopes);
     bool replaceAutomationRange(std::int64_t lane, std::int64_t begin, std::int64_t end,
                                 std::span<const automation::NativeSpliceKnot>, const char *label);
+    bool moveAutomationRange(std::int64_t lane, std::int64_t sourceBegin, std::int64_t sourceEnd,
+                             std::int64_t begin, std::int64_t end,
+                             std::span<const automation::NativeSpliceKnot>, const char *label);
     // A breakpoint cut into the authored segment holding `tick`, at the value played there; the segment
     // keeps its curve on both sides of it (SC-518). On a stepped lane, which holds every segment, it goes in at
     // the held value. One Undo step.
