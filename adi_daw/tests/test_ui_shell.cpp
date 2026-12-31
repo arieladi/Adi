@@ -57,6 +57,7 @@
 #include "adi/ui/export_preferences.hpp"
 #include "adi/audio/decode.hpp"
 #include "adi/ui/export_presets.hpp"
+#include "adi/ui/controller_move.hpp"
 #include "adi/ui/midi_tracks.hpp"
 #include "adi/track_audio_input.hpp"
 #include "midi_destinations_fixture.hpp"
@@ -124,6 +125,7 @@
 #endif
 #include <windows.h>
 #endif
+#include "../src/juce/ui_computer_midi_keys.hpp"
 namespace {
 thread_local bool audit = false;
 std::atomic<unsigned> allocations{0};
@@ -12705,6 +12707,34 @@ void deleteArrangementSelection(AppCommands &commands, const std::filesystem::pa
 
     selectClip();
     arrangement.canvas.grabKeyboardFocus();
+    {
+        // Remapped Delete and Deactivate shortcuts work in ArrangementCanvas while unbound defaults stop hijacking.
+        auto *mappings = commands.manager.getKeyMappings();
+        const juce::KeyPress remapDel(juce::KeyPress::F6Key), remapMute(juce::KeyPress::F7Key);
+        mappings->clearAllKeyPresses(AppCommands::DeleteTrack);
+        mappings->addKeyPress(AppCommands::DeleteTrack, remapDel);
+        mappings->clearAllKeyPresses(AppCommands::DeactivateSelected);
+        mappings->addKeyPress(AppCommands::DeactivateSelected, remapMute);
+        check(!arrangement.canvas.keyPressed(juce::KeyPress('0')) && !trackOf(2)->clips.front()->muted,
+              "unbound default 0 no longer hijacks Deactivate in ArrangementCanvas");
+        check(!arrangement.canvas.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)) &&
+                  trackOf(2) && trackOf(2)->clips.size() == 1,
+              "unbound default Delete no longer hijacks Delete in ArrangementCanvas");
+        const bool muted = arrangement.canvas.keyPressed(remapMute);
+        root.frame();
+        check(muted && trackOf(2) && trackOf(2)->clips.size() == 1 && trackOf(2)->clips.front()->muted,
+              "remapped Deactivate key mutes the selected clip in ArrangementCanvas");
+        const bool deleted = arrangement.canvas.keyPressed(remapDel);
+        root.frame();
+        check(deleted && trackOf(2) && trackOf(2)->clips.empty(),
+              "remapped Delete key deletes the selected clip in ArrangementCanvas");
+        root.command(AppCommands::Undo);
+        root.command(AppCommands::Undo);
+        root.frame();
+        mappings->resetToDefaultMappings();
+        selectClip();
+        arrangement.canvas.grabKeyboardFocus();
+    }
     auto &headers = arrangement.headers;
     const auto pressHeader = [&](std::int64_t track, juce::ModifierKeys mods) {
         const juce::Point<float> at{42.f, static_cast<float>(laneTop(root, track) + 9)};
@@ -12722,6 +12752,24 @@ void deleteArrangementSelection(AppCommands &commands, const std::filesystem::pa
     check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo) && root.command(AppCommands::Undo),
           "Undo restores the three separately deleted tracks");
     root.frame();
+    {
+        // Remapped DeleteTrack keeps deleting tracks when TrackHeaderList has focus, while unbound Delete does nothing.
+        auto *mappings = commands.manager.getKeyMappings();
+        const juce::KeyPress remapDel(juce::KeyPress::F6Key);
+        mappings->clearAllKeyPresses(AppCommands::DeleteTrack);
+        mappings->addKeyPress(AppCommands::DeleteTrack, remapDel);
+        pressHeader(3, {});
+        check(headers.hasKeyboardFocus(false) &&
+                  !peer.getPeer()->handleKeyPress(juce::KeyPress(juce::KeyPress::deleteKey)) &&
+                  trackOf(3) != nullptr,
+              "unbound default Delete no longer deletes a track when TrackHeaderList has focus");
+        check(peer.getPeer()->handleKeyPress(remapDel) && !trackOf(3) && sel.track == 4,
+              "remapped DeleteTrack deletes the selected track when TrackHeaderList has focus");
+        check(root.command(AppCommands::Undo) && trackOf(3) != nullptr,
+              "Undo restores the track deleted via remapped DeleteTrack");
+        root.frame();
+        mappings->resetToDefaultMappings();
+    }
     pressHeader(2, juce::ModifierKeys());
     pressHeader(3, juce::ModifierKeys(juce::ModifierKeys::commandModifier));
     check(sel.clip == 0 && sel.start == sel.end && arrangement.geometry.selectedTracks(root.reader()).size() == 2,
@@ -12747,7 +12795,8 @@ void deleteArrangementSelection(AppCommands &commands, const std::filesystem::pa
 void clickThroughPeer(UiPeerRoot &peer, juce::Component &on, juce::Point<int> spot,
                       int button = juce::ModifierKeys::leftButtonModifier) {
     static auto time = juce::Time::currentTimeMillis();
-    const auto at = peer.getLocalPoint(&on, spot).toFloat();
+    // The peer receives physical pixels. Component locations are logical units.
+    const auto at = peer.getLocalPoint(&on, spot).toFloat() * peer.getDesktopScaleFactor();
     for (const auto mods : {juce::ModifierKeys(), juce::ModifierKeys(button), juce::ModifierKeys()}) {
         juce::ModifierKeys::currentModifiers = mods;
         peer.getPeer()->handleMouseEvent(juce::MouseInputSource::InputSourceType::mouse, at, mods, 1.f, 0.f,
@@ -13632,6 +13681,50 @@ void clipViewDeleteKeepsClip(AppCommands &commands, const std::filesystem::path 
               "SC-682: Cut in an audio envelope leaves the open clip");
     }
     panel.showEnvelopes(false);
+    root.frame();
+    {
+        // Remapped SampleEditor shortcuts work, unbound defaults stop hijacking, and Computer MIDI keys win bare Z.
+        auto *mappings = commands.manager.getKeyMappings();
+        const juce::KeyPress remapZoom(juce::KeyPress::F6Key), remapDel(juce::KeyPress::F7Key);
+        sample.grabKeyboardFocus();
+        mappings->clearAllKeyPresses(AppCommands::ZoomToSelection);
+        mappings->addKeyPress(AppCommands::ZoomToSelection, remapZoom);
+        mappings->clearAllKeyPresses(AppCommands::DeleteTrack);
+        mappings->addKeyPress(AppCommands::DeleteTrack, remapDel);
+        check(!sample.keyPressed(juce::KeyPress('z')) && sample.keyPressed(remapZoom),
+              "remapped Zoom to Selection works in SampleEditor while unbound Z stops hijacking");
+        sample.mouseDoubleClick(eventAt(textproj::kPPQ));
+        root.frame();
+        const auto addedRemap = markers();
+        check(addedRemap.size() == 3, "add a Warp marker to verify remapped Delete in SampleEditor");
+        if (addedRemap.size() == 3) {
+            sample.mouseDown(eventAt(addedRemap[1].tick));
+            sample.mouseUp(eventAt(addedRemap[1].tick));
+            root.frame();
+            sample.grabKeyboardFocus();
+            check(!sample.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)) && markers().size() == 3,
+                  "unbound default Delete no longer removes a Warp marker in SampleEditor");
+            const bool removed = sample.keyPressed(remapDel);
+            root.frame();
+            check(removed && clipKept() && markers().size() == 2,
+                  "remapped Delete removes only the chosen Warp marker in SampleEditor");
+            const bool consumed = sample.keyPressed(remapDel);
+            root.frame();
+            check(consumed && clipKept(),
+                  "remapped Delete with no Warp marker chosen still leaves the open clip alone");
+        }
+        mappings->resetToDefaultMappings();
+        sample.command(AppCommands::TimeZoomIn);
+        check(root.command(AppCommands::ComputerMidiKeyboard) && root.computerMidiEnabled(),
+              "enable Computer MIDI Keyboard to verify SampleEditor defers bare Z");
+        const double xBefore = sample.time.x(textproj::kPPQ);
+        check(sample.keyPressed(juce::KeyPress('z')) &&
+                  root.status.messageText().startsWith("Computer Keyboard:") &&
+                  sample.time.x(textproj::kPPQ) == xBefore,
+              "SampleEditor hands bare Z to Computer MIDI Keyboard instead of zooming the waveform");
+        root.command(AppCommands::ComputerMidiKeyboard);
+    }
+    // The tool checks finish on a MIDI clip, after the Sample Editor has handled its shortcuts.
     toolEditKeys(root, peer, *document, id);
     settings.set("record.shortSampleMode", previousMode, {}, error);
     commands.detach(root);
@@ -19185,11 +19278,43 @@ void midiLearnModes(const std::filesystem::path &dir) {
         check(std::abs(low - (2. / 127. * 2. - 1.)) < .01 && std::abs(pan() - (100. / 127. * 2. - 1.)) < .01,
               label("a sweep of the knob drives pan to where it points").c_str());
     }
+    const auto beforeRelLearn = History(store).head();
     check(root.armMidiMap(panTarget(40)), "SC-59: arm pan for an encoder");
     input(30, 1);
     input(30, 1);
     check(mode(30) == static_cast<int>(ControllerMode::Relative),
           "SC-59: two moves of an encoder in the same Learn step store a relative control");
+    check(document->ops().undo().ok && History(store).head() == beforeRelLearn && mode(30) == -1 &&
+              document->ops().redo().ok && mode(30) == static_cast<int>(ControllerMode::Relative),
+          "learning a relative encoder is one Undo step rather than leaving a broken Absolute binding");
+    const auto beforeRevertLearn = History(store).head();
+    check(root.armMidiMap(panTarget(40)), "SC-1022: arm pan for an absolute knob starting near center");
+    input(33, 65);
+    input(33, 63);
+    check(mode(33) == static_cast<int>(ControllerMode::Relative),
+          "SC-1022: two center-cluster messages provisionally switch Learn to Relative");
+    input(33, 70);
+    check(mode(33) == static_cast<int>(ControllerMode::Absolute),
+          "SC-1022: a third non-relative value reverts Learn back to Absolute");
+    check(document->ops().undo().ok && History(store).head() == beforeRevertLearn && mode(33) == -1 &&
+              document->ops().redo().ok && mode(33) == static_cast<int>(ControllerMode::Absolute),
+          "SC-1022: reverting Learn back to Absolute stays one Undo step");
+    {
+        ControllerMove fresh;
+        const auto up = fresh.update(66, ControllerMode::Relative, ControllerTakeover::Jump, 0., 1., .5, 0, false, false);
+        const auto down = fresh.update(62, ControllerMode::Relative, ControllerTakeover::Jump, 0., 1., .5, 0, false, false);
+        ControllerMove neutral;
+        const auto still = neutral.update(64, ControllerMode::Relative, ControllerTakeover::Jump, 0., 1., .5, 0, false, false);
+        check(up && std::abs(*up - (.5 + 2. / 127.)) < 1e-6 &&
+                  down && std::abs(*down - (.5 - 2. / 127.)) < 1e-6 && !still,
+              "Binary Offset accelerated turns (+2/-2) and neutral 64 decode cleanly right after reopen");
+        const auto faster = fresh.update(4, ControllerMode::Relative, ControllerTakeover::Jump, 0., 1., .5, 0, false, false);
+        const auto slower = fresh.update(124, ControllerMode::Relative, ControllerTakeover::Jump, 0., 1., .5, 0, false, false);
+        check(faster && slower && std::abs(*faster - (.5 + 4. / 127.)) < 1e-6 &&
+                  std::abs(*slower - (.5 - 4. / 127.)) < 1e-6 &&
+                  !fresh.update(0, ControllerMode::Relative, ControllerTakeover::Jump, 0., 1., .5, 0, false, false),
+              "SC-1022: accelerated two's complement pulses switch clusters and a neutral zero has no effect");
+    }
     check(root.armMidiMap(panTarget(40)), "SC-59: arm pan for a knob turned up from 0");
     input(31, 1);
     input(31, 2);
@@ -19980,6 +20105,73 @@ void controlBarMidiMap(const std::filesystem::path &dir) {
         check(root.reader().transport().metronome == !metroBefore,
               "SC-59 Control Bar: persisted Control Bar MIDI mapping works after reopen");
     }
+    // Both takeover modes read the latest committed tempo within a single frame.
+    for (const bool scaling : {false, true}) {
+        const std::string stem = scaling ? "controlbar-tempo-scale" : "controlbar-tempo-pickup";
+        settings::AppSettings pickupPrefs(appdata::App::Daw, dir / (stem + ".json"));
+        if (scaling)
+            check(pickupPrefs.set("midi.takeoverMode", "valueScaling", {}, error),
+                  "SC-1021 Control Bar: enable Value Scaling");
+        AppCommands pickupCommands(pickupPrefs);
+        auto pickupDoc = ProjectDocument::open(dir / (stem + ".adi"), true, {}, error);
+        check(pickupDoc != nullptr, "SC-1021 Control Bar: open project for Tempo Pick-Up");
+        if (!pickupDoc)
+            return;
+        AdiRootComponent root(pickupDoc->view(), pickupDoc->ops(), pickupDoc->mailbox(), pickupCommands,
+                              pickupDoc->views(), pickupDoc->sessionState(), "controlbar-tempo-pickup");
+        pickupCommands.activate(root);
+        root.setSize(1480, 920);
+        root.frame();
+        root.refreshMidiControls();
+        root.transport.midi.onClick();
+        root.frame();
+        root.refreshMidiControls();
+        auto *surface = [&]() -> juce::Component * {
+            for (auto *child : root.getChildren())
+                if (child->getTitle() == "MIDI Map Mode" && child->isVisible())
+                    return child;
+            return nullptr;
+        }();
+        check(surface != nullptr, "SC-1021 Control Bar: open MIDI Map Mode for Tempo");
+        if (!surface) {
+            pickupCommands.detach(root);
+            return;
+        }
+        const auto pt = surface->getLocalArea(&root.transport.tempo, root.transport.tempo.getLocalBounds()).getCentre();
+        surface->mouseDown(pressAt(*surface, pt.toFloat(), juce::ModifierKeys::leftButtonModifier));
+        const auto send = [&](int raw) {
+            root.remoteMidi("Pad", 1, 21, raw, false, juce::Time::getMillisecondCounterHiRes());
+        };
+        send(64);
+        root.transport.midi.onClick();
+        root.frame();
+        root.refreshMidiControls();
+        check(root.setTempoAtPlay("20.00", "Change Tempo"), "SC-1021 Control Bar: set tempo to floor before catch");
+        root.frame();
+        // Catch at CC 0, then sweep three consecutive CC steps without an intervening frame().
+        send(0);
+        send(1);
+        send(2);
+        send(3);
+        const double expected = std::round((20.0 + (999.0 - 20.0) * (3. / 127.)) * 100.) / 100.;
+        const auto tempoNow = [&] {
+            const auto s = root.current();
+            return s && s->tempo ? s->tempo->bpmAt(0) : 0.;
+        };
+        check(std::abs(tempoNow() - expected) < 0.02,
+              scaling ? "SC-1021 Control Bar: consecutive Tempo CCs in one frame keep Value Scaling caught"
+                      : "SC-1021 Control Bar: consecutive Tempo CCs in one frame keep Pick-Up caught");
+        // An external tempo edit disengages Pick-Up even before the next frame().
+        check(root.setTempoAtPlay("200.00", "Change Tempo"), "SC-1021 Control Bar: external tempo edit");
+        send(4);
+        if (scaling)
+            check(std::abs(tempoNow() - (200. + (999. - 200.) / 124.)) < .02,
+                  "SC-1021 Control Bar: scale from an external tempo edit before the next frame");
+        else
+            check(std::abs(tempoNow() - 200.0) < 0.02,
+                  "SC-1021 Control Bar: external tempo edit disengages Pick-Up before the next frame");
+        pickupCommands.detach(root);
+    }
 }
 void midiMapMode(AppCommands &, const std::filesystem::path &dir) {
 #if ADI_WITH_PD
@@ -20201,6 +20393,59 @@ void midiMapMode(AppCommands &, const std::filesystem::path &dir) {
         }
         check(sawLeadSend && sawSecondSend,
               "SC-59: MIDI Mappings list prefixes Send rows with their source track name");
+    }
+    // Stable device naming survives USB port / OS identifier changes while keeping duplicate models apart.
+    {
+        const std::vector<MidiPortListing> single{{"in:usb-1", "Controller 61"}, {"in:usb-9", "Pad"}};
+        const std::vector<MidiPortListing> moved{{"in:usb-2", "Controller 61"}, {"in:usb-9", "Pad"}};
+        const std::vector<MidiPortListing> twins{{"in:usb-1", "Controller 61"}, {"in:usb-2", "Controller 61"}};
+        check(midiRemoteDeviceName("in:usb-1", "Controller 61", single) == "Controller 61" &&
+                  midiRemoteDeviceName("in:usb-2", "Controller 61", moved) == "Controller 61" &&
+                  midiRemoteDeviceName("in:usb-1", "Controller 61", twins) == "in:usb-1" &&
+                  midiRemoteDeviceName("in:usb-1", "", single) == "in:usb-1",
+              "unique port names map to stable controller names; duplicate or unnamed ports keep port ids");
+        const auto firstDev = midiRemoteDeviceName("in:usb-1", "Controller 61", single);
+        check(root.submitEdit("mixer.setPan", {{"id", 41}, {"pan", 0.}}, "Centre Pan"),
+              "SC-1023: centre the second track before learning the controller");
+        check(root.armMidiMap(panTarget(41)), "arm track 41 pan for USB-moved controller");
+        root.remoteMidi(firstDev, 1, 20, 64, false, juce::Time::getMillisecondCounterHiRes(), "in:usb-1");
+        root.toggleMidiMap();
+        const auto movedDev = midiRemoteDeviceName("in:usb-2", "Controller 61", moved);
+        root.remoteMidi(movedDev, 1, 20, 127, false, juce::Time::getMillisecondCounterHiRes(), "in:usb-2");
+        check(std::abs(root.current()->findTrack(41)->pan - 1.) < 1e-6,
+              "controller plugged into another USB socket still drives its saved MIDI mapping");
+        // Legacy song binding saved under the raw OS port id still works via legacyPort fallback.
+        check(root.armMidiMap(panTarget(41)), "arm track 41 pan with legacy port id");
+        root.remoteMidi("in:usb-legacy", 1, 21, 64, false, juce::Time::getMillisecondCounterHiRes());
+        root.toggleMidiMap();
+        root.remoteMidi("Controller 61", 1, 21, 0, false, juce::Time::getMillisecondCounterHiRes(), "in:usb-legacy");
+        check(std::abs(root.current()->findTrack(41)->pan - (-1.)) < 1e-6,
+              "legacy binding saved under raw port id still dispatches through legacyPort fallback");
+        // Adding a new stable-name binding on the same CC does not mask the legacy-id binding.
+        check(root.armMidiMap(panTarget(40)), "arm track 40 pan with stable port name on same CC");
+        root.remoteMidi("Controller 61", 1, 21, 64, false, juce::Time::getMillisecondCounterHiRes(), "in:usb-legacy");
+        root.toggleMidiMap();
+        root.remoteMidi("Controller 61", 1, 21, 127, false, juce::Time::getMillisecondCounterHiRes(), "in:usb-legacy");
+        check(std::abs(root.current()->findTrack(40)->pan - 1.) < 1e-6 &&
+                  std::abs(root.current()->findTrack(41)->pan - 1.) < 1e-6,
+              "stable-name and legacy-id bindings on the same CC both dispatch without masking");
+        // A Focus Dial reserved under the legacy raw port id ("Keys", ch 2, CC 16) still blocks MIDI Learn.
+        const int beforeFocusLearn = count();
+        const auto beforeFocusHead = History(store).head();
+        check(root.armMidiMap(volumeTarget(41)), "arm track 41 volume to verify legacy Focus Dial Learn guard");
+        root.remoteMidi("Controller 61", 2, 16, 64, false, juce::Time::getMillisecondCounterHiRes(), "Keys");
+        check(count() == beforeFocusLearn && History(store).head() == beforeFocusHead,
+              "Focus Dial reserved under a legacy port id blocks MIDI Learn when arriving under its stable name");
+        root.toggleMidiMap();
+        check(root.armMidiMap(panTarget(41)), "SC-1023: learn the same CC from a different port");
+        root.remoteMidi("Controller 61", 2, 16, 64, false, juce::Time::getMillisecondCounterHiRes());
+        root.toggleMidiMap();
+        root.remoteMidi("Controller 61", 2, 16, 0, false, juce::Time::getMillisecondCounterHiRes(), "Keys");
+        check(std::abs(root.current()->findTrack(41)->pan - 1.) < 1e-6,
+              "SC-1023: the Focus Dial on the old identifier also blocks normal dispatch");
+        root.remoteMidi("Controller 61", 2, 16, 0, false, juce::Time::getMillisecondCounterHiRes(), "in:other");
+        check(std::abs(root.current()->findTrack(41)->pan + 1.) < 1e-6,
+              "SC-1023: the same control still works on an unreserved port");
     }
 }
 
@@ -21336,6 +21581,15 @@ void deviceCompareCommands(AppCommands &commands, const std::filesystem::path &d
     root.transport.keyboard.setToggleState(true, juce::dontSendNotification);
     check(!commands.key(key, root, false), "SC-298: plain P is reserved for an enabled Computer MIDI Keyboard");
     root.transport.keyboard.setToggleState(false, juce::dontSendNotification);
+    check(root.command(AppCommands::ComputerMidiKeyboard) && root.computerMidiEnabled(),
+          "enable Computer MIDI Keyboard to verify Shift+P compare switch");
+    check(!commands.key(key, root) && panel.title.getButtonText() == a,
+          "bare P stays blocked while Computer MIDI Keyboard is active");
+    check(commands.key(juce::KeyPress('p', juce::ModifierKeys::shiftModifier, 0), root),
+          "Shift+P switches A/B compare while Computer MIDI Keyboard is active");
+    root.frame();
+    check(panel.title.getButtonText() == a + " (B)", "Shift+P updates the device title to side B");
+    root.command(AppCommands::ComputerMidiKeyboard);
     commands.detach(root);
 }
 
@@ -28187,6 +28441,54 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
         ed.select({2});
         check(active(C::InvertSelection) && root.command(C::InvertSelection) && ed.selected().size() == 4 && !ed.isSelected(2),
               "Edit > Invert Selection selects the other four notes");
+        {
+            // Remapped shortcuts work in Note Editor and old unbound chords stop hijacking keys.
+            auto *mappings = commands.manager.getKeyMappings();
+            const auto foldKey = juce::KeyPress(juce::KeyPress::F5Key, 0, 0);
+            mappings->clearAllKeyPresses(C::FoldToNotes);
+            mappings->addKeyPress(C::FoldToNotes, foldKey);
+            const bool foldBefore = ed.folded();
+            check(!ed.keyPressed(key('f')) && ed.folded() == foldBefore,
+                  "unmapped default F no longer hijacks Fold to Notes in Note Editor");
+            check(ed.keyPressed(foldKey) && ed.folded() != foldBefore &&
+                      commands.key(foldKey, root) && ed.folded() == foldBefore,
+                  "remapped Fold to Notes shortcut works both in Note Editor and via AppCommands::key");
+            const auto delKey = juce::KeyPress(juce::KeyPress::F6Key, 0, 0);
+            const auto allKey = juce::KeyPress(juce::KeyPress::F7Key, 0, 0);
+            const auto deactKey = juce::KeyPress(juce::KeyPress::F8Key, 0, 0);
+            mappings->clearAllKeyPresses(C::DeleteTrack);
+            mappings->addKeyPress(C::DeleteTrack, delKey);
+            mappings->clearAllKeyPresses(C::SelectAll);
+            mappings->addKeyPress(C::SelectAll, allKey);
+            mappings->clearAllKeyPresses(C::DeactivateSelected);
+            mappings->addKeyPress(C::DeactivateSelected, deactKey);
+            ed.select({2});
+            check(!ed.keyPressed(key('0')) && note(2).active,
+                  "unmapped default 0 no longer hijacks Deactivate in Note Editor");
+            check(ed.keyPressed(deactKey) && !note(2).active &&
+                      ed.chooseContextItem(NoteEditor::kDeactivate) && note(2).active &&
+                      undo() && undo() && note(2).active,
+                  "remapped Deactivate shortcut and context menu item both toggle note activation");
+            ed.select({2});
+            check(!ed.keyPressed(key('a', command)) && ed.selected().size() == 1,
+                  "unmapped default Ctrl+A no longer hijacks Select All in Note Editor");
+            check(root.command(C::SelectAll) && ed.selected().size() == 5,
+                  "Edit > Select All keeps selecting all notes when Select All is remapped");
+            ed.select({2});
+            check(ed.keyPressed(allKey) && ed.selected().size() == 5,
+                  "remapped Select All shortcut selects all notes in Note Editor");
+            ed.select({2});
+            check(!ed.keyPressed(key(juce::KeyPress::deleteKey)) && details().notes.size() == 5,
+                  "unmapped default Delete no longer hijacks Delete in Note Editor");
+            check(root.command(C::DeleteTrack) && details().notes.size() == 4 && note(2).id == 0 &&
+                      undo() && details().notes.size() == 5,
+                  "Edit > Delete keeps deleting selected notes when Delete is remapped");
+            ed.select({2});
+            check(ed.keyPressed(delKey) && details().notes.size() == 4 && note(2).id == 0 &&
+                      undo() && details().notes.size() == 5,
+                  "remapped Delete shortcut deletes selected notes in Note Editor");
+            mappings->resetToDefaultMappings();
+        }
         ed.select({2});
         panel.setToolsTab(0);
         bool requestedQuantizeSettings = false;
@@ -35411,6 +35713,37 @@ void clipFades(AppCommands &commands, settings::AppSettings &appSettings, const 
     check(clips()[0]->fadeInTicks == 0 && clips().size() == 2, "the fade is deleted; the clip stays");
     check(root.command(AppCommands::Undo), "undo the delete");
     root.frame();
+    {
+        UiPeerRoot surface;
+        surface.setSize(root.getWidth(), root.getHeight());
+        surface.addAndMakeVisible(root);
+        surface.setVisible(true);
+        surface.addToDesktop(0);
+        auto *mappings = commands.manager.getKeyMappings();
+        mappings->clearAllKeyPresses(AppCommands::DeleteTrack);
+        const juce::KeyPress replacement(juce::KeyPress::F6Key);
+        mappings->addKeyPress(AppCommands::DeleteTrack, replacement);
+        for (const bool fromMenu : {false, true}) {
+            const auto handle = canvas.fadeHandlePoint(Handle{first, 4, true, false});
+            check(handle.has_value(), "SC-1028: the fade can be selected for deletion");
+            if (!handle)
+                break;
+            canvas.mouseDown(pressAt(canvas, *handle));
+            canvas.mouseUp(pressAt(canvas, *handle));
+            canvas.grabKeyboardFocus();
+            const auto beforeDelete = OpJournal(document->store()).headSeq();
+            const bool removed = fromMenu ? root.command(AppCommands::DeleteTrack) : canvas.keyPressed(replacement);
+            root.frame();
+            check(removed && clips().size() == 2 && clips()[0]->fadeInTicks == 0,
+                  fromMenu ? "SC-1028: Edit > Delete removes only the fade after remapping"
+                           : "SC-1028: the new Delete shortcut removes only the fade");
+            if (OpJournal(document->store()).headSeq() != beforeDelete)
+                check(root.command(AppCommands::Undo), "SC-1028: undo deletion of the selected fade");
+            root.frame();
+        }
+        mappings->resetToDefaultMappings();
+        surface.removeChildComponent(&root);
+    }
     // SC-537: with Create Fades on Clip Edges on, Delete puts the 4 ms S-curve back, and Delete
     // on that default fade changes nothing (it does not fall through to deleting the clip).
     std::string why;
@@ -42582,6 +42915,14 @@ void deviceClipboard(AppCommands &commands, const std::filesystem::path &dir) {
         root.transport.keyboard.setToggleState(true, juce::dontSendNotification);
         check(!commands.key(defaultKey, root) && !swapped, "the Computer MIDI Keyboard keeps plain Q");
         root.transport.keyboard.setToggleState(false, juce::dontSendNotification);
+        check(root.command(AppCommands::ComputerMidiKeyboard) && root.computerMidiEnabled(),
+              "enable Computer MIDI Keyboard to verify Shift+Q Hot-Swap");
+        check(!commands.key(defaultKey, root) && !swapped &&
+                  commands.key(juce::KeyPress('q', juce::ModifierKeys::shiftModifier, 0), root) &&
+                  swapped && swapped->id == device.id,
+              "Shift+Q opens Hot-Swap while bare Q stays reserved for Computer MIDI Keyboard");
+        swapped.reset();
+        root.command(AppCommands::ComputerMidiKeyboard);
         const juce::KeyPress quitKey('q', juce::ModifierKeys::commandModifier, 0);
 #if !JUCE_MAC
         check(mapping->findCommandForKeyPress(quitKey) == AppCommands::Quit, "Ctrl+Q remains assigned to Quit");
@@ -42748,7 +43089,7 @@ void deviceClipboard(AppCommands &commands, const std::filesystem::path &dir) {
     // A click past the last device chooses the chain's end; Paste lands there.
     const auto past = host.getLocalPoint(&root.devices, juce::Point<int>{root.devices.panels.back()->getRight() + 40,
                                                                           root.devices.getHeight() / 2})
-                          .toFloat();
+                          .toFloat() * host.getDesktopScaleFactor();
     juce::int64 when = 200000;
     peer->handleMouseEvent(juce::MouseInputSource::InputSourceType::mouse, past, juce::ModifierKeys(), 1.f, 0.f,
                            when += 100);
@@ -42803,7 +43144,7 @@ void deviceClipboard(AppCommands &commands, const std::filesystem::path &dir) {
             if (root.devices.panels.empty()) return std::nullopt;
             const auto &last = *root.devices.panels.back();
             const auto blank = host.getLocalPoint(&last, juce::Point<int>{last.getWidth() + 40, last.getHeight() / 2})
-                                   .toFloat();
+                                   .toFloat() * host.getDesktopScaleFactor();
             const auto mouse = [&](juce::ModifierKeys mods) {
                 juce::ModifierKeys::currentModifiers = mods;
                 peer->handleMouseEvent(juce::MouseInputSource::InputSourceType::mouse, blank, mods, 1.f, 0.f,
@@ -42897,7 +43238,7 @@ void deviceClipboard(AppCommands &commands, const std::filesystem::path &dir) {
         };
         const auto click = [&](std::size_t index, bool extend) {
             auto &title = root.devices.panels[index]->title;
-            const auto at = host.getLocalPoint(&title, title.getLocalBounds().getCentre()).toFloat();
+            const auto at = host.getLocalPoint(&title, title.getLocalBounds().getCentre()).toFloat() * host.getDesktopScaleFactor();
             const auto mouse = [&](juce::ModifierKeys mods) {
                 juce::ModifierKeys::currentModifiers = mods;
                 peer->handleMouseEvent(juce::MouseInputSource::InputSourceType::mouse, at, mods, 1.f, 0.f, when += 1000);
@@ -42960,7 +43301,7 @@ void deviceClipboard(AppCommands &commands, const std::filesystem::path &dir) {
         auto &headers = root.arrangement.headers;
         auto savedBoard = std::exchange(commands.clipClipboard().held, std::monostate{});
         const auto click = [&](juce::Component &component, juce::Point<int> local) {
-            const auto at = host.getLocalPoint(&component, local).toFloat();
+            const auto at = host.getLocalPoint(&component, local).toFloat() * host.getDesktopScaleFactor();
             for (const auto flags : {0, static_cast<int>(juce::ModifierKeys::leftButtonModifier), 0}) {
                 const juce::ModifierKeys mods(flags);
                 juce::ModifierKeys::currentModifiers = mods;
@@ -48696,8 +49037,73 @@ void computerMidiKeyboard(AppCommands &commands, const std::filesystem::path &di
     up('f');
     check(canvas.keyPressed(juce::KeyPress('f', juce::ModifierKeys::shiftModifier, 0)) && canvas.showFades &&
               root.computerMidiShortcut(juce::KeyPress('s', juce::ModifierKeys::shiftModifier, 0)) == juce::KeyPress('s') &&
+              root.computerMidiShortcut(juce::KeyPress('b', juce::ModifierKeys::shiftModifier, 0)) == juce::KeyPress('b') &&
+              root.computerMidiShortcut(juce::KeyPress('p', juce::ModifierKeys::shiftModifier, 0)) == juce::KeyPress('p') &&
+              root.computerMidiShortcut(juce::KeyPress('q', juce::ModifierKeys::shiftModifier, 0)) == juce::KeyPress('q') &&
               events.size() == 10,
-          "Shift keeps the Arrangement and application shortcuts available without playing notes");
+          "Shift keeps the Arrangement and application shortcuts (including B, P and Q) available without playing notes");
+    {
+        // Non-Latin Shift shortcut codes resolve through their physical US-row letter.
+        const auto shift = juce::ModifierKeys::shiftModifier;
+        check(computerMidiShiftedKey(juce::KeyPress(0x0424, shift, 0x0424), 'f') == juce::KeyPress('f') &&
+                  computerMidiShiftedKey(juce::KeyPress(0x0417, shift, 0x0417), 'p') == juce::KeyPress('p') &&
+                  computerMidiToggleKey(0, ';') == ';' && computerMidiToggleKey('m', ';') == 'm',
+              "non-Latin Shift chords map through physical keys and non-letter toggles keep their key code");
+        const bool drawBefore = root.drawMode();
+        check(!commands.key(juce::KeyPress('b'), root) && root.drawMode() == drawBefore,
+              "bare B is suppressed while Computer MIDI Keyboard is on");
+        check(commands.key(juce::KeyPress('b', juce::ModifierKeys::shiftModifier, 0), root) &&
+                  root.drawMode() != drawBefore,
+              "Shift+B still toggles Draw Mode while Computer MIDI Keyboard is on");
+        root.letGoUnseen();
+        root.command(AppCommands::DrawMode);
+        check(canvas.keyPressed(juce::KeyPress('b', shift, 0)) && root.drawMode() != drawBefore,
+              "SC-1027: Shift+B toggles Draw Mode when the Arrangement canvas has focus");
+        root.letGoUnseen();
+        root.command(AppCommands::DrawMode);
+        const bool autoBefore = root.automationMode();
+        check(canvas.keyPressed(juce::KeyPress('a', shift, 0)) && root.automationMode() != autoBefore &&
+                  events.size() == 10,
+              "SC-1027: Shift+A toggles Automation Mode from the Arrangement canvas without playing a note");
+        root.command(AppCommands::AutomationMode);
+        // Remapping Computer MIDI Keyboard to a printable non-A-Z character key (where Windows
+        // scan-code lookup yields 0) or a function key still deduplicates OS key repeats.
+        auto *mappings = commands.manager.getKeyMappings();
+        const auto semi = juce::KeyPress(';', 0, ';');
+        const auto f8 = juce::KeyPress(juce::KeyPress::F8Key, 0, 0);
+        bool heldDown = true;
+        int trackedKey = ';';
+        auto prevKeyDown = std::move(root.input.keyDown);
+        root.input.keyDown = [&](int k) { return k == trackedKey ? heldDown : prevKeyDown(k); };
+        mappings->clearAllKeyPresses(AppCommands::ComputerMidiKeyboard);
+        mappings->addKeyPress(AppCommands::ComputerMidiKeyboard, semi);
+        check(commands.key(semi, root) && !root.computerMidiEnabled() &&
+                  commands.key(semi, root) && !root.computerMidiEnabled(),
+              "remapped printable non-letter Computer MIDI toggle ignores OS key repeats while held");
+        heldDown = false;
+        root.keyStateChanged(false);
+        heldDown = true;
+        check(commands.key(semi, root) && root.computerMidiEnabled(),
+              "releasing and re-pressing remapped printable Computer MIDI toggle turns it back on");
+        heldDown = false;
+        root.keyStateChanged(false);
+        trackedKey = juce::KeyPress::F8Key;
+        heldDown = true;
+        mappings->clearAllKeyPresses(AppCommands::ComputerMidiKeyboard);
+        mappings->addKeyPress(AppCommands::ComputerMidiKeyboard, f8);
+        check(commands.key(f8, root) && !root.computerMidiEnabled() &&
+                  commands.key(f8, root) && !root.computerMidiEnabled(),
+              "remapped function-key Computer MIDI toggle ignores OS key repeats while held");
+        heldDown = false;
+        root.keyStateChanged(false);
+        heldDown = true;
+        check(commands.key(f8, root) && root.computerMidiEnabled(),
+              "releasing and re-pressing remapped function-key Computer MIDI toggle turns it back on");
+        heldDown = false;
+        root.keyStateChanged(false);
+        root.input.keyDown = std::move(prevKeyDown);
+        mappings->resetToDefaultMappings();
+    }
     const bool pluginToggle = commands.key(juce::KeyPress('m'), root, false);
     (void)commands.key(juce::KeyPress('w'), root, false);
     check(!pluginToggle && root.computerMidiEnabled() && events.size() == 10,
@@ -60540,6 +60946,34 @@ void settingsAvailabilityAndTestTone(const std::filesystem::path &dir) {
     panel.find("Chase MIDI Notes");
     check(available("midi.chaseNotes") && settingAvailable("midi.port.remote"),
           "SC-08: Chase MIDI Notes and MIDI port Remote are active in Settings");
+    panel.find("Takeover Mode");
+    const auto *takeoverSetting = settings::find("midi.takeoverMode");
+    check(takeoverSetting && available("midi.takeoverMode") &&
+              panel.change(*takeoverSetting, "valueScaling") && settings.get("midi.takeoverMode") == "valueScaling" &&
+              panel.change(*takeoverSetting, "pickup") && settings.get("midi.takeoverMode") == "pickup",
+          "Takeover Mode is active and editable in Tempo & MIDI Settings");
+    {
+        ControllerMove pickup;
+        const auto first = pickup.update(102, ControllerMode::Absolute, ControllerTakeover::Pickup, 0., 1., 102. / 127., 0, false, false);
+        check(first && std::abs(*first - 102. / 127.) < 1e-6 && pickup.caught, "Pick-Up catches when knob matches current value");
+        // External move (mouse drag, Undo or automation) pulls the parameter down to 0.2.
+        const auto moved = pickup.update(100, ControllerMode::Absolute, ControllerTakeover::Pickup, 0., 1., .2, 0, false, false);
+        check(!moved && !pickup.caught, "Pick-Up disengages after an external parameter change instead of jumping");
+        const auto recaught = pickup.update(25, ControllerMode::Absolute, ControllerTakeover::Pickup, 0., 1., .2, 0, false, false);
+        check(recaught && std::abs(*recaught - 25. / 127.) < 1e-6 && pickup.caught, "Pick-Up catches again when the knob crosses the moved value");
+        ControllerMove delayed;
+        const auto turn = [&](int raw, double current) {
+            return delayed.update(raw, ControllerMode::Absolute, ControllerTakeover::Pickup, 0., 1., current, 0, false, false);
+        };
+        check(!turn(2, .5) && turn(77, .5) && turn(109, .5) && delayed.caught &&
+                  turn(112, 109. / 127.) && !turn(113, .5) && !delayed.caught,
+              "SC-1021: stale feedback preserves pickup, then Undo after feedback releases it");
+        ControllerMove scale;
+        (void)scale.update(102, ControllerMode::Absolute, ControllerTakeover::Scale, 0., 1., 102. / 127., 0, false, false);
+        const auto scaled = scale.update(92, ControllerMode::Absolute, ControllerTakeover::Scale, 0., 1., .2, 0, false, false);
+        check(scaled && !scale.caught && *scaled < .2 && *scaled > .15,
+              "Value Scaling disengages after an external change and scales smoothly from the new value");
+    }
     panel.find("Chase controllers");
     check(available("midi.chaseControllers"), "SC-08: Chase controllers is active in Settings");
     panel.find("Chase pitch bend");
@@ -60622,6 +61056,28 @@ void settingsAvailabilityAndTestTone(const std::filesystem::path &dir) {
               "SC-08: library.maxResults = 0 restores all matching Browser search results");
         sc08Commands.detach(sc08Root);
     }
+    // SC-08: live settings with working consumers are active and editable in Settings.
+    panel.find("Value box");
+    const auto *valueBoxSetting = settings::find("lookfeel.valueBoxMode");
+    check(valueBoxSetting && available("lookfeel.valueBoxMode") &&
+              panel.change(*valueBoxSetting, "text") && settings.get("lookfeel.valueBoxMode") == "text" &&
+              panel.change(*valueBoxSetting, "drag") && settings.get("lookfeel.valueBoxMode") == "drag",
+          "SC-08: lookfeel.valueBoxMode is active and editable in Settings");
+    panel.find("Loop/Warp Short Samples");
+    const auto *shortSampleSetting = settings::find("record.shortSampleMode");
+    check(shortSampleSetting && available("record.shortSampleMode") &&
+              panel.change(*shortSampleSetting, "warpedLoop") &&
+              settings.get("record.shortSampleMode") == "warpedLoop" &&
+              panel.change(*shortSampleSetting, "auto") && settings.get("record.shortSampleMode") == "auto",
+          "SC-08: record.shortSampleMode is active and editable in Settings");
+    panel.find("Transient sensitivity");
+    const auto *transientSetting = settings::find("editing.transientSensitivity");
+    check(transientSetting && available("editing.transientSensitivity") &&
+              panel.change(*transientSetting, std::int64_t{75}) &&
+              settings.get("editing.transientSensitivity") == 75 &&
+              panel.change(*transientSetting, std::int64_t{50}) &&
+              settings.get("editing.transientSensitivity") == 50,
+          "SC-08: editing.transientSensitivity is active and editable in Settings");
 }
 // The keyboard into the session (N60's window half): the feed drains every port's ring on the
 // audio thread, in time order across ports, each event stamped in the block's stream samples.
@@ -60777,6 +61233,62 @@ void midiInputFeedCases() {
     audio.join();
     owner.join();
     check(sawAttack && !publishedEarly, "SC-276: a reopened input waits for events already read from the retired opening");
+    // A burst that overflows a physical Track port ring can drop NoteOff or sustain-up:
+    // reset live voices and the port parser so notes never stick.
+    {
+        auto burst = std::make_unique<MidiInputFeed::Ring>();
+        auto remoteBurst = std::make_unique<MidiInputFeed::Ring>();
+        check(sizeof(burst) + sizeof(remoteBurst) < sizeof(MidiInputFeed::Ring),
+              "SC-1020: the overflow test keeps the large rings off the stack");
+        const std::array<MidiInputFeed::Source, 2> pair{
+            MidiInputFeed::Source{burst.get(), 0, true, false, false, 8, keyPort},
+            MidiInputFeed::Source{remoteBurst.get(), 1, false, true, false, 9, padPort}};
+        feed.publish(pair);
+        got.clear();
+        int resets = 0;
+        const auto resetCb = [&resets]() noexcept { ++resets; };
+        burst->push(msg(300, 0x90, 60, 100));
+        feed.pump(3000, 480, 48000, 301, take, resetCb);
+        check(got.size() == 1 && resets == 0, "physical note-on enters live input without reset");
+        // Overflowing a Remote-only port must not silence Track voices.
+        for (int i = 0; i < 1100; ++i)
+            remoteBurst->push(msg(305, 0xb0, 7, static_cast<std::uint8_t>(i % 128)));
+        feed.pump(3480, 480, 48000, 306, take, resetCb);
+        check(remoteBurst->dropped() > 0 && resets == 0, "Remote-only ring overflow does not reset Track voices");
+        // Overflowing the Track port drops its trailing NoteOff; pump must reset live input and parser.
+        for (int i = 0; i < 1100; ++i)
+            burst->push(msg(310, 0xb0, 1, static_cast<std::uint8_t>(i % 128)));
+        burst->push(msg(311, 0x80, 60, 0));
+        got.clear();
+        feed.pump(3960, 480, 48000, 312, take, resetCb);
+        check(burst->dropped() > 0 && resets == 1 && got.empty(),
+              "Track port ring overflow resets live MIDI input and discards the truncated burst");
+        // An orphaned release after the reset produces nothing; a fresh note plays cleanly.
+        burst->push(msg(320, 0x80, 60, 0));
+        burst->push(msg(321, 0x90, 64, 90));
+        feed.pump(4440, 480, 48000, 322, take, resetCb);
+        check(got.size() == 1 && got[0].event.type == engine::EventType::NoteOn && got[0].event.dim == 64,
+              "after Track ring overflow reset, orphaned NoteOff is ignored and new notes play normally");
+        // A newly opened port can fill before the very first callback.
+        auto early = std::make_unique<MidiInputFeed::Ring>();
+        const std::array<MidiInputFeed::Source, 1> opening{{{early.get(), 0, true, false, false, 10, keyPort}}};
+        feed.publish(opening);
+        early->push(msg(330, 0x90, 61, 100));
+        for (int i = 0; i < 1100; ++i)
+            early->push(msg(331, 0xb0, 1, static_cast<std::uint8_t>(i % 128)));
+        early->push(msg(332, 0x80, 61, 0));
+        got.clear();
+        feed.pump(4920, 480, 48000, 333, take, resetCb);
+        check(early->dropped() > 0 && got.empty(),
+              "SC-1020: a dropped release before the first pump cannot leave a new attack sounding");
+        feed.restart();
+        early->push(msg(340, 0x90, 65, 100));
+        got.clear();
+        feed.pump(0, 480, 48000, 341, take, resetCb);
+        check(got.size() == 1 && got.front().event.type == engine::EventType::NoteOn && got.front().event.dim == 65,
+              "SC-1020: restarting the sample clock keeps new notes after a handled overflow");
+        feed.publish({});
+    }
 }
 } // namespace
 // WTS-02's paint checks: the window painted whole and painted in 37-pixel strips agree within 4 per
@@ -61453,6 +61965,7 @@ struct ListedAudioType final : juce::AudioIODeviceType {
     bool reportsInactiveInputs = false, requireSafeBufferRetry = false, combinedDevice = false;
     bool badFirstOpen = false, dropRateOnInput = false, rejectFormatRetry = false;
     int inputAttempts = 0;
+    int deviceCreations = 0;
     int defaultIn;
     bool refused, held; // held: every output is in use by another program (SC-375, the walk's A35)
     juce::String nextOutput;
@@ -61467,6 +61980,7 @@ struct ListedAudioType final : juce::AudioIODeviceType {
     }
     bool hasSeparateInputsAndOutputs() const override { return !combinedDevice; }
     juce::AudioIODevice *createDevice(const juce::String &out, const juce::String &in) override {
+        ++deviceCreations;
         if (in.isNotEmpty())
             ++inputAttempts;
         auto *result = new Device(out, in, refused, held || (unavailableOutput.isNotEmpty() && out == unavailableOutput),
@@ -61679,6 +62193,105 @@ void releaseBackgroundAudio(const std::filesystem::path &dir) {
     check(update(true, false).isEmpty() && !open(),
           "SC-08: no repeated reopen attempts or opening a device we did not release");
 }
+void audioRestoreDefaults(const std::filesystem::path &dir) {
+    // Restore Defaults on Audio refuses cleanly while busy, then resets driver, device, and page.
+    settings::AppSettings restoreStore(appdata::App::Daw, dir / "audio-restore.json");
+    juce::AudioDeviceManager listedManager;
+    auto platformType = std::make_unique<ListedAudioType>(
+        juce::StringArray{"Interface"}, 0, false, false, "Listed Audio");
+    const auto *platform = platformType.get();
+    listedManager.addAudioDeviceType(std::move(platformType));
+    listedManager.addAudioDeviceType(std::make_unique<ListedAudioType>(
+        juce::StringArray{"ASIO Interface"}, 0, false, false, "ASIO"));
+    std::string why;
+    restoreStore.set("audio.driverType", std::string("ASIO"), {}, why);
+    restoreStore.set("audio.inputDevice", std::string("ASIO Interface"), {}, why);
+    restoreStore.set("audio.bufferSize", 256, {}, why);
+    restoreStore.set("audio.driverErrorCompensationMs", 12.5, {}, why);
+    check(selectAudioDriver(listedManager, audioStartupDriver(restoreStore)) &&
+              openAudioDevice(listedManager, audioStartupSetup(restoreStore), restoreStore, true).isEmpty() &&
+              listedManager.getCurrentAudioDeviceType() == "ASIO",
+          "open non-default ASIO driver with custom buffer and input before Restore Defaults");
+    AudioDevicePage *listedPage = nullptr;
+    SettingsPanel listedAudio(restoreStore, [&] {
+        auto head = std::make_unique<AudioDevicePage>(listedManager, restoreStore);
+        listedPage = head.get();
+        return head;
+    });
+    listedAudio.setSize(560, 680);
+    listedAudio.showPage("Audio");
+    bool audioBusy = true;
+    listedAudio.canRestoreAudioDefaults = [&](std::string &refused) {
+        if (audioBusy) {
+            refused = "Stop recording or export before restoring Audio defaults.";
+            return false;
+        }
+        return true;
+    };
+    int restoredAudio = 0;
+    listedAudio.onRestoreAudioDefaults = [&] {
+        ++restoredAudio;
+        listedManager.closeAudioDevice();
+        const auto requested = audioStartupDriver(restoreStore);
+        if (requested.empty())
+            (void)selectDefaultAudioDriver(listedManager);
+        else
+            (void)selectAudioDriver(listedManager, requested);
+        (void)openAudioDevice(listedManager, audioStartupSetup(restoreStore), restoreStore, false);
+    };
+    juce::ComboBox *listedDriver = nullptr, *listedInput = nullptr, *listedBuffer = nullptr;
+    if (listedPage != nullptr)
+        for (auto *child : listedPage->getChildren())
+            if (auto *box = dynamic_cast<juce::ComboBox *>(child)) {
+                if (box->getTitle() == "Driver Type") listedDriver = box;
+                if (box->getTitle() == "Audio Input Device") listedInput = box;
+                if (box->getTitle() == "Buffer Size") listedBuffer = box;
+            }
+    check(listedDriver && listedDriver->getText() == "ASIO" &&
+              listedInput && listedInput->getText() == "ASIO Interface" &&
+              listedBuffer && listedBuffer->getText() == "256 Samples",
+          "AudioDevicePage reflects the custom driver and device settings before Restore Defaults");
+    listedAudio.restoreDefaults();
+    check(restoredAudio == 0 && listedManager.getCurrentAudioDeviceType() == "ASIO" &&
+              restoreStore.get("audio.driverType") == "ASIO" &&
+              restoreStore.get("audio.bufferSize") == 256 &&
+              listedAudio.help().contains("Stop recording or export"),
+          "Audio Restore Defaults refuses cleanly during recording or export without mutating settings");
+    audioBusy = false;
+    listedAudio.restoreDefaults();
+    check(!listedAudio.help().contains("Stop recording or export"),
+          "SC-1025: a successful retry clears the previous refusal");
+    check(restoredAudio == 1 && listedManager.getCurrentAudioDeviceType() == "Listed Audio" &&
+              restoreStore.get("audio.driverType").get<std::string>().empty() &&
+              restoreStore.get("audio.bufferSize") == 512 &&
+              restoreStore.get("audio.inputDevice").get<std::string>().empty() &&
+              restoreStore.get("audio.driverErrorCompensationMs") == 0.0 &&
+              listedDriver && listedDriver->getText() == "Listed Audio" &&
+              listedInput && listedInput->getSelectedId() == 1 &&
+              listedBuffer && listedBuffer->getText() == "512 Samples",
+          "Audio Restore Defaults resets settings, switches back to the default driver, and refreshes AudioDevicePage");
+    // With the audio engine off (SC-385), Restore Defaults resets the shown driver without reopening audio.
+    restoreStore.set("audio.driverType", std::string("ASIO"), {}, why);
+    restoreStore.set("audio.inputDevice", std::string("ASIO Interface"), {}, why);
+    check(selectAudioDriver(listedManager, "ASIO") &&
+              listedManager.getCurrentAudioDeviceType() == "ASIO",
+          "switch back to ASIO before testing engine-off Restore Defaults");
+    listedManager.closeAudioDevice();
+    const int openings = platform->deviceCreations;
+    listedAudio.onRestoreAudioDefaults = [&] {
+        ++restoredAudio;
+        (void)selectDefaultAudioDriver(listedManager);
+    };
+    listedAudio.restoreDefaults();
+    check(restoredAudio == 2 && listedManager.getCurrentAudioDevice() == nullptr &&
+              platform->deviceCreations == openings &&
+              listedManager.getCurrentAudioDeviceType() == "Listed Audio" &&
+              restoreStore.get("audio.driverType").get<std::string>().empty() &&
+              restoreStore.get("audio.inputDevice").get<std::string>().empty() &&
+              listedDriver && listedDriver->getText() == "Listed Audio" &&
+              listedInput && listedInput->getSelectedId() == 1,
+          "engine-off Audio Restore Defaults switches back to the default driver and refreshes the page without reopening audio");
+}
 void linuxBackendChooser(const std::filesystem::path &dir) {
     settings::AppSettings saved(appdata::App::Daw, dir / "linux-backend.json");
     juce::AudioDeviceManager manager;
@@ -61722,6 +62335,18 @@ void linuxBackendChooser(const std::filesystem::path &dir) {
     panel.restoreDefaults();
     check(audioStartupDriver(saved).empty(), "SC-393: Restore Defaults clears the backend and driver together");
 #endif
+    manager.closeAudioDevice();
+    const int beforeRestore = jack->deviceCreations;
+    check(selectDefaultAudioDriver(manager, "ALSA") && manager.getCurrentAudioDeviceType() == "ALSA" &&
+              !manager.getCurrentAudioDevice(), "SC-1025: an explicit Linux backend stays closed");
+    check(selectDefaultAudioDriver(manager, "PipeWire/JACK") && manager.getCurrentAudioDeviceType() == "JACK" &&
+              !manager.getCurrentAudioDevice() && jack->deviceCreations == beforeRestore,
+          "SC-1025: use the preferred server without reopening its previous device");
+    jack->nextOutput.clear();
+    jack->outs.clear();
+    check(selectDefaultAudioDriver(manager, "PipeWire/JACK") && manager.getCurrentAudioDeviceType() == "ALSA" &&
+              !manager.getCurrentAudioDevice() && jack->deviceCreations == beforeRestore,
+          "SC-1025: a stopped server falls back to ALSA without opening anything");
 }
 void noAudioDeviceGuardsAndOutputNoDevice(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
@@ -67756,6 +68381,7 @@ int main(int argc, char **argv) {
                 std::string unset;
                 settings.set("audio.inputDevice", std::string(), {}, unset);
             }
+            audioRestoreDefaults(settings.file().parent_path());
             // SC-380: Live's Hardware Setup under the device's lines; with no device open, there is no panel.
             // A device the suite opens (Windows Audio here) has no panel of its own either.
             check(page != nullptr && y("Channel Configuration") < y("Hardware Setup") && y("Hardware Setup") < y("Sample Rate") &&

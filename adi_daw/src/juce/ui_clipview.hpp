@@ -370,6 +370,9 @@ class NoteEditor final : public juce::Component {
     bool pianoPreviewHeld_ = false;
     void audition(std::int64_t track, int key, int velocity = 100, bool held = false);
     bool copyOrCutSelected(bool cut);
+    bool deleteSelectedNotes();
+    bool deactivateSelectedNotes();
+    void selectAllNotes();
     void auditionSelected();
     friend class ClipViewPanel;
     void releasePianoPreview();

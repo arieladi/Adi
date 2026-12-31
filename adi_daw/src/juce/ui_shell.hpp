@@ -1190,7 +1190,8 @@ class AdiRootComponent final : public juce::Component,
     bool midiMapMode() const noexcept;
     bool toggleMidiMap();
     bool armMidiMap(const AutomationTarget &);
-    void remoteMidi(const std::string &port, int channel, int number, int value, bool note, double timeMs);
+    void remoteMidi(const std::string &port, int channel, int number, int value, bool note, double timeMs,
+                    const std::string &legacyPort = {});
     // Ends every mapped turn. True when a mixer's was still open: a save may have ended it before.
     bool settleRemoteMidi();
     // Before Undo, Redo, a restored step, a latch's way back, a tap's replaced step, Compare, and the save of

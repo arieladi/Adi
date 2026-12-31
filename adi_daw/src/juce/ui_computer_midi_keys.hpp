@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 
+#include "adi/ui/computer_midi_keyboard.hpp"
 #include "juce/ui_input_clock.hpp"
+#include <cctype>
 #if JUCE_WINDOWS
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -34,6 +36,22 @@ inline int computerMidiKeyCode(const juce::KeyPress &key) noexcept {
     }
 #endif
     return key.getKeyCode();
+}
+
+inline int computerMidiToggleKey(int physical, int keyCode) noexcept {
+    return physical != 0 ? physical : keyCode;
+}
+
+inline juce::KeyPress computerMidiShiftedKey(const juce::KeyPress &key, int physical) noexcept {
+    const int code = key.getKeyCode();
+    const int ascii = code > 0 && code < 128 ? std::tolower(static_cast<unsigned char>(code)) : 0;
+    const int physAscii = physical > 0 && physical < 128 ? std::tolower(static_cast<unsigned char>(physical)) : 0;
+    if (ComputerMidiKeyboard::recognizes(physical) || ascii == 'b' || ascii == 'p' || ascii == 'q' ||
+        physAscii == 'b' || physAscii == 'p' || physAscii == 'q') {
+        const int mapped = (code > 127 && physAscii >= 'a' && physAscii <= 'z') ? physAscii : code;
+        return juce::KeyPress(mapped);
+    }
+    return key;
 }
 
 inline bool computerMidiKeyDown(const InputClock &input, int letter) {

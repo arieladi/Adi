@@ -1805,7 +1805,7 @@ bool AppCommands::key(const juce::KeyPress &pressed, AdiRootComponent &root, boo
         mappings->findCommandForKeyPress(juce::KeyPress('m', pressed.getModifiers(), 0)) == ComputerMidiKeyboard)
         id = ComputerMidiKeyboard;
     if (id == ComputerMidiKeyboard)
-        return allowComputerMidi && root.pressComputerMidiToggle(physical);
+        return allowComputerMidi && root.pressComputerMidiToggle(computerMidiToggleKey(physical, pressed.getKeyCode()));
     // SC-368: a user-assigned key taps once per press, even if the keyboard repeats.
     if (id == TapTempo) {
         if (root.tapKey_ == key.getKeyCode() && root.input.down(key.getKeyCode()))
@@ -1822,10 +1822,10 @@ bool AppCommands::key(const juce::KeyPress &pressed, AdiRootComponent &root, boo
             return root.command(id);
     }
     if ((id == CompareSwitch || id == CompareCopy) &&
-        (!root.devices.comparisonTarget() || (root.transport.keyboard.getToggleState() && key == juce::KeyPress('p'))))
+        (!root.devices.comparisonTarget() || (root.transport.keyboard.getToggleState() && pressed == juce::KeyPress('p'))))
         return false;
     if (id == HotSwap && (!root.devices.hasHotSwapContext() ||
-                         (root.transport.keyboard.getToggleState() && key == juce::KeyPress('q'))))
+                         (root.transport.keyboard.getToggleState() && pressed == juce::KeyPress('q'))))
         return false;
     if (id >= ToggleFavorite && id <= ToggleCollectionGray)
         return false;
@@ -1839,9 +1839,9 @@ bool AppCommands::key(const juce::KeyPress &pressed, AdiRootComponent &root, boo
     if (id == SwitchDetailView && tabMovesFocus_ &&
         key == juce::KeyPress(juce::KeyPress::tabKey, juce::ModifierKeys::shiftModifier, 0))
         return false;
-    // F, G and K are the Note Editor's own keys: it takes them itself while it has the keyboard.
-    // A key that comes here was pressed elsewhere, where they are no command's.
-    if (id >= FoldToNotes && id <= HighlightScales)
+    // Fold to Notes, Fold to Scale and Highlight Scales only act on keys while the Note Editor
+    // has context; outside it, their keys do not fold or highlight notes.
+    if (id >= FoldToNotes && id <= HighlightScales && !root.noteEditorHasContext())
         return false;
     if ((id == GroupTracks || id == UngroupTracks) && !root.trackGroupingContext())
         return false;
@@ -3628,11 +3628,10 @@ bool AdiRootComponent::playComputerMidiKey(const juce::KeyPress &key) {
     return true;
 }
 juce::KeyPress AdiRootComponent::computerMidiShortcut(const juce::KeyPress &key) const {
-    if (computerMidiEnabled_ && key.getModifiers().getRawFlags() == juce::ModifierKeys::shiftModifier &&
-        ComputerMidiKeyboard::recognizes(computerMidiKeyCode(key)) &&
-        commands_.manager.getKeyMappings()->findCommandForKeyPress(key) == 0 && canUseComputerMidiKeys())
-        return juce::KeyPress(key.getKeyCode());
-    return key;
+    if (!computerMidiEnabled_ || key.getModifiers().getRawFlags() != juce::ModifierKeys::shiftModifier ||
+        commands_.manager.getKeyMappings()->findCommandForKeyPress(key) != 0 || !canUseComputerMidiKeys())
+        return key;
+    return computerMidiShiftedKey(key, computerMidiKeyCode(key));
 }
 bool AdiRootComponent::pressComputerMidiToggle(int key) {
     if (!canUseComputerMidiKeys())
@@ -9724,9 +9723,8 @@ bool AdiRootComponent::command(int id) {
             return deleteLocator(arrangement.selectedLocator);
         if (arrangement.selectedMeter >= 0)
             return deleteMeter(arrangement.selectedMeter);
-        if (arrangement.canvas.hasKeyboardFocus(true) &&
-            (arrangement.canvas.selectedFade() || (automationMode() && arrangement.canvas.chosenAutomationPoint())))
-            return arrangement.canvas.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey));
+        if (arrangement.canvas.hasKeyboardFocus(true) && arrangement.canvas.deleteSelectedHandle())
+            return true;
         if (const auto &sel = arrangement.geometry.selection; sel.clip != 0 || sel.start != sel.end)
             return arrangement.canvas.editMaterialSelection(false);
         if (arrangement.canvas.hasKeyboardFocus(true))

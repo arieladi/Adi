@@ -321,6 +321,7 @@ class ArrangementCanvas final : public juce::Component,
     void mouseUp(const juce::MouseEvent &) override;
     bool keyPressed(const juce::KeyPress &) override;
     bool editMaterialSelection(bool deactivate);
+    bool deleteSelectedHandle();
     // Automation Mode (AU-01): each track's lane body, where its envelope is drawn and edited; the
     // breakpoint under a point, if any; the one chosen for Delete.
     struct LaneBody {

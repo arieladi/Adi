@@ -525,6 +525,15 @@ void SettingsPanel::componentMovedOrResized(juce::Component &component, bool, bo
         layoutRows();
 }
 void SettingsPanel::restoreDefaults() {
+    if (page_ == "Audio" && canRestoreAudioDefaults) {
+        std::string refused;
+        if (!canRestoreAudioDefaults(refused)) {
+            if (!refused.empty())
+                setHelp(juce::String::fromUTF8(refused.c_str()));
+            return;
+        }
+        setHelp({}); // Clear the reason from a refused attempt before retrying.
+    }
     // The tab's own settings, the application's (a project's are its ops', a device's its own).
     const settings::ChangeContext who{settings::Actor::User, {}, juce::Time::currentTimeMillis() * 1000};
     if (const auto *tab = settingsTab(page_))
@@ -541,6 +550,12 @@ void SettingsPanel::restoreDefaults() {
     std::string why;
     if (!store.save(why))
         setHelp("Not saved: " + juce::String::fromUTF8(why.c_str()));
+    if (page_ == "Audio") {
+        if (onRestoreAudioDefaults)
+            onRestoreAudioDefaults();
+        if (auto *head = dynamic_cast<SettingsPageHead *>(audio_.get()))
+            head->refreshFromSettings();
+    }
     for (auto &row : rows_)
         row->refresh();
 }
@@ -723,6 +738,8 @@ void SettingsPanel::layoutRows() {
 void SettingsPanel::refreshValues() {
     for (auto &row : rows_)
         row->refresh();
+    if (auto *head = dynamic_cast<SettingsPageHead *>(audio_.get()))
+        head->refreshFromSettings();
 }
 void SettingsPanel::setHelp(const juce::String &text) {
     if (text == help_)
