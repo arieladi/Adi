@@ -3922,3 +3922,11 @@ CLAIMED SC-1340, core-1, 31 December 2026. Plan 150 lines on codex/racks-day-win
 CLAIMED SC-1341, core-1, 31 December 2026. Plan 195 lines on codex/racks-day-window.
 CLAIMED SC-1323, core-1, 31 December 2026. Plan 135 lines on codex/racks-day-window.
 CLAIMED SC-1326, core-1, 31 December 2026. Plan 110 lines on codex/racks-day-window.
+
+## Looped Warp display checks · l-builder-d · 31 December 2026
+
+SC-728 · `waveformLoopRepeats` and `sampleEditorMouse`. Planned 35 source and 55 test lines. Final source +32/-12 and tests +44/-9. The waveform, loop notches, volume and fade preview ranges, selection and Follow playhead now use musical repeats for streaming Warp. Physical loops and reversed Complex renders keep their elapsed time. The display uses the mode, direction and formant setting in the snapshot. It cannot see a fallback to prepared audio decided at runtime.
+
+Eight document checks and three Arrangement checks failed first. All 260 document and 1,706 Arrangement checks then passed. Full run through #1022 with warnings as errors, six validators, 18 window suites, four export and four plug-in probes passed. All 27 GUI targets and native export passed. Of 444 core tests, progressive decode failed its WAV loop comparison and passed three whole reruns alone on the same commit (19.97, 20.66 and 21.07 s). The optional loudness check was skipped. No changes to playback.
+
+For win: codex/warp-loop-display at 223cee8e1f404f6639841c299b1532101ee50631 is ready
