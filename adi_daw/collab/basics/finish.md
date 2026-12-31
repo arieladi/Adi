@@ -3981,3 +3981,12 @@ SC-777 · unstretchedWarp and originalRateLaunch · planned +240 / -15, final +1
 SC-755 · grooveAudio and reversedGroovePhase · planned +135 / -10, final +77 / -9. Four reverse audition and Commit checks failed on 976894b02. All five focused tests passed on a59f80e0f including asymmetric odd-length maps, zero amount and Undo and Redo after reopen.
 Full Windows run on a59f80e0f over main 1d85573d6 with warnings as errors passed six validators, 444 core entries (optional FFmpeg skipped), 18 window, four export and four plug-in tests. All 27 GUI targets and native export SC-506 passed.
 For win: codex/warp-identity-and-groove at a59f80e0f is ready. Overlap with codex/landing-40 (codex/groove-amount-playback) and codex/warp-day. Keep directWarp off when grooveLaps contains this clip. Use directFrames_ only with empty laps_ and no placement.groove, including source ranges and sourceFrameAt. In warp_commands pass reverse to all three applyGroove calls and sample Amount at start+tick since tick is now audible. Drop the second reflection there. Check reversed LaunchGroove grid orientation separately. Use nullptr,48000 for both new projectAudioGrooves test calls and keep the varying and reverse flags distinct in grooveAudio. Recheck a straight first lap followed by swing, reverse, Legato and Commit.
+
+## Take recovery review · Codex Pro recorder · 31 December 2026
+CLAIMED SC-1730, recorder, 2026-12-31 · Opening the same file via a folder alias retains first Save. Plan +18 / -2.
+CLAIMED SC-1731, recorder, 2026-12-31 · First Save after recovery retires the verified unnamed source and copied media. Plan +65 / -6.
+CLAIMED SC-1732, recorder, 2026-12-31 · Refuse reused MIDI destinations for audio before staging and at commit preparation. Plan +17 / -3.
+CLAIMED SC-1733, recorder, 2026-12-31 · Preserve the unnamed song on close after recovery refusal. Plan +60 / -4.
+CLAIMED SC-1734, recorder, 2026-12-31 · Deferred recovery respects later user snapshots. Plan +30 / -3.
+CLAIMED SC-1735, recorder, 2026-12-31 · Reject impossible high halves in narrow file identities. Plan +25 / -2.
+CLAIMED SC-1736, recorder, 2026-12-31 · Check the first Save lease after history reload and repair if reproduced. Plan +40 / -4.
