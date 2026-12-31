@@ -4200,3 +4200,7 @@ SC-734 · adi_ui_seams_tests and unwarpedTempoRamps in adi_clip_playback_tests_e
 SC-756 · slotTempoRamps in adi_slot_recording_commit_tests, performanceTempoRamps and performedTempoAfterRamp in adi_session_performance_capture_tests · planned +220 / -40, final +140 / -26. Preserve linear and Bézier maps, including the clock before and after a performed tempo. Varying tempo within the performance still needs clock receipts. Refuse a scene change that would reshape a ramp outside the recorded interval.
 The four Mac groups failed as expected at test-only 7c5efb0c1. Both edits passed on 41ac4da37, all four on b7e58778b. Windows place 8 on b7e58778b with warnings as errors passed six validators, 444 core entries (optional FFmpeg skipped), 18 window, four export and four plug-in tests. The Mac built adi_app and all 27 GUI targets on that same commit, 41/41 tests passed.
 For win: codex/recording-tempo-ramps at b7e58778b is ready over ab05b07d4.
+
+## Device moves and recording inputs · Codex Pro recorder · 31 December 2026
+CLAIMED SC-724, recorder, 2026-12-31 · Keep separate plug-in outputs attached to their instrument across track moves and Undo in staged 1.31. Plan +140 / -10.
+CLAIMED SC-726, recorder, 2026-12-31 · Respect audio-only Rack and Drum return destinations for insert, move and paste. Plan +150 / -12.
