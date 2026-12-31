@@ -3905,7 +3905,8 @@ std::int64_t ProjectDocument::loadDevicePreset(preset::Preset presetValue, std::
         if (presetValue.device.format == "internal") {
             if (const auto *info = findBrowserDevice(presetValue.device.uid); info && !info->rackKind.empty()) {
                 if (refuseDuringExport() || !settleParameters()) return 0;
-                auto rack = preset::prepareChain(*store_, presetValue, track, before, retainedDeviceId(), resolvePresetPlugin);
+                auto rack = preset::prepareChain(*store_, presetValue, track, before, retainedDeviceId(),
+                                                 resolvePresetPlugin, device::mixFunctionAvailability);
                 return finishDevicePreset(std::move(rack.insert), {}, PresetLoad::Chain, std::move(rack.settings));
             }
             if (presetValue.device.shellId)
@@ -4301,7 +4302,8 @@ SubmitResult ProjectDocument::submitNewTrack(std::vector<OpRequest> requests) {
 
         const auto source = appliedSource(*store_);
         const auto label = requests.front().label;
-        auto load = preset::prepareTrackDefault(*store_, std::move(requests), *chain, retainedDeviceId(), resolvePresetPlugin);
+        auto load = preset::prepareTrackDefault(*store_, std::move(requests), *chain, retainedDeviceId(),
+                                                resolvePresetPlugin, device::mixFunctionAvailability);
         auto &prepared = load.insert;
         OpTransactionInputs inputs;
         for (auto &[id, values] : load.settings) {

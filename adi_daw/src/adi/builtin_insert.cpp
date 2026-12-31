@@ -383,7 +383,21 @@ static rows::PluginRef builtinReference(const BuiltinInfo &info) {
     return ref;
 }
 
-using PresetReferences = std::map<std::tuple<std::string, std::string, std::optional<std::int64_t>>, std::int64_t>;
+static void requireFunctionAbsent(SQLite::Database &db, std::int64_t track, std::string_view uid) {
+    SQLite::Statement existing(db, "SELECT d.chain_id FROM devices d JOIN plugin_refs p ON p.id=d.plugin_ref_id "
+                                   "WHERE p.format='internal' AND p.uid=?");
+    existing.bind(1, std::string(uid));
+    while (existing.executeStep())
+        if (chainOwner(db, existing.getColumn(0).getInt64()) == track)
+            throw std::runtime_error("That function is already present on this channel.");
+}
+
+struct PresetReferences {
+    std::map<std::tuple<std::string, std::string, std::optional<std::int64_t>>, std::int64_t> ids;
+    std::set<mix::Function> functions;
+    const preset::MixFunctionAvailable &available;
+    std::optional<std::int64_t> existingTrack;
+};
 static std::vector<std::int64_t> appendPresetDevices(SQLite::Database &db, RowIds &ids, PresetReferences &references,
         std::vector<OpRequest> &requests, std::int64_t chain, std::span<const detail::TrackDeviceSpec> devices,
         std::string_view kind) {
@@ -406,15 +420,28 @@ static std::vector<std::int64_t> appendPresetDevices(SQLite::Database &db, RowId
         std::string_view rackKind;
         auto ref = device.ref;
         if (ref.format == "internal") {
-            const auto *info = findBrowserDevice(ref.uid);
-            if (!info || !info->available || ref.shellId)
+            if (ref.shellId) throw std::runtime_error("A built-in preset cannot have a shell ID.");
+            if (const auto *info = findBrowserDevice(ref.uid); info && info->available) {
+                rackKind = info->rackKind;
+                ref = builtinReference(*info);
+            } else if (const auto *function = mix::functionForUid(ref.uid); function && references.available) {
+                const auto availability = references.available(function->kind);
+                if (!availability.ready)
+                    throw std::runtime_error(availability.reason.empty() ? "This mix function is unavailable." : availability.reason);
+                if (!references.functions.insert(function->kind).second)
+                    throw std::runtime_error("A channel can hold only one copy of each native mix function.");
+                if (references.existingTrack) requireFunctionAbsent(db, *references.existingTrack, function->uid);
+                ref.vendor = "ADI";
+                ref.name = function->name;
+                ref.version = "1";
+                ref.subtype = "effect";
+            } else {
                 throw std::runtime_error("A built-in device in the preset is unavailable.");
-            rackKind = info->rackKind;
-            ref = builtinReference(*info);
+            }
         } else if ((ref.format != "clap" && ref.format != "vst3") || ref.uid.empty() || ref.name.empty()) {
             throw std::runtime_error("Invalid plug-in in the preset.");
         }
-        auto &reference = references[{ref.format, ref.uid, ref.shellId}];
+        auto &reference = references.ids[{ref.format, ref.uid, ref.shellId}];
         if (rackKind.empty() && !reference) {
             SQLite::Statement existing(db, "SELECT id FROM plugin_refs WHERE format=? AND uid=? AND shell_id IS ?");
             existing.bind(1, ref.format);
@@ -462,8 +489,9 @@ struct RackInserter {
     RackLoad &result;
     PresetReferences references;
 
-    RackInserter(SQLite::Database &database, const ResolvePlugin &resolver, RackLoad &load, std::int64_t retained)
-        : db(database), ids(database), resolve(resolver), result(load) {
+    RackInserter(SQLite::Database &database, const ResolvePlugin &resolver, RackLoad &load, std::int64_t retained,
+                 const MixFunctionAvailable &available, std::optional<std::int64_t> existingTrack)
+        : db(database), ids(database), resolve(resolver), result(load), references{{}, {}, available, existingTrack} {
         ids.reserve("devices", retained);
     }
     rows::PluginRef reference(const Preset &value, bool midi) const {
@@ -533,7 +561,8 @@ struct RackInserter {
 } // namespace
 
 RackLoad prepareTrackDefault(Store &store, std::vector<OpRequest> requests, TrackDefault &devices,
-                             std::int64_t retainedDeviceId, const ResolvePlugin &resolve) {
+                             std::int64_t retainedDeviceId, const ResolvePlugin &resolve,
+                             const MixFunctionAvailable &mixAvailable) {
     if (requests.empty() || requests.front().opType != "track.create")
         throw std::runtime_error("A default chain needs a new track.");
     const auto track = integer(requests.front().payload.at("id"));
@@ -542,7 +571,7 @@ RackLoad prepareTrackDefault(Store &store, std::vector<OpRequest> requests, Trac
     auto &prepared = result.insert;
     prepared.options.expectHead.emplace(OpJournal(store).headSeq());
     prepared.requests = std::move(requests);
-    RackInserter writer(store.db(), resolve, result, retainedDeviceId);
+    RackInserter writer(store.db(), resolve, result, retainedDeviceId, mixAvailable, std::nullopt);
     const auto chain = writer.ids.next("device_chains");
     auto &create = prepared.requests.emplace_back();
     create.opType = "chain.create";
@@ -562,7 +591,7 @@ RackLoad prepareTrackDefault(Store &store, std::vector<OpRequest> requests, Trac
 
 preset::RackLoad preset::prepareChain(Store &store, Preset &preset, std::int64_t track,
                                       std::optional<std::int64_t> selected, std::int64_t retainedDeviceId,
-                                      const ResolvePlugin &resolve) {
+                                      const ResolvePlugin &resolve, const MixFunctionAvailable &mixAvailable) {
     auto &db = store.db();
     if (store.readOnly()) throw std::runtime_error("The project is read-only.");
     const auto *root = findBrowserDevice(preset.device.uid);
@@ -598,7 +627,7 @@ preset::RackLoad preset::prepareChain(Store &store, Preset &preset, std::int64_t
         prepared = prepareBuiltinInsert(store, root->uid, track, selected, retainedDeviceId);
         if (!prepared.ok) throw std::runtime_error(prepared.error);
     }
-    RackInserter writer(db, resolve, result, retainedDeviceId);
+    RackInserter writer(db, resolve, result, retainedDeviceId, mixAvailable, track);
     writer.ids.reserve("devices", prepared.deviceId);
     writer.ids.reserve("device_chains", prepared.chainId);
     writer.append(preset, prepared.deviceId, first, 0);

@@ -4953,6 +4953,105 @@ void rackChainPresets(const std::filesystem::path &dir) {
           "SC-308: load into the selected matching rack as a second chain with fresh IDs");
 }
 
+void mixFunctionPresetsAndTrackDefaults(const std::filesystem::path &dir) {
+    using ui::ProjectDocument;
+    const auto library = dir / "mix-function-preset-library";
+    const auto path = dir / "mix-function-preset-source.adi";
+    std::string error;
+    auto source = ProjectDocument::open(path, true, device::withBuiltinDevices(), error);
+    if (!source) { check(false, "mix preset source opens"); return; }
+    source->devicePresetLibrary = [library] { return library; };
+    const bool ready = source->insertBuiltin("org.adidaw.rack.audio-effect", 4, {}) &&
+                       source->addMixFunction(mix::Function::Eq, 4) &&
+                       source->addMixFunction(mix::Function::Limiter, 4);
+    check(ready, ("insert rack, EQ and Limiter into the source: " + source->error()).c_str());
+    if (!ready) return;
+    const auto rackId = source->store().db().execAndGet(
+        "SELECT id FROM devices WHERE is_rack=1 AND rack_kind='audio_effect'").getInt64();
+    const auto eqId = source->store().db().execAndGet(
+        "SELECT d.id FROM devices d JOIN plugin_refs p ON p.id=d.plugin_ref_id WHERE p.uid='org.adidaw.mix.eq'").getInt64();
+    {
+        OpRequest addChain;
+        addChain.opType = "chain.create";
+        addChain.payload = {{"id", 500}, {"device", rackId}, {"ord", 0}, {"name", "Mix Chain"}};
+        OpRequest moveEq;
+        moveEq.opType = "device.move";
+        moveEq.payload = {{"id", eqId}, {"chain", 500}, {"ord", 0}};
+        check(source->ops().submit(std::vector<OpRequest>{addChain, moveEq}).ok && source->synchronise(),
+              "move native EQ into Audio Effect Rack chain");
+    }
+    source->tick(0);
+    const auto feed = source->parameterFeed().current();
+    const auto rack = std::ranges::find(*feed, rackId, &ui::DevicePanelData::id);
+    std::filesystem::path savedChain;
+    const bool chainSaved = rack != feed->end() &&
+                            source->saveChainPreset(*rack, 500, library, "EQ Chain", savedChain);
+    check(chainSaved, ("save rack chain preset containing native EQ: " + source->error()).c_str());
+    const bool defaultSaved = source->saveTrackDefault(4);
+    check(defaultSaved, ("save default audio track containing native EQ and Limiter: " + source->error()).c_str());
+    if (!chainSaved || !defaultSaved) return;
+    source.reset();
+
+    auto target = ProjectDocument::open(dir / "mix-function-preset-target.adi", true, device::withBuiltinDevices(), error);
+    if (!target) { check(false, "mix preset target opens"); return; }
+    target->devicePresetLibrary = [library] { return library; };
+    auto &db = target->store().db();
+    const auto chainPreset = preset::read(savedChain);
+    if (chainPreset.chains.size() != 1 || chainPreset.chains.front().devices.size() != 1) {
+        check(false, "saved mix preset has one chain containing one EQ");
+        return;
+    }
+    const auto loadedRack = target->loadDevicePreset(chainPreset, 4, {});
+    check(loadedRack > 0 &&
+              db.execAndGet("SELECT count(*) FROM devices d JOIN plugin_refs p ON p.id=d.plugin_ref_id "
+                            "WHERE p.format='internal' AND p.uid='org.adidaw.mix.eq'").getInt() == 1,
+          ("rack chain preset containing native EQ loads cleanly: " + target->error()).c_str());
+    check(target->loadDevicePreset(chainPreset, 4, loadedRack) == 0 &&
+              db.execAndGet("SELECT count(*) FROM devices d JOIN plugin_refs p ON p.id=d.plugin_ref_id "
+                            "WHERE p.format='internal' AND p.uid='org.adidaw.mix.eq'").getInt() == 1,
+          "loading a second chain preset with the same native Mix View function on one channel is refused");
+    check(target->ops().undo().ok && target->synchronise() &&
+              db.execAndGet("SELECT count(*) FROM devices").getInt() == 0,
+          "one Undo removes the loaded rack chain preset and its native function");
+
+    auto edit = ui::insertTrack(target->view().current()->tracks, 4, false, nullptr, 60);
+    const auto created = target->submitNewTrack(std::move(edit.ops));
+    check(created.ok && target->synchronise() &&
+              db.execAndGet("SELECT count(*) FROM devices d JOIN plugin_refs p ON p.id=d.plugin_ref_id "
+                            "WHERE p.format='internal' AND p.uid IN ('org.adidaw.mix.eq','org.adidaw.mix.limiter')").getInt() == 2,
+          ("new audio track loads saved default containing native Mix View functions: " + created.error).c_str());
+    check(target->ops().undo().ok && target->synchronise() && !target->view().current()->findTrack(60),
+          "one Undo removes the new track and its default native Mix View functions");
+
+    // The second EQ is in another rack. Neither pending chain exists in the database yet.
+    preset::writeTrackDefault(library, false, {{chainPreset, true}, {chainPreset, true}});
+    auto duplicate = ui::insertTrack(target->view().current()->tracks, 4, false, nullptr, 62);
+    const auto duplicateTrack = target->submitNewTrack(std::move(duplicate.ops));
+    check(!duplicateTrack.ok && db.execAndGet("SELECT count(*) FROM tracks WHERE id=62").getInt() == 0 &&
+              db.execAndGet("SELECT count(*) FROM devices").getInt() == 0,
+          "duplicate native functions across nested racks are refused before any track or device is created");
+
+    // Unavailable cores must be refused without partial edits.
+    preset::Preset deesserPreset;
+    deesserPreset.device = {"internal", "org.adidaw.mix.deesser", std::nullopt};
+    deesserPreset.name = deesserPreset.deviceName = "De-esser";
+    preset::Preset unintegratedChain = chainPreset;
+    unintegratedChain.chains.front().devices.front().name = "De-esser";
+    unintegratedChain.chains.front().devices.front().preset = deesserPreset;
+    check(target->loadDevicePreset(unintegratedChain, 4, {}) == 0 &&
+              db.execAndGet("SELECT count(*) FROM devices").getInt() == 0,
+          "chain preset referencing an unintegrated Mix View core is refused without creating placeholders");
+    preset::Preset gatePreset;
+    gatePreset.device = {"internal", "org.adidaw.mix.gate", std::nullopt};
+    gatePreset.name = gatePreset.deviceName = "Gate";
+    preset::writeTrackDefault(library, false, {{gatePreset, true}});
+    auto refusedEdit = ui::insertTrack(target->view().current()->tracks, 4, false, nullptr, 61);
+    const auto refusedTrack = target->submitNewTrack(std::move(refusedEdit.ops));
+    check(!refusedTrack.ok && !target->view().current()->findTrack(61) &&
+              db.execAndGet("SELECT count(*) FROM devices").getInt() == 0,
+          "track default referencing an unintegrated Mix View core is refused with no partial track");
+}
+
 void trackRackDefaults(const std::filesystem::path &dir) {
     const auto library = dir / "rack-track-library";
     const auto file = dir / "rack-track-source.adi";
@@ -16178,6 +16277,7 @@ int main(int argc, char **argv) {
         compareFilterTypes(dir.path());
         chainUtilityChannels(dir.path());
         rackChainPresets(dir.path());
+        mixFunctionPresetsAndTrackDefaults(dir.path());
         trackDefaults(dir.path());
         trackRackDefaults(dir.path());
         std::printf("%d checks, %d failures (rack defaults)\n", checks, failures);
@@ -16657,6 +16757,7 @@ int main(int argc, char **argv) {
     groups.run("presets", "trackDefaults", [&] { trackDefaults(temp.path()); });
     groups.run("presets", "trackRackDefaults", [&] { trackRackDefaults(temp.path()); });
     groups.run("presets", "rackChainPresets", [&] { rackChainPresets(temp.path()); });
+    groups.run("presets", "mixFunctionPresetsAndTrackDefaults", [&] { mixFunctionPresetsAndTrackDefaults(temp.path()); });
     groups.run("presets", "lowHighPreset", [&] { lowHighPreset(temp.path()); });
     groups.run("presets", "chainFilterTypes", [&] { chainFilterTypes(temp.path()); });
     groups.run("presets", "compareFilterTypes", [&] { compareFilterTypes(temp.path()); });
