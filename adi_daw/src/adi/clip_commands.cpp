@@ -1727,7 +1727,8 @@ MidiConsolidation prepareMidiConsolidation(Store& store, const RangeSelection& s
             if (streams.size() > 1 || (streams.size() == 1 && (streams[0].at("stream_kind") != "notes" ||
                 !streams[0].at("channel").is_null() || !streams[0].at("controller").is_null())))
                 throw std::runtime_error("Consolidate cannot yet merge MIDI controller or other event streams.");
-            std::set<std::uint64_t> sourceIds;
+            std::set<std::uint64_t> allSourceIds;
+            std::set<std::uint64_t> keptSourceIds;
             if (!streams.empty()) {
                 const auto& raw = streams[0].at("data").get_binary();
                 std::string error;
@@ -1742,22 +1743,37 @@ MidiConsolidation prepareMidiConsolidation(Store& store, const RangeSelection& s
                     auto note = notes::values(record, error);
                     if (!note)
                         throw std::runtime_error(error);
-                    if (note->start < offset || note->start >= finish || note->duration > finish - note->start)
+                    allSourceIds.insert(note->id);
+                    const bool beforeWindow = note->start < offset &&
+                        static_cast<std::uint64_t>(note->duration) <=
+                            static_cast<std::uint64_t>(offset) - static_cast<std::uint64_t>(note->start);
+                    if (beforeWindow || note->start >= finish)
+                        continue;
+                    if (note->start < offset || note->duration > finish - note->start)
                         throw std::runtime_error("Consolidate cannot yet trim notes at a source boundary.");
-                    sourceIds.insert(note->id);
+                    keptSourceIds.insert(note->id);
                     reservedNoteIds.insert(note->id);
                     note->start = (first - begin) + (note->start - offset);
                     captured.notes.push_back({std::move(record), *note});
                 }
             }
-            for (const auto& expression : sourceChildren.at("note_expression"))
-                if (!sourceIds.contains(notes::detail::expressionNoteId(detail::signedInteger(expression.at("note_id")))))
+            captured.expression = Payload::array();
+            for (auto& expression : sourceChildren.at("note_expression")) {
+                const auto noteId = notes::detail::expressionNoteId(detail::signedInteger(expression.at("note_id")));
+                if (!allSourceIds.contains(noteId))
                     throw std::runtime_error("Consolidate found expression without its source note.");
-            captured.expression = std::move(sourceChildren.at("note_expression"));
-            captured.variations = sourceChildren.value("note_variations", Payload::array());
-            for (const auto& rowValue : captured.variations)
-                if (!sourceIds.contains(notes::detail::expressionNoteId(detail::signedInteger(rowValue.at("note_id")))))
+                if (keptSourceIds.contains(noteId))
+                    captured.expression.push_back(std::move(expression));
+            }
+            auto variations = sourceChildren.value("note_variations", Payload::array());
+            captured.variations = Payload::array();
+            for (auto& rowValue : variations) {
+                const auto noteId = notes::detail::expressionNoteId(detail::signedInteger(rowValue.at("note_id")));
+                if (!allSourceIds.contains(noteId))
                     throw std::runtime_error("Consolidate found a variation without its source note.");
+                if (keptSourceIds.contains(noteId))
+                    captured.variations.push_back(std::move(rowValue));
+            }
         }
         if (sources.size() < 2 || (!picked.empty() && sources.size() != picked.size()))
             throw std::runtime_error("Select at least two whole MIDI clips on the same track.");
