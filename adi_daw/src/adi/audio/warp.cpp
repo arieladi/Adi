@@ -251,6 +251,7 @@ void renderTexture(const WarpRenderPlan& plan,WavReader& reader,WavWriter& write
 void renderR3(const WarpRenderPlan& plan,WavReader& reader,WavWriter& writer,std::stop_token stop) {
     using Stretcher=RubberBand::RubberBandStretcher;
     auto options=Stretcher::OptionProcessOffline|Stretcher::OptionEngineFiner|Stretcher::OptionThreadingNever;
+    if(reader.channels()==2)options|=Stretcher::OptionChannelsTogether;
     if(plan.mode==WarpMode::Tones) {
         if(!std::isfinite(plan.grainSeconds) || plan.grainSeconds<0.001 || plan.grainSeconds>1)
             throw Failure{WarpError::InvalidPlan,"invalid Tones grain size"};
@@ -422,7 +423,7 @@ std::vector<std::uint8_t> warpRecipe(const WarpRenderPlan& plan) {
     for (const auto& anchor : plan.anchors) anchors.push_back({anchor.sourceFrame, anchor.outputFrame});
     // Change the recipe version when the generated PCM can change.
     return nlohmann::json::to_cbor(nlohmann::json::array({
-        "adi-warp-v1", plan.sourceStart, plan.sourceFrames, plan.outputRate, plan.mode,
+        "adi-warp-v2", plan.sourceStart, plan.sourceFrames, plan.outputRate, plan.mode,
         plan.transposeSemis, plan.compensatedFormants(), plan.grainSeconds, plan.fluctuation,
         plan.transientEnvelope, plan.transientLoop, plan.seed, plan.transients, std::move(anchors)
     }));

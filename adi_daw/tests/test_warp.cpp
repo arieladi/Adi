@@ -414,6 +414,55 @@ void restoredMtimeKeepsDistinctWarpResults() {
     check(retained == original && read(*retained->prepared) == originalPcm,
         "the original task still exposes its pinned PCM to the earlier consumer");
 }
+void stereoR3PhaseCoherence(std::uint64_t outputFrames) {
+    test::TempDirectory temporary{"warp", "stereo_r3_coherence"};
+    const auto source = temporary.path() / "stereo.wav";
+    constexpr std::uint32_t rate = 48000;
+    constexpr std::uint32_t frames = 24000;
+    std::vector<float> pcm(static_cast<std::size_t>(frames) * 2);
+    for (std::uint32_t i = 0; i < frames; ++i) {
+        // A centred A major chord and a short left-only hit near its fifth.
+        const auto angle = 2.0 * std::numbers::pi * static_cast<double>(i) / rate;
+        const float tone = static_cast<float>(0.1 * (std::sin(440.0 * angle) +
+            std::sin(554.37 * angle) + std::sin(659.25 * angle)));
+        float burst = 0.0f;
+        if (i >= 4800 && i < 5040) {
+            const double phase = static_cast<double>(i - 4800) / 240.0;
+            const double env = 0.5 - 0.5 * std::cos(2.0 * std::numbers::pi * phase);
+            burst = static_cast<float>(0.5 * env * std::sin(2.0 * std::numbers::pi * 660.0 * static_cast<double>(i) / rate));
+        }
+        pcm[static_cast<std::size_t>(i) * 2] = tone + burst;
+        pcm[static_cast<std::size_t>(i) * 2 + 1] = tone;
+    }
+    {
+        audio::WavWriter writer(source, rate, 2, audio::WavFormat::Float32);
+        writer.write(pcm.data(), frames);
+        writer.close();
+    }
+    audio::WarpRenderPlan plan;
+    plan.source = source;
+    plan.workFolder = temporary.path() / "work";
+    plan.sourceFrames = frames;
+    plan.outputRate = rate;
+    plan.mode = audio::WarpMode::Complex;
+    plan.anchors = {{0, 0}, {frames, outputFrames}};
+    const auto prepared = audio::prepareWarp(plan);
+    check(static_cast<bool>(prepared), "prepare stereo Complex R3 render with L-only transient");
+    if (!prepared) return;
+    const auto out = read(*prepared.prepared);
+    if (out.size() != 2 * outputFrames) throw std::runtime_error("unexpected prepared stereo length");
+    float peakLeft = 0.0f;
+    float maxDiff = 0.0f;
+    for (std::size_t frame = outputFrames * 2 / 3; frame < outputFrames * 8 / 9; ++frame) {
+        const float l = out[frame * 2];
+        const float r = out[frame * 2 + 1];
+        peakLeft = std::max(peakLeft, std::abs(l));
+        maxDiff = std::max(maxDiff, std::abs(l - r));
+    }
+    std::printf("Stereo chord peak %.6f, channel difference %.6f\n", peakLeft, maxDiff);
+    check(peakLeft > 0.1f && maxDiff < 1e-3f,
+          "prepared stereo R3 keeps center-panned chord phase-coherent after an L-only transient");
+}
 void decodeCancellation() {
     test::TempDirectory temporary{"warp", "decode-cancel"};
     const auto encoded = temporary.path() / "source-8bit.wav";
@@ -470,6 +519,8 @@ int main() {
     try {
         markerCodec();renderModes();rePitch();nativeModesAndOnsets();renderTempoPitchMatrix();formants();
         guardsAndLifetime();restoredMtimeKeepsDistinctWarpResults();decodeCancellation();
+        stereoR3PhaseCoherence(18000);
+        stereoR3PhaseCoherence(36000);
     } catch(const std::exception& error) {
         check(false,error.what());
     }
