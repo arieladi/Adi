@@ -338,7 +338,10 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
         }
         if (entry->continuous) {
             const auto range = automationRange(target);
-            const double before = std::clamp(root.bpm(), kMinTempo, kMaxTempo);
+            const auto live = root.current();
+            const double currentBpm =
+                live && live->tempo ? live->tempo->bpmAt(root.timelineTick()) : root.bpm();
+            const double before = std::clamp(currentBpm, kMinTempo, kMaxTempo);
             const auto value = moves[binding.id].update(
                 raw, mode, takeover, rmin, rmax, automationLevel(range, before), 0, false,
                 juce::ModifierKeys::getCurrentModifiers().isShiftDown());

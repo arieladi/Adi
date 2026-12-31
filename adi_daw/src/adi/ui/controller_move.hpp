@@ -11,6 +11,7 @@ namespace adi::ui {
 // resolved target value reaches the ordinary parameter gesture.
 struct ControllerMove {
     std::optional<double> physical;
+    double lastRead = 0.;
     bool caught = false, offset = false;
 
     std::optional<double> update(int raw, ControllerMode mode, ControllerTakeover takeover,
@@ -39,6 +40,15 @@ struct ControllerMove {
 
         const auto previous = physical;
         physical = knob;
+        // The next pulse may still see the value from before pickup. Only a
+        // changed reading away from our own mapped value means an external edit.
+        if (caught && previous && low != high && takeover != ControllerTakeover::Jump) {
+            const double tolerance = steps > 1 ? .5 / (steps - 1) + 1e-4 : 1e-3;
+            if (std::abs(current - lastRead) > tolerance &&
+                std::abs(current - std::lerp(low, high, *previous)) > tolerance)
+                caught = false;
+        }
+        lastRead = current;
         if (low == high || caught || takeover == ControllerTakeover::Jump)
             return std::lerp(low, high, knob);
         const double wanted = std::clamp((current - low) / (high - low), 0., 1.);

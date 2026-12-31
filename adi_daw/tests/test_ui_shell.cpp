@@ -55,6 +55,7 @@
 #include "adi/ui/export_preferences.hpp"
 #include "adi/audio/decode.hpp"
 #include "adi/ui/export_presets.hpp"
+#include "adi/ui/controller_move.hpp"
 #include "adi/ui/midi_tracks.hpp"
 #include "adi/track_audio_input.hpp"
 #include "midi_destinations_fixture.hpp"
@@ -19048,6 +19049,73 @@ void controlBarMidiMap(const std::filesystem::path &dir) {
         root.frame();
         check(root.reader().transport().metronome == !metroBefore,
               "SC-59 Control Bar: persisted Control Bar MIDI mapping works after reopen");
+    }
+    // Both takeover modes read the latest committed tempo within a single frame.
+    for (const bool scaling : {false, true}) {
+        const std::string stem = scaling ? "controlbar-tempo-scale" : "controlbar-tempo-pickup";
+        settings::AppSettings pickupPrefs(appdata::App::Daw, dir / (stem + ".json"));
+        if (scaling)
+            check(pickupPrefs.set("midi.takeoverMode", "valueScaling", {}, error),
+                  "SC-1021 Control Bar: enable Value Scaling");
+        AppCommands pickupCommands(pickupPrefs);
+        auto pickupDoc = ProjectDocument::open(dir / (stem + ".adi"), true, {}, error);
+        check(pickupDoc != nullptr, "SC-1021 Control Bar: open project for Tempo Pick-Up");
+        if (!pickupDoc)
+            return;
+        AdiRootComponent root(pickupDoc->view(), pickupDoc->ops(), pickupDoc->mailbox(), pickupCommands,
+                              pickupDoc->views(), pickupDoc->sessionState(), "controlbar-tempo-pickup");
+        pickupCommands.activate(root);
+        root.setSize(1480, 920);
+        root.frame();
+        root.refreshMidiControls();
+        root.transport.midi.onClick();
+        root.frame();
+        root.refreshMidiControls();
+        auto *surface = [&]() -> juce::Component * {
+            for (auto *child : root.getChildren())
+                if (child->getTitle() == "MIDI Map Mode" && child->isVisible())
+                    return child;
+            return nullptr;
+        }();
+        check(surface != nullptr, "SC-1021 Control Bar: open MIDI Map Mode for Tempo");
+        if (!surface) {
+            pickupCommands.detach(root);
+            return;
+        }
+        const auto pt = surface->getLocalArea(&root.transport.tempo, root.transport.tempo.getLocalBounds()).getCentre();
+        surface->mouseDown(pressAt(*surface, pt.toFloat(), juce::ModifierKeys::leftButtonModifier));
+        const auto send = [&](int raw) {
+            root.remoteMidi("Pad", 1, 21, raw, false, juce::Time::getMillisecondCounterHiRes());
+        };
+        send(64);
+        root.transport.midi.onClick();
+        root.frame();
+        root.refreshMidiControls();
+        check(root.setTempoAtPlay("20.00", "Change Tempo"), "SC-1021 Control Bar: set tempo to floor before catch");
+        root.frame();
+        // Catch at CC 0, then sweep three consecutive CC steps without an intervening frame().
+        send(0);
+        send(1);
+        send(2);
+        send(3);
+        const double expected = std::round((20.0 + (999.0 - 20.0) * (3. / 127.)) * 100.) / 100.;
+        const auto tempoNow = [&] {
+            const auto s = root.current();
+            return s && s->tempo ? s->tempo->bpmAt(0) : 0.;
+        };
+        check(std::abs(tempoNow() - expected) < 0.02,
+              scaling ? "SC-1021 Control Bar: consecutive Tempo CCs in one frame keep Value Scaling caught"
+                      : "SC-1021 Control Bar: consecutive Tempo CCs in one frame keep Pick-Up caught");
+        // An external tempo edit disengages Pick-Up even before the next frame().
+        check(root.setTempoAtPlay("200.00", "Change Tempo"), "SC-1021 Control Bar: external tempo edit");
+        send(4);
+        if (scaling)
+            check(std::abs(tempoNow() - (200. + (999. - 200.) / 124.)) < .02,
+                  "SC-1021 Control Bar: scale from an external tempo edit before the next frame");
+        else
+            check(std::abs(tempoNow() - 200.0) < 0.02,
+                  "SC-1021 Control Bar: external tempo edit disengages Pick-Up before the next frame");
+        pickupCommands.detach(root);
     }
 }
 void midiMapMode(AppCommands &, const std::filesystem::path &dir) {
@@ -57893,6 +57961,34 @@ void settingsAvailabilityAndTestTone(const std::filesystem::path &dir) {
     panel.find("Chase MIDI Notes");
     check(available("midi.chaseNotes") && settingAvailable("midi.port.remote"),
           "SC-08: Chase MIDI Notes and MIDI port Remote are active in Settings");
+    panel.find("Takeover Mode");
+    const auto *takeoverSetting = settings::find("midi.takeoverMode");
+    check(takeoverSetting && available("midi.takeoverMode") &&
+              panel.change(*takeoverSetting, "valueScaling") && settings.get("midi.takeoverMode") == "valueScaling" &&
+              panel.change(*takeoverSetting, "pickup") && settings.get("midi.takeoverMode") == "pickup",
+          "Takeover Mode is active and editable in Tempo & MIDI Settings");
+    {
+        ControllerMove pickup;
+        const auto first = pickup.update(102, ControllerMode::Absolute, ControllerTakeover::Pickup, 0., 1., 102. / 127., 0, false, false);
+        check(first && std::abs(*first - 102. / 127.) < 1e-6 && pickup.caught, "Pick-Up catches when knob matches current value");
+        // External move (mouse drag, Undo or automation) pulls the parameter down to 0.2.
+        const auto moved = pickup.update(100, ControllerMode::Absolute, ControllerTakeover::Pickup, 0., 1., .2, 0, false, false);
+        check(!moved && !pickup.caught, "Pick-Up disengages after an external parameter change instead of jumping");
+        const auto recaught = pickup.update(25, ControllerMode::Absolute, ControllerTakeover::Pickup, 0., 1., .2, 0, false, false);
+        check(recaught && std::abs(*recaught - 25. / 127.) < 1e-6 && pickup.caught, "Pick-Up catches again when the knob crosses the moved value");
+        ControllerMove delayed;
+        const auto turn = [&](int raw, double current) {
+            return delayed.update(raw, ControllerMode::Absolute, ControllerTakeover::Pickup, 0., 1., current, 0, false, false);
+        };
+        check(!turn(2, .5) && turn(77, .5) && turn(109, .5) && delayed.caught &&
+                  turn(112, 109. / 127.) && !turn(113, .5) && !delayed.caught,
+              "SC-1021: stale feedback preserves pickup, then Undo after feedback releases it");
+        ControllerMove scale;
+        (void)scale.update(102, ControllerMode::Absolute, ControllerTakeover::Scale, 0., 1., 102. / 127., 0, false, false);
+        const auto scaled = scale.update(92, ControllerMode::Absolute, ControllerTakeover::Scale, 0., 1., .2, 0, false, false);
+        check(scaled && !scale.caught && *scaled < .2 && *scaled > .15,
+              "Value Scaling disengages after an external change and scales smoothly from the new value");
+    }
     panel.find("Chase controllers");
     check(available("midi.chaseControllers"), "SC-08: Chase controllers is active in Settings");
     panel.find("Chase pitch bend");

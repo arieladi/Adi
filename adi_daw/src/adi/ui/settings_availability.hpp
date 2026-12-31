@@ -84,6 +84,7 @@ inline bool settingAvailable(std::string_view key) noexcept {
         "midi.port.remote",
         "midi.port.track",
         "midi.ports",
+        "midi.takeoverMode",
         "midi.trackOnForNewInputs",
         "music.defaultTempo",
         "music.defaultTimeSignature",
