@@ -77,6 +77,7 @@ class FloatingHost {
     // SC-466: the Info box's independent, multi-page analyser (ADR-0285 d3).
     bool openAnalysers();
     bool contains(const std::string &key) const { return entries_.contains(key); }
+    bool live(const std::string &key) const;
     // Shown or hidden without closing (Live's Show/Hide Plug-In Windows, Auto-Hide): a hidden
     // window keeps its content and its place.
     void show(const std::string &key, bool shown);

@@ -323,6 +323,10 @@ FloatingHost::~FloatingHost() {
 bool FloatingHost::entryAlive(const Entry &e) const {
     return alive_(e.device) && (!e.alive || e.alive());
 }
+bool FloatingHost::live(const std::string &key) const {
+    const auto it = entries_.find(key);
+    return it != entries_.end() && !it->second->closing && entryAlive(*it->second);
+}
 bool FloatingHost::install(std::unique_ptr<Entry> e) {
     if (closingAll_ || (e->key.starts_with(kPluginWindowPrefix) && !root_.isEnabled()) || entries_.contains(e->key) ||
         !e->component || !entryAlive(*e)) {

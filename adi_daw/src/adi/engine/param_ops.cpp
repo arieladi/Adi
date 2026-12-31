@@ -1136,6 +1136,7 @@ bool ParamOps::Runtime::attachImpl(std::int64_t deviceId, device::DeviceInstance
     a.name = inst.identity().name;
     a.active = true;a.detached=false;
     a.stateAcknowledgement.reset();
+    a.editor.reset();
 
     // Seed: `before` is always defined from here on (capture rule 2). The
     // values are asked on this thread, which is the message thread, where
@@ -1230,6 +1231,7 @@ void ParamOps::Runtime::detach(std::int64_t deviceId) {
     it->second.uiCapture.reset(); // no UI producer can be in flight on this owner thread
     it->second.uiExplicit.clear(); it->second.uiPending.clear();
     it->second.stateAcknowledgement.reset();
+    it->second.editor.reset();
     // The Session/token still owns this instance. Keep its announced binding,
     // ring, fences and restoration identity until explicit quiescent recovery.
     if(it->second.session)it->second.detached=true;

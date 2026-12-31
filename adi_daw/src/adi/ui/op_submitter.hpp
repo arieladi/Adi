@@ -292,6 +292,16 @@ public:
         if (prepareHistoryJump_) {
             History::Result refused;
             if (!prepareHistoryJump_(target->step.lastSeq, std::nullopt, refused.error)) return refused;
+            timeline = history.readTimeline();
+            if (!timeline.error.empty()) {
+                last.error = timeline.error;
+                return last;
+            }
+            target = find();
+            if (target == nullptr) {
+                last.error = "That step is no longer in the history.";
+                return last;
+            }
         }
         bool moved = false;
         const auto finish = [&](History::Result r) {

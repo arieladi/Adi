@@ -14204,6 +14204,13 @@ void trackClipboard(AppCommands &commands, const std::filesystem::path &dir) {
                     reason = sc09Doc->error();
                     return false;
                 };
+                winRoot.beforeUngroupTrack = [&](std::int64_t trackId, std::string &reason) {
+                    const std::array<std::int64_t, 1> removed{trackId};
+                    if (sc09Doc->requireTrackPluginState(removed, false))
+                        return true;
+                    reason = sc09Doc->error();
+                    return false;
+                };
                 UiPeerRoot winPeer;
                 winPeer.setSize(1440, 900);
                 winPeer.addAndMakeVisible(winRoot);
@@ -14321,7 +14328,9 @@ void trackClipboard(AppCommands &commands, const std::filesystem::path &dir) {
                               livePlugin() != nullptr && livePlugin()->patch == 96 &&
                               sc09Doc->ops().timeline().steps.size() == stepsBeforeChildUngroup + 1,
                           "SC-2013: Ungroup keeps surviving child track's open editor pending with one history step");
-                    check(winRoot.command(AppCommands::Undo) &&
+                    const bool undidChildEdit = winRoot.command(AppCommands::Undo);
+                    sc09Doc->tick(1);
+                    check(undidChildEdit &&
                               sc09Doc->view().current()->findTrack(groupId) == nullptr &&
                               livePlugin() != nullptr && livePlugin()->patch == 95,
                           "SC-2013: first Undo settles and reverts only the surviving child's pending edit");
