@@ -4194,3 +4194,9 @@ CLAIMED SC-776, inspector, 2026-12-31 · Check Set Loop Length while off, loop e
 ## Arrangement automation lanes · Codex Pro inspector · 2026-12-31
 
 CLAIMED SC-778, inspector, 2026-12-31 · Check inactive envelopes, lane controls and menus, resizing and folding, drag readouts, envelope shortcuts and Undo feedback against Live 12 §§25.3–25.5 and 41.7. Plan 310 source and 230 test lines.
+
+## Recording and editing across tempo ramps · Codex Pro recorder · 31 December 2026
+SC-734 · adi_ui_seams_tests and unwarpedTempoRamps in adi_clip_playback_tests_edits · planned +125 / -12, final +65 / -10. Inside a ramp use the playhead and interpolated BPM. Retain tension on the outgoing curve and when measuring both clocks for unwarped clips, including Undo and Redo.
+SC-756 · slotTempoRamps in adi_slot_recording_commit_tests, performanceTempoRamps and performedTempoAfterRamp in adi_session_performance_capture_tests · planned +220 / -40, final +140 / -26. Preserve linear and Bézier maps, including the clock before and after a performed tempo. Varying tempo within the performance still needs clock receipts. Refuse a scene change that would reshape a ramp outside the recorded interval.
+The four Mac groups failed as expected at test-only 7c5efb0c1. Both edits passed on 41ac4da37, all four on b7e58778b. Windows place 8 on b7e58778b with warnings as errors passed six validators, 444 core entries (optional FFmpeg skipped), 18 window, four export and four plug-in tests. The Mac built adi_app and all 27 GUI targets on that same commit, 41/41 tests passed.
+For win: codex/recording-tempo-ramps at b7e58778b is ready over ab05b07d4.
