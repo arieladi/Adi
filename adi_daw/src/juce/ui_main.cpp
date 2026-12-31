@@ -2422,6 +2422,9 @@ class AdiApplication final : public juce::JUCEApplication,
             std::optional<std::string> recoveryNotice;
             if (auto take = std::exchange(startupTake_, {})) {
                 const bool started = document_->startTakeRecovery(*take);
+                startupRecoveryPending_ = started;
+                if (!started)
+                    clearUnadoptedUntitled();
                 std::string message = started ? "Recovering the interrupted recording…" : document_->error();
                 if (document_->store().upgradedFromMinor()) {
                     // Startup services and a fast recovery can both publish before the first paint.
@@ -2762,7 +2765,23 @@ class AdiApplication final : public juce::JUCEApplication,
             root_->say(previewError_);
         }
     }
+    void clearUnadoptedUntitled() {
+        if (!document_ || !root_ || !root_->needsFirstSave || document_->canRetireUntitled())
+            return;
+        untitledIdentity_.reset();
+        untitledFolder_.clear();
+        root_->needsFirstSave = false;
+        if (!testLaunch()) {
+            commands_->rememberProject(
+                juce::File(juce::String::fromUTF8(media::pathUtf8(document_->store().path()).c_str())));
+            if (window_ && window_->menu())
+                window_->menu()->menuItemsChanged();
+        }
+        commands_->manager.commandStatusChanged();
+        requestProjectBackup();
+    }
     std::string closeProject(bool takeSettled, bool alert = true) {
+        startupRecoveryPending_ = false;
         if (!document_)
             return {};
         const auto path = document_->store().path();
@@ -2888,6 +2907,7 @@ class AdiApplication final : public juce::JUCEApplication,
             closeProject(takeSettled, !reopening);
         }
         document_ = std::move(next);
+        startupRecoveryPending_ = false;
         startupTakeOpeningNotice_.clear();
         startupScanNotice_.reset();
         document_->setDailyHistoryClock([] {
@@ -3534,7 +3554,7 @@ class AdiApplication final : public juce::JUCEApplication,
             const auto format = recordingWavFormat(settings_->get("record.bitDepth").get<int>());
             if (!document_->startRecording(insertTick, inputs, playing, correction, recordFolder, format, overdub,
                                            settings_->get("record.importEdgeFades").get<bool>(),
-                                           root_->needsFirstSave ? untitledIdentity_ : std::nullopt)) {
+                                           root_->needsFirstSave && document_->canRetireUntitled() ? untitledIdentity_ : std::nullopt)) {
                 root_->say(document_->error());
                 return false;
             }
@@ -4546,6 +4566,7 @@ class AdiApplication final : public juce::JUCEApplication,
             root_->say(document_->error());
             return;
         }
+        startupRecoveryPending_ = false;
         untitledIdentity_.reset();
         untitledFolder_.clear();
         root_->needsFirstSave = false;
@@ -6536,6 +6557,9 @@ class AdiApplication final : public juce::JUCEApplication,
             root_->transport.capture.setEnabled(document_->canCaptureMidi());
             // A take landed (MX-09): its outcome in the Status Bar, its clips selected.
             if (auto landed = document_->takeLanded()) {
+                if (std::exchange(startupRecoveryPending_, false) &&
+                    (landed->warns() || !document_->canRetireUntitled()))
+                    clearUnadoptedUntitled();
                 if (projectSave_ && !ProjectDocument::savesCopy(projectSave_->kind) && landed->warns())
                     projectSave_->takeWarning = landed->message + " ";
                 root_->say(withWarning(std::exchange(startupTakeOpeningNotice_, {}), landed->message));
@@ -6705,6 +6729,7 @@ class AdiApplication final : public juce::JUCEApplication,
     using InterruptedTake = engine::recording_recovery::LaunchTake;
     std::future<std::vector<InterruptedTake>> interruptedRecordings_;
     std::optional<InterruptedTake> startupTake_;
+    bool startupRecoveryPending_ = false;
     std::string startupTakeOpeningNotice_;
     juce::File startupProject_;
     juce::Component::SafePointer<juce::AlertWindow> recordingRecoveryPrompt_;

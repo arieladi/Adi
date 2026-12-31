@@ -119,6 +119,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     void setDailyHistoryClock(DailyHistoryClock clock) { dailyHistoryClock_ = std::move(clock); }
     // A reopened recovery source may still anchor a take on an unavailable drive.
     [[nodiscard]] bool mayDiscardUntitled() const { return createdNew_ && pendingParameterGestures().empty(); }
+    [[nodiscard]] bool canRetireUntitled() const noexcept;
     // A replacement document on the same file still owns its open journal.
     [[nodiscard]] bool reopeningSameFile(const ProjectDocument &next) const noexcept {
         std::error_code error;

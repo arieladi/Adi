@@ -2371,7 +2371,37 @@ bool ProjectDocument::capturePluginState(std::optional<std::int64_t> deviceId) {
     return capturePluginStateImpl(deviceId, !deviceId);
 }
 bool ProjectDocument::keepUnnamedInPlace() {
-    return capturePluginState();
+    if (refuseDuringExport()) return false;
+    if (store_->readOnly()) {
+        error_ = "Project is read-only.";
+        return false;
+    }
+    if (store_->projectFileMoved()) {
+        error_ = kProjectMoved;
+        return false;
+    }
+    if (!capturePluginState())
+        return false;
+    try {
+        const bool viewWasCurrent = view_.storeCurrent(*store_);
+        auto *database = store_->db().getHandle();
+        const auto before = sqlite3_total_changes64(database);
+        SQLite::Transaction transaction(store_->db());
+        store_->db().exec(
+            "INSERT INTO adi_meta(key,value) VALUES('untitled.saved_in_place','1') "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value");
+        transaction.commit();
+        const auto written = sqlite3_total_changes64(database) - before;
+        if (viewWasCurrent && written > 0)
+            view_.acknowledgeAdvisoryWrite(*store_, written);
+    } catch (const std::exception &failure) {
+        error_ = std::string("Could not save the project in place: ") + failure.what();
+        return false;
+    }
+    recoveringUntitled_.reset();
+    createdNew_ = false;
+    store_->clearCreatedFileOwnership();
+    return true;
 }
 bool ProjectDocument::beginPluginEditorState(std::int64_t deviceId) {
     if (refuseDuringExport()) return false;
@@ -6798,7 +6828,8 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
     }
     std::string why;
     if ((!spec.targets.empty() || midi) && recordingRecoveryEnabled_) {
-        spec.untitledSource = untitledSource;
+        if (canRetireUntitled())
+            spec.untitledSource = untitledSource;
         const bool viewWasCurrent = view_.storeCurrent(*store_);
         if (!recording::configureRecovery(*store_, spec, why)) {
             error_ = "Recording recovery could not be prepared. " + why;
@@ -6913,6 +6944,9 @@ std::span<const LiveMidiTake> ProjectDocument::liveMidiTakes() const noexcept {
         return {};
     return midi->preview;
 }
+bool ProjectDocument::canRetireUntitled() const noexcept {
+    return store_ && store_->ownsCreatedFile();
+}
 std::optional<media::FileIdentity> ProjectDocument::untitledAtOpen(
     bool create, const engine::recording_recovery::LaunchTake *startupTake) const {
     if (create) {
@@ -6925,9 +6959,11 @@ std::optional<media::FileIdentity> ProjectDocument::untitledAtOpen(
         startupTake->projectUuid.empty() || store_->projectUuid() != startupTake->projectUuid)
         return std::nullopt;
     try {
-        // A user may have deferred recovery and saved in place since the crash.
+        // A user may have deferred recovery or saved the unnamed song in place.
         if (deviceCopyIdentity() != startupTake->sourceProject ||
-            store_->db().execAndGet("SELECT EXISTS(SELECT 1 FROM history_snapshots WHERE auto=0)").getInt() != 0)
+            store_->db().execAndGet(
+                "SELECT EXISTS(SELECT 1 FROM history_snapshots WHERE auto=0) OR "
+                "EXISTS(SELECT 1 FROM adi_meta WHERE key='untitled.saved_in_place')").getInt() != 0)
             return std::nullopt;
     } catch (const SQLite::Exception &) {
         return std::nullopt;
@@ -6975,7 +7011,7 @@ void ProjectDocument::pollRecording(bool deviceStopped) {
             // Recovery can finish here or after the audio writer has published.
             // A refused take must keep its original project for a later retry.
             if (const auto source = std::exchange(doc.recoveringUntitled_, std::nullopt);
-                source && doc.landed_ && doc.landed_->ok)
+                source && doc.landed_ && !doc.landed_->warns())
                 doc.store_->adoptRecoveredUntitled(*source);
             doc.recordingActivity_.release();
         }

@@ -923,6 +923,9 @@ bool ProjectFileLease::adoptPublished(const FileIdentity& published) noexcept {
     impl_->created = true;
     return true;
 }
+void ProjectFileLease::releaseCreatedOwnership() noexcept {
+    impl_->created = false;
+}
 const fs::path& ProjectFileLease::path()const noexcept{return impl_->path;}
 bool ProjectFileLease::removeExclusive(const FileRevision& expected, std::error_code& error,
                                        const std::function<std::error_code()>& validate) noexcept {

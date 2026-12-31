@@ -1150,6 +1150,15 @@ void Store::inheritUntitledLease(const Store& previous) noexcept {
         adoptRecoveredUntitled(previous.fileLease_->identity());
 }
 
+void Store::clearCreatedFileOwnership() noexcept {
+    if (fileLease_)
+        fileLease_->releaseCreatedOwnership();
+}
+
+bool Store::ownsCreatedFile() const noexcept {
+    return !readOnly_ && fileLease_ && fileLease_->ownsCreatedFile() && !projectFileMoved();
+}
+
 std::unique_ptr<Store> Store::openForHeadlessApply(const std::filesystem::path& path, StoreError& err) {
     return openWithLease(path, err, false, true);
 }

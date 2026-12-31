@@ -16548,8 +16548,8 @@ void savedInPlaceProtectsUnnamedSource(const std::filesystem::path &dir, const s
             const auto identity = doc->untitledAtOpen(true, nullptr);
             check(identity.has_value() && doc->keepUnnamedInPlace(),
                   "saving a fresh unnamed song in place succeeds");
-            check(!doc->mayDiscardUntitled(),
-                  "a song saved in place can no longer be discarded on close");
+            check(!doc->mayDiscardUntitled() && !doc->canRetireUntitled(),
+                  "a song saved in place can no longer be discarded or retired on close");
             const auto templateFile = dir / "keep-in-place-template" / "Template.adi";
             fs::create_directories(templateFile.parent_path());
             const auto savedTemplate =
@@ -16585,6 +16585,7 @@ void recoveredUnnamedStaysOnClose(const std::filesystem::path &dir) {
         auto created = ui::ProjectDocument::open(project, true, {}, error);
         if (!created) throw std::runtime_error(error);
         check(created->mayDiscardUntitled(), "SC-1733: a fresh untouched song can still be discarded on close");
+        check(created->canRetireUntitled(), "a newly created song owns creation rights for first Save");
         take.untitledSource = created->untitledAtOpen(true, nullptr);
         take.projectUuid = created->store().projectUuid();
         take.sourceProject = created->deviceCopyIdentity();
@@ -16603,6 +16604,7 @@ void recoveredUnnamedStaysOnClose(const std::filesystem::path &dir) {
           "SC-1733: recovery settles with the recording offline");
     const auto landed = reopened->takeLanded();
     check(landed && !landed->ok, "SC-1733: the recording is still pending recovery");
+    check(!reopened->canRetireUntitled(), "refused recovery does not grant creation rights on the unnamed song");
     const bool mayDiscard = reopened->settleRecording() && reopened->mayDiscardUntitled();
     reopened.reset();
     if (identity && mayDiscard)

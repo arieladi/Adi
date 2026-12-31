@@ -460,6 +460,8 @@ private:
     friend class ui::ProjectDocument;
     void adoptRecoveredUntitled(const media::FileIdentity&) noexcept;
     void inheritUntitledLease(const Store&) noexcept;
+    void clearCreatedFileOwnership() noexcept;
+    [[nodiscard]] bool ownsCreatedFile() const noexcept;
     friend StoreFileResult backup::prepare(Store&, std::int64_t, backup::Job&);
     [[nodiscard]] bool beginFileExport();
     void endFileExport() noexcept;
