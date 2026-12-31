@@ -37968,6 +37968,32 @@ void sampleEditorMouse(AppCommands &commands, settings::AppSettings &settings, c
             followDriver.play(false);
             document->mailbox().publish(followDriver);
             root.frame();
+
+            check(panel.chooseWarpMode(5), "SC-1741: select Complex at the original file rate");
+            root.frame();
+            const auto loopPoint = [&] { return edit.sourceRange(probe, probe + beat / 8).first; };
+            check(loopPoint() == repeatedSource, "SC-1741: half speed at 48 kHz still streams in ticks");
+            // The same 48 kHz recording now needs more than two output frames per source frame.
+            mailbox.setSampleRate(96000);
+            root.frame();
+            check((root.lastDrain() & DirtySet::Content) != 0,
+                  "SC-1741: changing device rate redraws the clip even with transport stopped");
+            const auto physical = 4 * beat + beat / 2;
+            check(loopPoint() == physical,
+                  "SC-1741: the Sample Editor range uses the prepared loop at 96 kHz");
+            followDriver.locate(std::llround(root.reader().tempo()->ticksToSeconds(probe) * 96000.));
+            followDriver.play(true);
+            mailbox.publish(followDriver);
+            root.arrangement.followPaused = false;
+            edit.time.left = 50.;
+            root.frame();
+            check(edit.playhead.isVisible() && std::abs(edit.time.x(physical) - edit.playhead.getX()) < 1.,
+                  "SC-1741: Follow uses the new device rate for the same source and tempo map");
+            followDriver.play(false);
+            mailbox.publish(followDriver);
+            mailbox.setSampleRate(48000);
+            root.frame();
+            check(loopPoint() == repeatedSource, "SC-1741: changing back restores streaming");
         }
     }
     commands.detach(root);
