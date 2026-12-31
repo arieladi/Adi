@@ -4243,3 +4243,7 @@ Final commit with warnings as errors passed 43 tests on Mac and the Windows focu
 ## Note Editor rulers and menu · Codex Pro inspector · 2026-12-31
 
 CLAIMED SC-784, inspector, 2026-12-31 · Check independent ruler zoom, X, Draw Mode, Deactivate on the note ruler and Split eligibility. Live 12 §§10.2, 10.4.1, 10.5.7–10.5.8. Plan 120 source and 115 test lines.
+
+## Keyboard navigation · Codex Pro inspector · 2026-12-31
+
+CLAIMED SC-786, inspector, 2026-12-31 · Check Tab on locators and in Settings, keyboard context menus, Escape from the Mixer and Group folding keys. Live 12 §§40.1.2, 40.4.1, 41.16, 41.19 and 41.29. Plan 315 source and 210 test lines.
