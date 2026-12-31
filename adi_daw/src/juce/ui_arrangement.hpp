@@ -1301,7 +1301,7 @@ class ArrangementView final : public juce::Component {
     const engine::AutomationLaneNode *automationLaneAt(int y) const;
     // A track header's menu: Insert Audio and MIDI Track; with a track selected, Rename, Delete, Group
     // and Ungroup, then Live's clip colour assignment and colour chooser (manual 8.1.1.3, 18.3).
-    juce::PopupMenu headerMenu(std::int64_t contextTrack = 0);
+    juce::PopupMenu headerMenu(std::int64_t contextTrack = 0, bool fromMixer = false);
     // The Auto Fades call-out for the song (no track) or one track; the one open, for a test.
     void showAutoFades(std::optional<std::int64_t> track);
     AutoFadesPanel *autoFadesPanel() const noexcept { return autoFades_.getComponent(); }

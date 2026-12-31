@@ -4193,7 +4193,7 @@ bool ArrangementView::deleteTakeHeader() {
 namespace {
 juce::String automationChooserLabel(const AutomationTarget &target, bool device);
 }
-juce::PopupMenu ArrangementView::headerMenu(std::int64_t contextTrack) {
+juce::PopupMenu ArrangementView::headerMenu(std::int64_t contextTrack, bool fromMixer) {
     auto &commands = root.commands();
     commands.activate(root);
     juce::PopupMenu menu;
@@ -4221,8 +4221,45 @@ juce::PopupMenu ArrangementView::headerMenu(std::int64_t contextTrack) {
     }
     menu.addCommandItem(&commands.manager, AppCommands::InsertAudioTrack);
     menu.addCommandItem(&commands.manager, AppCommands::InsertMidiTrack);
+    // Live's lane chooser (DF-W37; manual 25.2): the track's mixer, then each device's parameters; the
+    // one chosen shows on the track's lane in Automation Mode.
+    const auto addAutomationMenu = [&] {
+        const auto shown = root.automationTarget(track);
+        juce::PopupMenu show;
+        std::map<std::string, juce::PopupMenu> byDevice;
+        std::vector<std::string> order;
+        const auto publication = root.devices.publication ? root.devices.publication() : nullptr;
+        for (const auto &t : root.automationChoices(track)) {
+            const auto key = t.ownerKind == "device" ? t.device + "#" + std::to_string(t.ownerId) : std::string("Mixer");
+            if (!byDevice.count(key))
+                order.push_back(key);
+            auto label = automationChooserLabel(t, false);
+            if (t.lastTouched) label += " (last touched)";
+            byDevice[key].addItem(label, true, t == shown,
+                                  [safe = SafePointer<ArrangementView>(this), track, t,
+                                   touchSource = t.lastTouched ? publication : nullptr] {
+                                      if (!safe) return;
+                                      if (touchSource) {
+                                          const auto *captured = publishedDevice(*touchSource, t.ownerId);
+                                          if (!captured || !safe->root.devices.addLastTouchedParameter(*captured))
+                                              return;
+                                      }
+                                      if (safe) safe->root.showAutomation(track, t);
+                                  });
+        }
+        if (mainTrack && !root.grooves.available)
+            byDevice["Mixer"].addItem("Global Groove Amount (requires Groove Pool)", false, false, [] {});
+        for (const auto &key : order)
+            show.addSubMenu(juce::String::fromUTF8(key.substr(0, key.rfind('#') == std::string::npos ? key.size() : key.rfind('#')).c_str()),
+                            byDevice[key]);
+        menu.addSeparator();
+        menu.addSubMenu("Show Automation", show, show.getNumItems() > 0);
+    };
     if (mainTrack) {
         menu.addCommandItem(&commands.manager, AppCommands::InsertReturnTrack);
+        // Main's mixer title keeps its short menu even while Arrangement shows automation.
+        if (!fromMixer && root.automationMode())
+            addAutomationMenu();
         menu.addSeparator();
         addColours();
         return menu;
@@ -4305,40 +4342,7 @@ juce::PopupMenu ArrangementView::headerMenu(std::int64_t contextTrack) {
         menu.addItem("Auto Fades on This Track...", [safe = SafePointer<ArrangementView>(this), track] {
             if (safe) safe->showAutoFades(track);
         });
-    // Live's lane chooser (DF-W37; manual 25.2): the track's mixer, then each device's parameters; the
-    // one chosen shows on the track's lane in Automation Mode.
-    {
-        const auto shown = root.automationTarget(track);
-        juce::PopupMenu show;
-        std::map<std::string, juce::PopupMenu> byDevice;
-        std::vector<std::string> order;
-        const auto publication = root.devices.publication ? root.devices.publication() : nullptr;
-        for (const auto &t : root.automationChoices(track)) {
-            const auto key = t.ownerKind == "device" ? t.device + "#" + std::to_string(t.ownerId) : std::string("Mixer");
-            if (!byDevice.count(key))
-                order.push_back(key);
-            auto label = automationChooserLabel(t, false);
-            if (t.lastTouched) label += " (last touched)";
-            byDevice[key].addItem(label, true, t == shown,
-                                  [safe = SafePointer<ArrangementView>(this), track, t,
-                                   touchSource = t.lastTouched ? publication : nullptr] {
-                                      if (!safe) return;
-                                      if (touchSource) {
-                                          const auto *captured = publishedDevice(*touchSource, t.ownerId);
-                                          if (!captured || !safe->root.devices.addLastTouchedParameter(*captured))
-                                              return;
-                                      }
-                                      if (safe) safe->root.showAutomation(track, t);
-                                  });
-        }
-        if (mainTrack && !root.grooves.available)
-            byDevice["Mixer"].addItem("Global Groove Amount (requires Groove Pool)", false, false, [] {});
-        for (const auto &key : order)
-            show.addSubMenu(juce::String::fromUTF8(key.substr(0, key.rfind('#') == std::string::npos ? key.size() : key.rfind('#')).c_str()),
-                            byDevice[key]);
-        menu.addSeparator();
-        menu.addSubMenu("Show Automation", show, show.getNumItems() > 0);
-    }
+    addAutomationMenu();
     if (root.automationMode()) {
         const juce::Component::SafePointer<ArrangementView> safe(this);
         const auto laneTarget = root.automationTarget(track);

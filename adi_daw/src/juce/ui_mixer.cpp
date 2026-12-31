@@ -438,26 +438,24 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
     volume.onDragEnd = [this] {
         dragging_ = false;
         if (!volume.isCancellingDrag() && (volume.isDiscreteEdit() || !endLive()))
-            panel_.submit("mixer.setVolume", {{"id", track_}, {"db", writtenVolume(volume.getValue())}},
-                          "Change \"Track Volume\"");
+            commitVolume();
     };
     pan.onDragEnd = [this] {
         dragging_ = false;
         if (!pan.isCancellingDrag() && (pan.isDiscreteEdit() || !endLive()))
-            panel_.submit("mixer.setPan", {{"id", track_}, {"pan", pan.getValue()}}, "Change \"Track Panning\"");
+            commitPan();
     };
     volume.onValueChange = [this] {
         if (live_ && !volume.isDiscreteEdit())
             panel_.root.mixerDrag(volume.getValue());
         else if (!dragging_)
-            panel_.submit("mixer.setVolume", {{"id", track_}, {"db", writtenVolume(volume.getValue())}},
-                          "Change \"Track Volume\"");
+            commitVolume();
     };
     pan.onValueChange = [this] {
         if (live_ && !pan.isDiscreteEdit())
             panel_.root.mixerDrag(pan.getValue());
         else if (!dragging_)
-            panel_.submit("mixer.setPan", {{"id", track_}, {"pan", pan.getValue()}}, "Change \"Track Panning\"");
+            commitPan();
     };
     // Live's Track Delay (manual 18.7): a value box reading the delay in ms to two places, Live's
     // "ms" box beside it (paintDelayUnit); a negative value pre-delays. Hidden until Live's Track
@@ -943,10 +941,22 @@ void MixerStrip::followAutomation(double volumeDb, double panValue) {
     };
     follow(volume, automation_[0], "track", track_, "volume", kFloorDb, kTopDb, std::max(kFloorDb, volumeDb));
     follow(pan, automation_[1], "track", track_, "pan", -1, 1, panValue);
-    const auto *mute = laneOf(*snapshot, "track", track_, "mute");
-    const auto activator = !mute ? Automation::None : mute->overridden ? Automation::Overridden : Automation::Followed;
+    const auto muteLane = followedLane(*snapshot, "track", track_, "mute", tick);
+    const auto activator = !muteLane.automated ? Automation::None
+                         : muteLane.overridden ? Automation::Overridden
+                                               : Automation::Followed;
     relit = relit || activator != automation_[2].state;
     automation_[2].state = activator;
+    if (muteLane.value) {
+        const auto *track = snapshot->findTrack(track_);
+        const bool returnHeard = kind_ != "return" || !track || panel_.root.returnHeardDuringSolo(*track);
+        active.setToggleState(*muteLane.value < 0.5 && returnHeard, juce::dontSendNotification);
+    } else if (automation_[2].showing) {
+        const auto *track = snapshot->findTrack(track_);
+        active.setToggleState(track && !track->muted && (kind_ != "return" || panel_.root.returnHeardDuringSolo(*track)),
+                              juce::dontSendNotification);
+    }
+    automation_[2].showing = muteLane.value.has_value();
     // A send's lane is its routing row's (`sendTarget`).
     const auto &rows = panel_.root.reader().sends();
     for (std::size_t i = 0; i < sends_.size(); ++i) {
@@ -2355,7 +2365,7 @@ void MixerStrip::trackTitleMenu(juce::Point<int> where) {
     focusIfShowing(*this);
     panel_.root.publishSelection(AdiRootComponent::SelectionOrigin::Mixer);
     view.changed();
-    panel_.showContextMenu(view.headerMenu(track), where);
+    panel_.showContextMenu(view.headerMenu(track, true), where);
 }
 void MixerStrip::selectTitle(std::int64_t track) {
     auto &selection = panel_.root.arrangement.geometry.selection;
@@ -2634,6 +2644,7 @@ std::unique_ptr<juce::Slider> MixerStrip::makeSend(std::size_t index) {
         dragging_ = true;
         if (control->isDiscreteEdit())
             return;
+        cancelled_ = false;
         focusIfShowing(*this);
         const auto current = panel_.root.current();
         if (current && index < returns_.size())
@@ -2734,6 +2745,8 @@ bool MixerStrip::keyPressed(const juce::KeyPress &key) {
             if (!stopped)
                 if (auto *knob = dynamic_cast<ValueSlider *>(send.get()); knob && knob->cancelValueDrag())
                     stopped = true;
+        if (stopped)
+            cancelled_ = false;
         if (wasLive && !stopped)
             cancelled_ = true;
         if (wasLive && alive)
@@ -2748,6 +2761,32 @@ void MixerStrip::followSendAutomation(std::int64_t returnTrack) {
     if (const auto snapshot = root.current())
         if (const auto *send = findSend(snapshot->sends, track_, returnTrack))
             root.followAutomation(track_, sendTarget(send->id, {}));
+}
+void MixerStrip::commitVolume() {
+    const double db = writtenVolume(volume.getValue());
+    if (const auto current = panel_.root.current(); current && panel_.root.overrideLane) {
+        const auto *lane = laneOf(*current, "track", track_, "volume");
+        // The snapshot rounds dB to float. Near -70 dB the rounding alone
+        // can exceed 0.000003 dB, still far below the 0.01 dB fader step.
+        if (lane && !lane->overridden &&
+            std::abs(panel_.root.automationCurrent(volumeTarget(track_)) - db) <= 1e-5) {
+            panel_.root.overrideLane(lane->id);
+            return;
+        }
+    }
+    panel_.submit("mixer.setVolume", {{"id", track_}, {"db", db}}, "Change \"Track Volume\"");
+}
+void MixerStrip::commitPan() {
+    const double value = pan.getValue();
+    if (const auto current = panel_.root.current(); current && panel_.root.overrideLane) {
+        const auto *lane = laneOf(*current, "track", track_, "pan");
+        if (lane && !lane->overridden &&
+            std::abs(panel_.root.automationCurrent(panTarget(track_)) - value) <= 1e-6) {
+            panel_.root.overrideLane(lane->id);
+            return;
+        }
+    }
+    panel_.submit("mixer.setPan", {{"id", track_}, {"pan", value}}, "Change \"Track Panning\"");
 }
 void MixerStrip::commitSend(std::size_t index) {
     // From the CURRENT cell, as every action is (ADR-0201).
@@ -2764,6 +2803,20 @@ void MixerStrip::commitSend(std::size_t index) {
         sends_[index]->setValue(fallback, juce::dontSendNotification);
         panel_.root.say(edit.refusal);
         return;
+    }
+    const double sendWritten = sends_[index]->getValue() <= kSendFloorDb
+                                   ? kSendSilenceDb
+                                   : std::min(sends_[index]->getValue(), kSendTopDb);
+    if (edit.ops.empty() ||
+        (existing && panel_.root.overrideLane && std::abs(sendWritten - existing->gainDb) <= 1e-9)) {
+        if (existing && panel_.root.overrideLane)
+            if (const auto *lane = laneOf(*current, "routing", existing->id, "gain_db");
+                lane && !lane->overridden) {
+                panel_.root.overrideLane(lane->id);
+                return;
+            }
+        if (edit.ops.empty())
+            return;
     }
     const auto safe = SafePointer<MixerStrip>(this);
     // A new send first acquires an automation target when its routing row lands.
@@ -2865,9 +2918,16 @@ void addMixerAutomationItems(juce::PopupMenu &menu, AdiRootComponent &root, cons
                     safe->submitEdits(setSend(*current, track, route->destinationId, kSendFloorDb).ops);
                     return;
                 }
-        } else if (target.paramRef == "mute")
-            safe->activateTrack(track, false);
-        else if (target.paramRef == "pan")
+        } else if (target.paramRef == "mute") {
+            const auto laneId = lane ? std::optional<std::int64_t>(lane->id) : std::nullopt;
+            if (!safe->submitEdit("track.setMute", {{"id", track}, {"muted", false}}, "Activate Track"))
+                return;
+            if (safe && laneId && safe->overrideLane)
+                if (const auto after = safe->current())
+                    if (const auto *afterLane = after->findAutomationLane(*laneId);
+                        afterLane && !afterLane->overridden)
+                        safe->overrideLane(*laneId);
+        } else if (target.paramRef == "pan")
             safe->submitEdit("mixer.setPan", {{"id", track}, {"pan", 0.}}, "Change \"Track Panning\"");
         else
             safe->submitEdit("mixer.setVolume", {{"id", track}, {"db", 0.}}, "Change Track Volume");

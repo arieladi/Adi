@@ -2475,7 +2475,16 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
     juce::Desktop::getInstance().addFocusChangeListener(this);
     addMouseListener(&focusMarkClicks_, true);
 }
+// A component that goes away with the keyboard in it hands the keyboard to its parent. While the window is
+// taken down, that parent has already lost its own lists: nothing in it takes the keyboard any more.
+static void refuseKeyboard(juce::Component &component) {
+    component.setWantsKeyboardFocus(false);
+    for (auto *child : component.getChildren())
+        refuseKeyboard(*child);
+}
 AdiRootComponent::~AdiRootComponent() {
+    refuseKeyboard(*this);
+    refuseKeyboard(mixViewPanel);   // it may stand in a window of its own
     infoEditor_.onFocusLost = nullptr;
     midiMap_.reset();
     arrangement.dismissPopups();
@@ -3118,6 +3127,9 @@ bool AdiRootComponent::locate(std::int64_t tick, bool fromInsertMarker) {
 }
 bool AdiRootComponent::playFrom(std::int64_t tick) {
     const bool start = !mailbox_.desiredPlaying();
+    if (start && audioPlaybackUnavailable)
+        if (const auto why = audioPlaybackUnavailable(); !why.empty())
+            return fail(why);
     if (start && mailbox_.playbackBlocked())
         return fail("Wait for the background render before starting playback.");
     if (!mailbox_.hasRoom(start ? 2 : 1))
@@ -7632,6 +7644,29 @@ double AdiRootComponent::automationCurrent(const AutomationTarget &target) const
         }
     return target.defaultValue;
 }
+double AdiRootComponent::automationPlaying(const AutomationTarget &target) const {
+    const auto current = view_.current();
+    if (!current)
+        return target.minimum;
+    if (target.ownerKind == "track" || target.ownerKind == "routing") {
+        if (isSongTempo(target))
+            return current->tempo ? current->tempo->bpmAt(timelineTick()) : target.defaultValue;
+        if (const auto played = followedLane(*current, target.ownerKind, target.ownerId, target.paramRef, timelineTick());
+            played.value)
+            return *played.value;
+    } else if (target.paramRef == kDeviceActivatorParamRef) {
+        if (const auto published = devices.publication ? devices.publication() : nullptr)
+            if (const auto *d = publishedDevice(*published, target.ownerId)) {
+                if (!d->playingEnabled.has_value()) {
+                    const auto played = followedLane(*current, target.ownerKind, target.ownerId, target.paramRef, timelineTick());
+                    if (played.value)
+                        return *played.value;
+                }
+                return d->enabledNow() ? 1.0 : 0.0;
+            }
+    }
+    return automationCurrent(target);
+}
 // SC-547: Main displays the tempo map. Replace only touched rows and keep the row id on a move.
 // The projected point with id zero, if present, is the engine's implicit start, never a row to remove.
 bool AdiRootComponent::editSongTempo(std::vector<engine::AutomationPointNode> points,
@@ -8657,11 +8692,32 @@ bool AdiRootComponent::activateTrack(std::int64_t id, bool withSelection) {
     const auto current = view_.current();
     if (!current)
         return fail("Deactivating needs an open project.");
-    auto edit = activateTracks(current->tracks, id,
-                               withSelection ? arrangement.geometry.selectedTracks(reader()) : std::vector<std::int64_t>{});
+    const auto selected =
+        withSelection ? arrangement.geometry.selectedTracks(reader()) : std::vector<std::int64_t>{};
+    const auto played = followedLane(*current, "track", id, "mute", timelineTick());
+    const auto clickedMuted = played.value ? std::optional<bool>(*played.value >= 0.5) : std::nullopt;
+    auto edit = activateTracks(current->tracks, id, selected, clickedMuted);
     if (!edit.refusal.empty())
         return fail(std::move(edit.refusal));
-    return edit.ops.empty() || submitEdits(std::move(edit.ops));
+    if (!edit.ops.empty() && !submitEdits(std::move(edit.ops)))
+        return false;
+    // When the desired state already matches the saved mute bit, refresh sees
+    // no baseline change; explicitly override any followed mute lane on the acted tracks.
+    const bool together =
+        selected.size() > 1 && std::find(selected.begin(), selected.end(), id) != selected.end();
+    bool ok = true;
+    if (overrideLane) {
+        for (const auto &k : current->tracks) {
+            if (!k || k->kind == "master")
+                continue;
+            if (!(together ? std::find(selected.begin(), selected.end(), k->id) != selected.end() : k->id == id))
+                continue;
+            const auto *lane = laneOf(*current, "track", k->id, "mute");
+            if (lane && !lane->overridden && !overrideLane(lane->id))
+                ok = false;
+        }
+    }
+    return ok;
 }
 bool AdiRootComponent::insertMeter(std::int64_t pos, const std::string &text) {
     const auto current = view_.current();
@@ -9302,6 +9358,9 @@ bool AdiRootComponent::command(int id) {
             return fail("Select a clip or a range of time first.");
         if (isRecording())
             return fail("Stop recording before playing the selection.");
+        if (audioPlaybackUnavailable)
+            if (const auto why = audioPlaybackUnavailable(); !why.empty())
+                return fail(why);
         if (mailbox_.playbackBlocked())
             return fail("Wait for the background render before starting playback.");
         if (!mailbox_.hasRoom())
@@ -9329,6 +9388,9 @@ bool AdiRootComponent::command(int id) {
         const bool rewind = id == AppCommands::Stop && !wasPlaying;
         const bool play = id != AppCommands::Stop && !wasPlaying;
         const bool fromMarker = play && id == AppCommands::PlayStop;
+        if (play && audioPlaybackUnavailable)
+            if (const auto why = audioPlaybackUnavailable(); !why.empty())
+                return fail(why);
         if (play && mailbox_.playbackBlocked())
             return fail("Wait for the background render before starting playback.");
         // Stop clears a waiting request even if the driver cannot accept another command.

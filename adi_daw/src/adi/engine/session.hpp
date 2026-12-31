@@ -141,8 +141,9 @@ struct SessionSpec {
     /// Owner-prepared fixed-tempo Session audio. Each Session owns its driver
     /// state. Isolated renders bypass this optional performance input.
     std::shared_ptr<const LaunchAudioProject> launchAudio = {};
-    /// Manual overrides captured when the user starts an offline render.
-    std::set<std::int64_t> overriddenAutomationLanes{};
+    /// Immutable snapshot taken when a render starts. A by-value set can allocate
+    /// even when empty on Windows, before load can reject a callback thread.
+    std::shared_ptr<const std::set<std::int64_t>> overriddenAutomationLanes{};
 };
 
 /// What a loader is asked for: the row, the identity it names, and the format
@@ -541,6 +542,7 @@ public:
     // --- inspection (message thread) ---------------------------------------
 
     [[nodiscard]] bool loaded() const noexcept { return loaded_; }
+    [[nodiscard]] bool deviceFormatReady() const noexcept { return formatPlayable_; }
     [[nodiscard]] const rows::Model& model() const noexcept { return model_; }
     bool validateRouting(const rows::Model& candidate,std::string& error, bool keyCyclesOnly = false); // owner, no SDK prepare
     /// Owner-side runtime notifications for this loaded Store connection.
@@ -555,7 +557,8 @@ public:
     void copyRenderSettingsTo(SessionSpec& target) const {
         target.precision = graph_.precision();
         target.delayCompensation = graph_.delayCompensation();
-        target.overriddenAutomationLanes = overridden_;
+        target.overriddenAutomationLanes = overridden_.empty() ? nullptr
+            : std::make_shared<const std::set<std::int64_t>>(overridden_);
     }
     [[nodiscard]] const Stats& stats() const noexcept { return stats_; }
     [[nodiscard]] const std::string& error() const noexcept { return error_; }
@@ -1051,6 +1054,10 @@ private:
     std::string error_;
     std::unique_ptr<PendingLoad> pendingLoad_;
     std::atomic<bool> playbackRunning_{false}; // driver sample; owner never reads Transport
+    // Written only by prepare, before the stream starts. Publishing edits at the last
+    // good rate cannot make the driver's rejected format usable.
+    bool formatPlayable_ = true;
+    bool driverFormatMatchesSpec_ = true;
     bool loaded_ = false;
     bool presentationPending_=false; ///< graph already published; owner tick retries auxiliary Cue scene
     bool live_ = false;      ///< a graph is prepared and published for a device

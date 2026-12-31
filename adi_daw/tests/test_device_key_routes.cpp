@@ -10,6 +10,7 @@
 #include "adi/store.hpp"
 #include "juce/builtin_host.hpp"
 #include "juce/device_core.hpp"
+#include "chain_mix_fixture.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
@@ -726,6 +727,69 @@ void cyclicEdit(KeyEdit which) {
               "a stored cycle reopens with the route still available for repair");
     }
 }
+void cyclicDisconnectAndRackEnable() {
+    const auto loader = [](const DeviceRequest &, std::string &) { return std::make_unique<KeyInstance>(); };
+    {
+        Fixture f;
+        f.store->db().exec("INSERT INTO tracks(id,kind,name) VALUES(5,'group','Group G');"
+                           "UPDATE tracks SET parent_id=5 WHERE id=3;"
+                           "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,enabled) "
+                           "VALUES(50,'track',3,'track',1,'main',1);"
+                           "INSERT INTO plugin_refs(id,format,uid,name) VALUES(77,'internal','owned-key-fixture','Key fixture');"
+                           "UPDATE devices SET plugin_ref_id=77 WHERE id=30");
+        const auto file = f.temp.path() / "keys.adi";
+        f.store.reset();
+        std::string error;
+        auto doc = ui::ProjectDocument::open(file, false, loader, error);
+        check(doc != nullptr, "open grouped disconnect fixture");
+        if (!doc) return;
+        doc->tick(0);
+        const auto feed = doc->parameterFeed().current();
+        check(feed && feed->size() == 1 && doc->setDeviceKey(feed->front(), 5, "post_mixer"),
+              "bind parent group key while child track routes explicitly to Main");
+        const auto before = OpJournal(doc->store()).headSeq();
+        const auto disconnected = doc->ops().submit(op("routing.disconnect", {{"id", 50}}));
+        check(!disconnected.ok && OpJournal(doc->store()).headSeq() == before && doc->synchronise() &&
+                  doc->store().db().execAndGet("SELECT count(*) FROM routing WHERE id=50").getInt() == 1,
+              "disconnecting an explicit main route that restores a cyclic parent-group path is refused");
+    }
+    {
+        Fixture f;
+        const bool staged = test::installDrumChains(*f.store);
+        check(staged, "install staged Drum Rack tables");
+        if (!staged) return;
+        f.store->db().exec("INSERT INTO tracks(id,kind,name) VALUES(4,'return','Return A');"
+                           "INSERT INTO plugin_refs(id,format,uid,name) VALUES(77,'internal','owned-key-fixture','Key fixture');"
+                           "UPDATE devices SET plugin_ref_id=77 WHERE id=30;"
+                           "INSERT INTO devices(id,chain_id,ord,name,enabled,is_rack,rack_kind) "
+                           "VALUES(20,3,1,'Drums',0,1,'drum');"
+                           "INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES(23,20,0,'Pad'),(21,20,1,'Drum Return');"
+                           "INSERT INTO rack_drum_chains(chain_id,receive_note,play_note,choke_group,is_return) "
+                           "VALUES(23,36,36,NULL,0),(21,NULL,NULL,NULL,1);"
+                           "INSERT INTO rack_chain_sends(id,chain_id,return_chain_id,return_track_id,gain_db) "
+                           "VALUES(24,23,21,NULL,0.0),(22,21,NULL,4,0.0)");
+        const auto file = f.temp.path() / "keys.adi";
+        f.store.reset();
+        std::string error;
+        auto doc = ui::ProjectDocument::open(file, false, loader, error);
+        check(doc != nullptr, "open disabled drum rack fixture");
+        if (!doc) return;
+        doc->tick(0);
+        const auto feed = doc->parameterFeed().current();
+        const ui::DevicePanelData *target = nullptr;
+        if (feed)
+            for (const auto &d : *feed)
+                if (d.id == 30)
+                    target = &d;
+        check(target != nullptr && doc->setDeviceKey(*target, 4, "post_mixer"),
+              "bind Return A key while downstream Drum Rack feeding Return A is bypassed");
+        const auto before = OpJournal(doc->store()).headSeq();
+        const auto enabled = doc->ops().submit(op("device.setEnabled", {{"id", 20}, {"enabled", true}}));
+        check(!enabled.ok && OpJournal(doc->store()).headSeq() == before && doc->synchronise() &&
+                  doc->store().db().execAndGet("SELECT enabled FROM devices WHERE id=20").getInt() == 0,
+              "enabling a bypassed Drum Rack that feeds a sidechain source back into its track is refused");
+    }
+}
 } // namespace
 int main() {
     try {
@@ -733,6 +797,7 @@ int main() {
         preparedAndDocument();
         for (auto which : {KeyEdit::Move, KeyEdit::MovePre, KeyEdit::Send, KeyEdit::Group, KeyEdit::Tap, KeyEdit::Reopen})
             cyclicEdit(which);
+        cyclicDisconnectAndRackEnable();
         resumeRefusedKeyPreparation();
         nativeKeyThroughDeviceCallback(NativeKeyTarget::Eq);
 #if ADI_WITH_PD

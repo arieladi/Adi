@@ -3099,7 +3099,8 @@ void NoteEditor::updateDrag(const juce::MouseEvent &e, bool scroll) {
     }
     if (drag_ == Drag::Move) {
         const auto a = dragStartKey_;
-        const auto b = keys.keyAt(std::clamp(to_.y - area.getY(), 0, std::max(0, area.getHeight() - 1)));
+        const int maxY = std::max(0, std::min(area.getHeight(), keys.contentHeight() - keys.scrollY) - 1);
+        const auto b = keys.keyAt(std::clamp(to_.y - area.getY(), 0, maxY));
         if (keys.isFolded()) {
             const auto rowA = a ? keys.rowOf(*a) : std::nullopt;
             const auto rowB = b ? keys.rowOf(*b) : std::nullopt;
