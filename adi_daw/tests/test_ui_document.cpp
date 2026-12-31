@@ -14057,13 +14057,17 @@ void midiRecoveryAfterMove() {
 int crashMidiTakeChild(std::string_view mode, const std::filesystem::path &project,
                        const std::filesystem::path &workFolder) {
     std::string error;
-    auto doc = ui::ProjectDocument::open(project, false, {}, error);
+    const bool create = mode == "new-midi" || mode == "new-mixed";
+    auto doc = ui::ProjectDocument::open(project, create, {}, error);
     if (!doc) {
         std::fprintf(stderr, "crashMidiTakeChild open failed: %s\n", error.c_str());
         return 2;
     }
     doc->enableRecordingRecovery();
-    const bool mixed = mode == "mixed-linear";
+    const auto unnamed = doc->untitledAtOpen(create, nullptr);
+    if (unnamed.has_value() != create)
+        return 5;
+    const bool mixed = mode == "mixed-linear" || mode == "new-mixed";
     const bool loop = mode == "midi-loop";
     const bool lateRelease = mode == "midi-drop";
     const auto set = [&](const char *type, Payload payload) {
@@ -14086,7 +14090,8 @@ int crashMidiTakeChild(std::string_view mode, const std::filesystem::path &proje
         return 3;
     }
     doc->prepare(48000, 64);
-    if (!doc->startRecording(0, mixed ? 1 : 0, false, 0, media::pathUtf8(workFolder))) {
+    if (!doc->startRecording(0, mixed ? 1 : 0, false, 0, media::pathUtf8(workFolder),
+                             audio::WavFormat::Float32, false, false, unnamed)) {
         std::fprintf(stderr, "crashMidiTakeChild startRecording failed: %s\n", doc->error().c_str());
         return 4;
     }
@@ -14187,9 +14192,15 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
     const auto runCase = [&](const char *mode, const char *slug, bool mixed, bool loop, bool corruptTail,
                              bool emptyAudio = false, bool instrument = false) {
         std::string error;
-        const auto project = dir / (std::string(slug) + ".adi");
+        const std::string_view scenario(mode);
+        const bool unnamed = scenario == "new-midi" || scenario == "new-mixed";
+        const auto name = scenario == "new-mixed" ? "Untitled(2)" : "Untitled";
+        const auto project = unnamed || scenario == "named-midi"
+                                 ? dir / slug / name / (std::string(name) + ".adi")
+                                 : dir / (std::string(slug) + ".adi");
+        fs::create_directories(project.parent_path());
         const auto workFolder = dir / (std::string(slug) + "-work");
-        {
+        if (!unnamed) {
             auto init = ui::ProjectDocument::open(project, true, {}, error);
             check(init != nullptr, "SC-680: create project for crash recovery");
             if (!init)
@@ -14244,6 +14255,23 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
         check(doc != nullptr, "SC-680: reopen project for recovery");
         if (!doc)
             return;
+        const auto firstSave = doc->untitledAtOpen(false, &*found);
+        std::error_code identityError;
+        check(unnamed ? firstSave && firstSave == media::readFileIdentity(project, identityError) : !firstSave,
+              unnamed ? "SC-743: recovering an unnamed song restores first Save for the original file"
+                      : "SC-743: recovery of a named song still offers a snapshot, even when called Untitled");
+        check(!doc->untitledAtOpen(false, nullptr), "SC-743: an ordinary open does not infer first Save from the name");
+        if (unnamed && firstSave) {
+            auto stale = *found;
+            stale.untitledSource->file ^= 1;
+            check(!doc->untitledAtOpen(false, &stale), "SC-743: a replaced file cannot inherit first Save");
+            stale = *found;
+            stale.projectUuid.clear();
+            check(!doc->untitledAtOpen(false, &stale), "SC-743: the original project identity must still match");
+            stale = *found;
+            stale.sourceProject = media::pathUtf8(dir / "another.adi");
+            check(!doc->untitledAtOpen(false, &stale), "SC-743: a different project path cannot inherit first Save");
+        }
         const auto clipsBefore = doc->store().db().execAndGet("SELECT count(*) FROM clips").getInt();
         const auto undoBefore = doc->ops().nextUndo() ? doc->ops().nextUndo()->txnId : 0;
         if (mixed && !emptyAudio && !instrument) {
@@ -14331,6 +14359,9 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
     runCase("midi-loop", "sc680-midi-loop", false, true, true);
     runCase("midi-linear", "sc735-instrument", false, false, false, false, true);
     runCase("mixed-linear", "sc735-mixed-instrument", true, false, false, false, true);
+    runCase("new-midi", "sc743-new-midi", false, false, false);
+    runCase("new-mixed", "sc743-new-mixed", true, false, false);
+    runCase("named-midi", "sc743-named-midi", false, false, false);
 }
 
 static bool documentLifetime(test::TempDirectory &temp);

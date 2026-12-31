@@ -304,10 +304,12 @@ class ProjectDocument final : public engine::BlockProcessor {
     bool startRecording(std::int64_t insertTick, std::int32_t inputs, bool playing,
                         std::int64_t deviceLatencySamples = 0, const std::string &recordFolder = {},
                         audio::WavFormat format = audio::WavFormat::Float32, bool overdub = false,
-                        bool edgeFades = false);
+                        bool edgeFades = false, std::optional<media::FileIdentity> untitledSource = {});
     // The application owns launch discovery. Headless and transient document
     // hosts do not create entries in the application's recording registry.
     void enableRecordingRecovery() noexcept { recordingRecoveryEnabled_ = true; }
+    [[nodiscard]] std::optional<media::FileIdentity> untitledAtOpen(
+        bool create, const engine::recording_recovery::LaunchTake *startupTake) const;
     bool startTakeRecovery(const engine::recording_recovery::LaunchTake &);
     // The application replaces these routes when the device or its channel config changes.
     // An empty list means the device has no enabled inputs. The view lasts until the next set.

@@ -6258,7 +6258,8 @@ bool ProjectDocument::setPhaseNudge(int direction) {
 }
 bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t inputs, bool playing,
                                      std::int64_t deviceLatencySamples, const std::string &recordFolder,
-                                     audio::WavFormat format, bool overdub, bool edgeFades) {
+                                     audio::WavFormat format, bool overdub, bool edgeFades,
+                                     std::optional<media::FileIdentity> untitledSource) {
     if (refuseDuringExport()) return false;
     if (recording_ || landing_) {
         error_ = recording_ ? "Recording is already running." : "The last take is still being saved.";
@@ -6415,6 +6416,7 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
     }
     std::string why;
     if ((!spec.targets.empty() || midi) && recordingRecoveryEnabled_) {
+        spec.untitledSource = untitledSource;
         const bool viewWasCurrent = view_.storeCurrent(*store_);
         if (!recording::configureRecovery(*store_, spec, why)) {
             error_ = "Recording recovery could not be prepared. " + why;
@@ -6528,6 +6530,20 @@ std::span<const LiveMidiTake> ProjectDocument::liveMidiTakes() const noexcept {
     if (!midi || !midi->started || cancelTake_)
         return {};
     return midi->preview;
+}
+std::optional<media::FileIdentity> ProjectDocument::untitledAtOpen(
+    bool create, const engine::recording_recovery::LaunchTake *startupTake) const {
+    if (create) {
+        std::error_code error;
+        return media::readFileIdentity(store_->path(), error);
+    }
+    // First Save can retire the source. A name or project UUID alone also fits a saved copy.
+    if (!startupTake || !startupTake->untitledSource || store_->readOnly() || !store_->fileLease_ ||
+        store_->fileLease_->identity() != *startupTake->untitledSource || store_->projectFileMoved() ||
+        startupTake->projectUuid.empty() || store_->projectUuid() != startupTake->projectUuid ||
+        store_->path() != media::pathFromUtf8(startupTake->sourceProject))
+        return std::nullopt;
+    return startupTake->untitledSource;
 }
 bool ProjectDocument::startTakeRecovery(const engine::recording_recovery::LaunchTake &take) {
     if (refuseDuringExport()) return false;

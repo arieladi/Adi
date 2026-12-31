@@ -2851,10 +2851,10 @@ class AdiApplication final : public juce::JUCEApplication,
             auto registry = PluginRegistry::open(appdata::pluginRegistryFile(), why);
             return registry ? registry->route(format, uid) : std::nullopt;
         };
-        if (create) {
+        const auto unnamed = document_->untitledAtOpen(create, startupTake_ ? &*startupTake_ : nullptr);
+        if (create || unnamed) {
             const auto &path = document_->store().path();
-            std::error_code error;
-            untitledIdentity_ = media::readFileIdentity(path, error);
+            untitledIdentity_ = unnamed;
             // Only an Untitled-specific folder, never the user's chosen projects folder.
             if (file.getParentDirectory().getParentDirectory() == projectsFolder(*settings_))
                 untitledFolder_ = path.parent_path();
@@ -2873,7 +2873,7 @@ class AdiApplication final : public juce::JUCEApplication,
         root->sendComputerMidi = [this](const engine::Event &event) {
             (void)midiFeed_.pushComputerMidi(juce::Time::getMillisecondCounterHiRes(), event);
         };
-        root->needsFirstSave = create;
+        root->needsFirstSave = create || unnamed.has_value();
         loadFadePresets();
         root->fadePresets = &fadePresets_;
         root->onFadePresetsChanged = [this] { saveFadePresets(); };
@@ -3458,7 +3458,8 @@ class AdiApplication final : public juce::JUCEApplication,
             const auto recordFolder = settings_->get("files.recordFolder").get<std::string>();
             const auto format = recordingWavFormat(settings_->get("record.bitDepth").get<int>());
             if (!document_->startRecording(insertTick, inputs, playing, correction, recordFolder, format, overdub,
-                                           settings_->get("record.importEdgeFades").get<bool>())) {
+                                           settings_->get("record.importEdgeFades").get<bool>(),
+                                           root_->needsFirstSave ? untitledIdentity_ : std::nullopt)) {
                 root_->say(document_->error());
                 return false;
             }

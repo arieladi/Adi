@@ -1038,7 +1038,7 @@ bool AudioInputRecorder::start(const AudioRecordingSpec& spec,std::string& error
         if(!spec.recoveryProjectUuid.empty()) {
             job->recovery=recording_recovery::begin(spec,owned,spec.recoveryProjectUuid);
             job->recoveryWarning=job->recovery->warning;
-            auto launchWarning=recording_recovery::registerLaunchTake(owned,job->recovery->plan);
+            auto launchWarning=recording_recovery::registerLaunchTake(owned,job->recovery->plan,spec.untitledSource);
             if(!launchWarning.empty())job->recoveryWarning=std::move(launchWarning);
         }
         job->worker=std::thread([raw=job.get()]{raw->run();});
