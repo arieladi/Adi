@@ -4165,3 +4165,7 @@ CLAIMED SC-1652, core-1, 31 December 2026. Plan 80 lines on codex/notes-and-take
 ## Essential extensions · repairs · 2026-12-31
 
 CLAIMED SC-739, repairs, 2026-12-31 · codex/required-extension on #1023. Check the read-only notice and Save As when an essential extension cannot be read. Preserve normal Save As for protected files and the rules for future minor versions. Plan 23 source and 52 test lines.
+
+## Recording and editing across tempo ramps · Codex Pro recorder · 31 December 2026
+CLAIMED SC-756, recorder, 2026-12-31 · Keep valid linear and Bézier clocks when committing a Session slot or capturing a Session performance. Plan +220 / -40.
+CLAIMED SC-734, recorder, 2026-12-31 · Edit the tempo inside a ramp at the playhead and preserve tension when converting unwarped durations. Plan +125 / -12.
