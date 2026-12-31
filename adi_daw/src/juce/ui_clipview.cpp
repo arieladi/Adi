@@ -4914,7 +4914,7 @@ void SampleEditor::paint(juce::Graphics &g) {
             const auto x = static_cast<float>(time.x(at));
             if (x < -4.f || x > static_cast<float>(getWidth()) + 4.f)
                 continue;
-            g.setColour(selected ? look::textBright : look::accent);
+            g.setColour(selected || inWarpSelection(marker) ? look::textBright : look::accent);
             g.fillRect(x - 2.f, static_cast<float>(band.getY() + 1), 5.f, static_cast<float>(band.getHeight() - 2));
         }
     }

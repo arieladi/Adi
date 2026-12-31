@@ -36554,6 +36554,12 @@ void clipWarpSwitchWithOnsets(AppCommands &commands, const std::filesystem::path
             check(key('w') && sample.time.left == 0. && sample.time.x(4 * beat) <= sample.getWidth() &&
                       sample.time.x(4 * beat) >= .9 * sample.getWidth(), "SC-770: W fits the whole source despite the selection");
             const auto quiet = shot("adi-sample-quiet.png");
+            const int bandY = sample.waveArea().getY() - 4;
+            const auto colourAt = [&](std::int64_t tick) {
+                return quiet.getPixelAt(juce::roundToInt(sample.time.x(tick)), bandY);
+            };
+            check(colourAt(beat) == look::textBright && colourAt(3 * beat) == look::accent,
+                  "SC-1728: only the Warp marker inside the deletion range is highlighted");
             const auto fittedScale = sample.time.scale;
             const bool fitted = key('h');
             const auto tall = shot("adi-sample-fit.png");

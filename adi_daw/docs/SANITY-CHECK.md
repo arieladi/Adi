@@ -1025,6 +1025,7 @@ On 30 November the director was given a reading of Cubase 16 against ADI, with w
 | SC-1725 | Edit > Delete follows Warp marker selection by keyboard and waveform range. | B | Done | `src/juce/ui_clipview.cpp` | clips | 2 | `clipViewDeleteKeepsClip` checks enabled and disabled states after selection changes. |
 | SC-1726 | The Sample Editor respects reassigned Quantize and Insert Silence shortcuts. | B | Done | `src/juce/ui_clipview.cpp` | clips | 2 | `clipWarpSwitchWithOnsets` rebinds both and undoes quantization. |
 | SC-1727 | Frozen strips show the saved Keep Latency value but disable its button and menu entry. | B | Done | `src/juce/ui_mixer.cpp` | mix | 2 | `mixerMonitorControls` checks both controls after freezing with Auto monitoring. |
+| SC-1728 | Markers inside the waveform deletion range light up before Delete. | B | Done | `src/juce/ui_clipview.cpp` | clips | 2 | `clipWarpSwitchWithOnsets` checks marker colours inside and outside the range. |
 | SC-1729 | Average and Current remain distinct in the CPU meter even when their values are close. | B | Done | `src/juce/ui_controlbar.cpp` | mix | 2 | `controlBarFeedback` checks the gap at 75 and 80 percent. |
 
 ### From the Live 12 manual parity check, 30 December 2026
