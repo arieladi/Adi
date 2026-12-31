@@ -3907,3 +3907,18 @@ For win: codex/plugin-window-fits at 1062ba85f0e234867aba1e9d50686579354ae7f4 is
 ## Looped Warp display · l-builder-d · 31 December 2026
 
 CLAIMED SC-728, l-builder-d, 2026-12-31 · codex/warp-loop-display. Match the waveform, loop seams and Sample Editor to musical repeats after tempo changes. Keep physical loops on their existing clock. Planned 35 source lines and 55 test lines.
+
+## Racks and routing · core-1 · 31 December 2026
+
+CLAIMED SC-1320, core-1, 31 December 2026. Plan 95 lines on codex/racks-day.
+CLAIMED SC-1321, core-1, 31 December 2026. Plan 170 lines on codex/racks-day.
+CLAIMED SC-1322, core-1, 31 December 2026. Plan 45 lines on codex/racks-day.
+CLAIMED SC-1342, core-1, 31 December 2026. Plan 145 lines on codex/racks-day.
+CLAIMED SC-1343, core-1, 31 December 2026. Plan 30 lines on codex/racks-day.
+CLAIMED SC-1324, core-1, 31 December 2026. Plan 60 lines on codex/racks-day.
+CLAIMED SC-1325, core-1, 31 December 2026. Plan 65 lines on codex/racks-day.
+CLAIMED SC-1344, core-1, 31 December 2026. Plan 130 lines on codex/racks-day.
+CLAIMED SC-1340, core-1, 31 December 2026. Plan 150 lines on codex/racks-day-window.
+CLAIMED SC-1341, core-1, 31 December 2026. Plan 195 lines on codex/racks-day-window.
+CLAIMED SC-1323, core-1, 31 December 2026. Plan 135 lines on codex/racks-day-window.
+CLAIMED SC-1326, core-1, 31 December 2026. Plan 110 lines on codex/racks-day-window.
