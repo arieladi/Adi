@@ -5,6 +5,8 @@
 #include "adi/audio/warp_map.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/engine/clip_fade.hpp"
+#include "adi/engine/clip_playback.hpp"
+#include "adi/media/blake3.hpp"
 #include "adi/clip_commands.hpp"
 #include "adi/clip_fade_shapes.hpp"
 #include "adi/clip_volume.hpp"
@@ -2927,6 +2929,84 @@ void loopedMidiSplitWrapsStartMarker() {
     check(History(*p.store).undo().ok && digestProject(*p.store).text == before,
           "Undo restores the looped clip after Delete Range");
 }
+void reverseTransposedUnwarped() {
+    Project p;
+    auto& store = *p.store;
+    auto& db = store.db();
+    constexpr std::uint32_t frames = 9600;
+    const auto wav = p.temporary.path() / "ramp.wav";
+    {
+        std::vector<float> pcm(static_cast<std::size_t>(frames) * 2);
+        for (std::uint32_t i = 0; i < frames; ++i) {
+            const float value = static_cast<float>(i + 1) / static_cast<float>(frames);
+            pcm[static_cast<std::size_t>(i) * 2] = value;
+            pcm[static_cast<std::size_t>(i) * 2 + 1] = value;
+        }
+        audio::WavWriter writer(wav, 48000, 2, audio::WavFormat::Float32);
+        writer.write(pcm.data(), frames);
+        writer.close();
+    }
+    const auto hash = media::blake3File(wav);
+    check(static_cast<bool>(hash), "hash transposed reverse fixture");
+    if (!hash) return;
+    db.exec("DELETE FROM clips WHERE id<>7");
+    SQLite::Statement mediaRow(db, "INSERT INTO media_files(id,hash_blake3,rel_path,format,sample_rate,channels,frames) "
+                                "VALUES(70,?,'ramp.wav','wav',48000,2,?)");
+    mediaRow.bind(1, hash.hex);
+    mediaRow.bind(2, static_cast<std::int64_t>(frames));
+    mediaRow.exec();
+    db.exec("INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames,warp_enabled,transpose_semis) "
+            "VALUES(7,70,0,9600,0,12.0)");
+    db.exec("UPDATE clips SET time_base=1,pos_ticks=NULL,length_ticks=NULL,pos_ns=0,length_ns=100000000 WHERE id=7");
+
+    const auto renderSample = [&](std::int64_t atFrame) {
+        engine::Transport transport;
+        const auto model = rows::readModel(store);
+        engine::ClipPlayback playback(engine::readClipProject(store, model), transport, 48000, 2, 512, nullptr, true);
+        if (!playback.fatalProblems().empty() || playback.clipUnavailable(7)) return 0.f;
+        const auto nodes = playback.sourcesFor(21);
+        if (nodes.size() != 1) return 0.f;
+        transport.locate(atFrame);
+        transport.play();
+        if (!playback.prime()) return 0.f;
+        std::array<float, 512> planar{};
+        float* out[]{planar.data(), planar.data() + 256};
+        engine::NodeIo io;
+        io.frames = 256;
+        io.channels = 2;
+        io.sampleRate = 48000;
+        io.out = out;
+        nodes.front()->process(io);
+        return out[0][128];
+    };
+
+    // +12 st: 9600 frames play in 0.1 s (100 ms). Reversing keeps offset 0 and plays reversed audio, not silence.
+    const auto beforeUp = digestProject(store).text;
+    const std::array<std::int64_t, 1> clipIds{7};
+    const auto revUp = clip_edit::prepareReverse(store, clipIds, std::nullopt, 48000);
+    check(revUp.ok && clip_edit::commitPrepared(store, revUp).ok, "+12 st unwarped clip reverses");
+    const auto offsetUp = db.execAndGet("SELECT content_offset_ns FROM clip_playback_details WHERE clip_id=7").getInt64();
+    const float headUp = renderSample(128);
+    const float tailUp = renderSample(4400);
+    check(offsetUp == 0 && headUp > 0.8f && tailUp > 0.0f && headUp > tailUp,
+          "+12 st reverse stays inside the pitched window and plays reversed audio");
+    check(History(store).undo().ok && digestProject(store).text == beforeUp, "+12 st reverse undoes cleanly");
+
+    // -12 st: 9600 frames play in 0.4 s (400 ms). Second half [200 ms, 400 ms) must reverse without refusal.
+    db.exec("UPDATE audio_clips SET transpose_semis=-12.0 WHERE clip_id=7;"
+            "UPDATE clips SET length_ns=200000000 WHERE id=7;"
+            "INSERT OR REPLACE INTO clip_playback_details(clip_id,content_offset_ns) VALUES(7,200000000)");
+    const auto beforeDown = digestProject(store).text;
+    const auto revDown = clip_edit::prepareReverse(store, clipIds, std::nullopt, 48000);
+    check(revDown.ok && clip_edit::commitPrepared(store, revDown).ok,
+          "-12 st unwarped second-half clip reverses instead of refusing");
+    const auto offsetDown = db.execAndGet("SELECT content_offset_ns FROM clip_playback_details WHERE clip_id=7").getInt64();
+    const float headDown = renderSample(128);
+    const float tailDown = renderSample(9200);
+    check(offsetDown == 0 && headDown > 0.9f && tailDown > 0.45f && tailDown < 0.55f,
+          "-12 st reverse maps the second half to the start of the reversed sample");
+    check(History(store).undo().ok && digestProject(store).text == beforeDown, "-12 st reverse undoes cleanly");
+}
 } // namespace
 
-int main(){try{pasteGrooveAndModulation();loopedMidiSplitWrapsStartMarker();authoredClipVolumeEnvelope();authoredManualFadeShapes();clipVolumeThroughFirstBeatWarp();selectedClipVolumeLevelMove();copyClipVolumeWindows();rawMoveOverlap();nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();manualFadeCommands();manualCrossfades();clipboardAndSplits();edgeFadesOnSplit();edgeFadesOnNewClips();edgeFadesOnTimeEdits();silenceAndCurves();rangeCommands();copySchemaWork();copyLinkWork();selectedTrackWork();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();consolidateMidiLeavesSlotClips();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();clipOwnedLaneDeletion();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{reverseTransposedUnwarped();pasteGrooveAndModulation();loopedMidiSplitWrapsStartMarker();authoredClipVolumeEnvelope();authoredManualFadeShapes();clipVolumeThroughFirstBeatWarp();selectedClipVolumeLevelMove();copyClipVolumeWindows();rawMoveOverlap();nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();manualFadeCommands();manualCrossfades();clipboardAndSplits();edgeFadesOnSplit();edgeFadesOnNewClips();edgeFadesOnTimeEdits();silenceAndCurves();rangeCommands();copySchemaWork();copyLinkWork();selectedTrackWork();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();consolidateMidiLeavesSlotClips();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();clipOwnedLaneDeletion();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

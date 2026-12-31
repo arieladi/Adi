@@ -503,7 +503,10 @@ void reverseImage(Store& store,Payload& image,const edit::TimeMap& time,double r
         const auto span=sample(endSeconds(row,time),rate)-sample(startSeconds(row,time),rate);
         const auto sourceRate=sourceSampleRate(store,detail::signedInteger(source.at("media_id")));
         if(sourceRate<=0)throw std::runtime_error("audio source sample rate is unavailable");
-        const auto size=sample(static_cast<double>(frames)/static_cast<double>(sourceRate),rate);
+        const auto playbackRate=audio::pitchedSampleRate(static_cast<double>(sourceRate),
+                                                         source.at("transpose_semis").get<double>());
+        if(playbackRate<=0)throw std::runtime_error("audio clip pitch rate is unavailable");
+        const auto size=sample(static_cast<double>(frames)/playbackRate,rate);
         const auto authoredLoop=looping?std::optional{ClockRange{clockSample("loop_begin_ns"),clockSample("loop_end_ns")}}:std::nullopt;
         const auto window=reverseWindow(size,offset,span,physicalEnd,authoredLoop);
         const auto ticksAt=[&](std::int64_t at){return time.ticks(edit::addTime(time.nanos(origin),sampleNanos(at,rate)))-origin;};
