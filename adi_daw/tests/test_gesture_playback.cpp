@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // HI-01: real native playback and view publication, never a fake presentation.
 #include "temp_directory.hpp"
+#include "groove_fixture.hpp"
 #include "adi/applied_batches.hpp"
 #include "adi/audio/io_audit.hpp"
+#include "adi/audio/wav_file.hpp"
 #include "adi/automation_edits.hpp"
 #include "adi/blob.hpp"
 #include "adi/controller_lanes.hpp"
@@ -10,15 +12,20 @@
 #include "adi/engine/project_view.hpp"
 #include "adi/engine/midi_hardware.hpp"
 #include "adi/engine/session.hpp"
+#include "adi/freeze_commands.hpp"
 #include "adi/gesture_presentation.hpp"
 #include "adi/gesture_producers.hpp"
 #include "adi/history.hpp"
+#include "adi/media/media_ops.hpp"
+#include "adi/render/freeze_capture.hpp"
 #include "adi/store.hpp"
 #include "adi/textproj.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -29,6 +36,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -48,7 +56,11 @@ struct Source final : Node {
     int prepares = 0;
     std::optional<int> impulse;
     std::array<double, 2> level{0.25, 0.5};
-    void prepare(double, std::int32_t) override { ++prepares; }
+    bool rejectNext = false;
+    void prepare(double, std::int32_t) override {
+        ++prepares;
+        if (std::exchange(rejectNext, false)) throw std::runtime_error("reject test format");
+    }
     bool processesDouble() const noexcept override { return true; }
     const char* name() const noexcept override { return "gesture native source"; }
     void process(const NodeIo& io) noexcept override {
@@ -139,6 +151,20 @@ public:
         ++verifiedCaptures;
         return native_.captureVerified(store, base, owner, strategy, requests, verifiedImage);
     }
+    g::CaptureResult captureWithClaims(const Store& store, const g::Base& base, const g::OwnerToken& owner,
+                                       g::Strategy strategy, std::span<const OpRequest> requests,
+                                       std::span<const g::TargetClaim> claims) override {
+        insideCapture();
+        return native_.captureWithClaims(store, base, owner, strategy, requests, claims);
+    }
+    g::CaptureResult captureVerifiedWithClaims(const Store& store, const g::Base& base, const g::OwnerToken& owner,
+                                               g::Strategy strategy, std::span<const OpRequest> requests,
+                                               const OpPresentationImageGuard& verifiedImage,
+                                               std::span<const g::TargetClaim> claims) override {
+        insideCapture();
+        ++verifiedCaptures;
+        return native_.captureVerifiedWithClaims(store, base, owner, strategy, requests, verifiedImage, claims);
+    }
     void insideCapture() {
         ++captures;
         captureInTransaction = captureInTransaction && sqlite3_get_autocommit(store_.db().getHandle()) == 0;
@@ -175,7 +201,8 @@ struct Fixture {
     int loads = 0;
     std::int64_t clock = 0;
     explicit Fixture(Precision width, bool midi = false, bool automated = false, std::int32_t maxFrames = 64,
-                     bool pedal = false, bool delayProbe = false, const OpRequest* legacyRoute = nullptr)
+                     bool pedal = false, bool delayProbe = false, const OpRequest* legacyRoute = nullptr,
+                     bool groove = false, bool armedMidi = false)
         : precision(width) {
         StoreError error{};
         store = Store::createEmpty(directory.path() / "project.adi", error);
@@ -189,7 +216,8 @@ struct Fixture {
                         "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(7,1,0,1,'Probe');"
                         "DELETE FROM tempo_map; INSERT INTO tempo_map(id,pos_ticks,bpm,curve,tension) VALUES(37,0,120,0,0.25)");
         if (midi) {
-            store->db().exec("UPDATE tracks SET kind='midi' WHERE id=1");
+            store->db().exec(armedMidi ? "UPDATE tracks SET kind='midi', record_armed=1, monitor_mode=2 WHERE id=1"
+                                       : "UPDATE tracks SET kind='midi' WHERE id=1");
             // Build an older history that could send to hardware even with a local instrument.
             if (legacyRoute)
                 require(OpJournal(*store).commit(*legacyRoute).ok && History(*store).undo().ok,
@@ -199,6 +227,25 @@ struct Fixture {
             NoteRecord note{}; note.note_id = 42; note.key = 60; note.vel_on = 100;
             note.probability = 10000; note.start_ticks = 24024; note.dur_ticks = 12012;
             require(store->putEventStream(4, "notes", writeStream<NoteRecord>(FourCC::Notes, std::vector<NoteRecord>{note})), "seed native ANOT");
+            if (groove) {
+                auto& db = store->db();
+                test::applyGrooves(db);
+                note.start_ticks += 6006;
+                const auto data = writeStream<NoteRecord>(FourCC::Notes,std::array{note});
+                SQLite::Statement pattern(db,"INSERT INTO groove_pool(id,name,length_ticks,base_ticks,data) "
+                                             "VALUES(1,'Late',48048,24024,?)");
+                pattern.bind(1,data.data(),static_cast<int>(data.size()));
+                pattern.exec();
+                db.exec("INSERT INTO clip_grooves VALUES(4,1);"
+                        "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,value_domain,unit,min_value,max_value) "
+                        "VALUES(8,'track',9,'grooveAmount','real','%',0,130);"
+                        "INSERT INTO device_chains(id,track_id) VALUES(10,2);"
+                        "INSERT INTO devices(id,chain_id,ord,name,is_rack,rack_kind) VALUES(12,10,0,'Rack',1,'audio_effect');"
+                        "INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES(13,12,0,'Parallel')");
+                const std::array<AutomationPoint,1> points{{{0,100.,0,1,0,0,1}}};
+                require(store->putAutomationData(8,std::nullopt,writeStream<AutomationPoint>(
+                    FourCC::Automation,points,1,StreamFlags::SortedByTime)), "seed Main groove lane");
+            }
             if (pedal) {
                 store->db().exec("UPDATE clips SET length_ticks=23063040 WHERE id=4"); // past every block rendered here
                 const std::array<controllers::Point, 1> held{{{0, 0, 1, 0, 0, 0}}};
@@ -438,6 +485,234 @@ void trackDelay(Precision precision) {
     f.clean("Track Delay");
 }
 
+void armedMidiTrackDelayRace(Precision precision) {
+    Fixture f(precision, true, false, 64, false, false, nullptr, false, true);
+    std::atomic<bool> stop{false};
+    std::atomic<int> blocks{0};
+    std::thread audio([&] {
+        std::array<float, 64> left{}, right{};
+        std::array<double, 64> wideLeft{}, wideRight{};
+        float* out[]{left.data(), right.data()};
+        double* wide[]{wideLeft.data(), wideRight.data()};
+        std::int64_t sample = 0;
+        while (!stop.load(std::memory_order_acquire)) {
+            AudioIo io;
+            io.out = out;
+            io.numOut = 2;
+            io.frames = 64;
+            io.streamTimeSamples = sample;
+            if (precision == Precision::Float64) io.out64 = wide;
+            f.session.process(io);
+            sample += 64;
+            blocks.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+    for (int iteration = 0; iteration < 40; ++iteration) {
+        auto drag = f.begin(g::scalarProducer({g::ScalarKind::TrackDelay, 1}), g::Strategy::Structural);
+        f.update(*drag, std::make_unique<g::ScalarInput>(16.0), "armed MIDI Track Delay preview");
+        f.cancel(*drag, "armed MIDI Track Delay cancel");
+    }
+    stop.store(true, std::memory_order_release);
+    audio.join();
+    check(blocks.load(std::memory_order_relaxed) > 0 && f.session.midiClips() != nullptr,
+          "reused live MIDI readers remain race-free during armed Track Delay preview");
+}
+
+void rebuildAcrossGesture(Precision precision) {
+    // A failed prepare can already have changed the shared nodes. A
+    // cancellation still needs a valid graph in the original configuration.
+    {
+        Fixture f(precision, false, false, 64, false, true);
+        auto drag = f.begin(g::scalarProducer({g::ScalarKind::TrackDelay, 1}), g::Strategy::Structural);
+        f.update(*drag, std::make_unique<g::ScalarInput>(-21), "preview before failed precision switch");
+        const auto changes = f.session.stats().formatChanges;
+        const Precision other = precision == Precision::Float32 ? Precision::Float64 : Precision::Float32;
+        f.source.rejectNext = true;
+        check(!f.session.setPrecision(other) && !f.source.rejectNext &&
+                  f.session.error().find("reject test format") != std::string::npos &&
+                  f.session.stats().formatChanges == changes && f.session.spec().precision == precision &&
+                  f.session.graph().currentGraph()->precision() == precision &&
+                  f.session.graph().currentGraph()->preparationCurrent() &&
+                  f.session.graph().currentGraph()->latencySamples() == 21,
+              "a rejected precision restores shared preparation, counters and preview");
+        f.cancel(*drag, "cancel after failed precision switch");
+        check(f.session.graph().currentGraph()->latencySamples() == 0 &&
+                  f.session.graph().currentGraph()->preparationCurrent(),
+              "cancel after refusal restores the committed graph");
+    }
+    {
+        Fixture f(precision, false, false, 64, false, true);
+        auto drag = f.begin(g::scalarProducer({g::ScalarKind::TrackDelay, 1}), g::Strategy::Structural);
+        f.update(*drag, std::make_unique<g::ScalarInput>(-21), "preview before device block change");
+        f.session.prepare(48000, 128);
+        check(f.session.error().empty() && f.session.live() &&
+                  f.session.graph().currentGraph()->latencySamples() == 21,
+              "device block change retains the drag and keeps the session live");
+        f.cancel(*drag, "cancel after block change");
+        const int preparesAfterCancel = f.probe->prepares;
+        f.session.prepare(48000, 128);
+        check(f.session.live() && f.probe->prepares == preparesAfterCancel &&
+                  f.session.graph().currentGraph()->latencySamples() == 0 &&
+                  f.session.graph().currentGraph()->preparationCurrent(),
+              "cancel at the new device format keeps the session live and same-format prepare a no-op");
+    }
+    {
+        Fixture f(precision, false, false, 64, false, true);
+        auto drag = f.begin(g::scalarProducer({g::ScalarKind::TrackDelay, 1}), g::Strategy::Structural);
+        f.update(*drag, std::make_unique<g::ScalarInput>(-21), "preview before refused PDC switch");
+        f.session.setSourcesFor([&f, reject = true](std::int64_t track) mutable {
+            if (std::exchange(reject, false)) throw std::runtime_error("reject PDC graph");
+            if (track == 1) return std::vector<Node*>{&f.source};
+            if (track == 2) return std::vector<Node*>{&f.referenceSource};
+            return std::vector<Node*>{};
+        });
+        check(!f.session.setDelayCompensation(false) && f.session.spec().delayCompensation &&
+                  f.session.graph().currentGraph()->delayCompensation() &&
+                  f.session.graph().currentGraph()->latencySamples() == 21,
+              "refused PDC switch keeps the preview compensated");
+        f.cancel(*drag, "cancel after refused PDC switch");
+        check(f.session.graph().currentGraph()->latencySamples() == 0,
+              "refused PDC switch leaves the committed delay available");
+    }
+    {
+        Fixture f(precision, false, false, 64, false, true);
+        auto drag = f.begin(g::scalarProducer({g::ScalarKind::TrackVolume, 1}));
+        f.update(*drag, std::make_unique<g::ScalarInput>(-6.0), "preview before sample-rate switch");
+        const auto formatBefore = f.session.mainLoudness().preparedFormatSequence();
+        f.session.prepare(96000, 128);
+        check(f.session.error().empty() && f.session.mainLoudness().preparedFormatSequence() != formatBefore,
+              "sample-rate change during a gesture prepares the Main loudness meter for the new rate");
+        f.cancel(*drag, "cancel after sample-rate switch");
+    }
+    // 1. Toggling Delay Compensation during an active Track Delay drag must keep
+    // compensation off when the drag is cancelled instead of restoring a stale graph.
+    {
+        Fixture f(precision, false, false, 64, false, true);
+        OpRequest seedDelay;
+        seedDelay.opType = "mixer.setDelay";
+        seedDelay.payload = {{"id", 1}, {"samples", -12}};
+        require(OpJournal(*f.store).commit(seedDelay).ok && f.session.refresh(*f.store),
+                "seed committed Track Delay");
+        f.view.refresh(*f.store);
+        auto drag = f.begin(g::scalarProducer({g::ScalarKind::TrackDelay, 1}), g::Strategy::Structural);
+        f.update(*drag, std::make_unique<g::ScalarInput>(-21), "Track Delay drag before toggling PDC");
+        check(f.session.graph().currentGraph()->delayCompensation() &&
+                  f.session.graph().currentGraph()->latencySamples() == 21,
+              "Track Delay preview active with compensation on");
+        check(f.session.setDelayCompensation(false) && !f.session.spec().delayCompensation &&
+                  !f.session.graph().currentGraph()->delayCompensation() &&
+                  f.session.graph().currentGraph()->latencySamples() == 0,
+              "disabling Delay Compensation during Track Delay drag suspends compensation");
+        const Precision other = precision == Precision::Float32 ? Precision::Float64 : Precision::Float32;
+        check(f.session.setPrecision(other) && f.session.spec().precision == other &&
+                  f.session.graph().currentGraph()->precision() == other &&
+                  !f.session.graph().currentGraph()->delayCompensation() &&
+                  f.session.graph().currentGraph()->latencySamples() == 0,
+              "switching precision during a Track Delay drag rebuilds staged and restore generations");
+        f.cancel(*drag, "cancel Track Delay drag after disabling compensation and switching precision");
+        check(!f.session.spec().delayCompensation && f.session.spec().precision == other &&
+                  !f.session.graph().currentGraph()->delayCompensation() &&
+                  f.session.graph().currentGraph()->precision() == other &&
+                  f.session.graph().currentGraph()->latencySamples() == 0,
+              "cancelling Track Delay drag keeps Delay Compensation off and switched precision active");
+    }
+    // 2. With a frozen track present, toggling Delay Compensation or Precision during a live
+    // mixer drag must succeed and keep spec_ and the running graph in sync.
+    {
+        Fixture f(precision);
+        const auto wavPath = f.directory.path() / "frozen.wav";
+        std::vector<float> samples(512, 0.25f);
+        {
+            audio::WavWriter wav(wavPath, 48000, 2, audio::WavFormat::Float32);
+            wav.write(samples.data(), 256);
+            wav.close();
+        }
+        OpRequest importReq;
+        require(media::prepareImport(*f.store, wavPath, 1, 0, importReq).ok &&
+                    OpJournal(*f.store).commit(importReq).ok,
+                "import audio for frozen track");
+        f.store->db().exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(4,'audio','Frozen',3);"
+                           "INSERT INTO mixer_strip(track_id) VALUES(4);"
+                           "INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns) "
+                           "VALUES(10,4,'audio',1,0,5333333);"
+                           "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) "
+                           "VALUES(10,1,0,256);");
+        render::FreezeCaptureSpec freezeSpec;
+        freezeSpec.tracks = {4};
+        freezeSpec.endSample = 256;
+        freezeSpec.session.sampleRate = 48000;
+        freezeSpec.session.maxFrames = 64;
+        freezeSpec.session.channels = 2;
+        auto captured = render::captureFreezeAudio(*f.store, freezeSpec, [&](const DeviceRequest&, std::string&) {
+            return std::make_unique<Device>(std::make_shared<Probe>(), f.store->db().getHandle(), false);
+        });
+        require(captured.ready(), "capture frozen track: " + captured.error());
+        auto prepared = freeze::prepareFreeze(*f.store, std::move(captured), 0, 10);
+        require(prepared.ready(), "prepare frozen track: " + prepared.error());
+        require(freeze::commitFreeze(*f.store, prepared, 0).ok && f.session.refresh(*f.store),
+                "commit and load frozen track");
+        f.view.refresh(*f.store);
+        auto volume = f.begin(g::scalarProducer({g::ScalarKind::TrackVolume, 1}));
+        f.update(*volume, std::make_unique<g::ScalarInput>(-12.0), "volume preview with frozen track");
+        check(f.session.setDelayCompensation(false) && !f.session.spec().delayCompensation &&
+                  !f.session.graph().currentGraph()->delayCompensation(),
+              "setDelayCompensation(false) succeeds during a mixer drag with a frozen track");
+        const Precision other = precision == Precision::Float32 ? Precision::Float64 : Precision::Float32;
+        const auto renderAt = [&](Precision width) {
+            std::array<float, 64> a{}, b{};
+            std::array<double, 64> aw{}, bw{};
+            float* outputs[]{a.data(), b.data()};
+            double* wide[]{aw.data(), bw.data()};
+            AudioIo io;
+            io.out = outputs;
+            io.numOut = 2;
+            io.frames = 64;
+            io.streamTimeSamples = f.clock;
+            if (width == Precision::Float64) io.out64 = wide;
+            f.probe->clock = f.clock;
+            f.session.process(io);
+            f.clock += 64;
+        };
+        const int beforeWide = f.probe->wideBlocks, beforeFloat = f.probe->floatBlocks;
+        check(f.session.setPrecision(other) && f.session.spec().precision == other &&
+                  f.session.graph().currentGraph()->precision() == other,
+              "setPrecision succeeds during a mixer drag with a frozen track");
+        renderAt(other);
+        check(other == Precision::Float64 ? f.probe->wideBlocks == beforeWide + 1
+                                          : f.probe->floatBlocks == beforeFloat + 1,
+              "rebuilt frozen graph processes audio at the switched precision during the drag");
+        const int afterSwitchWide = f.probe->wideBlocks, afterSwitchFloat = f.probe->floatBlocks;
+        check(f.session.setPrecision(precision) && f.session.setDelayCompensation(true),
+              "restoring precision and compensation during the same drag succeeds");
+        renderAt(precision);
+        check(precision == Precision::Float64 ? f.probe->wideBlocks == afterSwitchWide + 1
+                                              : f.probe->floatBlocks == afterSwitchFloat + 1,
+              "restored precision processes audio at the original width during the drag");
+        f.session.prepare(48000, 128);
+        check(f.session.error().empty() && f.session.live() && f.session.spec().maxFrames == 128,
+              "device block-size change succeeds during a mixer drag with a frozen track");
+        f.session.prepare(96000, 128);
+        check(f.session.error().empty() && f.session.live() && f.session.spec().sampleRate == 96000,
+              "device sample-rate change succeeds during a mixer drag with a frozen track");
+        f.cancel(*volume, "cancel volume drag after frozen rebuilds");
+        auto delay = f.begin(g::scalarProducer({g::ScalarKind::TrackDelay, 1}), g::Strategy::Structural);
+        f.update(*delay, std::make_unique<g::ScalarInput>(-21), "Track Delay preview with frozen track");
+        // The delay is counted at the song rate of 48 kHz; the device runs at 96 kHz here.
+        check(f.session.graph().currentGraph()->latencySamples() == 42,
+              "Track Delay preview applies latency with a frozen track present");
+        f.session.prepare(48000, 64);
+        check(f.session.error().empty() && f.session.live() && f.session.spec().sampleRate == 48000 &&
+                  f.session.spec().maxFrames == 64 &&
+                  f.session.graph().currentGraph()->latencySamples() == 0,
+              "device format change during Track Delay drag with a frozen track falls back to committed graph");
+        const auto committed = delay->commit();
+        check(committed.status.ok() && committed.durable && committed.durable->ok &&
+                  f.session.graph().currentGraph()->latencySamples() == 21 &&
+                  f.view.current()->findTrack(1)->delaySamples == -21,
+              "committing Track Delay after frozen-track format change publishes the committed latency");
+    }
+}
+
 void relativeScalars(Precision precision) {
     Fixture f(precision);
     f.store->db().exec("UPDATE mixer_strip SET volume_db=-10 WHERE track_id=2;"
@@ -590,6 +865,17 @@ void relativeScalarOrigins() {
            "other gain entering floor maps to silence");
     values(*down, *downOrigin, -64, {{1, -69}, {2, -64}},
            "floored preview does not park an originally audible member");
+    f.store->db().exec("UPDATE mixer_strip SET volume_db=0,pan=0 WHERE track_id IN (1,2)");
+    auto [autoVol, autoVolOrigin] =
+        capture({g::ScalarKind::TrackVolume, 1, {1, 2}, {-70, 6, -150}, {{1, -18.0}}});
+    values(*autoVol, *autoVolOrigin, -17, {{1, -17}, {2, 1}},
+           "automated driver offsets co-selected track by the drag delta, not the automation offset");
+    values(*autoVol, *autoVolOrigin, -18, {{1, -18}},
+           "returning to an automated driver start holds its sounding value without moving co-selected tracks");
+    auto [autoPan, autoPanOrigin] =
+        capture({g::ScalarKind::TrackPan, 1, {1, 2}, {-1, 1, {}}, {{1, -0.5}}});
+    values(*autoPan, *autoPanOrigin, -0.4, {{1, -0.4}, {2, 0.1}},
+           "automated pan driver shifts co-selected pan by the drag delta");
 
     f.store->db().exec(
         "UPDATE mixer_strip SET pan=CASE track_id WHEN 1 THEN 0.2 WHEN 2 THEN -0.3 ELSE 0 END;"
@@ -736,6 +1022,44 @@ void switches(Precision precision) {
     f.sound(0, 0, "exclusive solo preview changes native audibility");
     f.cancel(*solo, "cancel solo"); f.sound(0.25, 0.5, "solo restores source");
     f.clean("named bool endpoints");
+}
+
+void grooveAfterPreview(Precision precision, bool promote) {
+    Fixture f(precision,true,false,64,false,false,nullptr,true);
+    f.notes({125},"Main groove delays the original attack");
+    auto volume = f.begin(g::scalarProducer({g::ScalarKind::TrackVolume,1}));
+    f.update(*volume,std::make_unique<g::ScalarInput>(-6),"volume over Main groove");
+    OpRequest amount;
+    amount.opType = "groove.setAmount";
+    amount.payload = {{"amount",0.0}};
+    const auto change = OpJournal(*f.store).commit(amount);
+    require(change.ok,"manual amount during volume preview: "+change.error);
+    require(f.coordinator->drain(100).status.ok(),"adopt groove change during gesture");
+    if (promote) require(volume->commit().status.ok(),"promote mixer gesture");
+    else f.cancel(*volume,"cancel mixer preview after the groove override");
+    check(f.session.overriddenLanes().contains(8),"Main groove remains overridden");
+    f.notes({100},"promoted gesture uses manual groove");
+    OpRequest mute;
+    mute.opType = "chain.setMute";
+    mute.payload = {{"id",13},{"muted",true}};
+    require(OpJournal(*f.store).commit(mute).ok && f.session.refresh(*f.store),"refresh only the rack switch");
+    f.view.refresh(*f.store);
+    OpRequest insert;
+    insert.opType = "note.insert";
+    insert.payload = {{"clip",4},{"note",43},{"start",120120},{"dur",12012},{"key",65},{"vel",90}};
+    const auto edit = f.view.prepareLocalEdit(*f.store,insert);
+    require(edit && OpJournal(*f.store).commit(insert).ok && f.view.applyLocalEdit(*f.store,*edit),
+            "insert a note after releasing the fader");
+    require(f.session.refreshLocalEdit(*f.store,f.view).value_or(false),"use local MIDI refresh");
+    f.notes({100,500},"local MIDI edit preserves the promoted groove override");
+
+    auto delay = f.begin(g::scalarProducer({g::ScalarKind::TrackDelay, 1}), g::Strategy::Structural);
+    f.update(*delay, std::make_unique<g::ScalarInput>(-21), "Track Delay preview over manual groove");
+    require(f.session.setDelayCompensation(false), "rebuild the grooved clip while suspending Track Delay");
+    f.cancel(*delay, "cancel the delay after rebuilding the grooved clip");
+    check(!f.session.graph().currentGraph()->delayCompensation() && f.session.overriddenLanes().contains(8),
+          "cancelling a delay keeps both the new compensation setting and the manual groove");
+    f.notes({100,500},"cancel graph keeps both attacks at the manually overridden timing");
 }
 
 void foreignAndCommit(Precision precision) {
@@ -908,6 +1232,25 @@ void automationPreview(Precision precision) {
     check(f.session.overriddenLanes().contains(6) && f.view.current()->findAutomationLane(6)->overridden,
           "foreign committed manual edit preserves existing automation override semantics");
     f.sound(0.0025, 0.005, "foreign manual override remains audible after ordinary refresh");
+    // Crossing the saved baseline mid-drag must keep the automated lane suspended.
+    OpRequest resetSaved; resetSaved.opType = "mixer.setVolume"; resetSaved.payload = {{"id", 1}, {"db", 0.0}};
+    require(OpJournal(*f.store).commit(resetSaved).ok, "restore track 1 saved volume to 0 dB");
+    const auto quietLane = automation::writePoints(8, 6, nullptr,
+        Payload::array({Payload{{"id", UINT64_MAX - 7}, {"time", 0}, {"value", -20.0}, {"curve", 0}, {"tension", 0.0}}}));
+    require(OpJournal(*f.store).commit(quietLane).ok && f.coordinator->drain(4100).status.ok(),
+            "automate track 1 volume to -20 dB while saved baseline is 0 dB");
+    check(f.session.reenableAutomation(), "re-enable -20 dB volume automation before crossing saved baseline");
+    require(f.session.refresh(*f.store), "refresh -20 dB volume automation");
+    f.view.refresh(*f.store, f.session.overriddenLanes());
+    f.sound(0.025, 0.05, "automated -20 dB is heard before crossing saved baseline");
+    auto crossing = f.begin(g::relativeScalarProducer({g::ScalarKind::TrackVolume, 1, {}, {-70, 6, -150}, {{1, -20.0}}}));
+    f.update(*crossing, std::make_unique<g::RelativeScalarInput>(-10.0), "drag away from -20 dB");
+    f.update(*crossing, std::make_unique<g::RelativeScalarInput>(0.0), "cross saved 0 dB baseline mid-drag");
+    check(f.view.current()->findAutomationLane(6)->overridden,
+          "crossing the saved baseline mid-drag keeps the automated lane suspended in the preview snapshot");
+    f.sound(0.25, 0.5, "holding the saved 0 dB baseline mid-drag keeps live audio at 0 dB instead of dropping to -20 dB");
+    f.cancel(*crossing, "cancel saved-baseline crossing drag");
+    f.sound(0.025, 0.05, "cancelling resumes -20 dB automation");
     f.clean("automation native gate");
 }
 void retainedRefusal(Precision precision) {
@@ -1253,6 +1596,82 @@ void performedTempoAcrossGesture(Precision precision) {
     f.cancel(*edit, "cancel after authored resume");
 }
 
+void frozenForeignAdoption(Precision precision) {
+    // 1. With another track frozen, a non-control edit on an unfrozen track committed while a
+    // mixer gesture is active must refresh the running graph instead of staying silent.
+    {
+        Fixture f(precision, true);
+        const auto wavPath = f.directory.path() / "frozen-foreign.wav";
+        std::vector<float> samples(512, 0.25f);
+        {
+            audio::WavWriter wav(wavPath, 48000, 2, audio::WavFormat::Float32);
+            wav.write(samples.data(), 256);
+            wav.close();
+        }
+        OpRequest importReq;
+        require(media::prepareImport(*f.store, wavPath, 1, 0, importReq).ok &&
+                    OpJournal(*f.store).commit(importReq).ok,
+                "import audio for frozen-foreign track");
+        f.store->db().exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(4,'audio','Frozen',3);"
+                           "INSERT INTO mixer_strip(track_id) VALUES(4);"
+                           "INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns) "
+                           "VALUES(10,4,'audio',1,0,5333333);"
+                           "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) "
+                           "VALUES(10,1,0,256);");
+        render::FreezeCaptureSpec freezeSpec;
+        freezeSpec.tracks = {4};
+        freezeSpec.endSample = 256;
+        freezeSpec.session.sampleRate = 48000;
+        freezeSpec.session.maxFrames = 64;
+        freezeSpec.session.channels = 2;
+        auto captured = render::captureFreezeAudio(*f.store, freezeSpec, [&](const DeviceRequest&, std::string&) {
+            return std::make_unique<Device>(std::make_shared<Probe>(), f.store->db().getHandle(), true);
+        });
+        require(captured.ready(), "capture frozen track for foreign adopt: " + captured.error());
+        auto prepared = freeze::prepareFreeze(*f.store, std::move(captured), 0, 10);
+        require(prepared.ready(), "prepare frozen track for foreign adopt: " + prepared.error());
+        require(freeze::commitFreeze(*f.store, prepared, 0).ok && f.session.refresh(*f.store),
+                "commit frozen track for foreign adopt");
+        f.view.refresh(*f.store);
+        f.notes({100}, "unlooped unfrozen MIDI clip before gesture");
+        auto volume = f.begin(g::scalarProducer({g::ScalarKind::TrackVolume, 1}));
+        f.update(*volume, std::make_unique<g::ScalarInput>(-6.0), "open volume drag with frozen peer");
+        OpRequest loopEdit;
+        loopEdit.opType = "clip.setLoop";
+        loopEdit.payload = {{"id", 4}, {"on", true}, {"start", 0}, {"length", 48048}};
+        require(OpJournal(*f.store).commit(loopEdit).ok, "commit clip loop on unfrozen track during drag");
+        check(f.coordinator->drain(800).status.ok(), "adopt unfrozen clip loop while another track is frozen");
+        // The running readers keep playing until the new pages are there; this driver outruns the disk worker.
+        const auto loaded = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        while (f.session.graph().adoptedTransportState() != f.session.graph().currentTransportState() &&
+               std::chrono::steady_clock::now() < loaded) {
+            f.block(0, 0, false, "take over the looped clip");
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        check(f.session.graph().adoptedTransportState() == f.session.graph().currentTransportState(),
+              "the looped clip takes over once its pages are loaded");
+        f.notes({100, 300, 500}, "looped MIDI is audible while the gesture is still held");
+        const auto committed = volume->commit();
+        check(committed.status.ok() && committed.durable && committed.durable->ok,
+              "commit volume drag after adopting unfrozen clip loop");
+        f.notes({100, 300, 500}, "looped unfrozen MIDI clip is audible after gesture ends");
+    }
+    // 2. A first-time non-zero mixer.setInputGain committed during a live gesture must refresh
+    // to create the InputGainNode instead of throwing during controls() staging.
+    {
+        Fixture f(precision);
+        auto pan = f.begin(g::scalarProducer({g::ScalarKind::TrackPan, 1}));
+        f.update(*pan, std::make_unique<g::ScalarInput>(0.5), "open pan drag before first input gain");
+        OpRequest inputGain;
+        inputGain.opType = "mixer.setInputGain";
+        inputGain.payload = {{"id", 1}, {"db", -20.0}};
+        require(OpJournal(*f.store).commit(inputGain).ok, "commit first non-zero input gain during drag");
+        check(f.coordinator->drain(801).status.ok(), "adopt first non-zero input gain during drag");
+        f.cancel(*pan, "cancel pan drag after first input gain");
+        f.sound(0.025, 0.05, "first non-zero input gain is heard after cancel");
+    }
+}
+
 void countInAcrossGesture(Precision precision) {
     Fixture f(precision, true, false, 128);
     f.session.transport().play(false);
@@ -1315,7 +1734,9 @@ void countInAcrossGesture(Precision precision) {
 } // namespace
 int main() {
     for (const auto precision : {Precision::Float32, Precision::Float64}) {
-        try { trackDelay(precision); }
+        try { grooveAfterPreview(precision,true); grooveAfterPreview(precision,false); }
+        catch (const std::exception& e) { check(false,std::string("groove gesture: ")+e.what()); }
+        try { trackDelay(precision); armedMidiTrackDelayRace(precision); rebuildAcrossGesture(precision); }
         catch (const std::exception& exception) { check(false, std::string("unexpected Track Delay fixture exception: ") + exception.what()); }
         try { hardwareThroughStructure(precision); scalars(precision); relativeScalars(precision); relativeScalarAtomicFailure(precision); relativeScalarForeign(precision); switches(precision); foreignAndCommit(precision); structure(precision); automationPreview(precision); largeBlockPreview(precision); firstScalarOverAutomation(precision); pedalAcrossPreview(precision); linkAcrossGesture(precision); performedTempoAcrossGesture(precision); countInAcrossGesture(precision); retainedRefusal(precision); nativeMaterialGuard(precision); idleDrainReadsNoImage(precision); referenceAndCue(precision); }
         catch (const std::exception& exception) { check(false, std::string("unexpected native fixture exception: ") + exception.what()); }
@@ -1323,6 +1744,10 @@ int main() {
     try { endpointLifetimes(); } catch (const std::exception& exception) { check(false, std::string("unexpected endpoint fixture exception: ") + exception.what()); }
     try { readOnlyInspection(); } catch (const std::exception& exception) { check(false, std::string("unexpected read-only fixture exception: ") + exception.what()); }
     try { relativeScalarOrigins(); } catch (const std::exception& exception) { check(false, std::string("unexpected relative-origin fixture exception: ") + exception.what()); }
+    for (const auto precision : {Precision::Float32, Precision::Float64}) {
+        try { frozenForeignAdoption(precision); }
+        catch (const std::exception& exception) { check(false, std::string("unexpected frozen-foreign fixture exception: ") + exception.what()); }
+    }
     std::printf("gesture playback: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

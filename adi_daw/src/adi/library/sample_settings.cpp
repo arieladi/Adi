@@ -125,6 +125,11 @@ SampleSettingsResult decodeSampleSettings(const Json& json) {
         s.contentOffsetNs=optionalInteger(json.at("content_offset_ns"));s.loopBeginNs=optionalInteger(json.at("loop_begin_ns"));s.loopEndNs=optionalInteger(json.at("loop_end_ns"));s.sourceEndNs=optionalInteger(json.at("source_end_ns"));s.fadeClockNs=decodeClock(json.at("fade_clock_ns"));s.fadeClockTicks=decodeClock(json.at("fade_clock_ticks"));
         s.signatureNumerator=optionalInteger(json.at("signature_numerator"));s.signatureDenominator=optionalInteger(json.at("signature_denominator"));
         if(version==2) {
+            // A control this reader does not know is a newer setting, as an unknown field is.
+            if(const auto& controls=json.at("clip_warp_settings");controls.is_object())
+                for(const auto& item:controls.items())
+                    if(std::none_of(warpFields.begin(),warpFields.end(),[&](const char* field){return item.key()==field;}))
+                        return failure(SampleSettingsProblem::Unsupported,"its saved default holds a setting this ADI does not know");
             s.warpControls=decodeWarpControls(json.at("clip_warp_settings"));s.beatOriginTicks=optionalInteger(json.at("beat_origin_ticks"));
             // The writer uses version 2 only for one of the two values. Without
             // both, the text would write back as version 1, so it is refused.

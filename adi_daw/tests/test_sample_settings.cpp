@@ -243,7 +243,10 @@ void warpControls() {
     // The writer never makes version 2 with both values null: it would write back as version 1.
     future=json;future["clip_warp_settings"]=nullptr;future["beat_origin_ticks"]=nullptr;const auto empty=decodeSampleSettings(future);
     check(empty.problem==SampleSettingsProblem::Invalid && empty.error=="a version 2 sample default holds Warp controls or a 1.1.1 position","version 2 with neither value is refused");
-    future=json;future["clip_warp_settings"]["grain_future"]=1;check(decodeSampleSettings(future).problem==SampleSettingsProblem::Invalid,"the Warp controls take no unknown control");
+    future=json;future["clip_warp_settings"]["grain_future"]=1;const auto unknownControl=decodeSampleSettings(future);
+    check(unknownControl.problem==SampleSettingsProblem::Unsupported && unknownControl.error=="its saved default holds a setting this ADI does not know","an unknown Warp control is refused with the same plain sentence as an unknown field");
+    future=json;future["clip_warp_settings"].erase("seed");future["clip_warp_settings"]["grain_future"]=nullptr;
+    check(decodeSampleSettings(future).problem==SampleSettingsProblem::Unsupported,"an unknown Warp control in place of a known one is refused the same way");
     future=json;future["clip_warp_settings"].erase("seed");check(decodeSampleSettings(future).problem==SampleSettingsProblem::Invalid,"the Warp controls name each control");
     const std::array<std::pair<const char*,Json>,11> outside{{{"preserve",3},{"preserve",64},{"loop_mode",3},{"transient_envelope",101},{"tones_grain",.5},{"texture_grain",1001},{"fluctuation",-1},{"formants",100.5},{"envelope",7},{"envelope",257},{"seed",-1}}};
     for(const auto& [key,value]:outside){auto bad=json;bad["clip_warp_settings"][key]=value;check(!decodeSampleSettings(bad),"a Warp control outside its column's range is refused");}

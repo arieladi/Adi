@@ -7,10 +7,15 @@ on:
       - 'tools/elgato_stream_deck_plugins/midi_control/**'
       - '.github/workflows/midi-helper.yml'
   pull_request:
+    types: [opened, synchronize, reopened, closed]
     paths:
       - 'tools/elgato_stream_deck_plugins/midi_control/**'
       - '.github/workflows/midi-helper.yml'
   workflow_dispatch:
+
+concurrency:
+  group: midi-helper-${{ github.event_name == 'pull_request' && format('refs/pull/{0}/merge', github.event.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
   run:
@@ -22,6 +27,7 @@ defaults:
 # not in this repository (README.md says where to get it).
 jobs:
   build:
+    if: github.event.action != 'closed'
     name: build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:

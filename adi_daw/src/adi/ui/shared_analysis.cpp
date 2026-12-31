@@ -52,8 +52,8 @@ SharedAnalysis::Request keyFor(SharedAnalysis::Request r) {
         r.channel = SharedAnalysis::Channel::Mid;
         r.window = dsp::Window::Hann;
     }
-    if (r.stereoMeter && r.stereoMeter->kScale)
-        r.stereoMeter->weighting = dsp::StereoEnvelopeMeter::Weighting::Standard;
+    if (r.stereoMeter)
+        r.stereoMeter->weighting = r.stereoMeter->effectiveWeighting();
     return r;
 }
 bool usable(const std::shared_ptr<const engine::ScopeTap> &tap, std::int32_t n) {

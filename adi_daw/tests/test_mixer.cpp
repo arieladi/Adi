@@ -2650,6 +2650,16 @@ void testNestedMasterSumming() {
     const auto& summing = m.session.summing();
     const auto* groupSend = summing.sendChannelOf(21);
     const auto* masterChannel = summing.channelOf(5);
+    // SC-809: only the main edge into the summing bus carries the
+    // encoded signal. Sidechain and Audio From must hear the strip.
+    for (const auto child : {1, 5}) {
+        const auto post = m.session.offlineTapOutput(child, Tap::PostMixer);
+        const auto fader = m.session.offlineTapOutput(child, Tap::PostFader);
+        const auto tail = m.session.offlineTapOutput(child, Tap::Tail);
+        check(post && fader && tail && post->node == fader->node && post->node != tail->node &&
+                  post->latency == fader->latency,
+              "Post Mixer precedes the console encoder on child " + std::to_string(child));
+    }
     check(groupSend && masterChannel && groupSend != masterChannel && groupSend->what() != masterChannel->what(),
           "the group send and its main output into the master have independent halves of their respective flavours");
     check(summing.bussOf(5) != nullptr && summing.channelOf(1) != nullptr,

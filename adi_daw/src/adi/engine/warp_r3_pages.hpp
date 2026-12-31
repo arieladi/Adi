@@ -3,6 +3,7 @@
 
 #include "adi/audio/realtime_warp_r3.hpp"
 #include "adi/audio/warp_map.hpp"
+#include "adi/engine/warp_laps.hpp"
 
 #include <array>
 #include <cstddef>
@@ -33,7 +34,8 @@ public:
                 const WarpArrangementClock&, double sourceOriginTick, double endTick,
                 double loopStartTick, double loopLengthTicks,
                 std::optional<std::int64_t> placementEndFrame = std::nullopt,
-                const ClipModulation* modulation = nullptr, InputClock inputClock = InputClock::Source);
+                const ClipModulation* modulation = nullptr, InputClock inputClock = InputClock::Source,
+                WarpLaps lapMaps = {});
 
     [[nodiscard]] std::int32_t latencySamples() const noexcept;
     /// Nominal physical phase for a clip envelope outside the Warp DSP.
@@ -56,13 +58,22 @@ private:
         std::vector<float> pcm;
         std::optional<std::int32_t> stitchLag;
     };
+    struct UnrolledLapSpan {
+        double firstLap = 0;
+        double unrolledStart = 0;
+        double fileStart = 0;
+        double fileLength = 0;
+    };
 
-    [[nodiscard]] double sourceAtTick(double tick) const noexcept;
+    [[nodiscard]] double sourceAtTick(double tick, double lap = 0) const noexcept;
     [[nodiscard]] std::int64_t steadyLocalFrameAt(std::int64_t arrangementFrame) const noexcept;
-    [[nodiscard]] double ticksPerSourceFrameAt(double localTick) const noexcept;
+    [[nodiscard]] double ticksPerSourceFrameAt(double localTick, double lap = 0) const noexcept;
     [[nodiscard]] double relativeTickAt(std::int64_t arrangementFrame) const noexcept;
     [[nodiscard]] double loopLapAt(double relativeTick) const noexcept;
     [[nodiscard]] double unrolledSourceAt(std::int64_t arrangementFrame) const noexcept;
+    [[nodiscard]] const UnrolledLapSpan* unrolledSpanForLap(double lap) const noexcept;
+    [[nodiscard]] const UnrolledLapSpan* unrolledSpanForFrame(double frame) const noexcept;
+    [[nodiscard]] double unrolledLapStart(double lap) const noexcept;
     [[nodiscard]] double foldSource(double frame) const noexcept;
     [[nodiscard]] double timeRatioAt(std::int64_t arrangementFrame) const noexcept;
     [[nodiscard]] const float* sourceFrame(std::int64_t, const WarpR3Source&);
@@ -74,6 +85,8 @@ private:
 
     const WarpArrangementClock& tempo_;
     std::vector<WarpMarker> markers_;
+    WarpLaps laps_;
+    std::vector<UnrolledLapSpan> unrolledLaps_;
     const std::uint64_t sourceStart_;
     const std::uint32_t sourceRate_;
     const std::uint16_t channels_;

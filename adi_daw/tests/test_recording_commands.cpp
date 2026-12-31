@@ -93,6 +93,35 @@ struct Fixture {
         return result;
     }
 };
+void recordingAfterFolderMove() {
+#if !defined(_WIN32)
+    namespace fs = std::filesystem;
+    Fixture f;
+    const auto old = f.temporary.path() / "Song", moved = f.temporary.path() / "Moved";
+    fs::create_directory(old);
+    if (!f.store->saveAs(old / "Song.adi").ok) throw std::runtime_error("save recording fixture");
+    auto take = f.capture();
+    const std::array<recording::ClipIds,1> ids{{{7,8,"Take"}}};
+    fs::rename(old, moved);
+    {
+        auto edit = recording::prepareCommit(*f.store, take, ids);
+        check(!edit.ok || !recording::commit(*f.store, edit).ok,
+              "a take cannot be attached to a folder that no longer contains the song");
+        check(!edit.ok && !fs::exists(old) && fs::is_regular_file(take.tracks.at(0).file),
+              "a moved project keeps the private recording without recreating the old folder");
+    }
+    if (fs::exists(old)) return;
+    fs::rename(moved, old);
+    auto edit = recording::prepareCommit(*f.store, take, ids);
+    check(edit.ok, "restoring the project folder allows recording preparation");
+    if (!edit.ok) return;
+    fs::rename(old, moved);
+    const auto result = recording::commit(*f.store, edit);
+    check(!result.ok && !fs::exists(old) && fs::is_regular_file(take.tracks.at(0).file),
+          "a move between preparation and publication keeps the take recoverable");
+    if (!fs::exists(old)) fs::rename(moved, old);
+#endif
+}
 void latencyCompensatedPlacement() {
     struct DriverLatency {
         std::int64_t input=256,output=384;
@@ -2674,6 +2703,7 @@ int main(int argc,char** argv){try{
     mixedAudioAndMidiLoopUndo();mixedAudioAndMidiLoopUndo(-128);mixedAudioAndMidiLoopUndo(128);mixedAudioAndMidiLoopUndo(256);
     loopReusesOrderedLanes();loopNamesAcrossRecordings();loopMixedReuseAndFallback();loopReuseRefusesUnprovedExtents();
     recoverInterruptedLoop();recoverSubTickLoopTail();recoverPcm24AndReportDeletedTrack();discardOwnedTake();unwritableRecoveryNoteKeepsTheTake();recoveredTakeKeepsItsGaps();recoverRf64();recoverSongDelay();refuseReboundRecoveryFile();
+    recordingAfterFolderMove();
     ordinaryStopUsesTheSameRecordingReceipt();
     stagedStopUsesTheSameRecordingReceipt();
     recoverAfterProcessExit(media::pathFromUtf8(argv[0]));

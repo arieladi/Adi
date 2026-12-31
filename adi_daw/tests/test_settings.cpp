@@ -18,6 +18,7 @@
 #include "adi/settings/device_grant.hpp"
 #include "adi/settings/registry.hpp"
 #include "adi/settings/store.hpp"
+#include "adi/ui/export_preferences.hpp"
 
 #include <miniz.h>
 
@@ -204,8 +205,20 @@ void testRulings() {
     const auto* results = find("library.maxResults");
     check(results && results->defaultValue == 0 && results->min == 0,
           "browser results are unlimited by default: 0 is legal and the default");
-    check(dflt("files.copyImportedMedia") == "never" && dflt("lookfeel.wheelChangesParameters") == "never",
-          "imported media is never copied and the wheel never moves a control, as Live");
+    check(dflt("files.copyImportedMedia") == "always" && dflt("lookfeel.wheelChangesParameters") == "never",
+          "PD-17 copies imported media by default and the wheel never moves a control");
+    {
+        adi::test::TempDirectory choices("settings", "import_policy");
+        const auto path = choices.path() / "settings.json";
+        for (const auto* policy : {"never", "ask", "always"}) {
+            AppSettings preferences(appdata::App::Daw, path);
+            std::string error;
+            check(preferences.set("files.copyImportedMedia", std::string(policy), kUser, error) &&
+                      preferences.save(error) &&
+                      AppSettings(appdata::App::Daw, path).get("files.copyImportedMedia") == policy,
+                  std::string("PD-17 keeps an explicit import policy on reopening: ") + policy);
+        }
+    }
     const auto* metronome = find("audio.metronomeOutput");
     check(metronome && metronome->defaultValue == "" && metronome->help.find("Cue Out") != std::string::npos,
           "the metronome's empty output is Live's Cue Out");
@@ -1601,7 +1614,38 @@ void testDefaultTimeSignatureValidation() {
     }
 }
 
+void exportLoudnessPreferences() {
+    adi::test::TempDirectory dir("settings", "export-loudness");
+    AppSettings settings(appdata::App::Daw, dir.path() / "export.json");
+    settings.setLogUserChanges(false);
+    adi::ui::ExportPreferences prefs;
+    adi::ui::ExportChoices range;
+    std::string why;
+    const auto matches = [](const auto& c, double target, double ceiling) {
+        return c.normalize && c.normalization.mode == adi::render::NormalizeMode::Loudness &&
+               c.normalization.targetLufs == target && c.normalization.truePeakCeilingDb == ceiling;
+    };
+    for (const bool configured : {false, true}) {
+        if (configured)
+            check(settings.set("export.normalize", "loudness", {}, why), "change the export default to Loudness");
+        auto dialog = prefs.open(range, settings);
+        check(configured ? matches(dialog, -14, -1) : !dialog.normalize, "honor initial and changed defaults");
+        dialog.normalize = true;
+        dialog.normalization = {adi::render::NormalizeMode::Loudness, -16, -2};
+        prefs.remember(dialog);
+        range.startTicks += 100;
+        range.lengthTicks += 200;
+        const auto reopened = prefs.open(range, settings);
+        check(matches(reopened, -16, -2) && reopened.startTicks == range.startTicks &&
+                  reopened.lengthTicks == range.lengthTicks, "reopening Export keeps loudness and uses the new range");
+    }
+    check(settings.set("export.loudnessTargetLufs", -23.0, {}, why) && matches(prefs.open(range, settings), -23, -1),
+          "a changed loudness target takes effect on the next open");
+    check(settings.set("export.truePeakCeilingDb", -1.5, {}, why) && matches(prefs.open(range, settings), -23, -1.5),
+          "a changed true peak ceiling takes effect on the next open");
+}
 int runAll() {
+    exportLoudnessPreferences();
     std::printf("adi_settings_tests -- ADR-0125, ADR-0127 d5, ADR-0145, ADR-0152, ADR-0203, ADR-0214, ADR-0232\n\n");
     testRegistry();
     testRulings();

@@ -4,6 +4,9 @@
 #include "adi/drum_pad.hpp"
 #include "chain_mix_fixture.hpp"
 #include "adi/builtin_catalog.hpp"
+#include "decode_test_cache.hpp"
+#include "decode_test_trace.hpp"
+#include "adi/audio/decode.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/engine/snapshot.hpp"
@@ -11,13 +14,18 @@
 #include "adi/store.hpp"
 #include "juce/builtin_host.hpp"
 #include "juce/builtin_samples.hpp"
+#include "adi/media/media_ops.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
+#include <sqlite3.h>
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <limits>
 #include <stdexcept>
+#include <stop_token>
+#include <vector>
 #include <cstdlib>
 #include <new>
 namespace {thread_local bool countAllocations=false;int callbackAllocations=0;}
@@ -61,7 +69,8 @@ void drumPadSample() {
     db.exec("INSERT INTO tracks(id,kind,name) VALUES(1,'midi','Kit'),(2,'audio','Audio'),(9,'master','Main');"
             "INSERT INTO device_chains(id,track_id) VALUES(5,1);"
             "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(6,5,'Kit',1,'drum');");
-    const std::array files{directory.path()/"kick.wav"};
+    test::TempDirectory library{"sample_slots", "drum-library"};
+    const std::array files{library.path()/"kick.wav"};
     writeSample(files.front());
     const auto drop = [&](int key) { return prepareDrumSamples(*store,1,6,key,files,48000,7,nullptr,40); };
     check(!drop(36).ok && !db.tableExists("rack_drum_chains"), "sample drop cannot upgrade the song format");
@@ -93,6 +102,9 @@ void drumPadSample() {
     const auto inserted = commitSampleAssignment(*store,ready);
     if (!inserted.ok) std::printf("commit pad: %s\n",inserted.error.c_str());
     check(inserted.ok && loaded(), "SC-295: pad drop binds the note, sample and instrument to the new chain");
+    check(db.execAndGet("SELECT count(*) FROM media_files WHERE rel_path LIKE 'audio/%' AND abs_path_hint IS NULL").getInt() == 1 &&
+              std::filesystem::exists(files.front()),
+          "PD-17: the drum pad owns a copy and leaves the library sample in place");
     if (!inserted.ok) return;
     History history(*store);
     check(!commitSampleAssignment(*store,ready).ok && history.undo().ok && empty() && history.redo().ok && loaded(),
@@ -271,6 +283,8 @@ void oneShotLoadDefaults() {
     const auto insert = prepareSampleInstrument(*store, 2, hit, 48000, 1);
     if (!insert.ok) throw std::runtime_error(insert.error);
     check(commitSampleAssignment(*store, insert).ok, "SC-609: drop a drum hit onto a MIDI track");
+    check(store->db().execAndGet("SELECT count(*) FROM media_files WHERE rel_path LIKE 'audio/%'").getInt() == 1,
+          "PD-17: a new sample instrument keeps a local copy");
     const auto id = insert.deviceId;
     auto value = [&](const char* param, double fallback) {
         SQLite::Statement read(db, "SELECT normalized_value FROM plugin_params WHERE device_id=? AND param_id=?");
@@ -318,7 +332,7 @@ void assignmentAndPlayback() {
     const auto file=directory.path()/"sample.wav";writeSample(file);
     auto instance=load();instance->prepare(48000,64);ParamOps glue;check(glue.attach(insert.deviceId,*instance),"existing parameter/state glue attaches sample roles");
     check(std::abs(render(*instance)-0.25f)<1e-6f,"empty slot is identity before assignment");
-    const auto oldHead=OpJournal(*store).headSeq();const auto prepared=prepareSampleAssignment(*store,insert.deviceId,1,file,48000,7);
+    const auto oldHead=OpJournal(*store).headSeq();const auto prepared=prepareSampleAssignment(*store,insert.deviceId,1,file,48000,7,nullptr,{},false);
     if(!prepared.ok)std::printf("prepare: %s\n",prepared.error.c_str());
     check(prepared.ok && prepared.blobs.size()==2 && prepared.requests.size()==3 && OpJournal(*store).headSeq()==oldHead &&
         db.execAndGet("SELECT count(*) FROM media_files").getInt()==0 && db.execAndGet("SELECT count(*) FROM state_blobs").getInt()==0,
@@ -352,7 +366,7 @@ void assignmentAndPlayback() {
     check(History(*store).redo().ok,"sample assignment redo restores content-addressed references");
     for(const auto& request:prepared.requests)if(request.opType=="device.loadState")glue.appliedState(*store,request.payload,2);
     check(std::abs(render(*instance))<1e-6f,"redo restores the sample without file access");
-    writeSample(file);const auto again=prepareSampleAssignment(*store,insert.deviceId,1,file,48000,8);
+    writeSample(file);const auto again=prepareSampleAssignment(*store,insert.deviceId,1,file,48000,8,nullptr,{},false);
     check(again.ok && again.mediaId==prepared.mediaId && again.requests.size()==1,"same media content deduplicates and existing baseline is not repeated");
     auto poolChanged=SnapshotBuilder::fromStore(*store,*first);
     db.exec("UPDATE media_files SET missing=1");auto flagged=SnapshotBuilder::fromStore(*store,*poolChanged);
@@ -398,6 +412,82 @@ void assignmentAndPlayback() {
     }
     check(audio::callbackFileIo.load(std::memory_order_relaxed)==0,"all live processing and undo/redo perform no callback file IO");
 }
+void assignmentCancellation() {
+    test::TempDirectory directory{"sample_slots", "cancel"};
+    StoreError error{};
+    auto store = Store::create(directory.path() / "song.adi", error);
+    if (!store) throw std::runtime_error(toString(error));
+    store->db().exec("INSERT INTO tracks(id,kind,name) VALUES(1,'audio','Audio'),(2,'midi','Keys'),(9,'master','Main')");
+    const auto insert = prepareBuiltinInsert(*store, "org.adidaw.builtin.color-cab", 1);
+    check(commitBuiltinInsert(*store, insert).ok, "insert Color Cab for cancellation check");
+    const auto encoded = directory.path() / "source-8bit.wav";
+    test::writeDecodeFixture(encoded, 4096);
+    std::stop_source midStop;
+    int checkpoints = 0;
+    audio::DecodeCacheHooks hooks{};
+    hooks.checkpoint = [&] { ++checkpoints; midStop.request_stop(); };
+    audio::DecodeCache cancellable(directory.path() / "decoded-cancel", {32u << 20, 0}, hooks);
+    const auto stopped = prepareSampleAssignment(*store, insert.deviceId, 1, encoded, 48000, 10,
+                                                 &cancellable, {}, true, midStop.get_token());
+    check(!stopped.ok && checkpoints == 1 && cancellable.entries().empty(),
+          "prepareSampleAssignment interrupts media::prepareImport decoding when stop_token fires");
+    // Evict the cache right after prepareImport finishes so sample_slots' own cache->playable(source, stop) decodes.
+    {
+        audio::DecodeCache seedCache(directory.path() / "decoded-seed", {32u << 20, 0});
+        OpRequest seedOp;
+        const auto seeded = media::prepareImport(*store, encoded, 10, 10, seedOp, &seedCache);
+        check(seeded.ok && OpJournal(*store).commit(seedOp).ok,
+              "seed existing media row before testing second-stage sample-slot decode cancellation");
+        std::stop_source secondStop;
+        bool evicted = false;
+        int secondCheckpoints = 0;
+        audio::DecodeCacheHooks secondHooks{};
+        secondHooks.checkpoint = [&] {
+            if (evicted) {
+                ++secondCheckpoints;
+                secondStop.request_stop();
+            }
+        };
+        audio::DecodeCache secondCache(directory.path() / "decoded-second", {32u << 20, 0}, secondHooks);
+        test::EvictOnMediaRow traceState{&secondCache, &evicted};
+        struct ClearTrace {
+            sqlite3* handle;
+            ~ClearTrace() { sqlite3_trace_v2(handle, 0, nullptr, nullptr); }
+        } clearTrace{store->db().getHandle()};
+        sqlite3_trace_v2(store->db().getHandle(), SQLITE_TRACE_STMT, test::evictCacheOnMediaRow, &traceState);
+        const auto stoppedSecond = prepareSampleAssignment(*store, insert.deviceId, 1, encoded, 48000, 11,
+                                                           &secondCache, {}, true, secondStop.get_token());
+        check(!stoppedSecond.ok && evicted && secondCheckpoints == 1 && secondCache.entries().empty(),
+              "prepareSampleAssignment interrupts second-stage cache->playable(source, stop) mid-decode");
+    }
+    {
+        std::stop_source instStop;
+        int instCheckpoints = 0;
+        audio::DecodeCacheHooks instHooks{};
+        instHooks.checkpoint = [&] { ++instCheckpoints; instStop.request_stop(); };
+        audio::DecodeCache instCache(directory.path() / "decoded-inst", {32u << 20, 0}, instHooks);
+        const auto stoppedInstrument = prepareSampleInstrument(*store, 2, encoded, 48000, 12,
+                                                               &instCache, 0, "org.adidaw.builtin.oneshot",
+                                                               true, instStop.get_token());
+        check(!stoppedInstrument.ok && instCheckpoints == 1 && instCache.entries().empty(),
+              "prepareSampleInstrument interrupts non-native decoding mid-decode");
+    }
+    {
+        if (!test::installDrumChains(*store)) throw std::runtime_error("missing Drum Rack tables");
+        store->db().exec("INSERT INTO device_chains(id,track_id) VALUES(50,2);"
+                         "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(60,50,'Kit',1,'drum');");
+        std::stop_source drumStop;
+        int drumCheckpoints = 0;
+        audio::DecodeCacheHooks drumHooks{};
+        drumHooks.checkpoint = [&] { ++drumCheckpoints; drumStop.request_stop(); };
+        audio::DecodeCache drumCache(directory.path() / "decoded-drum", {32u << 20, 0}, drumHooks);
+        const std::array files{encoded, encoded};
+        const auto stoppedDrum = prepareDrumSamples(*store, 2, 60, 36, files, 48000, 13,
+                                                    &drumCache, 0, false, true, drumStop.get_token());
+        check(!stoppedDrum.ok && drumCheckpoints == 1 && drumCache.entries().empty(),
+              "prepareDrumSamples interrupts non-native decoding mid-decode");
+    }
+}
 #endif
 void callbackRefusal() {
     bool refused=false;audio::CallbackScope callback;
@@ -411,5 +501,6 @@ drumPadSample();
 drumKitSamples();
 oneShotLoadDefaults();
 assignmentAndPlayback();
+assignmentCancellation();
 #endif
 callbackRefusal();}catch(const std::exception& exception){countAllocations=false;check(false,exception.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

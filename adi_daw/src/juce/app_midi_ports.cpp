@@ -387,7 +387,7 @@ void MidiPortHost::refresh() {
         auto listed = fixedPorts_;
         const auto record = reconciled(listed);
         for (auto &p : listed)
-            p.switches = midiPortSwitches(record, p.id);
+            p.switches = midiPortSwitches(record, p.id, p.name);
         sortPorts(listed);
         const bool outputsChanged = refreshOutputs(listed, fixedOutput_);
         const bool changed = outputsChanged || listed.size() != ports_.size() ||
@@ -430,7 +430,7 @@ void MidiPortHost::refresh() {
     }
     const auto record = reconciled(listed);
     for (auto &p : listed)
-        p.switches = midiPortSwitches(record, p.id);
+        p.switches = midiPortSwitches(record, p.id, p.name);
     sortPorts(listed);
     bool changed = listed.size() != ports_.size();
     bool changedInputConnections = false;

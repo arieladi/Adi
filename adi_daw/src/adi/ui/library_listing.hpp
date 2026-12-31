@@ -13,6 +13,7 @@
 #include <set>
 #include <stop_token>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 namespace adi::ui {
@@ -148,16 +149,44 @@ inline std::optional<LibraryFile::Kind> libraryFileKind(const std::filesystem::p
 // scopes this listing. It is never registered as a volume or used to reuse the index's cached hashes.
 inline std::vector<LibraryFile> readUnindexedPlace(LibraryPlace &place, std::stop_token stop) {
     namespace fs = std::filesystem;
+    const auto skipEntry = [](const std::error_code &ec, const char *operation, const fs::path &path) {
+        if (!ec)
+            return false;
+        if (ec == std::errc::no_such_file_or_directory || library::detail::isScanAccessDenied(ec))
+            return true;
+        throw fs::filesystem_error(operation, path, ec);
+    };
     std::vector<LibraryFile> files;
     std::vector<fs::path> directories;
-    for (fs::recursive_directory_iterator it(place.root), end; it != end && !stop.stop_requested(); ++it) {
-        const auto status = it->symlink_status();
-        if (fs::is_directory(status))
-            directories.push_back(it->path().lexically_relative(place.root));
-        else if (fs::is_regular_file(status)) {
-            if (const auto kind = libraryFileKind(it->path())) {
-                files.push_back({media::pathUtf8(it->path().filename()), it->path(), place.volumeId, *kind});
-                readLibraryFileFacts(files.back(), *it);
+    std::vector<fs::directory_iterator> stack;
+    stack.emplace_back(place.root);
+    const fs::directory_iterator end;
+    while (!stack.empty() && !stop.stop_requested()) {
+        auto &parent = stack.back();
+        if (parent == end) {
+            stack.pop_back();
+            continue;
+        }
+        const auto entry = *parent;
+        std::error_code ec;
+        parent.increment(ec);
+        if (stack.size() == 1 && library::detail::isScanAccessDenied(ec))
+            throw fs::filesystem_error("read directory", place.root, ec);
+        (void)skipEntry(ec, "read directory", entry.path().parent_path());
+        const auto status = entry.symlink_status(ec);
+        if (skipEntry(ec, "file status", entry.path()))
+            continue;
+        if (fs::is_directory(status)) {
+            fs::directory_iterator child(entry.path(), ec);
+            if (!skipEntry(ec, "open directory", entry.path())) {
+                directories.push_back(entry.path().lexically_relative(place.root));
+                if (child != end)
+                    stack.push_back(std::move(child));
+            }
+        } else if (fs::is_regular_file(status)) {
+            if (const auto kind = libraryFileKind(entry.path())) {
+                files.push_back({media::pathUtf8(entry.path().filename()), entry.path(), place.volumeId, *kind});
+                readLibraryFileFacts(files.back(), entry);
             }
         }
     }
