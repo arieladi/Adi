@@ -2816,7 +2816,7 @@ void AdiRootComponent::frame() noexcept {
     if (selectionGeneration_ != session_.generation()) {
         selectionGeneration_ = session_.generation();
         arrangement.geometry.selection = session_.selection();
-        watchSelectedFreeze();
+        (void)0;
         dirty_.mark(DirtySet::Layout);
     }
     const bool envelopesLocked = commands_.envelopesLocked();
@@ -3968,7 +3968,7 @@ void AdiRootComponent::refreshSelectionArming() {
                           ((mode == AppCommands::SelectionArm::All && armable(*track)) ||
                            (mode == AppCommands::SelectionArm::Midi && isMidiTrack(*track)));
     changeSelectionArming(eligible ? track->id : 0);
-    watchSelectedFreeze();
+    (void)0;
 }
 void AdiRootComponent::watchSelectedFreeze() {
     const auto selected = session_.selection().track;

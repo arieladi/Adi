@@ -45315,6 +45315,51 @@ void unfreezeSelectedTrackArms(AppCommands &commands, const std::filesystem::pat
     check(step(AppCommands::Redo) && !frozen(4) && shown(4) && stored(4) == 0,
           "29 December: after a view change on another track, Redo of Unfreeze arms the selected 3 Audio");
 
+    // PROBE A: Undo History jump to the step before the freeze, chosen after a view change on 4 Audio.
+    {
+        check(freeze(4), "PROBE A frozen");
+        select(5);
+        check(renameOther("Probe A"), "PROBE A rename");
+        select(4);
+        const auto timeline = root.undoHistory.read();
+        std::int64_t target = -1;
+        bool seenFreeze = false, seenRename = false;
+        for (const auto &entry : timeline.steps) {
+            if (!entry.applied) continue;
+            if (!seenRename) { seenRename = true; continue; }       // the rename
+            if (!seenFreeze) { seenFreeze = true; continue; }       // the freeze
+            target = entry.step.txnId;
+            break;
+        }
+        const bool restored = target > 0 && root.undoHistory.restore(target);
+        document->synchronise();
+        frame();
+        std::printf("PROBE A history jump: target=%lld restored=%d frozen=%d shown=%d stored=%d err=%s\n",
+                    static_cast<long long>(target), restored, frozen(4), shown(4), stored(4), root.error().c_str());
+    }
+    // PROBE B: freeze while 3 Audio is selected, select 4 Audio (no view change), Undo of Freeze restores
+    // the selection to 3 Audio and unfreezes it.
+    {
+        select(4);
+        check(freeze(4), "PROBE B frozen");
+        select(5);
+        const bool ok = step(AppCommands::Undo);
+        std::printf("PROBE B undo restores selection: ok=%d sel=%lld frozen=%d shown4=%d shown5=%d\n", ok,
+                    static_cast<long long>(document->sessionState().selection().track), frozen(4), shown(4), shown(5));
+    }
+    // PROBE C: Unfreeze through the application command (menu bar / key), after a view change on 4 Audio.
+    {
+        check(freeze(4), "PROBE C frozen");
+        select(5);
+        check(renameOther("Probe C"), "PROBE C rename");
+        select(4);
+        root.arrangement.geometry.selection.track = 4;
+        const bool ok = root.command(AppCommands::FreezeTrack);
+        document->synchronise();
+        frame();
+        std::printf("PROBE C unfreeze command id: ok=%d frozen=%d shown=%d err=%s\n", ok, frozen(4), shown(4), root.error().c_str());
+    }
+
     prefs.set("record.autoArmOnSelect", saved, {}, error);
     commands.reload();
     document->release();
