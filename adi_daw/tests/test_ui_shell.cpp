@@ -36557,6 +36557,25 @@ void clipWarpSwitchWithOnsets(AppCommands &commands, const std::filesystem::path
                 root.frame();
             }
             range(0, 0);
+            {
+                std::vector<engine::Event> midiEvents;
+                root.sendComputerMidi = [&](const engine::Event &event) { midiEvents.push_back(event); };
+                if (!root.computerMidiEnabled())
+                    root.command(AppCommands::ComputerMidiKeyboard);
+                sample.time.zoom(2., 100.);
+                const auto zoomedScale = sample.time.scale;
+                check(key('w') && key('h') && midiEvents.size() == 2 &&
+                          midiEvents[0].type == engine::EventType::NoteOn && midiEvents[0].dim == 61 &&
+                          midiEvents[1].type == engine::EventType::NoteOn && midiEvents[1].dim == 69 &&
+                          sample.time.scale == zoomedScale,
+                      "SC-1720: Computer MIDI Keyboard claims W and H before Sample Editor zoom");
+                check(key('w', juce::ModifierKeys::shiftModifier) && sample.time.left == 0. &&
+                          sample.time.scale < zoomedScale && midiEvents.size() == 2,
+                      "SC-1720: Shift+W reaches Sample Editor width fit while Computer MIDI Keyboard is on");
+                if (root.computerMidiEnabled())
+                    root.command(AppCommands::ComputerMidiKeyboard);
+                root.sendComputerMidi = {};
+            }
             sample.time.grid = savedGrid;
         }
         if (quantized) {

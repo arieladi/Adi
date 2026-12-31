@@ -4763,34 +4763,32 @@ void SampleEditor::visibilityChanged() {
         drag_ = Drag::None;
 }
 bool SampleEditor::keyPressed(const juce::KeyPress &key) {
-    const auto code = key.getKeyCode();
-    if (code == juce::KeyPress::escapeKey && cancelMarkerDrag())
+    if (key.getKeyCode() == juce::KeyPress::escapeKey && cancelMarkerDrag())
         return true;
-    const bool erase =
-        panel.root.commands().manager.getKeyMappings()->findCommandForKeyPress(key) == AppCommands::DeleteTrack;
-    if ((erase || key == juce::KeyPress::deleteKey || key == juce::KeyPress::backspaceKey) && deleteWarpMarker())
+    if (panel.root.playComputerMidiKey(key))
+        return true;
+    const auto k = panel.root.computerMidiShortcut(key);
+    const auto mapped = panel.root.commands().manager.getKeyMappings()->findCommandForKeyPress(k);
+    if ((mapped == AppCommands::DeleteTrack || k == juce::KeyPress::deleteKey || k == juce::KeyPress::backspaceKey) &&
+        deleteWarpMarker())
         return true;
     // SC-682: Delete is the editor's while it has the keyboard, as in the Note Editor. With no Warp
     // marker chosen it does nothing, and never deletes the open clip.
-    if (erase)
+    if (mapped == AppCommands::DeleteTrack)
         return true;
-    const auto mods = key.getModifiers();
+    const auto code = k.getKeyCode();
+    const auto mods = k.getModifiers();
     if ((code == juce::KeyPress::leftKey || code == juce::KeyPress::rightKey) &&
         (!mods.isAnyModifierKeyDown() || mods.getRawFlags() == juce::ModifierKeys::commandModifier))
         return warpMarkerKey(code == juce::KeyPress::rightKey, mods.isCommandDown());
-    if (!mods.isAnyModifierKeyDown() && (code == 'w' || code == 'W'))
-        return command(AppCommands::OptimizeWidth);
-    if (!mods.isAnyModifierKeyDown() && (code == 'h' || code == 'H'))
-        return command(AppCommands::OptimizeHeight);
+    if (mapped == AppCommands::OptimizeWidth || mapped == AppCommands::OptimizeHeight ||
+        mapped == AppCommands::ZoomToSelection || mapped == AppCommands::ZoomBack)
+        return command(mapped);
     if (!mods.isCommandDown() && !mods.isAltDown() && (code == '+' || code == '=' || code == '-'))
         return command(code == '-' ? AppCommands::TimeZoomOut : AppCommands::TimeZoomIn);
-    if (!mods.isAnyModifierKeyDown() && (code == 'z' || code == 'Z'))
-        return command(AppCommands::ZoomToSelection);
-    if (!mods.isAnyModifierKeyDown() && (code == 'x' || code == 'X'))
-        return command(AppCommands::ZoomBack);
-    if (key == juce::KeyPress('i', juce::ModifierKeys::commandModifier, 0))
+    if (k == juce::KeyPress('i', juce::ModifierKeys::commandModifier, 0))
         return command(AppCommands::InsertSilence);
-    if (key == juce::KeyPress('u', juce::ModifierKeys::commandModifier, 0))
+    if (k == juce::KeyPress('u', juce::ModifierKeys::commandModifier, 0))
         return command(AppCommands::Quantize);
     return false;
 }
