@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/mix_function_edit.hpp"
+#include "adi/builtin_catalog.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/row_ids.hpp"
 #include "adi/store.hpp"
@@ -157,18 +158,27 @@ PreparedFunctionEdit prepareFunctionMove(Store &store, std::int64_t device, std:
             edit.chainId = destination.getColumn(0).getInt64();
         } else edit.chainId = rootChain(db, track);
         if (!edit.chainId || owner(db, edit.chainId) != track) throw std::runtime_error("destination belongs to another channel");
+        SQLite::Statement parentRack(db, "SELECT d.rack_kind FROM device_chains c "
+                                         "JOIN devices d ON d.id=c.parent_device_id WHERE c.id=?");
+        parentRack.bind(1, edit.chainId);
+        if (parentRack.executeStep() && !parentRack.getColumn(0).isNull() &&
+            parentRack.getColumn(0).getString() == "midi_effect")
+            throw std::runtime_error("Mix View functions are audio effects and cannot move into a MIDI Effect Rack.");
         if (before == device) { edit.ok = true; return edit; }
-        auto from = chainOrder(db, sourceChain);
-        auto to = edit.chainId == sourceChain ? from : chainOrder(db, edit.chainId);
+        auto from = adi::detail::deviceChainOrder(db, sourceChain);
+        auto to = edit.chainId == sourceChain ? from : adi::detail::deviceChainOrder(db, edit.chainId);
         const auto originalTo = to;
         std::erase_if(from, [device](const auto &d) { return d.id == device; });
         std::erase_if(to, [device](const auto &d) { return d.id == device; });
         auto insertion = to.end();
         if (before) insertion = std::find_if(to.begin(), to.end(), [&](const auto &d) { return d.id == *before; });
         if (before && insertion == to.end()) throw std::runtime_error("destination device changed");
+        const auto requested = static_cast<std::size_t>(insertion - to.begin());
+        const auto clamped = adi::detail::deviceInsertPosition(to, adi::detail::DeviceRole::AudioEffect, requested);
         const auto old = std::find_if(originalTo.begin(), originalTo.end(), [device](const auto &d) { return d.id == device; });
-        const auto moved = old == originalTo.end() ? OrderedDevice{device, 0, info} : *old;
-        to.insert(insertion, moved);
+        const auto moved = old == originalTo.end()
+            ? adi::detail::ChainDevice{device, 0, adi::detail::DeviceRole::AudioEffect, false} : *old;
+        to.insert(to.begin() + static_cast<std::ptrdiff_t>(clamped), moved);
         if (edit.chainId == sourceChain && std::equal(to.begin(), to.end(), originalTo.begin(), originalTo.end(),
                 [](const auto &a, const auto &b) { return a.id == b.id; })) { edit.ok = true; return edit; }
         const std::string label = "Move " + std::string(info->name) + " Function";
