@@ -4180,6 +4180,26 @@ CLAIMED SC-1650, core-1, 31 December 2026. Plan 50 lines on codex/notes-and-take
 CLAIMED SC-1651, core-1, 31 December 2026. Plan 305 lines on codex/notes-and-takes.
 CLAIMED SC-1652, core-1, 31 December 2026. Plan 80 lines on codex/notes-and-takes.
 
+- SC-1640 345dc3bad · refuseReboundRecoveryFile passed · planned 225 lines, final +122/-24.
+- SC-1641 a8616ccd6 · mixedLinearTake passed · planned 45 lines, final +45/-0.
+- SC-1642 8d065a789 · recoverInterruptedLoop passed · planned 55 lines, final +43/-5.
+- SC-1643 aa69099ef · recoveredTakeKeepsItsGaps passed · planned 195 lines, final +163/-13.
+- SC-1644 8d065a789 · recoverSongDelay passed · planned 65 lines, final +58/-2.
+- SC-1645 d71aa34eb · delayedReleaseSurvivesRebuild passed · planned 355 lines, final +260/-12.
+- SC-1646 17c975308 + fixture 9eb5accab · failedRefreshPreservesFrozenState passed · planned 155 lines, final +104/-36.
+- SC-1647 17c975308 · testFailedRebuildRestoresOwnerBindings passed · planned 145 lines, final +200/-73.
+- SC-1648 a8616ccd6 · midiOverdub passed · planned 60 lines, final +50/-0.
+- SC-1649 d71aa34eb · testComputeSplitsPreservesEventOrigins passed · planned 125 lines, final +99/-2.
+- SC-1650 f7ffa2489 · punchCapturesOnlyTheBrace passed · planned 50 lines, final +40/-2.
+- SC-1651 959d0751c · testGlideSpansFullBlockAcrossSubBlockSplits passed · planned 305 lines, final +177/-17.
+- SC-1652 40b807092 · recoveryWarningsAppendInsteadOfOverwrite passed · planned 80 lines, final +70/-7.
+
+Tests db57243d4, portable frozen group fixture 9eb5accab. Full Linux 446 passed and Mac 473 passed, one optional skip each at 9eb5accab. Windows there failed history timing and control connection before slot reassignment. Merged landing 41's control test correction at 31ebff72d. Rechecked the changed test on Linux and Mac. Both earlier Windows failures passed in the new full run.
+
+Windows full 31ebff72d FAILED. Six validators passed. Core 441 passed, 2 failed, 1 skipped (optional loudness) of 444. UI 18/18, export 4/4, plug-in 4/4 passed. All seven changed suites and gesture playback passed. In the same build slot, on the same commit and tree, each failing suite ran alone three times with the original checks. adi_consent_tests dropped concurrent approvals in the full run (1/84 in 0.67 s), then passed 84/84 three times (0.32, 0.31, 0.46 s). adi_ui_document_tests_render stalled during SC-697 Bounce preparation for 30.010821 s (1/208 in 493.54 s). Reruns passed (281.81 s), failed a different check (Freeze host handoff, 1/208 in 157.22 s) and passed (409.73 s). The identical host handoff assertion failed on origin/main ab05b07d4 (1/208 in 377.67 s). The original bounce failure did not recur.
+
+For win: codex/notes-and-takes at 31ebff72d is ready. Manual cloud hydration, system compression and physical remounts untested. Wider device lifecycle rollback deferred in DF-E102a.
+
 ## Essential extensions · repairs · 2026-12-31
 
 CLAIMED SC-739, repairs, 2026-12-31 · codex/required-extension on #1023. Check the read-only notice and Save As when an essential extension cannot be read. Preserve normal Save As for protected files and the rules for future minor versions. Plan 23 source and 52 test lines.
