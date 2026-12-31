@@ -14083,6 +14083,41 @@ void waveformLoopRepeats(const std::filesystem::path &dir) {
         const auto prepared = complexFrame();
         check(forward && near(*forward, 36100) && prepared && near(*prepared, 72099),
               "SC-728: a forward Complex loop streams in ticks, a reversed render keeps its physical loop");
+        complex.audio->reverse = false;
+        for (const auto *name : {"complex", "complexPro", "tones"}) {
+            complex.audio->warpMode = name;
+            complex.audio->transposeSemis = 12.;
+            const auto limit = complexFrame();
+            complex.audio->transposeSemis = 14.;
+            const ui::ClipSourceMap outside(complex, snapshot->tempo.get(), 48000);
+            const auto wrapped = outside.frameAt(7 * beat / 2);
+            check(limit && near(*limit, 36100) && wrapped && near(*wrapped, 24100) &&
+                      outside.framesAcross(13 * beat / 4, 15 * beat / 4).repeats,
+                  "SC-1740: a pitch ratio of two streams but a higher ratio puts a physical seam at beat 3.5");
+        }
+        complex.audio->transposeSemis = 0.;
+        complex.audio->warpMode = "complex";
+        auto changed = *snapshot->tempo;
+        const auto changedFrame = [&] {
+            return ui::ClipSourceMap(complex, &changed, 48000).frameAt(7 * beat / 2);
+        };
+        changed.events.back().bpm = 55.;
+        const auto slow = changedFrame();
+        changed.events.back().bpm = 250.;
+        const auto fast = changedFrame();
+        check(slow && near(*slow, 100. + 24000. * 12. / 11.) && fast && near(*fast, 24100. + 24000. * .24),
+              "SC-1740: both stretch limits use the prepared clock across the tempo change");
+        complex.audio->formantShift = 37.;
+        const auto shifted = complexFrame();
+        complex.audio->formantShift = 0.;
+        complex.audio->mediaInfo->channels = 65;
+        const auto manyChannels = complexFrame();
+        check(shifted && near(*shifted, 24100) && manyChannels && near(*manyChannels, 24100),
+              "SC-1740: unsupported formant or channel count falls back to the physical loop");
+        complex.audio->mediaInfo->channels = 1;
+        complex.audio->warpMode = "future_mode";
+        const auto unknown = complexFrame();
+        check(unknown && near(*unknown, 24100), "SC-1740: an unknown mode cannot select a streaming clock");
         const auto middle = map.framesAcross(13 * beat / 4, 15 * beat / 4);
         check(!middle.repeats && near(middle.first.from, 30100) && near(middle.first.to, 42100),
               "SC-728: waveform, volume and fade previews have no false seam halfway through a slower beat");
