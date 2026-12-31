@@ -532,6 +532,9 @@ void testWire() {
           "no jsonrpc: invalid, answered to its id");
     check(parseMessage(R"({"jsonrpc":"2.0","id":null,"method":"m"})").error.code == errc::InvalidRequest,
           "a null id is refused (MCP)");
+    const auto longId = parseMessage(R"({"jsonrpc":"2.0","id":")" + std::string(300, 'x') + R"(","method":"m"})");
+    check(longId.kind == Incoming::Kind::Invalid && longId.error.code == errc::InvalidRequest && longId.id.is_null(),
+          "an oversized string id is refused without echoing it back");
     check(parseMessage(R"([{"jsonrpc":"2.0","id":1,"method":"m"}])").error.code == errc::InvalidRequest,
           "a batch is refused");
     check(parseMessage("{nope").error.code == errc::ParseError, "not JSON: a parse error");

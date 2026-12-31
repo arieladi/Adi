@@ -98,6 +98,15 @@ class Store;
 }
 
 namespace adi::ui {
+inline bool changesRouting(const OpRequest& r) {
+    return r.opType == "device.move" || r.opType == "device.setEnabled" ||
+           r.opType == "routing.connect" || r.opType == "routing.disconnect" ||
+           r.opType == "routing.setEnabled" || r.opType == "routing.setSendTap" ||
+           r.opType == "routing.setTrackAudioInput" || r.opType == "routing.setTrackAudioOutputMode" ||
+           r.opType == "routing.setKeyTap" || r.opType == "chain.setDrumSend" ||
+           r.opType == "return.setSendTap" || r.opType == "track.setParent";
+}
+
 struct HistorySnapshotTarget { std::int64_t id; };
 struct HistoryHeadTarget { std::optional<std::int64_t> seq; };
 struct HistoryKeptRedoTarget { std::int64_t id; };
@@ -510,14 +519,6 @@ private:
     }
 
     bool attachRoutingValidation(std::span<const OpRequest> batch, CommitOptions& options) const {
-        const auto changesRouting = [](const OpRequest& r) {
-            return r.opType == "device.move" || r.opType == "device.setEnabled" ||
-                   r.opType == "routing.connect" || r.opType == "routing.disconnect" ||
-                   r.opType == "routing.setEnabled" || r.opType == "routing.setSendTap" ||
-                   r.opType == "routing.setTrackAudioInput" || r.opType == "routing.setTrackAudioOutputMode" ||
-                   r.opType == "routing.setKeyTap" || r.opType == "chain.setDrumSend" ||
-                   r.opType == "return.setSendTap" || r.opType == "track.setParent";
-        };
         if (!validateRouting_ || std::none_of(batch.begin(), batch.end(), changesRouting)) return false;
         // A sealed batch cannot accept an extra hook. The document checks
         // the candidate of a prepared device key before submitting it.

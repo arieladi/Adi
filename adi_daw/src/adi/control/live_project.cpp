@@ -3,13 +3,112 @@
 #include "adi/control/live_project.hpp"
 
 #include "adi/control/headless_project.hpp"
+#include "adi/engine/plan.hpp"
+#include "adi/store_rows.hpp"
 #include "adi/ui/project_document.hpp"
+#include "adi/ui/op_submitter.hpp"
 
+#include <SQLiteCpp/SQLiteCpp.h>
+
+#include <algorithm>
+#include <cstdint>
 #include <utility>
 
 namespace adi::control {
 namespace {
 constexpr const char* kClosed = "the project is no longer open at this location";
+constexpr const char* kActiveDragRefusal = "Finish the active drag or control edit before applying changes.";
+constexpr const char* kActiveRecordingOrRenderRefusal =
+    "Finish the active recording or track render before applying changes.";
+constexpr const char* kStopPlaybackFirst = "Stop playback first.";
+
+bool trackOrLineageFrozen(SQLite::Database& db, std::int64_t track, bool includeChildren = true) {
+    SQLite::Statement read(
+        db, "WITH RECURSIVE "
+            "down(id) AS (SELECT ?1 WHERE ?2 UNION SELECT t.id FROM tracks t JOIN down d ON t.parent_id=d.id), "
+            "up(id) AS (SELECT ?1 UNION SELECT t.parent_id FROM tracks t JOIN up u ON t.id=u.id "
+            "WHERE t.parent_id IS NOT NULL) "
+            "SELECT EXISTS(SELECT 1 FROM frozen_renders WHERE track_id IN "
+            "(SELECT id FROM down UNION SELECT id FROM up))");
+    read.bind(1, track);
+    read.bind(2, includeChildren ? 1 : 0);
+    return read.executeStep() && read.getColumn(0).getInt() != 0;
+}
+
+bool moveTouchesFrozen(SQLite::Database& db, const Payload& move) {
+    for (const char* key : {"id", "parent"}) {
+        if (const auto field = move.find(key);
+            field != move.end() && field->is_number_integer() &&
+            trackOrLineageFrozen(db, field->get<std::int64_t>()))
+            return true;
+    }
+    return false;
+}
+
+bool touchesFrozenTrack(SQLite::Database& db, const agent::Changeset& changeset) {
+    try {
+        if (!db.tableExists("frozen_renders") ||
+            db.execAndGet("SELECT EXISTS(SELECT 1 FROM frozen_renders)").getInt() == 0)
+            return false;
+        for (const auto& op : changeset.ops) {
+            if (op.opType == "track.setFreeze" || op.opType == "group.setFreezeScope") return true;
+            if (op.opType == "track.create") {
+                // A new sibling of a frozen track leaves that track intact.
+                const auto parent = op.payload.find("parent");
+                if (parent != op.payload.end() && parent->is_number_integer() &&
+                    trackOrLineageFrozen(db, parent->get<std::int64_t>(), false))
+                    return true;
+            } else if (op.opType == "track.delete") {
+                if (const auto id = op.payload.find("id");
+                    id != op.payload.end() && id->is_number_integer() &&
+                    trackOrLineageFrozen(db, id->get<std::int64_t>()))
+                    return true;
+            } else if (op.opType == "track.setParent") {
+                if (moveTouchesFrozen(db, op.payload)) return true;
+                if (const auto peers = op.payload.find("companions"); peers != op.payload.end() && peers->is_array()) {
+                    for (const auto& peer : *peers) {
+                        if (peer.is_object() && moveTouchesFrozen(db, peer)) return true;
+                    }
+                }
+            } else if (op.opType == "arranger.splice" || op.opType == "capture.sessionPerformance") {
+                if (const auto changes = op.payload.find("changes"); changes != op.payload.end() && changes->is_array()) {
+                    for (const auto& change : *changes) {
+                        if (!change.is_object()) continue;
+                        const auto table = change.find("table");
+                        if (table != change.end() && table->is_string() &&
+                            (table->get_ref<const std::string&>() == "frozen_renders" ||
+                             table->get_ref<const std::string&>() == "frozen_groups" ||
+                             table->get_ref<const std::string&>() == "tracks"))
+                            return true;
+                    }
+                }
+            }
+        }
+    } catch (...) {
+        return true;
+    }
+    return false;
+}
+
+agent::CandidateValidator routingValidator(ui::ProjectDocument& document, const agent::Changeset& changeset) {
+    if (std::none_of(changeset.ops.begin(), changeset.ops.end(), ui::changesRouting)) return {};
+    auto prior = engine::planGraph(rows::readModel(document.store())).problems;
+    return [&document, prior = std::move(prior)](const rows::Model& candidate, std::string& error) {
+        const auto plan = engine::planGraph(candidate);
+        if (plan.cycle) {
+            error = "That edit would create a routing loop.";
+            return false;
+        }
+        for (const auto& problem : plan.problems) {
+            if (std::find(prior.begin(), prior.end(), problem) == prior.end()) {
+                error = problem;
+                return false;
+            }
+        }
+        // Devices inserted in this transaction have no live input yet.
+        return document.session().validateRouting(candidate, error, true);
+    };
+}
 }
 
 LiveProject::LiveProject(ui::ProjectDocument& document, std::shared_ptr<HeadlessProject> reader)
@@ -59,7 +158,22 @@ std::optional<std::int64_t> LiveProject::head(std::string& error) {
 std::string LiveProject::fileSchema() { return live() ? reader_->fileSchema() : std::string{}; }
 
 agent::Preview LiveProject::preview(const agent::Changeset& changeset, const agent::Limits& limits) {
-    if (auto* document = ownerDocument()) return agent::preview(document->store(), changeset, limits);
+    if (auto* document = ownerDocument()) {
+        if (document->exporting()) {
+            agent::Preview result;
+            result.refusal = agent::Refusal::ReadOnly;
+            result.error = kExportEditRefusal;
+            return result;
+        }
+        try {
+            return agent::preview(document->store(), changeset, limits, routingValidator(*document, changeset));
+        } catch (const std::exception& e) {
+            agent::Preview result;
+            result.refusal = agent::Refusal::Invalid;
+            result.error = e.what();
+            return result;
+        }
+    }
     agent::Preview result;
     result.refusal = agent::Refusal::ReadOnly;
     result.error = kClosed;
@@ -76,13 +190,26 @@ agent::ApplyResult LiveProject::applyChangeset(const agent::Changeset& changeset
     auto* document = ownerDocument();
     if (!document) return {false, agent::Refusal::ReadOnly, kClosed};
     if (document->exporting()) return {false, agent::Refusal::ReadOnly, kExportEditRefusal};
+    if (document->recording() || document->landingTake() || document->trackRenderRunning())
+        return {false, agent::Refusal::ReadOnly, kActiveRecordingOrRenderRefusal};
+    if (document->mixerDragging() || document->hasPendingParameterGestures())
+        return {false, agent::Refusal::ReadOnly, kActiveDragRefusal};
+    if (document->playbackHoldsFreeze() && touchesFrozenTrack(document->store().db(), changeset))
+        return {false, agent::Refusal::ReadOnly, kStopPlaybackFirst};
+
+    agent::CandidateValidator validateRouting;
+    try {
+        validateRouting = routingValidator(*document, changeset);
+    } catch (const std::exception& e) {
+        return {false, agent::Refusal::Invalid, e.what()};
+    }
 
     ui::OpSubmitter submitter(document->store(), document->view(), Actor::Agent, changeset.actorDetail);
     submitter.followOverrides(document->session().overriddenLanes());
     agent::ApplyResult applied;
     try {
         (void)submitter.commitPrepared([&](Store& store, Actor) {
-            applied = agent::apply(store, changeset, limits);
+            applied = agent::apply(store, changeset, limits, validateRouting);
             CommitResult journal;
             journal.ok = applied.ok;
             journal.txnId = applied.txnId;
@@ -92,6 +219,15 @@ agent::ApplyResult LiveProject::applyChangeset(const agent::Changeset& changeset
     } catch (...) {
         // A failed view refresh cannot turn a durable commit into a refusal.
         if (!applied.ok) throw;
+    }
+    if (applied.ok) {
+        try {
+            if (!document->synchronise())
+                applied.error = "Edit saved, but playback could not update. " + document->error();
+        } catch (...) {
+            // The durable transaction must never be retried as a refusal.
+            applied.error = "Edit saved, but playback could not update.";
+        }
     }
     return applied;
 }
