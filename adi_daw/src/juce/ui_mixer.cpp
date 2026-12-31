@@ -2365,7 +2365,7 @@ void MixerStrip::trackTitleMenu(juce::Point<int> where) {
     focusIfShowing(*this);
     panel_.root.publishSelection(AdiRootComponent::SelectionOrigin::Mixer);
     view.changed();
-    panel_.showContextMenu(view.headerMenu(track), where);
+    panel_.showContextMenu(view.headerMenu(track, true), where);
 }
 void MixerStrip::selectTitle(std::int64_t track) {
     auto &selection = panel_.root.arrangement.geometry.selection;

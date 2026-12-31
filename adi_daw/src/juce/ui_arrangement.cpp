@@ -4142,7 +4142,7 @@ bool ArrangementView::deleteTakeHeader() {
 namespace {
 juce::String automationChooserLabel(const AutomationTarget &target, bool device);
 }
-juce::PopupMenu ArrangementView::headerMenu(std::int64_t contextTrack) {
+juce::PopupMenu ArrangementView::headerMenu(std::int64_t contextTrack, bool fromMixer) {
     auto &commands = root.commands();
     commands.activate(root);
     juce::PopupMenu menu;
@@ -4206,7 +4206,9 @@ juce::PopupMenu ArrangementView::headerMenu(std::int64_t contextTrack) {
     };
     if (mainTrack) {
         menu.addCommandItem(&commands.manager, AppCommands::InsertReturnTrack);
-        addAutomationMenu();
+        // Main's mixer title keeps its short menu even while Arrangement shows automation.
+        if (!fromMixer && root.automationMode())
+            addAutomationMenu();
         menu.addSeparator();
         addColours();
         return menu;

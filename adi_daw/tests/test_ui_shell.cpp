@@ -52741,6 +52741,9 @@ void songTempoEnvelope(AppCommands &commands, const std::filesystem::path &dir) 
         if (item.text == "Global Groove Amount" && item.isEnabled)
             chooseGroove = item.action;
     }
+    const auto mixerTitle = root.arrangement.headerMenu(1, true);
+    for (juce::PopupMenu::MenuItemIterator it(mixerTitle); it.next();)
+        check(it.getItem().text != "Show Automation", "SC-623: Main mixer title stays short in Automation Mode");
     const auto mainHeaderMenu = root.arrangement.headerMenu(1);
     bool headerHasAmount = false;
     for (juce::PopupMenu::MenuItemIterator it(mainHeaderMenu, true); it.next();)
