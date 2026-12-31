@@ -4039,3 +4039,17 @@ For win: codex/sc770-sample-keys at e3c5f8b19 is ready against ab05b07d4. This i
 ## MIDI arrival timing and releasing latched notes · Codex Pro recorder · 31 December 2026
 CLAIMED SC-761, recorder, 2026-12-31 · Preserve monitored arrival spacing in recorded takes after late delivery without moving live playback into the past. Plan +170 / -10.
 CLAIMED SC-753, recorder, 2026-12-31 · Release latched Note Length voices on the Latch off edge. Check both triggers and subsequent notes. Plan +95 / -8. SC-1009 covers silent releases with Latch on, retain that case at landing.
+
+## Browser category checks · l-builder-d · 31 December 2026
+
+SC-762 · `grooveSidebar`. Planned 15 source and 40 test lines. Final source +10/-2 and tests +66. Grooves stays in Categories across library refreshes. Selection, rename, hide and reload retain the correct label and Place.
+
+SC-763 · `browserRoster`, `grooveSidebar` and `browserLabelEditing`. Planned 75 source and 105 test lines. Final source +57/-18 and tests +67/-5. Clips searches saved clips. Sounds lists instrument presets and follows the plug-in scan. All keeps effect presets, lists devices before files and includes Grooves. The rename shortcut works on built-in categories.
+
+Focused checks failed 5 of 1,486 and then passed 1,486 of 1,486 for SC-762. SC-763 failed 7 of 1,492 and then passed 1,495 of 1,495.
+
+After merging #1023 the full Windows run passed with warnings as errors. Six validators, 444 core cases with zero failures and the optional loudness check skipped, 18 window suites, four exports and four plug-in checks. All 27 GUI targets and native export passed, covering 47 distinct GUI and export cases. The Mac built the application and all 27 GUI targets with warnings as errors and passed 44 of 44 tests.
+
+On the earlier #1022 base the core recording takes suite stopped after 145.87 s without an assertion. It passed in the window run and three times alone in the same core build (58.55, 99.44 and 79.94 s). It passed on both systems at the new head.
+
+For win: codex/grooves-sidebar at 569a5de56a8d7df6b006c6c1ac8be0665fc8ef07 is ready
