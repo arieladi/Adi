@@ -9225,6 +9225,12 @@ void browserLabelEditing(const std::filesystem::path &dir) {
         box->setText("My kits");
         box->onReturnKey();
     }
+    const bool renameFactory = browser.keyPressed(juce::KeyPress('r', juce::ModifierKeys::commandModifier, 0));
+    box = editor();
+    check(renameFactory && box && box->getText() == "My kits",
+          "SC-763: the rename shortcut opens the factory category's existing title");
+    if (box)
+        box->onEscapeKey();
     check(row("My kits") == drums && settings.get("browser.lastLabel") == "label:Drums",
           "SC-141: renaming keeps the same category selected under its permanent key");
     click(favorites);
@@ -9275,6 +9281,82 @@ void browserLabelEditing(const std::filesystem::path &dir) {
     check(panel.toggleSelectionMark(1) && !panel.sidebarRowBounds(favorites).isEmpty() &&
               panel.toggleSelectionMark(1) && !panel.sidebarRowBounds(favorites).isEmpty(),
           "SC-141: the first mark shows a hidden collection and removing the mark keeps it shown");
+}
+void grooveSidebar(const std::filesystem::path &dir) {
+    const auto file = dir / "groove-sidebar.json";
+    std::optional<settings::AppSettings> reopened;
+    settings::AppSettings prefs(appdata::App::Daw, file);
+    AppCommands commands(prefs);
+    std::string error;
+    auto document = ProjectDocument::open(dir / "groove-sidebar.adi", true, {}, error);
+    check(document != nullptr, "SC-762: open a project for the Grooves label");
+    if (!document)
+        return;
+    test::applyGrooves(document->store().db());
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "groove-sidebar");
+    auto &browser = root.browser;
+    browser.setSize(308, 500);
+    browser.restoreLabel(prefs);
+    const auto row = [&](const juce::String &name) {
+        for (std::size_t i = 0; i < browser.sidebar().size(); ++i)
+            if (browser.sidebar()[i].name == name)
+                return static_cast<int>(i);
+        return -1;
+    };
+    const int grooves = row("Grooves"), categories = row("Categories");
+    check(grooves >= 0 && grooves == row("Samples") + 1 && categories >= 0, "SC-762: Grooves follows Samples");
+    if (grooves < 0 || categories < 0)
+        return;
+    browser.choose(row("User Library"));
+    for (const auto *volume : {"first", "second"}) {
+        LibraryListing listing;
+        listing.places.push_back({"User Library", dir, volume, true});
+        browser.setListing(std::move(listing));
+        const int user = row("User Library");
+        check(user >= 0 && browser.selected() == user && browser.sidebar()[static_cast<std::size_t>(user)].place == volume,
+              "SC-762: library updates keep User Library selected and refresh its place");
+    }
+    const auto click = [&](int index, bool popup = false) {
+        const auto bounds = browser.sidebarRowBounds(index);
+        const auto point = juce::Point<int>{bounds.getRight() - 16, bounds.getCentreY()}.toFloat();
+        browser.mouseDown(pressAt(browser, point, popup ? juce::ModifierKeys::rightButtonModifier
+                                                      : juce::ModifierKeys::leftButtonModifier));
+    };
+    juce::PopupMenu menu;
+    browser.onContextMenu = [&](juce::PopupMenu requested, juce::Point<int>) { menu = std::move(requested); };
+    browser.choose(row("All"));
+    LibraryListing rhythmFiles;
+    rhythmFiles.places = {{"User Library", dir, "user", true}};
+    rhythmFiles.files = {{"Rhythm.agr", dir / "Rhythm.agr", "user", LibraryFile::Kind::Groove}};
+    browser.setListing(std::move(rhythmFiles));
+    const auto &all = browser.rows();
+    const auto swing = groove::swings().begin();
+    check(swing != groove::swings().end() &&
+              std::ranges::count(all, swing->first, &BrowserPanel::Row::grooveId) == 1 &&
+              std::ranges::count_if(all, [](const auto &r) { return r.file && r.file->name == "Rhythm.agr"; }) == 1,
+          "SC-763: All includes built-in Grooves and Groove files once each in a staged song");
+    browser.showGrooves();
+    click(categories);
+    click(grooves, true);
+    for (juce::PopupMenu::MenuItemIterator item(menu); item.next();)
+        if (item.getItem().text == "Rename" && item.getItem().action)
+            item.getItem().action();
+    for (auto *child : browser.getChildren())
+        if (auto *box = dynamic_cast<juce::TextEditor *>(child); box && box != &browser.search && box->isVisible()) {
+            box->setText("My rhythms");
+            box->onReturnKey();
+            break;
+        }
+    check(row("My rhythms") == grooves && prefs.get("browser.lastLabel") == "label:Grooves",
+          "SC-762: Rename keeps the built-in Grooves key");
+    click(grooves);
+    click(categories);
+    check(browser.sidebarRowBounds(grooves).isEmpty() && browser.selected() == row("All"),
+          "SC-762: Done hides Grooves and leaves a visible selection");
+    browser.restoreLabel(reopened.emplace(appdata::App::Daw, file));
+    check(row("My rhythms") == grooves && browser.sidebarRowBounds(grooves).isEmpty(),
+          "SC-762: the name and visibility survive a settings reload");
 }
 void browserSidebarResize(const std::filesystem::path &dir) {
     const auto settingsFile = dir / "browser-sidebar-width.json";
@@ -16910,7 +16992,7 @@ void browserRoster(AppCommands &commands, const std::filesystem::path &dir) {
         return labels;
     };
     const juce::StringArray roster{"Collections", "Favorites", "", "Categories", "All", "Sounds", "Drums", "Instruments",
-                                   "Audio Effects", "MIDI Effects", "Pd Devices", "Plug-Ins", "Samples", "Templates", "Tunings", "", "Places", "User Library",
+                                   "Audio Effects", "MIDI Effects", "Pd Devices", "Plug-Ins", "Clips", "Samples", "Templates", "Tunings", "", "Places", "User Library",
                                    "Add Folder..."};
     check(names() == roster, "SC-127: the empty Browser has the ordered roster of built labels");
     const juce::Rectangle<int> first(4, 28, 113, 19);
@@ -16946,11 +17028,10 @@ void browserRoster(AppCommands &commands, const std::filesystem::path &dir) {
     browser.setListing(std::move(listing));
     browser.setDevicePresets(preset::list(libraryPath));
     const auto namesWithPlace = names();
-    check(currentLabel() == "Sounds" && browser.shown().empty() && browser.rows().size() == 2 &&
-              browser.rows()[0].savedPreset && browser.rows()[0].savedPreset->path == other &&
-              browser.rows()[1].savedPreset && browser.rows()[1].savedPreset->path == written &&
+    check(currentLabel() == "Sounds" && browser.shown().empty() && browser.rows().size() == 1 &&
+              browser.rows()[0].savedPreset && browser.rows()[0].savedPreset->path == written &&
               namesWithPlace[namesWithPlace.size() - 2] == "Drums",
-          "SC-127: Sounds lists only device presets by name, and a user's Drums folder is still a Place");
+          "SC-763: Sounds keeps instrument presets, skips effects and leaves the user's Drums Place alone");
     browser.search.setText("KEYS dusty", false);
     browser.search.onTextChange();
     std::filesystem::path picked;
@@ -16961,6 +17042,52 @@ void browserRoster(AppCommands &commands, const std::filesystem::path &dir) {
     check(browser.rows().size() == 1 && browser.load(0) && picked == written &&
               preset::read(picked).name == "Dusty Keys",
           "SC-127: Sounds filters by word through LibraryQuery and uses the saved-preset loader");
+    browser.search.clear();
+    browser.search.onTextChange();
+    auto presets = preset::list(libraryPath);
+    const auto add = [&](std::string format, std::string id, const char *name) {
+        presets.push_back({preset::deviceKey({format, id, {}}), name, dir / name});
+    };
+    add("internal", "org.adidaw.builtin.arpeggiator", "Arp");
+    add("clap", "test.keys", "Bright Keys");
+    add("clap", "test.echo", "Echo");
+    browser.setDevicePresets(std::move(presets));
+    PluginScan scan;
+    scan.phase = PluginScan::Phase::Done;
+    scan.listing.plugins = {{"clap", "test.keys", "Keys", "Example", "1", {}, PluginEntry::Kind::Instrument},
+                            {"clap", "test.echo", "Echo", "Example", "1", {}, PluginEntry::Kind::Effect}};
+    browser.setPluginScan(scan);
+    const auto &rows = browser.rows();
+    check(rows.size() == 2 && rows[0].savedPreset && rows[0].savedPreset->name == "Bright Keys" &&
+              rows[1].savedPreset && rows[1].savedPreset->path == written,
+          "SC-763: Sounds follows the scan and lists only instrument presets in name order");
+    browser.choose(roster.indexOf("All"));
+    check(std::ranges::any_of(rows, [&](const auto &r) { return r.savedPreset && r.savedPreset->path == other; }) &&
+              std::ranges::any_of(rows, [](const auto &r) { return r.savedPreset && r.savedPreset->name == "Arp"; }),
+          "SC-763: effect presets stay available in All");
+    const auto firstFile = std::ranges::find_if(rows, [](const auto &r) { return r.file != nullptr; });
+    check(firstFile != rows.end() && std::none_of(firstFile, rows.end(), [](const auto &r) { return r.device || r.plugin; }),
+          "SC-763: All puts devices and plug-ins before files");
+    const auto clips = names().indexOf("Clips");
+    check(clips >= 0, "SC-763: a built Clips label even before saving a clip");
+    if (clips >= 0) {
+        browser.choose(clips);
+        check(browser.rows().empty(), "SC-763: Clips skips ordinary samples");
+        LibraryListing files;
+        files.places = {{"User Library", dir, "user", true}};
+        files.files = {{"Song.adi", dir / "Song.adi", "user", LibraryFile::Kind::Project},
+                       {"Beat.mid", dir / "Beat.mid", "user", LibraryFile::Kind::Midi},
+                       {"Beat.clip.adi", dir / "Beat.clip.adi", "user", LibraryFile::Kind::Project},
+                       {"Keys.CLIP.ADI", dir / "Keys.CLIP.ADI", "user", LibraryFile::Kind::Project}};
+        browser.setListing(std::move(files));
+        check(rows.size() == 2 && browser.shown().size() == 2 && rows[0].file && rows[1].file &&
+                  rows[0].file->name == "Beat.clip.adi" && rows[1].file->name == "Keys.CLIP.ADI",
+              "SC-763: Clips finds only saved clips, regardless of extension case");
+        browser.search.setText("keys", false);
+        browser.search.onTextChange();
+        check(rows.size() == 1 && rows.front().file && rows.front().file->name == "Keys.CLIP.ADI",
+              "SC-763: a typed search stays inside Clips");
+    }
 }
 void browserStarterDrums(AppCommands &commands, const std::filesystem::path &dir) {
     namespace fs = std::filesystem;
@@ -63557,6 +63684,7 @@ int main(int argc, char **argv) {
         runFixture("browser", "closeWithBrowserKeyboard", [&] { closeWithBrowserKeyboard(temp.path()); });
         runFixture("browser", "browserTagLabels", [&] { browserTagLabels(temp.path()); });
         runFixture("browser", "browserLabelEditing", [&] { browserLabelEditing(temp.path()); });
+        runFixture("browser", "grooveSidebar", [&] { grooveSidebar(temp.path()); });
         runFixture("browser", "browserSidebarResize", [&] { browserSidebarResize(temp.path()); });
         runFixture("browser", "browserEdgeResize", [&] { browserEdgeResize(commands, temp.path()); });
         runFixture("edits", "splitAndRangeEdits", [&] { splitAndRangeEdits(commands, settings, temp.path()); });
