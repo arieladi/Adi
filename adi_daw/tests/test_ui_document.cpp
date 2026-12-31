@@ -5442,13 +5442,13 @@ void importWithChoices(const std::filesystem::path &dir) {
     // Format 1.30: the clip's own Warp controls go with the sample too.
     OpRequest controls;
     controls.opType = "audioClip.setWarpSettings";
-    controls.payload = {{"id", original}, {"settings", {{"texture_grain", 200.0}, {"formants", 40.0}}}};
+    controls.payload = {{"id", original}, {"settings", {{"texture_grain", 200.125}, {"formants", 40.3}}}};
     check(doc->ops().submit(std::move(controls)).ok, "set the sample's own Warp controls before saving defaults");
     doc->synchronise();
     const auto warpControls = [](ui::ProjectDocument &document, std::int64_t clip) {
         SQLite::Statement row(document.store().db(),
-                              "SELECT count(*) FROM clip_warp_settings WHERE clip_id=? AND texture_grain=200 AND "
-                              "formants=40 AND preserve IS NULL AND tones_grain IS NULL AND seed IS NULL");
+                              "SELECT count(*) FROM clip_warp_settings WHERE clip_id=? AND abs(texture_grain-200.125)<1e-9 AND "
+                              "abs(formants-40.3)<1e-9 AND preserve IS NULL AND tones_grain IS NULL AND seed IS NULL");
         row.bind(1, clip);
         return row.executeStep() && row.getColumn(0).getInt() == 1;
     };

@@ -23,7 +23,9 @@ nanosecond fade clocks/curves/tensions, and optional time signature. From
 format 1.30 it may also hold the clip's own Warp controls, one value per column
 of `clip_warp_settings` (an empty value keeps the mode's measured default), and
 the source tick that reads 1.1.1, from `clip_beat_origins`. The ranges are the
-CHECKs of those two tables. Source
+CHECKs of those two tables. The 1.1.1 position is not checked against the end
+of the Warp map, as Set 1.1.1 Here does: a song can hold one past it after Warp
+From Here, and the default keeps what the clip holds. Source
 window/order/type/range validation precedes storage. Native AWRP validates its
 coverage against the source window. The exact original bytes are retained,
 including readable future record tails, versions and trailers; saving never
@@ -44,7 +46,9 @@ Each annotation remains a JSON object with tags/BPM/rating and an optional
 `clip_warp_settings` (null, or an object with the nine column names) and
 `beat_origin_ticks` (null or an integer). A default without either value is
 still written as version 1, byte for byte, so older defaults and new ones
-without Warp controls look the same. A newer version, or a field this reader
+without Warp controls look the same. A version 2 default with both values null
+is refused, as the writer never makes it and it would not write back as it
+was. A newer version, or a field this reader
 does not know, is refused in a plain sentence and kept as it is. In both versions,
 integers are not coerced from floats/strings, doubles must be finite, optional
 clocks use null and authored AWRP uses lowercase hex. The raw map is bounded to

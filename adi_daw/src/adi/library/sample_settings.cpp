@@ -124,7 +124,12 @@ SampleSettingsResult decodeSampleSettings(const Json& json) {
         s.fadeInTicks=integer(json.at("fade_in_ticks"));s.fadeOutTicks=integer(json.at("fade_out_ticks"));s.fadeInCurve=integer(json.at("fade_in_curve"));s.fadeOutCurve=integer(json.at("fade_out_curve"));s.fadeInTension=optionalReal(json.at("fade_in_tension"));s.fadeOutTension=optionalReal(json.at("fade_out_tension"));
         s.contentOffsetNs=optionalInteger(json.at("content_offset_ns"));s.loopBeginNs=optionalInteger(json.at("loop_begin_ns"));s.loopEndNs=optionalInteger(json.at("loop_end_ns"));s.sourceEndNs=optionalInteger(json.at("source_end_ns"));s.fadeClockNs=decodeClock(json.at("fade_clock_ns"));s.fadeClockTicks=decodeClock(json.at("fade_clock_ticks"));
         s.signatureNumerator=optionalInteger(json.at("signature_numerator"));s.signatureDenominator=optionalInteger(json.at("signature_denominator"));
-        if(version==2){s.warpControls=decodeWarpControls(json.at("clip_warp_settings"));s.beatOriginTicks=optionalInteger(json.at("beat_origin_ticks"));}
+        if(version==2) {
+            s.warpControls=decodeWarpControls(json.at("clip_warp_settings"));s.beatOriginTicks=optionalInteger(json.at("beat_origin_ticks"));
+            // The writer uses version 2 only for one of the two values. Without
+            // both, the text would write back as version 1, so it is refused.
+            if(!s.warpControls && !s.beatOriginTicks)return failure(SampleSettingsProblem::Invalid,"a version 2 sample default holds Warp controls or a 1.1.1 position");
+        }
         std::string error;const auto valid=validateSampleSettings(s,error);if(valid!=SampleSettingsProblem::None)return failure(valid,error);return {SampleSettingsProblem::None,{},std::move(s)};
     }catch(const std::bad_alloc&){return failure(SampleSettingsProblem::Resource);}
     catch(const std::exception& e){return failure(SampleSettingsProblem::Invalid,e.what());}

@@ -210,6 +210,8 @@ void analysisExchange() {
 }
 
 // Format 1.30: a default carries the clip's own Warp controls and its 1.1.1 position.
+// Every real value here is held exactly by a double, so the exact compare below
+// tests that the text loses nothing, not the rounding of a platform.
 SampleWarpControls controls() {
     SampleWarpControls w;w.preserve=4;w.loopMode=1;w.transientEnvelope=70;w.tonesGrain=45.5;w.textureGrain=200;w.fluctuation=12.5;w.formants=40;w.envelope=64;w.seed=7;return w;
 }
@@ -238,6 +240,9 @@ void warpControls() {
     check(unknown.problem==SampleSettingsProblem::Unsupported && unknown.error=="its saved default holds a setting this ADI does not know","an unknown field is refused in a plain sentence");
     future=json;future.erase("beat_origin_ticks");future["clip_future"]=nullptr;check(decodeSampleSettings(future).problem==SampleSettingsProblem::Unsupported,"version 2 names both of its fields");
     future=json;future["version"]=1;check(decodeSampleSettings(future).problem==SampleSettingsProblem::Unsupported,"version 1 does not take the new fields");
+    // The writer never makes version 2 with both values null: it would write back as version 1.
+    future=json;future["clip_warp_settings"]=nullptr;future["beat_origin_ticks"]=nullptr;const auto empty=decodeSampleSettings(future);
+    check(empty.problem==SampleSettingsProblem::Invalid && empty.error=="a version 2 sample default holds Warp controls or a 1.1.1 position","version 2 with neither value is refused");
     future=json;future["clip_warp_settings"]["grain_future"]=1;check(decodeSampleSettings(future).problem==SampleSettingsProblem::Invalid,"the Warp controls take no unknown control");
     future=json;future["clip_warp_settings"].erase("seed");check(decodeSampleSettings(future).problem==SampleSettingsProblem::Invalid,"the Warp controls name each control");
     const std::array<std::pair<const char*,Json>,11> outside{{{"preserve",3},{"preserve",64},{"loop_mode",3},{"transient_envelope",101},{"tones_grain",.5},{"texture_grain",1001},{"fluctuation",-1},{"formants",100.5},{"envelope",7},{"envelope",257},{"seed",-1}}};

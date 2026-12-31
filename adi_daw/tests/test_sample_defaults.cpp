@@ -209,14 +209,35 @@ void atomicRecall() {
 // Format 1.30: Save Default Clip keeps the clip's own Warp controls and its 1.1.1
 // position, and a dropped sample gets them back with Undo. A default written
 // before them still loads exactly as it did.
+// The nine columns of `clip_warp_settings`. Its real values are compared with a tolerance.
+struct WarpRow {std::int64_t preserve,loopMode,transientEnvelope;double tonesGrain,textureGrain,fluctuation,formants;std::int64_t envelope,seed;};
+bool nearlyEqual(double a,double b){return std::abs(a-b)<1e-9;}
+void putWarpRow(Store& store,std::int64_t clip,const WarpRow& w) {
+    SQLite::Statement put(store.db(),"INSERT OR REPLACE INTO clip_warp_settings(clip_id,preserve,loop_mode,transient_envelope,tones_grain,texture_grain,fluctuation,formants,envelope,seed) VALUES(?,?,?,?,?,?,?,?,?,?)");
+    put.bind(1,clip);put.bind(2,w.preserve);put.bind(3,w.loopMode);put.bind(4,w.transientEnvelope);put.bind(5,w.tonesGrain);put.bind(6,w.textureGrain);
+    put.bind(7,w.fluctuation);put.bind(8,w.formants);put.bind(9,w.envelope);put.bind(10,w.seed);put.exec();
+}
+bool hasWarpRow(Store& store,std::int64_t clip,const WarpRow& w) {
+    SQLite::Statement get(store.db(),"SELECT preserve,loop_mode,transient_envelope,tones_grain,texture_grain,fluctuation,formants,envelope,seed FROM clip_warp_settings WHERE clip_id=?");
+    get.bind(1,clip);if(!get.executeStep())return false;
+    for(int i=0;i<9;++i)if(get.getColumn(i).isNull())return false;
+    const bool same=get.getColumn(0).getInt64()==w.preserve && get.getColumn(1).getInt64()==w.loopMode && get.getColumn(2).getInt64()==w.transientEnvelope &&
+        nearlyEqual(get.getColumn(3).getDouble(),w.tonesGrain) && nearlyEqual(get.getColumn(4).getDouble(),w.textureGrain) && nearlyEqual(get.getColumn(5).getDouble(),w.fluctuation) &&
+        nearlyEqual(get.getColumn(6).getDouble(),w.formants) && get.getColumn(7).getInt64()==w.envelope && get.getColumn(8).getInt64()==w.seed;
+    return same && !get.executeStep();
+}
+bool sameControls(const std::optional<library::SampleWarpControls>& c,const WarpRow& w) {
+    return c && c->preserve==w.preserve && c->loopMode==w.loopMode && c->transientEnvelope==w.transientEnvelope && c->tonesGrain && nearlyEqual(*c->tonesGrain,w.tonesGrain) &&
+        c->textureGrain && nearlyEqual(*c->textureGrain,w.textureGrain) && c->fluctuation && nearlyEqual(*c->fluctuation,w.fluctuation) && c->formants && nearlyEqual(*c->formants,w.formants) &&
+        c->envelope==w.envelope && c->seed==w.seed;
+}
 void warpValuesTravel() {
     Project source;original(source,true);auto& db=source.store->db();
-    db.exec("INSERT INTO clip_warp_settings(clip_id,preserve,texture_grain,formants,seed) VALUES(7,8,200,40,3)");
+    const WarpRow all{8,2,37,45.123456789012,201.987654321,12.3456789,40.0000001,96,3};
+    putWarpRow(*source.store,7,all);
     db.exec("INSERT INTO clip_beat_origins(clip_id,origin_ticks) VALUES(7,"+std::to_string(q/2)+")");
     const auto captured=clip_edit::captureSampleDefaults(*source.store,7,48000);if(!captured.ok)std::printf("warp values: %s\n",captured.error.c_str());
-    check(captured.ok && captured.settings->warpControls && captured.settings->warpControls->preserve==8 && captured.settings->warpControls->textureGrain==200. &&
-          captured.settings->warpControls->formants==40. && captured.settings->warpControls->seed==3 && !captured.settings->warpControls->loopMode &&
-          !captured.settings->warpControls->tonesGrain && captured.settings->beatOriginTicks==q/2,"Save Default Clip takes the clip's own Warp controls and its 1.1.1 position");
+    check(captured.ok && sameControls(captured.settings->warpControls,all) && captured.settings->beatOriginTicks==q/2,"Save Default Clip takes all nine Warp controls and the 1.1.1 position");
     if(!captured.ok)return;
     test::TempDirectory home{"sample_defaults","warp_values"};std::string error;const auto libraryPath=home.path()/"library.sqlite";auto index=library::Index::open(libraryPath,error,false);if(!index)throw std::runtime_error(error);
     check(clip_edit::saveSampleDefaults(*source.store,7,48000,*index,error)==library::SampleSettingsProblem::None && index->sampleSettings(captured.hash).data==captured.settings,"the Library keeps them with the sample");
@@ -225,16 +246,35 @@ void warpValuesTravel() {
         auto prepared=clip_edit::prepareImportAudio(*target.store,target.options(source.source()),48000,index.get());if(!prepared.edit.ok)std::printf("%s: %s\n",what,prepared.edit.error.c_str());
         return prepared.edit.ok && clip_edit::commitMaterial(*target.store,prepared).ok;
     };
+    // Each Warp mode keeps the whole row, whichever controls it shows.
+    const std::array<std::pair<audio::WarpMode,WarpRow>,4> modes{{
+        {audio::WarpMode::Beats,{4,1,63,10.5,1.25,0.75,99.875,8,0}},
+        {audio::WarpMode::Tones,{0,0,0,999.999,1000,100,0,256,9007199254740993}},
+        {audio::WarpMode::Texture,{32,2,100,1,333.333333333,55.5555555,12.125,128,17}},
+        {audio::WarpMode::ComplexPro,{1,0,12,77.7,88.8,0,66.6666666667,77,42}}}};
+    for(const auto& [mode,row]:modes) {
+        {SQLite::Statement setMode(db,"UPDATE audio_clips SET warp_mode=? WHERE clip_id=7");setMode.bind(1,audio::warpModeName(mode));setMode.exec();}
+        putWarpRow(*source.store,7,row);
+        const auto modeCapture=clip_edit::captureSampleDefaults(*source.store,7,48000);
+        check(modeCapture.ok && modeCapture.settings->warpMode==audio::warpModeName(mode) && sameControls(modeCapture.settings->warpControls,row),"each Warp mode captures all nine controls");
+        check(clip_edit::saveSampleDefaults(*source.store,7,48000,*index,error)==library::SampleSettingsProblem::None,"each Warp mode saves its default");
+        Project modeTarget;
+        check(recall(modeTarget,audio::warpModeName(mode)) && modeTarget.store->db().execAndGet("SELECT warp_mode FROM audio_clips WHERE clip_id=7").getString()==audio::warpModeName(mode) &&
+              hasWarpRow(*modeTarget.store,7,row),"a dropped sample gets the saved Warp mode and all nine controls");
+    }
+    {SQLite::Statement setMode(db,"UPDATE audio_clips SET warp_mode='re-pitch' WHERE clip_id=7");setMode.exec();}
+    putWarpRow(*source.store,7,all);
+    check(clip_edit::saveSampleDefaults(*source.store,7,48000,*index,error)==library::SampleSettingsProblem::None && index->sampleSettings(captured.hash).data==captured.settings,"the first default is saved again");
+
     Project target;
     check(recall(target,"recall"),"an import of the same sample uses its saved default");
     auto& to=target.store->db();
-    const auto warpRow="SELECT count(*) FROM clip_warp_settings WHERE clip_id=7 AND preserve=8 AND loop_mode IS NULL AND transient_envelope IS NULL AND tones_grain IS NULL AND texture_grain=200 AND fluctuation IS NULL AND formants=40 AND envelope IS NULL AND seed=3";
     const auto originRow="SELECT count(*) FROM clip_beat_origins WHERE clip_id=7 AND origin_ticks="+std::to_string(q/2);
-    check(to.execAndGet(warpRow).getInt()==1,"the new clip gets the saved Warp controls, and an empty control stays empty");
+    check(hasWarpRow(*target.store,7,all),"the new clip gets all nine saved Warp controls");
     check(to.execAndGet(originRow).getInt()==1,"the new clip gets the saved 1.1.1 position");
     History history(*target.store);
     check(history.undo().ok && to.execAndGet("SELECT count(*) FROM clip_warp_settings").getInt()==0 && to.execAndGet("SELECT count(*) FROM clip_beat_origins").getInt()==0 && to.execAndGet("SELECT count(*) FROM clips").getInt()==0,"one Undo takes the clip away with its Warp controls and 1.1.1 position");
-    check(history.redo().ok && to.execAndGet(warpRow).getInt()==1 && to.execAndGet(originRow).getInt()==1,"Redo brings them back without the Library");
+    check(history.redo().ok && hasWarpRow(*target.store,7,all) && to.execAndGet(originRow).getInt()==1,"Redo brings them back without the Library");
 
     // A default in the version 1 shape, as every saved default was before this change.
     auto older=*captured.settings;older.warpControls.reset();older.beatOriginTicks.reset();
@@ -253,6 +293,19 @@ void warpValuesTravel() {
         return copied.image;
     };
     check(image(*legacy.store)==image(*target.store),"apart from those two rows, the older default makes the same clip");
+
+    // Set 1.1.1 Here takes only a point before the end of the map, but a song may
+    // still hold one past it: Warp From Here with a slower tempo shortens the map
+    // and leaves 1.1.1 where it was. Save Default Clip keeps what the clip holds.
+    {
+        Project late;original(late,true);
+        late.store->db().exec("INSERT INTO clip_beat_origins(clip_id,origin_ticks) VALUES(7,"+std::to_string(3*q)+")");
+        const auto past=clip_edit::captureSampleDefaults(*late.store,7,48000);
+        check(past.ok && past.settings->warpMarkers && past.settings->beatOriginTicks==3*q,"a 1.1.1 position past the end of the Warp map is saved as the clip holds it");
+        check(past.ok && clip_edit::saveSampleDefaults(*late.store,7,48000,*index,error)==library::SampleSettingsProblem::None,"the Library takes it");
+        Project lateTarget;
+        check(recall(lateTarget,"late origin") && lateTarget.store->db().execAndGet("SELECT count(*) FROM clip_beat_origins WHERE clip_id=7 AND origin_ticks="+std::to_string(3*q)).getInt()==1,"a dropped sample gets it back");
+    }
 
     // A default from a newer ADI is refused in a plain sentence and kept as it is.
     auto newer=library::encodeSampleSettings(*captured.settings);newer["clip_future"]=1;
