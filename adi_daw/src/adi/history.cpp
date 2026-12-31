@@ -89,23 +89,10 @@ std::vector<ChainOp> txnOps(SQLite::Database& db, std::int64_t txnId) {
     return out;
 }
 
-/// The op that redo would move onto: the highest-seq non-ephemeral child of
-/// `head`.
-///
-/// Highest-seq rather than "the only one", because after a fork there are
-/// several children and the most recently created is the line the user is on.
-/// The fork-preservation in OpJournal::commit follows the same rule, so the two
-/// cannot disagree about which line is live.
+/// Redo follows the last undone line. A new edit must preserve the same tip.
 std::optional<std::int64_t> childOf(SQLite::Database& db,
                                     std::optional<std::int64_t> head) {
-    SQLite::Statement st(
-        db, "SELECT seq FROM ops WHERE tags <> 'ephemeral' AND op_type<>'history.root' AND "
-            "  ((? IS NULL AND parent_seq IS NULL) OR parent_seq = ?) "
-            "ORDER BY seq DESC LIMIT 1");
-    if (head) { st.bind(1, *head); st.bind(2, *head); }
-    else      { st.bind(1);        st.bind(2); }
-    if (!st.executeStep()) return std::nullopt;
-    return st.getColumn(0).getInt64();
+    return history_detail::redoChildOf(db, head);
 }
 
 bool applyOne(OpContext& ctx, const ChainOp& recorded, bool asInverse, std::string& err,
@@ -173,18 +160,9 @@ bool chainOf(SQLite::Database& db, std::optional<std::int64_t> seq,
     return true;
 }
 
-/// The end of the line through `from`: follow the highest-seq child, the rule
-/// redo and the fork-preservation in OpJournal::commit both follow.
+/// Both navigation and fork preservation use the same destination.
 std::optional<std::int64_t> tipOf(SQLite::Database& db, std::optional<std::int64_t> from) {
-    auto tip = from;
-    auto next = childOf(db, tip);
-    if (!next) return tip;
-    auto remaining = db.execAndGet("SELECT COUNT(*) FROM ops").getInt64();
-    for (; next; next = childOf(db, tip)) {
-        if (remaining-- == 0) throw std::runtime_error("the redo chain loops");
-        tip = next;
-    }
-    return tip;
+    return history_detail::redoTipOf(db, from);
 }
 
 void keepBranchTip(Store& store, std::optional<std::int64_t> from, std::int64_t tip, const std::string& name,
@@ -672,7 +650,8 @@ History::Result History::moveTo(std::optional<std::int64_t> target, std::int64_t
         // work. Following redo from the destination preserves the same line
         // without new metadata; otherwise keep an unheld departing tip once.
         const auto tip = tipOf(db, here);
-        const auto targetTip = tipOf(db, target);
+        const auto targetTip =
+            (tip && history_detail::isAncestorOf(db, target, tip)) ? tip : tipOf(db, target);
         auto pending = history_detail::capturePendingRedoTip(
             store_, here == tip && tip == targetTip ? here : std::nullopt);
         // A named snapshot keeps a stored root addressable through compaction.
@@ -750,7 +729,8 @@ History::Result History::switchToBranch(std::int64_t branchId, StoredRestore acc
         OpContext ctx{store_, db};
         SQLite::Transaction txn(db);
         const auto tip = tipOf(db, here);
-        const auto targetTip = tipOf(db, target);
+        const auto targetTip =
+            (tip && history_detail::isAncestorOf(db, target, tip)) ? tip : tipOf(db, target);
         auto pending = history_detail::capturePendingRedoTip(
             store_, here == tip && tip == targetTip ? here : std::nullopt);
         if (tip && tip != here && tip != targetTip) {
@@ -1037,7 +1017,8 @@ History::Result History::revertToSnapshot(std::int64_t snapshotId, std::int64_t 
         // forks it off exactly as it would after an undo (SPEC 8.2). Otherwise
         // the current branch's head is about to leave it, so name it now.
         const auto tip = tipOf(db, here);
-        const auto targetTip = tipOf(db, target);
+        const auto targetTip =
+            (tip && history_detail::isAncestorOf(db, target, tip)) ? tip : tipOf(db, target);
         auto pending = history_detail::capturePendingRedoTip(
             store_, here == tip && tip == targetTip ? here : std::nullopt);
         if (tip && tip != targetTip)
