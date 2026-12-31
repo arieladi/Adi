@@ -8880,6 +8880,71 @@ void browserLabelEditing(const std::filesystem::path &dir) {
               panel.toggleSelectionMark(1) && !panel.sidebarRowBounds(favorites).isEmpty(),
           "SC-141: the first mark shows a hidden collection and removing the mark keeps it shown");
 }
+void grooveSidebar(const std::filesystem::path &dir) {
+    const auto file = dir / "groove-sidebar.json";
+    std::optional<settings::AppSettings> reopened;
+    settings::AppSettings prefs(appdata::App::Daw, file);
+    AppCommands commands(prefs);
+    std::string error;
+    auto document = ProjectDocument::open(dir / "groove-sidebar.adi", true, {}, error);
+    check(document != nullptr, "SC-762: open a project for the Grooves label");
+    if (!document)
+        return;
+    test::applyGrooves(document->store().db());
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "groove-sidebar");
+    auto &browser = root.browser;
+    browser.setSize(308, 500);
+    browser.restoreLabel(prefs);
+    const auto row = [&](const juce::String &name) {
+        for (std::size_t i = 0; i < browser.sidebar().size(); ++i)
+            if (browser.sidebar()[i].name == name)
+                return static_cast<int>(i);
+        return -1;
+    };
+    const int grooves = row("Grooves"), categories = row("Categories");
+    check(grooves >= 0 && grooves == row("Samples") + 1 && categories >= 0, "SC-762: Grooves follows Samples");
+    if (grooves < 0 || categories < 0)
+        return;
+    browser.choose(row("User Library"));
+    for (const auto *volume : {"first", "second"}) {
+        LibraryListing listing;
+        listing.places.push_back({"User Library", dir, volume, true});
+        browser.setListing(std::move(listing));
+        const int user = row("User Library");
+        check(user >= 0 && browser.selected() == user && browser.sidebar()[static_cast<std::size_t>(user)].place == volume,
+              "SC-762: library updates keep User Library selected and refresh its place");
+    }
+    const auto click = [&](int index, bool popup = false) {
+        const auto bounds = browser.sidebarRowBounds(index);
+        const auto point = juce::Point<int>{bounds.getRight() - 16, bounds.getCentreY()}.toFloat();
+        browser.mouseDown(pressAt(browser, point, popup ? juce::ModifierKeys::rightButtonModifier
+                                                      : juce::ModifierKeys::leftButtonModifier));
+    };
+    juce::PopupMenu menu;
+    browser.onContextMenu = [&](juce::PopupMenu requested, juce::Point<int>) { menu = std::move(requested); };
+    browser.showGrooves();
+    click(categories);
+    click(grooves, true);
+    for (juce::PopupMenu::MenuItemIterator item(menu); item.next();)
+        if (item.getItem().text == "Rename" && item.getItem().action)
+            item.getItem().action();
+    for (auto *child : browser.getChildren())
+        if (auto *box = dynamic_cast<juce::TextEditor *>(child); box && box != &browser.search && box->isVisible()) {
+            box->setText("My rhythms");
+            box->onReturnKey();
+            break;
+        }
+    check(row("My rhythms") == grooves && prefs.get("browser.lastLabel") == "label:Grooves",
+          "SC-762: Rename keeps the built-in Grooves key");
+    click(grooves);
+    click(categories);
+    check(browser.sidebarRowBounds(grooves).isEmpty() && browser.selected() == row("All"),
+          "SC-762: Done hides Grooves and leaves a visible selection");
+    browser.restoreLabel(reopened.emplace(appdata::App::Daw, file));
+    check(row("My rhythms") == grooves && browser.sidebarRowBounds(grooves).isEmpty(),
+          "SC-762: the name and visibility survive a settings reload");
+}
 void browserSidebarResize(const std::filesystem::path &dir) {
     const auto settingsFile = dir / "browser-sidebar-width.json";
     settings::AppSettings settings(appdata::App::Daw, settingsFile);
@@ -60393,6 +60458,7 @@ int main(int argc, char **argv) {
         runFixture("browser", "browserClipDrop", [&] { browserClipDrop(temp.path()); });
         runFixture("browser", "browserTagLabels", [&] { browserTagLabels(temp.path()); });
         runFixture("browser", "browserLabelEditing", [&] { browserLabelEditing(temp.path()); });
+        runFixture("browser", "grooveSidebar", [&] { grooveSidebar(temp.path()); });
         runFixture("browser", "browserSidebarResize", [&] { browserSidebarResize(temp.path()); });
         runFixture("browser", "browserEdgeResize", [&] { browserEdgeResize(commands, temp.path()); });
         runFixture("edits", "splitAndRangeEdits", [&] { splitAndRangeEdits(commands, settings, temp.path()); });
