@@ -1769,6 +1769,37 @@ void loopArchivesPreviousTake() {
           "undoing every loop pass removes Previous Take and restores the exact pre-recording project");
     check(history.redo().ok && history.redo().ok && digestProject(*fixture.store).text==after,
           "redoing both passes restores the archive, comp and lane order");
+    for (bool covered : {false, true}) {
+        auto seeded = std::make_unique<Fixture>();
+        auto& owned = *seeded;
+        auto prevOwned=owned.capture(false,Precision::Float32,false,covered ? 128 : 256,{},covered ? 512 : 448);
+        const std::array<recording::ClipIds,1> ownedOldIds={{{7,8,"Original"}}};
+        auto oldEdit=recording::prepareCommit(*owned.store,prevOwned,ownedOldIds);
+        check(oldEdit.ok && recording::commit(*owned.store,oldEdit).ok,"seed main-lane clip before owned-lane loop record");
+        owned.store->db().exec(
+            "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref) VALUES(301,'clip',7,'gain');"
+            "INSERT INTO automation_data(id,lane_id,clip_id,data) VALUES(401,301,7,X'00');");
+        const auto ownedBefore=digestProject(*owned.store).text;
+        auto loopRec=owned.capture(false,Precision::Float32,true,256,{},512);
+        const auto loopRecIds=loopIds(loopRec);
+        auto loopPrepared=recording::prepareLoopCommit(*owned.store,loopRec,loopRecIds);
+        const auto loopCommitted=recording::commit(*owned.store,loopPrepared);
+        const int remaining = covered ? 0 : 1;
+        check(loopPrepared.ok && loopCommitted.ok &&
+              owned.store->db().execAndGet("SELECT count(*) FROM pragma_foreign_key_check").getInt()==0 &&
+              owned.store->db().execAndGet("SELECT count(*) FROM automation_lanes WHERE id=301 AND owner_id=7").getInt()==remaining &&
+              owned.store->db().execAndGet("SELECT count(*) FROM automation_data WHERE lane_id=301").getInt()==remaining &&
+              owned.store->db().execAndGet("SELECT count(*) FROM clips JOIN lanes ON lanes.id=clips.lane_id "
+                                          "WHERE lanes.name='Previous Take' AND clips.name='Original'").getInt()==1,
+              covered ? "replacing the entire clip archives the take without dangling automation"
+                      : "a partial splice keeps automation on the surviving original alone");
+        if(loopCommitted.ok) {
+            History ownedHistory(*owned.store);
+            check(ownedHistory.undo().ok && ownedHistory.undo().ok &&
+                  digestProject(*owned.store).text==ownedBefore,
+                  "undoing loop recording restores the original clip and its clip-owned automation");
+        }
+    }
 }
 void loopSinglePassBoundaries() {
     for(const auto frames:{32,128,448}) {

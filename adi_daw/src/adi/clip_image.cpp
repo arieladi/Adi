@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <set>
 #include <stdexcept>
 
 namespace adi::clip_edit {
@@ -224,8 +225,37 @@ Payload cloneImage(const Payload& source,std::int64_t id,CopyIds& ids,ClonePurpo
     ids.reserve("clips",id);
     auto result=source;result["id"]=id;result["row"]["id"]=id;result["alias_links"]=Payload::array();
     if(purpose==ClonePurpose::Independent)detachPitchExtraction(result);
+    std::set<std::int64_t> droppedOwnedLanes;
+    if(!result.contains("clipTargets") && result.contains("owned_lanes") &&
+       result.at("owned_lanes").contains("automation_lanes")) {
+        for(const auto& lane:result.at("owned_lanes").at("automation_lanes"))
+            droppedOwnedLanes.insert(detail::signedInteger(lane.at("id")));
+    }
     result.erase("owned_lanes"); // the lanes stay with the clip that owns them
     result.erase("controller_maps"); // and so do the mappings that target it
+    if(!droppedOwnedLanes.empty()) {
+        std::set<std::int64_t> droppedData;
+        if(result.at("children").contains("automation_data")) {
+            auto& streams=result["children"]["automation_data"];
+            for(auto it=streams.begin();it!=streams.end();) {
+                if(droppedOwnedLanes.contains(detail::signedInteger(it->at("lane_id")))) {
+                    droppedData.insert(detail::signedInteger(it->at("id")));
+                    it=streams.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        if(!droppedData.empty() && result.at("children").contains("automation_segment_ranges")) {
+            auto& ranges=result["children"]["automation_segment_ranges"];
+            for(auto it=ranges.begin();it!=ranges.end();) {
+                if(droppedData.contains(detail::signedInteger(it->at("data_id"))))
+                    it=ranges.erase(it);
+                else
+                    ++it;
+            }
+        }
+    }
     std::map<std::int64_t,std::int64_t> automationIds;
     for(const auto& child:children) {
         if(!result.at("children").contains(child.table))continue;
