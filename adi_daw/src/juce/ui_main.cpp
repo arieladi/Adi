@@ -3825,6 +3825,8 @@ class AdiApplication final : public juce::JUCEApplication,
         root->undoHistory.rootLabel = std::string(create ? "New Project: \u201c" : "Open Project: \u201c") +
                                       file.getFileName().toStdString() + "\u201d";
         window_ = std::make_unique<AdiWindow>(std::move(root), *commands_, !headlessProbe());
+        if (settingsWindow_)
+            settingsWindow_->setOwner(window_.get());
         applyWindowRenderer();
         window_->onClose = [this] { systemRequestedQuit(); };
         window_->setName("ADI - " + file.getFileNameWithoutExtension());

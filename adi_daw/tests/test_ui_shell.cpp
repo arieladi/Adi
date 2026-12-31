@@ -58324,6 +58324,35 @@ void windowPlaces(const std::filesystem::path &dir) {
         fresh.setVisible(true);
         check(centred(fresh) && fresh.getLocalBounds() == resized,
               "SC-666: relaunching Settings centres the saved window size");
+        // Replacing the main window (opening a second song) keeps Settings bound to the new main window.
+        {
+            auto replaced = std::make_unique<juce::DocumentWindow>("First", look::frame, juce::DocumentWindow::allButtons);
+            replaced->centreWithSize(830, std::min(700, workHeight - 96));
+            replaced->setVisible(true);
+            SettingsWindow follow(settings, {}, replaced.get());
+            follow.quiet = true;
+            follow.setSize(follow.getWidth(), std::min(follow.getHeight(), std::max(576, workHeight - 112)));
+            replaced.reset();
+            juce::DocumentWindow second("Second", look::frame, juce::DocumentWindow::allButtons);
+            second.centreWithSize(830, std::min(700, workHeight - 96));
+            second.setTopLeftPosition(second.getPosition() + juce::Point<int>{36, -16});
+            second.setVisible(true);
+            follow.setOwner(&second);
+            follow.setVisible(true);
+            const auto expected = follow.getLocalBounds().withCentre(second.getScreenBounds().getCentre())
+                                      .constrainedWithin(second.getParentMonitorArea().reduced(12))
+                                      .constrainedWithin(second.getParentMonitorArea());
+            check(follow.getBounds() == expected,
+                  "reopening Settings after opening a second song follows the new main window");
+        }
+        // Reopening Settings after moving to a smaller or higher-scale screen clamps its size to the usable area.
+        preferences.closeButtonPressed();
+        preferences.setResizeLimits(500, 560, 2000, workHeight + 200);
+        preferences.setSize(preferences.getWidth(), workHeight + 120);
+        preferences.setVisible(true);
+        check(preferences.getHeight() <= owner.getParentMonitorArea().getHeight() &&
+                  preferences.getWidth() <= owner.getParentMonitorArea().getWidth(),
+              "reopening Settings on a shorter screen clamps it to the monitor's usable area");
     }
     int saves = 0;
     watch.save = [&] { ++saves; };
