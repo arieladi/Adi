@@ -586,6 +586,12 @@ void ClipControllerEditor::paint(juce::Graphics& g) {
             point.value = value;
             return pointPosition(point);
         };
+        if (points_.front()->timeTicks > first) {
+            const auto stop = std::min(last, points_.front()->timeTicks);
+            g.drawLine(juce::Line<float>(pointWithValue(first, points_.front()->value),
+                                         pointWithValue(stop, points_.front()->value)),
+                       1.5f);
+        }
         const controllers::Point* previous = nullptr;
         for (const auto* point : points_) {
             if (previous && point->timeTicks >= first && previous->timeTicks < last) {

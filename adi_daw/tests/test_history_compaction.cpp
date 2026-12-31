@@ -58,6 +58,30 @@ bool manifestExists(Store &store, const std::string &hash) {
     manifest.bind(1, hash);
     return manifest.executeStep();
 }
+void underBudgetWork() {
+    Project p;
+    p.edits(1, 128);
+    auto& db = p.store->db();
+    auto policy = budget(128);
+    std::int64_t scans = 0;
+    sqlite3_trace_v2(db.getHandle(), SQLITE_TRACE_PROFILE, [](unsigned, void* out, void* raw, void*) {
+        auto* stmt = static_cast<sqlite3_stmt*>(raw);
+        *static_cast<std::int64_t*>(out) += sqlite3_stmt_status(stmt, SQLITE_STMTSTATUS_FULLSCAN_STEP, 0);
+        return 0;
+    }, &scans);
+    const bool within = history_detail::undoDefinitelyWithinBudget(db, policy);
+    sqlite3_trace_v2(db.getHandle(), 0, nullptr, nullptr);
+    std::printf("SC-1100: %lld scan steps for 128 edits\n", static_cast<long long>(scans));
+    check(within && scans < 16, "SC-1100: enough space for the whole file avoids walking the Undo log");
+    --policy.maxTransactions;
+    check(!history_detail::undoDefinitelyWithinBudget(db, policy), "SC-1100: respect the step cap");
+    policy.maxTransactions = 128;
+    policy.maxBytes = 128 * 80;
+    check(!history_detail::undoDefinitelyWithinBudget(db, policy), "SC-1100: count payloads at a tight byte cap");
+    policy.maxBytes = 1000000000;
+    db.exec("INSERT INTO ops(seq,txn_id,ts_utc,actor,op_type) VALUES(-1,129,0,'user','project.setName')");
+    check(!history_detail::undoDefinitelyWithinBudget(db, policy), "SC-1100: count negative journal keys too");
+}
 void linear() {
     Project p;
     History h(*p.store);
@@ -634,6 +658,7 @@ void bytesAndDefault() {
 } // namespace
 int main() {
     try {
+        underBudgetWork();
         linear();
         transactionsAndReplay();
         richCheckpoint();

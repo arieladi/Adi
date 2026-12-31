@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "temp_directory.hpp"
+#include "decode_test_cache.hpp"
 #include "adi/audio/decode.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/audio/wav_file.hpp"
@@ -29,6 +30,8 @@ void cache(Store& store,const std::vector<std::byte>& bytes) {
 }
 int trace(unsigned kind,void* opaque,void*,void*){if(kind==SQLITE_TRACE_STMT)++*static_cast<int*>(opaque);return 0;}
 void run() {
+    test::TempDirectory home{"media_peaks","home"};
+    test::useDecodeTestHome(home.path());
     test::TempDirectory directory{"media_peaks","project"};StoreError error{};auto store=Store::create(directory.path()/"song.adi",error);if(!store)throw std::runtime_error(toString(error));
     AnalysisCache analysis(directory.path()/"analysed");
     const auto source=directory.path()/"source.wav";audio::DecodeCache decoding(directory.path()/"decoded",{32u<<20,0});
@@ -80,6 +83,25 @@ void run() {
     const auto fixture=std::filesystem::path(ADI_AUDIO_FIXTURE_DIR);importAudio(*store,decoding,fixture/"tone16.flac",3);importAudio(*store,decoding,fixture/"src16.wav",4);
     const auto flac=buildMediaPeaks(*store,3,8,{},&decoding,&analysis);const auto pcm=buildMediaPeaks(*store,4,8,{},&decoding,&analysis);
     check(flac && pcm && flac.data->bins==pcm.data->bins && flac.data->frames==9600 && flac.data->sampleRate==48000,"compressed source uses the same decode path and has the PCM source's exact extrema");
+    {
+        std::stop_source midStop;
+        int checkpoints=0;
+        audio::DecodeCacheHooks hooks{};
+        hooks.checkpoint=[&]{ ++checkpoints; midStop.request_stop(); };
+        audio::DecodeCache cancellable(directory.path()/"decoded-cancel",{32u<<20,0},hooks);
+        const auto stopped=buildMediaPeaks(*store,3,8,midStop.get_token(),&cancellable,nullptr);
+        check(stopped.problem==PeakProblem::cancelled && checkpoints==1 && cancellable.entries().empty(),
+              "stop_token interrupts compressed decoding during waveform peak build");
+    }
+    {
+        const auto hash=blake3File(fixture/"tone16.flac").hex;
+        std::stop_source transientStop;
+        int checkpoints=0;
+        test::ScopedCheckpoint guard([&]{ ++checkpoints; transientStop.request_stop(); });
+        const auto onsets=buildMediaTransients(*store,3,hash,transientStop.get_token());
+        check(onsets.empty() && checkpoints==1 && audio::defaultDecodeCache().entries().empty(),
+              "cancelling transient detection interrupts decoding before publishing PCM");
+    }
     const auto empty=directory.path()/"empty.wav";{audio::WavWriter writer(empty,44100,1,audio::WavFormat::Pcm16);writer.close();}
     // Legacy zero-frame pool fixture: the current importer refuses empty audio.
     {SQLite::Statement row(store->db(),"INSERT INTO media_files(id,hash_blake3,orig_name,rel_path,sample_rate,channels,frames) VALUES(5,?,'empty.wav','empty.wav',44100,1,0)");row.bind(1,blake3File(empty).hex);row.exec();}
