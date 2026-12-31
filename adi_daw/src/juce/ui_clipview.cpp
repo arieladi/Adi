@@ -4786,14 +4786,11 @@ bool SampleEditor::keyPressed(const juce::KeyPress &key) {
         (!mods.isAnyModifierKeyDown() || mods.getRawFlags() == juce::ModifierKeys::commandModifier))
         return warpMarkerKey(code == juce::KeyPress::rightKey, mods.isCommandDown());
     if (mapped == AppCommands::OptimizeWidth || mapped == AppCommands::OptimizeHeight ||
-        mapped == AppCommands::ZoomToSelection || mapped == AppCommands::ZoomBack)
+        mapped == AppCommands::ZoomToSelection || mapped == AppCommands::ZoomBack ||
+        mapped == AppCommands::InsertSilence || mapped == AppCommands::Quantize)
         return command(mapped);
     if (!mods.isCommandDown() && !mods.isAltDown() && (code == '+' || code == '=' || code == '-'))
         return command(code == '-' ? AppCommands::TimeZoomOut : AppCommands::TimeZoomIn);
-    if (k == juce::KeyPress('i', juce::ModifierKeys::commandModifier, 0))
-        return command(AppCommands::InsertSilence);
-    if (k == juce::KeyPress('u', juce::ModifierKeys::commandModifier, 0))
-        return command(AppCommands::Quantize);
     return false;
 }
 void SampleEditor::mouseWheelMove(const juce::MouseEvent &e, const juce::MouseWheelDetails &w) {

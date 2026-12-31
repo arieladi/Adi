@@ -36489,6 +36489,29 @@ void clipWarpSwitchWithOnsets(AppCommands &commands, const std::filesystem::path
         }
         panel.sample.time.grid.fixedQuarters = 1.;
         const juce::KeyPress quantizeKey('u', juce::ModifierKeys::commandModifier, 0);
+        {
+            auto *bindings = commands.manager.getKeyMappings();
+            const juce::KeyPress insertKey('i', juce::ModifierKeys::commandModifier, 0);
+            const juce::KeyPress rebindInsert(juce::KeyPress::F10Key, juce::ModifierKeys::shiftModifier, 0);
+            const juce::KeyPress rebindQuantize(juce::KeyPress::F11Key, juce::ModifierKeys::shiftModifier, 0);
+            bindings->removeKeyPress(insertKey);
+            bindings->removeKeyPress(quantizeKey);
+            bindings->addKeyPress(AppCommands::InsertSilence, rebindInsert);
+            bindings->addKeyPress(AppCommands::Quantize, rebindQuantize);
+            check(!panel.sample.keyPressed(insertKey) && panel.sample.keyPressed(rebindInsert),
+                  "SC-1726: Sample Editor consumes only the mapped Insert Silence chord");
+            const bool rebound = panel.sample.keyPressed(rebindQuantize);
+            check(rebound, "SC-1726: the rebound Quantize shortcut reaches the sample");
+            if (rebound) {
+                root.frame();
+                check(markers().size() == 4 && root.command(AppCommands::Undo), "SC-1726: one Undo for mapped Quantize");
+                root.frame();
+            }
+            bindings->removeKeyPress(rebindInsert);
+            bindings->removeKeyPress(rebindQuantize);
+            bindings->addKeyPress(AppCommands::InsertSilence, insertKey);
+            bindings->addKeyPress(AppCommands::Quantize, quantizeKey);
+        }
         const bool quantized = panel.sample.keyPressed(quantizeKey);
         root.frame();
         constexpr auto beat = textproj::kPPQ;
