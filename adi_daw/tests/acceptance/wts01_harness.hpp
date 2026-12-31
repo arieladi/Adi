@@ -191,7 +191,8 @@ class Driver {
         for (const auto &[track, state] : doc_->recordStates())
             inputHeardWhileStopped = inputHeardWhileStopped || state.monitor == ui::Monitor::In ||
                                      (state.armed && state.monitor == ui::Monitor::Auto);
-        for (int held = 0; held < 32; ++held) {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(90);
+        for (int held = 0; ; ++held) {
             Stereo audio;
             block(&audio);
             if (doc_->mailbox().playing()) {
@@ -204,8 +205,12 @@ class Driver {
                     return std::any_of(channel.begin(), channel.end(), [](float value) { return value != 0; });
                 }))
                 throw std::runtime_error("pending Play leaked audio with no input monitored");
+            if (std::chrono::steady_clock::now() >= until)
+                throw std::runtime_error("waiting for Play feedback at sample zero after " +
+                                         std::to_string(held + 1) + " primed callbacks");
+            // Simulated callbacks can otherwise starve the worker preparing Play.
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-        throw std::runtime_error("transport did not start after 32 primed callbacks");
     }
     void runFromPlay(int blocks, Stereo &heard) {
         firstPlayingBlock(heard);

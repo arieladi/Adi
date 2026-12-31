@@ -7,10 +7,15 @@ on:
       - 'tools/elgato_stream_deck_plugins/com.adiariel.console.sdPlugin/**'
       - '.github/workflows/console-plugin.yml'
   pull_request:
+    types: [opened, synchronize, reopened, closed]
     paths:
       - 'tools/elgato_stream_deck_plugins/com.adiariel.console.sdPlugin/**'
       - '.github/workflows/console-plugin.yml'
   workflow_dispatch:
+
+concurrency:
+  group: console-plugin-${{ github.event_name == 'pull_request' && format('refs/pull/{0}/merge', github.event.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
   run:
@@ -18,6 +23,7 @@ defaults:
 
 jobs:
   build:
+    if: github.event.action != 'closed'
     name: build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:

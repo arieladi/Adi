@@ -109,6 +109,7 @@ public:
 
     bool push(std::int64_t sample, const Event&, std::int64_t inputSample, std::uint64_t port) noexcept;
     void reset() noexcept;
+    [[nodiscard]] std::uint64_t epoch() const noexcept { return epoch_.load(std::memory_order_acquire); }
     void render(const GraphHost::RenderBlock&, const AudioIo&, std::span<const Route>,
                 std::span<const HistoryRoute>, const Transport&, const PlayClock&,
                 MidiInputCapture*, RecordingPunch, const RecordingPunchWindow&) noexcept;

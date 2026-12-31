@@ -16,6 +16,8 @@
 #include "adi/blob.hpp"
 #include "adi/digest.hpp"
 #include "adi/engine/automation.hpp"
+#include "adi/engine/midi_clips.hpp"
+#include "adi/engine/transport.hpp"
 #include "adi/store_rows.hpp"
 #include "adi/engine/snapshot.hpp"
 #include "adi/engine/project_view.hpp"
@@ -172,6 +174,33 @@ void authoredManualFadeShapes() {
           history.undo().ok && clip_fade_shapes::read(db,7)[0].empty() &&
           history.redo().ok && pin()==oldPin && clip_fade_shapes::read(db,7)[0]==authored,
           "the snapshot publishes custom fade points with exact Undo and Redo");
+    // A pure curve/tension bend (without ticks, startTicks, source, or shape) must keep pinned fade clocks.
+    {
+        Project bendFixture;
+        auto& bstore=*bendFixture.store;
+        auto& bdb=bstore.db();
+        bdb.exec("DELETE FROM tempo_map;INSERT INTO tempo_map(id,pos_ticks,bpm,curve) VALUES(1,0,120,0);"
+                 "INSERT INTO media_files(id,hash_blake3,sample_rate,frames) VALUES(71,'bend-pin',48000,192000);"
+                 "INSERT INTO audio_clips(clip_id,media_id,src_len_frames) VALUES(7,71,192000);"
+                 "UPDATE clips SET length_ticks=4*5765760 WHERE id=7");
+        check(bendFixture.fade({{"id",7},{"in",{{"ticks",2*quarter},{"source",{{"base",1},{"begin",0},{"end",1000000000}}}}}}),
+              "pin a 1.0 s fade-in at 120 BPM");
+        bdb.exec("UPDATE tempo_map SET bpm=240 WHERE pos_ticks=0");
+        const auto beforeBend=SnapshotBuilder::fromStore(bstore);
+        check(bendFixture.clip(*beforeBend).fadeInHandles==ClipFadeHandles{0,4*quarter},
+              "pinned fade expands to 4 beats at 240 BPM before curve bend");
+        check(bendFixture.fade({{"id",7},{"in",{{"curve",5},{"tension",0.4}}}}),
+              "bend fade curve with curve and tension only");
+        const auto afterBend=SnapshotBuilder::fromStore(bstore);
+        check(bdb.execAndGet("SELECT count(*) FROM clip_playback_details WHERE clip_id=7 AND in_begin_ns=0 AND in_end_ns=1000000000").getInt()==1 &&
+              bendFixture.clip(*afterBend).fadeInHandles==ClipFadeHandles{0,4*quarter} &&
+              bendFixture.clip(*afterBend).fadeInTension==0.4,
+              "curve/tension-only fade bend preserves pinned source nanoseconds and 4-beat handle length");
+        check(History(bstore).undo().ok &&
+              bdb.execAndGet("SELECT count(*) FROM clip_playback_details WHERE clip_id=7 AND in_begin_ns=0 AND in_end_ns=1000000000").getInt()==1 &&
+              !bendFixture.clip(*SnapshotBuilder::fromStore(bstore)).fadeInTension,
+              "undoing the bend restores prior tension while keeping the pinned source clock");
+    }
     auto bent=authored;
     bent[1].tension=0.9;
     const std::array<std::int64_t,1> selected{7};
@@ -1293,6 +1322,77 @@ void rangeCommands() {
     check(!bad.ok,"paste refuses a mismatched track mapping");
 }
 
+void copySchemaWork() {
+    Project project;
+    auto& store = *project.store;
+    auto& db = store.db();
+    db.exec("UPDATE tracks SET kind='midi'; UPDATE clips SET kind='midi',pos_ticks=(id-7)*5765760");
+    const clip_edit::RangeSelection range{{21},{0,0},{0,3*5765760}};
+    const std::array<std::int64_t,3> ids{7,8,9};
+    const auto tables = db.execAndGet("SELECT count(*) FROM sqlite_master WHERE type='table'").getInt();
+    int queries = 0;
+    sqlite3_trace_v2(db.getHandle(), SQLITE_TRACE_STMT, [](unsigned, void* out, void*, void* sql) {
+        if (std::string_view(static_cast<const char*>(sql)).find("pragma_foreign_key_list") != std::string_view::npos)
+            ++*static_cast<int*>(out);
+        return 0;
+    }, &queries);
+    const auto copied = clip_edit::copySelectedClips(store,range,ids,{});
+    sqlite3_trace_v2(db.getHandle(),0,nullptr,nullptr);
+    std::printf("SC-1101: %d foreign key queries for %d tables\n",queries,tables);
+    check(copied.ok && copied.images.size()==3 && queries<=tables,
+          "SC-1101: one schema walk covers the complete clip selection");
+    db.exec("CREATE TABLE future_child(id INTEGER PRIMARY KEY, owner INTEGER REFERENCES clips(id) ON DELETE CASCADE);"
+            "INSERT INTO future_child VALUES(1,9)");
+    const auto blocked = clip_edit::copySelectedClips(store,range,ids,{});
+    check(!blocked.ok && blocked.error.find("future_child")!=std::string::npos,
+          "SC-1101: a new unknown cascade on the last selected clip still refuses");
+}
+void copyLinkWork() {
+    Project p;
+    auto& db = p.store->db();
+    db.exec("DELETE FROM clips; UPDATE tracks SET kind='midi';"
+            "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<64) "
+            "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) SELECT i,21,'midi',(i-1)*100,100 FROM c");
+    int steps = 0;
+    sqlite3_trace_v2(db.getHandle(),SQLITE_TRACE_PROFILE,[](unsigned,void* out,void* raw,void*) {
+        auto* stmt = static_cast<sqlite3_stmt*>(raw);
+        const std::string_view sql(sqlite3_sql(stmt));
+        if (sql.find("alias_of")!=sql.npos)
+            *static_cast<int*>(out) += sqlite3_stmt_status(stmt,SQLITE_STMTSTATUS_FULLSCAN_STEP,1);
+        return 0;
+    },&steps);
+    const clip_edit::RangeSelection range{{21},{0,0},{0,1600}};
+    const auto copy = clip_edit::copyRange(*p.store,range,48000);
+    sqlite3_trace_v2(db.getHandle(),0,nullptr,nullptr);
+    std::printf("SC-1102: %d scan steps looking for clip links\n",steps);
+    check(copy.ok && copy.images.size()==16 && steps<=64,"SC-1102: one pass proves there are no clip links");
+    db.exec("UPDATE clips SET alias_of=16 WHERE id=64");
+    const auto linked = clip_edit::copyRange(*p.store,range,48000);
+    check(linked.ok && linked.images.size()==16 && linked.images.back().at("alias_links")==Payload::array({64}),
+          "SC-1102: a new link from beyond the selection is still captured");
+}
+void selectedTrackWork() {
+    Project p;
+    auto& db = p.store->db();
+    db.exec("DELETE FROM clips WHERE id<>8; UPDATE tracks SET kind='midi';"
+            "INSERT INTO tracks(id,kind,name) VALUES(22,'midi','Other');"
+            "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<512) "
+            "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) SELECT i+8,22,'midi',i*100,100 FROM c");
+    int steps = 0;
+    sqlite3_trace_v2(db.getHandle(),SQLITE_TRACE_PROFILE,[](unsigned,void* out,void* raw,void*) {
+        auto* stmt = static_cast<sqlite3_stmt*>(raw);
+        const std::string_view sql(sqlite3_sql(stmt));
+        if (sql.find("SELECT id FROM clips WHERE track_id=")!=sql.npos)
+            *static_cast<int*>(out) += sqlite3_stmt_status(stmt,SQLITE_STMTSTATUS_VM_STEP,1);
+        return 0;
+    },&steps);
+    const auto copy = clip_edit::copyRange(*p.store,{{21},{0,0},{0,5765760}},48000);
+    const auto paste = clip_edit::preparePasteRange(*p.store,copy,{21},{0,11531520},48000);
+    sqlite3_trace_v2(db.getHandle(),0,nullptr,nullptr);
+    std::printf("SC-1103: %d VM steps selecting clips for one track\n",steps);
+    check(copy.ok && copy.images.size()==1 && paste.ok && steps>0 && steps<512,
+          "SC-1103: copy and paste do not walk every other track on the same lane");
+}
 void sparseClipboardAutomation() {
     Project project;
     auto& store=*project.store;
@@ -2419,6 +2519,41 @@ void rangeTimeLaneScope() {
               History(*p.store).redo().ok && rangeRows(*p.store)==after,
               "Time lane edits undo and redo exact captured rows, original identities, lane links and global placement");
     }
+    for(int mode=0;mode<3;++mode) {
+        Project p;auto& db=p.store->db();
+        db.exec("DELETE FROM clips;DELETE FROM tempo_map;INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120)");
+        db.exec("INSERT INTO tracks(id,kind,name) VALUES(23,'group','Group')");
+        db.exec("INSERT INTO tracks(id,parent_id,kind,name) VALUES(22,23,'midi','Grouped')");
+        db.exec("INSERT INTO lanes(id,track_id,kind) VALUES(301,21,'take'),(302,22,'take')");
+        db.exec("INSERT INTO clips(id,track_id,lane_id,kind,pos_ticks,length_ticks) VALUES"
+                "(8,21,NULL,'midi',0,2*5765760),(9,21,301,'midi',0,2*5765760)");
+        db.exec("INSERT INTO clips(id,track_id,lane_id,kind,time_base,pos_ns,length_ns) VALUES(10,22,302,'midi',1,0,1000000000)");
+        clip_edit::PreparedEdit edit;
+        if(mode==0) {
+            edit=clip_edit::prepareDuplicateTime(*p.store,0,2*q,48000);
+        } else {
+            const auto copy=clip_edit::copyTime(*p.store,0,2*q,48000);
+            check(copy.ok && copy.material.images.size()==3,"Copy Time captures main and take clips before Paste Time");
+            if(mode==2)db.exec("DELETE FROM clips WHERE lane_id=301;DELETE FROM lanes WHERE id=301");
+            edit=clip_edit::preparePasteTime(*p.store,copy,2*q,48000);
+        }
+        const auto before=rangeRows(*p.store);
+        const auto committed=clip_edit::commitPrepared(*p.store,edit);
+        check(edit.ok && committed.ok,"Duplicate Time and Paste Time commit cleanly with take lanes");
+        if(!committed.ok)continue;
+        const int mainTrack21=db.execAndGet("SELECT count(*) FROM clips WHERE track_id=21 AND lane_id IS NULL").getInt();
+        const int take301=db.execAndGet("SELECT count(*) FROM clips WHERE track_id=21 AND lane_id=301").getInt();
+        const int take302=db.execAndGet("SELECT count(*) FROM clips WHERE track_id=22 AND lane_id=302").getInt();
+        check(mainTrack21==2 && take301==(mode==2?0:2) && take302==2,
+              mode==2 ? "Paste Time skips clips whose take lane was deleted instead of dumping them onto the main lane"
+                      : "Duplicate Time and Paste Time keep take-lane copies on their own take lanes without stacking on main");
+        const auto followOn=clip_edit::prepareMoveRange(*p.store,{{21},{0,2*q},{0,4*q}},{0,4*q},edit_plan::Options{48000,{}});
+        check(followOn.ok,"a follow-on range move across the pasted main lane succeeds with no overlap error");
+        const auto after=rangeRows(*p.store);
+        check(History(*p.store).undo().ok && rangeRows(*p.store)==before &&
+              History(*p.store).redo().ok && rangeRows(*p.store)==after,
+              "Duplicate Time and Paste Time take-lane edits undo and redo exactly");
+    }
 }
 
 // Since schema 1.25 every song has Session View's tables. A slotted MIDI clip
@@ -2747,6 +2882,69 @@ void groupedSplits() {
           db.execAndGet("SELECT count(*) FROM clips WHERE id=9223372036854775807 AND track_id=22").getInt()==1,
           "a refused clip leaves the last available identity for the next valid split");
 }
+void loopedMidiSplitWrapsStartMarker() {
+    constexpr std::int64_t q = 5765760;
+    Project p;
+    auto& db = p.store->db();
+    db.exec("INSERT INTO tracks(id,kind,name) VALUES(22,'midi','Keys');"
+            "UPDATE clips SET track_id=22,kind='midi',pos_ticks=0,length_ticks=" + std::to_string(16 * q) +
+            ",loop_enabled=1,loop_start_ticks=0,loop_len_ticks=" + std::to_string(4 * q) +
+            ",content_offset_ticks=0 WHERE id=8;"
+            "INSERT INTO clip_properties(clip_id,end_marker_ticks) VALUES(8," + std::to_string(2 * q) + ");");
+    NoteRecord n{};
+    n.note_id = 1;
+    n.start_ticks = 0;
+    n.dur_ticks = 3 * q;
+    n.key = 60;
+    n.vel_on = 100;
+    n.probability = 10000;
+    check(p.store->putEventStream(8, "notes", writeStream<NoteRecord>(FourCC::Notes, std::array{n}, 1, StreamFlags::SortedByTime)),
+          "seed looped MIDI clip with an End marker");
+    const auto before = digestProject(*p.store).text;
+    const auto split = clip_edit::prepareSplit(*p.store, 8, 18, {0, 6 * q}, 48000);
+    check(split.ok && clip_edit::commitPrepared(*p.store, split).ok,
+          "splitting a looped MIDI clip past its first repeat commits");
+    check(db.execAndGet("SELECT content_offset_ticks FROM clips WHERE id=18").getInt64() == 2 * q,
+          "the right piece wraps its Start marker into the active loop window");
+    check(db.execAndGet("SELECT end_marker_ticks FROM clip_properties WHERE clip_id=18").getInt64() == 4 * q,
+          "the right piece keeps End strictly past its wrapped Start marker");
+    OpRequest unloop;
+    unloop.opType = "clip.setLoop";
+    unloop.payload = {{"id", 18}, {"on", false}};
+    unloop.label = "Deactivate Loop";
+    check(OpJournal(*p.store).commit(unloop).ok, "turning Loop off on the split piece succeeds");
+    engine::Transport transport;
+    const auto clips = engine::MidiClips(rows::readModel(*p.store), transport, 48000, engine::makeMidiClipState());
+    check(clips.problems().empty() && !clips.clipUnavailable(18),
+          "turning Loop off on the split looped MIDI clip leaves it valid and audible");
+    check(History(*p.store).undo().ok && History(*p.store).undo().ok && digestProject(*p.store).text == before,
+          "Undo restores the original looped clip and its End marker");
+    const auto del = clip_edit::prepareDeleteRange(*p.store, {{22}, {0, 0}, {0, 6 * q}}, 48000);
+    check(del.ok && clip_edit::commitPrepared(*p.store, del).ok &&
+              db.execAndGet("SELECT content_offset_ticks FROM clips WHERE id=8").getInt64() == 2 * q &&
+              db.execAndGet("SELECT end_marker_ticks FROM clip_properties WHERE clip_id=8").getInt64() == 4 * q,
+          "left-trimming a looped MIDI clip via Delete Range wraps Start and raises End");
+    check(History(*p.store).undo().ok && digestProject(*p.store).text == before,
+          "Undo restores the looped clip after Delete Range");
+    const auto trim = edit_plan::prepareTrim(
+        *p.store,
+        edit_plan::materialScope(std::array<std::int64_t, 1>{22}, edit_plan::PlacementClock::Ticks, {0, 16 * q}),
+        {8, {0, 6 * q}}, edit_plan::Options{48000.0, {}});
+    check(trim.ok && clip_edit::commitPrepared(*p.store, trim).ok &&
+              db.execAndGet("SELECT content_offset_ticks FROM clips WHERE id=8").getInt64() == 2 * q &&
+              db.execAndGet("SELECT end_marker_ticks FROM clip_properties WHERE clip_id=8").getInt64() == 4 * q,
+          "left-trimming a looped MIDI clip via prepareTrim wraps Start and raises End");
+    OpRequest unloopTrim;
+    unloopTrim.opType = "clip.setLoop";
+    unloopTrim.payload = {{"id", 8}, {"on", false}};
+    unloopTrim.label = "Deactivate Loop";
+    check(OpJournal(*p.store).commit(unloopTrim).ok, "turning Loop off after left-edge trim succeeds");
+    const auto afterTrim = engine::MidiClips(rows::readModel(*p.store), transport, 48000, engine::makeMidiClipState());
+    check(afterTrim.problems().empty() && !afterTrim.clipUnavailable(8),
+          "turning Loop off after left-edge trim leaves the looped MIDI clip valid and audible");
+    check(History(*p.store).undo().ok && History(*p.store).undo().ok && digestProject(*p.store).text == before,
+          "Undo restores the looped clip after left-edge trim");
+}
 } // namespace
 
-int main(){try{pasteGrooveAndModulation();authoredClipVolumeEnvelope();authoredManualFadeShapes();clipVolumeThroughFirstBeatWarp();selectedClipVolumeLevelMove();copyClipVolumeWindows();rawMoveOverlap();nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();manualFadeCommands();manualCrossfades();clipboardAndSplits();edgeFadesOnSplit();edgeFadesOnNewClips();edgeFadesOnTimeEdits();silenceAndCurves();rangeCommands();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();consolidateMidiLeavesSlotClips();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();clipOwnedLaneDeletion();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{pasteGrooveAndModulation();loopedMidiSplitWrapsStartMarker();authoredClipVolumeEnvelope();authoredManualFadeShapes();clipVolumeThroughFirstBeatWarp();selectedClipVolumeLevelMove();copyClipVolumeWindows();rawMoveOverlap();nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();manualFadeCommands();manualCrossfades();clipboardAndSplits();edgeFadesOnSplit();edgeFadesOnNewClips();edgeFadesOnTimeEdits();silenceAndCurves();rangeCommands();copySchemaWork();copyLinkWork();selectedTrackWork();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();consolidateMidiLeavesSlotClips();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();clipOwnedLaneDeletion();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

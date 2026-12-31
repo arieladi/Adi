@@ -47,7 +47,53 @@ const char *label(Run run) {
     throw std::logic_error("unknown pressure mode");
 }
 
+// Commit and close once before making a private copy for calibration and
+// each playback/render pair. No live connection or render output is shared.
+struct PressureSong {
+    test::TempDirectory scratch{"background_render_budget", "seed"};
+    fs::path project = scratch.path() / "pressure.adi";
+
+    PressureSong() {
+        const auto mediaPath = scratch.path() / "input.wav";
+        {
+            audio::WavWriter writer(mediaPath, rate, 1, audio::WavFormat::Float32);
+            std::array<float, rate> pcm{};
+            for (std::size_t i = 0; i < pcm.size(); ++i)
+                pcm[i] = static_cast<float>(static_cast<int>(i % 119) - 59) / 1024.f;
+            for (int second = 0; second < 8; ++second)
+                writer.write(pcm.data(), rate);
+            writer.close();
+        }
+        StoreError error{};
+        auto store = Store::createEmpty(project, error);
+        if (!store)
+            throw std::runtime_error("create pressure project");
+        auto &db = store->db();
+        SQLite::Transaction seed(db);
+        db.exec("INSERT INTO project(id,name,sample_rate) VALUES(1,'Render pressure',48000);"
+                "INSERT INTO tempo_map(id,pos_ticks,bpm) VALUES(1,0,120);"
+                "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(100,'master','Main',12);"
+                "INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(1,'vst3','test.budget','Workload','effect');"
+                "INSERT INTO media_files(id,hash_blake3,rel_path,format) VALUES(1,'" +
+                media::blake3File(mediaPath).hex + "','input.wav','wav');");
+        for (int track = 1; track <= tracks; ++track) {
+            const auto id = std::to_string(track);
+            db.exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(" + id + ",'audio','Workload " + id + "'," +
+                    std::to_string(track - 1) + ");"
+                    "INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns) VALUES(" + id + "," + id +
+                    ",'audio',1,0,8000000000);"
+                    "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) VALUES(" + id +
+                    ",1,0,384000);"
+                    "INSERT INTO device_chains(id,track_id) VALUES(" + id + "," + id + ");"
+                    "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(" + id + "," + id + ",0,1,'Workload');");
+        }
+        seed.commit();
+        db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    }
+};
+
 struct Pressure {
+    const PressureSong song;
     std::atomic<std::uint64_t> renders{0};
     std::atomic<int> rounds{18000};
 };
@@ -95,38 +141,8 @@ struct Fixture {
         return std::make_unique<LoadDevice>(pressure, request.exporting);
     }) {
         fs::create_directory(out);
-        const auto mediaPath = scratch.path() / "input.wav";
-        {
-            audio::WavWriter writer(mediaPath, rate, 1, audio::WavFormat::Float32);
-            std::array<float, rate> pcm{};
-            for (std::size_t i = 0; i < pcm.size(); ++i)
-                pcm[i] = static_cast<float>(static_cast<int>(i % 119) - 59) / 1024.f;
-            for (int second = 0; second < 8; ++second)
-                writer.write(pcm.data(), rate);
-            writer.close();
-        }
-        StoreError error{};
-        auto store = Store::createEmpty(project, error);
-        if (!store)
-            throw std::runtime_error("create pressure project");
-        auto &db = store->db();
-        db.exec("INSERT INTO project(id,name,sample_rate) VALUES(1,'Render pressure',48000);"
-                "INSERT INTO tempo_map(id,pos_ticks,bpm) VALUES(1,0,120);"
-                "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(100,'master','Main',12);"
-                "INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(1,'vst3','test.budget','Workload','effect');"
-                "INSERT INTO media_files(id,hash_blake3,rel_path,format) VALUES(1,'" +
-                media::blake3File(mediaPath).hex + "','input.wav','wav');");
-        for (int track = 1; track <= tracks; ++track) {
-            const auto id = std::to_string(track);
-            db.exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(" + id + ",'audio','Workload " + id + "'," +
-                    std::to_string(track - 1) + ");"
-                    "INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns) VALUES(" + id + "," + id +
-                    ",'audio',1,0,8000000000);"
-                    "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) VALUES(" + id +
-                    ",1,0,384000);"
-                    "INSERT INTO device_chains(id,track_id) VALUES(" + id + "," + id + ");"
-                    "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(" + id + "," + id + ",0,1,'Workload');");
-        }
+        fs::copy_file(shared.song.project, project);
+        fs::copy_file(shared.song.scratch.path() / "input.wav", scratch.path() / "input.wav");
     }
 
     std::unique_ptr<ui::ProjectDocument> playing() {
@@ -338,8 +354,13 @@ int main(int argc, char **argv) {
         std::printf("%d tracks, %d frames at %d Hz, %d callbacks/run, DSP iterations/node %d\n",
                     tracks, frames, rate, callbacks, pressure.rounds.load());
         for (Run kind : {Run::Proposal, Run::Freeze, Run::BounceInPlace, Run::BounceToNew}) {
+            const auto begin = Clock::now();
             const auto alone = run(pressure, Run::Alone);
+            const auto paired = Clock::now();
             const auto attempted = run(pressure, kind);
+            std::printf("%s: playback %.3f s, paired run %.3f s\n", label(kind),
+                        std::chrono::duration<double>(paired - begin).count(),
+                        std::chrono::duration<double>(Clock::now() - paired).count());
             std::printf("%s: late %d/%d alone, %d/%d with job refused while playing; p99 process %.1f / %.1f us; "
                         "maximum %.1f / %.1f us; underrun frames %u / %u; completed %.2f s after Stop\n",
                         label(kind), alone.late, callbacks, attempted.late, callbacks, alone.p99, attempted.p99,

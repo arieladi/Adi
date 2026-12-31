@@ -256,7 +256,39 @@ def rows(work: pathlib.Path):
     yield one("only a run newer than this one", full, a_run(head, tree, run=OWN + 1))
 
     # --- what may be skipped ---------------------------------------------------
+    def closed_pr(run=800, wf=CI):
+        plan_job = lc.PLAN if wf == CI else lc.GUI_PLAN
+        tail = lc.GATE if wf == CI else "GUI shell / ${{ matrix.os }}"
+        return {"id": run, "head_sha": head, "path": f".github/workflows/{wf}",
+                "event": "pull_request", "status": "completed", "conclusion": "skipped",
+                "run_attempt": 1, "head_branch": "topic",
+                "head_repository": {"full_name": REPO},
+                "_jobs": [{"name": plan_job, "conclusion": "skipped"},
+                          {"name": tail, "conclusion": "skipped"}],
+                "_notices": {}}
+
     yield one("the pull request's run proved this tree", ("same-tree", 500), ok)
+    yield one("a pull request's skipped close run does not hide its green run",
+              ("same-tree", 500), ok, closed_pr())
+    yield one("the GUI workflow: a skipped close run does not hide its green run",
+              ("same-tree", 500), a_run(head, tree, wf=UI), closed_pr(wf=UI), wf=UI)
+    yield one("only a skipped close run with no green run behind it", full, closed_pr())
+    for label, change in (
+        ("a queued close", {"status": "queued", "conclusion": None}),
+        ("a cancelled close", {"conclusion": "cancelled"}),
+        ("a fork's skipped run", {"head_repository": {"full_name": "fork/repo"}}),
+        ("a skipped dispatch", {"event": "workflow_dispatch"}),
+        ("no jobs listed", {"_jobs": []}),
+        ("a skipped plan only", {"_jobs": closed_pr()["_jobs"][:1]}),
+        ("a skipped gate only", {"_jobs": closed_pr()["_jobs"][1:]}),
+        ("another job pending", {"_jobs": closed_pr()["_jobs"] + [{"name": "pending"}]}),
+    ):
+        yield one(label + " still hides older proof", full, ok, dict(closed_pr(), **change))
+    yield one("a skipped close run above a newer red run still hides an older green one",
+              full, ok, a_run(head, tree, run=600, conclusion="failure", **{lc.LIGHT_LEGS[0]: "failure"}),
+              closed_pr())
+    yield one("a skipped close run above a newer light run still hides an older full one",
+              full, ok, a_run(head, tree, run=600, drop=lc.HEAVY_LEGS), closed_pr())
     yield one("an older red run behind the green one", ("same-tree", 600),
               a_run(head, tree, conclusion="failure"), a_run(head, tree, run=600))
     yield one("the run was rerun: only its first attempt has the notice", ("same-tree", 500), dict(ok, run_attempt=3))

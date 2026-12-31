@@ -1342,6 +1342,53 @@ void explicitDropoutPreservesPunch() {
     }
     result.discard();
 }
+void midiDropoutAcrossLoop() {
+    test::TempDirectory directory{"audio_recording","session_midi_dropout"};
+    StoreError storeError{};
+    auto store=Store::createEmpty(directory.path()/"song.adi",storeError);
+    if(!store)throw std::runtime_error(toString(storeError));
+    store->db().exec("INSERT INTO tracks(id,kind,name,record_armed) VALUES"
+                     "(21,'audio','Audio',1),(22,'midi','MIDI',1),(9,'master','Main',0)");
+    Session session;
+    if(!session.load(*store,{},SessionSpec{2,48000,128}))throw std::runtime_error(session.error());
+
+    const std::array<std::int64_t,1> midiTrack{22};
+    std::string reason;
+    std::array<float,64> left{},right{};
+    float* outputs[]{left.data(),right.data()};
+    AudioIo idle{outputs,nullptr,2,0,1,370};
+    std::array<MidiCapturePacket,32> batch{};
+    std::vector<MidiCapturePacket> packets;
+    // A dropout that crosses a loop wrap advances the MIDI pass counter cleanly.
+    session.transport().loop(100,140);
+    session.transport().locate(100);
+    session.transport().play();
+    check(session.startMidiInputCapture(midiTrack,reason),
+          "start loop MIDI capture before a wrap-crossing dropout");
+    check(session.enqueueMidiInput(305,{0,EventType::NoteOn,0,64,9,0,1.0},305),
+          "queue pass-0 note-on before the loop-wrapping dropout");
+    AudioIo loopIo{outputs,nullptr,2,0,20,300};
+    session.process(loopIo);
+    {audio::CallbackScope callback;session.processDropout(320,30);} // timeline 120..140 (pass 0) then 100..110 (pass 1)
+    check(session.enqueueMidiInput(355,{0,EventType::NoteOff,0,64,9,0,0.0},355),
+          "queue pass-1 note-off after the loop-wrapping dropout");
+    loopIo.streamTimeSamples=350;
+    session.process(loopIo);
+    check(session.midiInputCapture().state()==MidiCaptureState::Recording,
+          "loop MIDI capture survives a dropout spanning the loop boundary");
+    session.midiInputCapture().stop();
+    session.process(idle);
+    while(const auto count=session.midiInputCapture().drain(batch))
+        packets.insert(packets.end(),batch.begin(),batch.begin()+static_cast<std::ptrdiff_t>(count));
+    bool pass0On=false,pass1Off=false;
+    for(const auto& packet:packets) {
+        if(packet.kind!=MidiCapturePacket::Kind::Event)continue;
+        if(packet.event.type==EventType::NoteOn && packet.pass==0 && packet.timelineSample==105)pass0On=true;
+        if(packet.event.type==EventType::NoteOff && packet.pass==1 && packet.timelineSample==115)pass1Off=true;
+    }
+    check(session.midiInputCapture().state()==MidiCaptureState::Complete && pass0On && pass1Off,
+          "loop MIDI capture assigns the pre- and post-dropout events to passes 0 and 1");
+}
 void markedInputsKeepResampling() {
     test::TempDirectory directory{"audio_recording","marked_inputs"};
     AudioInputRecorder recorder;
@@ -1702,7 +1749,7 @@ int main() {
     try {
         actualFilesAndAcknowledgment();stopDrainsLastShortBlock();formatAndInputFailures();
         boundedOverflow();boundedOverflowWithoutGapCapacity();gapsKeepTheTakeInTime();freeSpaceBeforeAndDuring();
-        explicitDropoutPreservesPunch();markedInputsKeepResampling();
+        explicitDropoutPreservesPunch();midiDropoutAcrossLoop();markedInputsKeepResampling();
         actualQueueWraps();waveformPreviewUsesCapturedFrames();
         mixedTrackTapCapture(false);mixedTrackTapCapture(true);
         discontinuityAndWriterFailures();closeFailureAfterDiscontinuity();

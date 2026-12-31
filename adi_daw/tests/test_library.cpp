@@ -1,17 +1,28 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/library/index.hpp"
 #include "adi/media/media_ops.hpp"
+#include "adi/ui/library_listing.hpp"
 #include "adi/store.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
+#include <future>
 #include <nlohmann/json.hpp>
-#include <thread>
+#include <stdexcept>
+#include <stop_token>
 #include <tuple>
+#if !defined(_WIN32)
+#include <unistd.h>
+#else
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <aclapi.h>
+#endif
 namespace {
 using namespace adi;
 namespace fs=std::filesystem;
@@ -38,16 +49,24 @@ void identityAndScan() {
     Fixture f;std::string error;library::MarkerVolumeProvider provider;library::Volume again;
     check(provider.identify(f.root,again,error)&&again.id==f.volume.id,"volume marker persists across probes");
     check(f.volume.id.size()==32,"identity is random marker, not root path");
+    // Measure the write itself. The scanner can be descheduled for an arbitrary
+    // interval before it publishes the timestamp, especially on a busy runner.
+    const auto unixNs = [] {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::system_clock::now().time_since_epoch()).count();
+    };
+    const auto beforeWrite = unixNs();
     fs::create_directory(f.root/"samples");write(f.root/"samples/a", "alpha");write(f.root/"samples/b","beta");
+    const auto afterWrite = unixNs();
     auto scan=f.scan();check(scan.ok&&scan.files==2&&scan.queued==2,"new files enumerated without hashing marker");
     check(f.index->entries().size() == 2 && f.index->entries().front().hash.empty() &&
               f.index->stats().hashed == 0,
           "new files browsable before worker starts");
-    const auto epochNow=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
     const auto initialEntries = f.index->entries();
     const auto stored =
         initialEntries.empty() ? std::int64_t{0} : initialEntries.front().modifiedNs;
-    check(stored>=epochNow-10000000000LL&&stored<=epochNow+10000000000LL,"timestamps share the Unix epoch across platforms");
+    check(stored >= beforeWrite - 5000000000LL && stored <= afterWrite + 5000000000LL,
+          "timestamps share the Unix epoch across platforms");
     f.finish();
     check(f.index->stats().hashed == 2 && !f.index->entries().empty() &&
               f.index->entries().front().hash.size() == 64,
@@ -149,16 +168,25 @@ void cancellation() {
     {
         Fixture idle(true);
         for (unsigned n=0;n<20;++n) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            idle.index->waitIdle();
             idle.index->cancel(); idle.index->start();
         }
         idle.index->cancel();
         check(idle.index->stats().hashed==0,"idle worker cancellation and restart complete");
     }
-    std::atomic<bool> entered=false;
-    Fixture f(true,[&](const fs::path& path,std::stop_token stop){entered=true;while(!stop.stop_requested())std::this_thread::sleep_for(std::chrono::milliseconds(1));return media::blake3File(path,stop);});
+    std::promise<void> entered;
+    auto started = entered.get_future();
+    Fixture f(true, [&](const fs::path& path, std::stop_token stop) {
+        std::promise<void> cancelled;
+        auto stopped = cancelled.get_future();
+        std::stop_callback wake(stop, [&] { cancelled.set_value(); });
+        entered.set_value();
+        stopped.wait();
+        return media::blake3File(path, stop);
+    });
     write(f.root/"big",std::string(1024,'x'));check(f.scan().ok,"cancellation setup");
-    while(!entered.load())std::this_thread::yield();
+    if (started.wait_for(std::chrono::seconds(90)) != std::future_status::ready)
+        throw std::runtime_error("timed out waiting for the library worker to enter the hash callback");
     check(!f.index->entries().empty() && f.index->entries().front().hash.empty(),
           "browse remains available while hash runs");
     f.index->cancel();
@@ -367,6 +395,101 @@ void vanishedDirectoryKeepsSiblings() {
               entries.front().relativePath == "kept",
           "a directory removed before descent does not discard the surviving scan entries");
 }
+class RefuseDirectoryRead {
+public:
+    explicit RefuseDirectoryRead(fs::path folder) : folder_(std::move(folder)) {
+#if defined(_WIN32)
+        if (GetNamedSecurityInfoW(folder_.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr,
+                                  &previous_, nullptr, &descriptor_) != ERROR_SUCCESS)
+            return;
+        EXPLICIT_ACCESSW deny{};
+        wchar_t user[] = L"CURRENT_USER";
+        BuildExplicitAccessWithNameW(&deny, user, FILE_LIST_DIRECTORY, DENY_ACCESS, NO_INHERITANCE);
+        PACL updated = nullptr;
+        if (SetEntriesInAclW(1, &deny, previous_, &updated) != ERROR_SUCCESS)
+            return;
+        applied_ = SetNamedSecurityInfoW(const_cast<wchar_t*>(folder_.c_str()), SE_FILE_OBJECT,
+                                         DACL_SECURITY_INFORMATION, nullptr, nullptr, updated, nullptr) == ERROR_SUCCESS;
+        LocalFree(updated);
+#else
+        if (::geteuid() == 0)
+            return;
+        std::error_code ec;
+        fs::permissions(folder_, fs::perms::none, fs::perm_options::replace, ec);
+        applied_ = !ec;
+#endif
+    }
+    ~RefuseDirectoryRead() {
+#if defined(_WIN32)
+        if (applied_)
+            (void)SetNamedSecurityInfoW(const_cast<wchar_t*>(folder_.c_str()), SE_FILE_OBJECT,
+                                        DACL_SECURITY_INFORMATION, nullptr, nullptr, previous_, nullptr);
+        if (descriptor_)
+            LocalFree(descriptor_);
+#else
+        std::error_code ignored;
+        if (applied_)
+            fs::permissions(folder_, fs::perms::owner_all, fs::perm_options::replace, ignored);
+#endif
+    }
+    RefuseDirectoryRead(const RefuseDirectoryRead&) = delete;
+    RefuseDirectoryRead& operator=(const RefuseDirectoryRead&) = delete;
+    bool refuses() const {
+        if (!applied_)
+            return false;
+        std::error_code ec;
+        fs::directory_iterator probe(folder_, ec);
+        (void)probe;
+        return ec == std::errc::permission_denied;
+    }
+private:
+    fs::path folder_;
+    bool applied_ = false;
+#if defined(_WIN32)
+    PACL previous_ = nullptr;
+    PSECURITY_DESCRIPTOR descriptor_ = nullptr;
+#endif
+};
+void unreadableSubfolderKeepsSiblings() {
+    check(library::detail::isScanAccessDenied(std::make_error_code(std::errc::permission_denied)) &&
+              library::detail::isScanAccessDenied(std::make_error_code(std::errc::operation_not_permitted)) &&
+              !library::detail::isScanAccessDenied(std::make_error_code(std::errc::no_such_file_or_directory)) &&
+              !library::detail::isScanAccessDenied(std::make_error_code(std::errc::io_error)),
+          "unreadable subfolder check covers both permission_denied and macOS TCC operation_not_permitted");
+    Fixture f;
+    const auto blocked = f.root / "restricted";
+    fs::create_directory(blocked);
+    write(blocked / "secret.wav", "hidden");
+    write(f.root / "kept.wav", "kept");
+    {
+        RefuseDirectoryRead lock(blocked);
+        if (!lock.refuses()) {
+            std::printf("SKIP: directory read denial unavailable on this user/filesystem\n");
+            return;
+        }
+        const auto scan = f.scan();
+        const auto entries = f.index->entries();
+        check(scan.ok && scan.files == 1 && entries.size() == 1 && entries.front().relativePath == "kept.wav",
+              "an unreadable subfolder does not abort an indexed Place scan or hide sibling samples");
+        ui::LibraryPlace place{"Read-only", f.root, "folder:test"};
+        std::vector<ui::LibraryFile> unindexed;
+        bool threw = false;
+        try { unindexed = ui::readUnindexedPlace(place, {}); }
+        catch (const std::exception&) { threw = true; }
+        check(!threw && unindexed.size() == 1 && unindexed.front().name == "kept.wav",
+              "an unreadable subfolder does not abort an unindexed Place walk or hide sibling samples");
+        // The unreadable folder itself as a Place root must still report failure.
+        ui::LibraryPlace blockedRoot{"Blocked", blocked, "folder:blocked"};
+        bool rootThrew = false;
+        try { (void)ui::readUnindexedPlace(blockedRoot, {}); }
+        catch (const fs::filesystem_error&) { rootThrew = true; }
+        check(rootThrew, "an unreadable Place root itself still reports an error");
+        check(!f.index->scan(f.volume, "restricted").ok, "an unreadable indexed scan root still reports an error");
+    }
+    const auto restored = f.scan();
+    check(restored.ok && restored.files == 2 && f.index->entries().size() == 2,
+          "the next scan includes the subfolder when access returns");
+}
 void failedCommitReleasesStagedHashes() {
     Fixture f;
     write(f.root / "kept", "kept");
@@ -401,6 +524,7 @@ int main() {
         scanCancellationAndProgress();
         vanishedDuringDiscovery();
         vanishedDirectoryKeepsSiblings();
+        unreadableSubfolderKeepsSiblings();
         failedPublicationReportsNoCounts();
         failedCommitReleasesStagedHashes();
     } catch (const std::exception &e) {

@@ -152,7 +152,7 @@ PeakResult buildMediaPeaks(const Store& store,std::int64_t id,std::uint32_t maxi
             }
         }
         const auto path=locate(store,*source,stop);if(path.empty())return fallback(PeakProblem::missingMedia);
-        cancelled(stop);auto& cache=supplied?*supplied:audio::defaultDecodeCache();const auto playable=cache.playable(path);
+        cancelled(stop);auto& cache=supplied?*supplied:audio::defaultDecodeCache();const auto playable=cache.playable(path,stop);
         struct Release {audio::DecodeCache& cache;const std::filesystem::path& path;~Release(){cache.release(path);}} release{cache,playable};
         cancelled(stop);audio::WavReader reader(playable);MediaPeaks data;data.contentHash=source->hash;data.sampleRate=reader.sampleRate();data.channels=reader.channels();data.frames=reader.frames();
         if(data.sampleRate==0 || data.sampleRate>audio::kMaxDecodeRate || data.channels==0 || data.channels>audio::kMaxDecodeChannels || data.frames>static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) || !matches(data,*source))return fallback(PeakProblem::invalidSource,"source dimensions changed");
@@ -187,6 +187,10 @@ PeakResult buildMediaPeaks(const Store& store,std::int64_t id,std::uint32_t maxi
         }
         return success(std::move(data));
     }catch(const Cancelled&){return failed(PeakProblem::cancelled);}
+    catch(const audio::DecodeError& exception){
+        if(exception.problem()==audio::DecodeProblem::Cancelled)return failed(PeakProblem::cancelled);
+        return fallback(PeakProblem::read,exception.what());
+    }
     catch(const std::bad_alloc&){return fallback(PeakProblem::resource);}
     catch(const std::exception& exception){return fallback(PeakProblem::read,exception.what());}
 }
@@ -199,7 +203,7 @@ std::vector<std::uint64_t> buildMediaTransients(const Store& store, std::int64_t
         const auto path=locate(store,*source,stop);
         if(path.empty())return {};
         auto& cache=audio::defaultDecodeCache();
-        const auto playable=cache.playable(path);
+        const auto playable=cache.playable(path,stop);
         struct Release {audio::DecodeCache& cache;const std::filesystem::path& path;~Release(){cache.release(path);}} release{cache,playable};
         audio::WavReader reader(playable);
         auto detected=audio::detectTransients(reader,0,reader.frames(),50,stop);

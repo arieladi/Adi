@@ -64,9 +64,94 @@ cmake --build adi_daw/build-bench-clang --parallel 3
 bash adi_daw/tools/test_all.sh "$PWD/adi_daw/build-bench-clang"
 ```
 
-## Matrix and projects
+## Playback matrix
 
-All projects run stereo at **48 kHz**, at **32, 64, 128, 256, 512, 1024, 2048
+Use a Release build with the same options as above. The options below follow
+`--playback`. Omit any filter to include all its values. The full run produces
+270 rows, one for each workload, source track count (10, 50, 200), sample rate
+(44,100, 48,000, 96,000 Hz) and callback size (32, 128, 512 frames).
+
+```bash
+adi_daw/build-bench-gcc/adi_block_benchmark --playback --iterations 256 > playback.csv
+adi_daw/build-bench-gcc/adi_block_benchmark --playback --case midi --tracks 50 --rate 48000 --frames 128
+```
+
+Each ten source tracks feed a group. The song also has two return tracks,
+a send on every source and a master. The plain bed alternates mono and stereo
+sources and loops one second of Arrangement at 120 BPM. Track count excludes
+the buses. Each track reads its own clip from a shared pair of generated WAVs.
+
+| Case | Change to the bed |
+|---|---|
+| `plain` | Unwarped clips throughout |
+| `beats`, `tones`, `texture`, `re-pitch`, `complex`, `complexPro` | Stretch the first track of each group from 750 ms to one second using the selected mode |
+| `short` | Replace that track's clip with 32 consecutive clips, 820 clips in the largest song |
+| `midi` | Route a 16-note clip to a OneShot instrument on that track |
+| `automation` | Write 513 volume points and 513 pan points on every source track |
+
+The driver primes pages before each block, leaving normal playback lookahead
+enabled. It times only the session callback, including the audio thread scope.
+Storage waits, preparation and sample checks are outside the timer. After
+32 warmups the CSV gives the nearest-rank median and 99th percentile, maximum
+in microseconds, count above the actual block budget and absolute sample peak.
+Use at least 100 measured callbacks to separate the 99th percentile from the
+maximum. A silent row, nonfinite output, a callback allocation or release
+through C++ new/delete, a lost graph event, or a failed page read invalidates
+the run. Check process exit before using any rows.
+
+### Comparing sound
+
+Run these commands with the two builds on the same system. Choose fresh file
+names and keep the generator and compiler settings identical on both sides.
+
+```bash
+old/adi_block_benchmark --render-songs old.raw
+new/adi_block_benchmark --render-songs new.raw
+cmp old.raw new.raw
+```
+
+Each command generates the same 200 seeded projects with 3–20 source tracks,
+varying media, clips, routing gains, MIDI, warp modes, automation, sample rates
+and block sizes. The render alternates 32- and 64-bit processing. It writes
+at least one second per project, including the first callback and rounding up
+to a full block. The file contains native stereo samples in left then right
+blocks with no metadata. Only compare complete, successful runs byte for byte.
+
+### Playback measurements
+
+[All 270 before and after rows](playback-comparison.csv) compare the driver
+at `9da3f34ec` with `d680b78b3`, including both the Re-Pitch tap change and
+the ordinary mono clip path. Each row has five alternating baseline and
+candidate pairs, with 160 measured blocks apiece. P50 and P99 are the
+medians of the five respective statistics, maximum is the largest of 800
+timed blocks per build, and misses count blocks over budget. The paired
+P50 change is the median of five percentage changes from baseline.
+A negative change means a shorter block.
+
+This Linux Release sample used one logical CPU for the whole process,
+including the reader workers, on a shared four-thread system. Each batch
+started at a one-minute load of 1.6 or less. Busy intervals were retried.
+For large projects up to four reader workers on the same CPU could raise
+load by themselves. During these runs the other three CPUs had to average
+at least 50% idle at each check. Some batches were split by workload to
+keep the baseline and candidate close in time. These figures describe
+primed playback under those conditions. They are not hardware targets.
+
+| Source tracks | Median paired P50 change | Cases with lower P99 | Misses before | Misses after |
+|---:|---:|---:|---:|---:|
+| 10 | -17.85% | 82/90 | 0 | 0 |
+| 50 | -23.40% | 83/90 | 2,481 | 1,286 |
+| 200 | -18.66% | 80/90 | 45,797 | 39,726 |
+
+The median paired change across rows was -18.90%. The maximum block time
+fell in 204 cases and rose in 66. In particular, the worst 32-frame block
+rose from 6.16 to 6.68 ms. At 200 sources with Re-Pitch at 48 kHz and
+512 frames, even the improved median of 20.65 ms exceeded the 10.67 ms
+budget. The 200 seeded renders matched byte for byte for each change.
+
+## Original graph matrix and projects
+
+The original graph projects run stereo at **48 kHz**, at **32, 64, 128, 256, 512, 1024, 2048
 and 4096 frames**. The everyday range is 256–2048 (Adi's note in
 [PR #62](https://github.com/arieladi/Adi/pull/62)); 32–128 covers tracking and
 4096 remains the supported cap. The benchmark does not require a sound card
@@ -647,3 +732,40 @@ All other cells have zero misses. All rows have zero event drops and rejected ev
 | clang | mpe-storm | 1024 | 136.657 | 141.244 | +3.36 | 189.991 | 240.706 | 0 |
 | clang | mpe-storm | 2048 | 400.613 | 411.562 | +2.73 | 525.304 | 2509.395 | 0 |
 | clang | mpe-storm | 4096 | 1349.275 | 1411.788 | +4.63 | 2236.814 | 3983.118 | 0 |
+
+## Large songs
+
+Build the optional `adi_large_song` target in an existing core build. From that build
+directory run each example in a separate process, with a fresh output directory.
+For the full song allow enough open files for the audio sources and a second
+graph during edits. For example, on Linux with a suitable hard limit run
+
+```sh
+(ulimit -Sn 32768 && ./adi_large_song full --seed 42)
+./adi_large_song tenth --seed 42 --tracks 20 --clips 500 --notes 20000 \
+    --points 10000 --samples 200 --seconds 1080 --edits 180 --paste 50
+```
+
+The defaults are 200 tracks plus Main, 5,000 clips, 200,000 notes, 100,000 pan
+points, 2,000 short mono WAVs, 10,800 seconds at 120 BPM, 1,800 Undo steps
+and a 500-clip paste. For equal clipboard sizes run the second command again
+with a fresh directory and `--paste 500`. Each sample backs one audio clip.
+The seed controls the music. The store still issues its own random identifiers.
+The original `song.adi` and its media stay together. Measurements use a
+working copy, create a timed backup and switch to `saved.adi` at the end.
+
+History measures individual journal commits, then assigns their timestamps
+across 365 days. The page growth diagnostic includes journal indexes and
+excludes the WAL. Open includes projection and graph creation. First sound
+adds preparation, priming and processing until the first nonzero block.
+Save takes a named snapshot. Backup includes both preparation and writing.
+Edit, Undo, Redo, tempo insertion and Paste include document synchronization.
+Redo keeps the cost of forking the Undo history out of the tempo measurement.
+Copy selects clips in timeline order. Paste appends them beyond the last clip.
+Close destroys the active document.
+
+Standard output is CSV. Peak resident memory is cumulative for the process
+on Linux and macOS (-1 when unavailable). SQL counts cover the active store
+connection while traced, excluding separate file workers. Blank fields mean
+no trace. Standard error lists expensive statements. Compare work counts and
+repeat timings on the same build configuration. The trace itself adds overhead.

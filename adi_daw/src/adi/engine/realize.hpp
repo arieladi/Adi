@@ -249,6 +249,9 @@ public:
         return problems_;
     }
 
+    /// Stored device keys omitted to keep the concrete node graph acyclic.
+    [[nodiscard]] const std::vector<std::int64_t>& cyclicKeys() const noexcept { return cyclicKeys_; }
+
     /// How many nodes the graph actually has -- junctions AND devices, so the
     /// VCA decision and the chain arithmetic are assertable rather than
     /// described.
@@ -396,6 +399,7 @@ private:
     std::vector<ChainRecord> chainEdges_;
     std::vector<Node*> loopReaders_;
     std::vector<std::string> problems_;
+    std::vector<std::int64_t> cyclicKeys_;
     std::string error_;
     bool ok_ = false;
 };
