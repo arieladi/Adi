@@ -8487,7 +8487,7 @@ bool AdiRootComponent::setKeepMonitoringLatency(std::int64_t track, bool on) {
             if (id == track)
                 continue;
             const auto *other = current->findTrack(id);
-            if (!other || !armable(*other))
+            if (!other || !armable(*other) || other->frozen || other->frozenByGroup != 0)
                 continue;
             auto change = ::adi::ui::setKeepMonitoringLatency(*other, on);
             edit.ops.insert(edit.ops.end(), std::make_move_iterator(change.ops.begin()), std::make_move_iterator(change.ops.end()));

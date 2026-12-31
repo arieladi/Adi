@@ -46012,6 +46012,53 @@ void mixerMonitorControls(AppCommands &commands, const std::filesystem::path &di
     check(root.command(AppCommands::Undo), "SC-766: undo a mixed selection");
     frame();
     check(bothKeep(true) && !keeps(other), "SC-766: restore each track's own setting");
+    {
+        const auto wav = dir / "sc766-frozen.wav";
+        {
+            std::vector<float> samples(480, .1f);
+            audio::WavWriter writer(wav, 48000, 1, audio::WavFormat::Float32);
+            writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+        }
+        AudioImport import;
+        bool placed = document->prepareImport(media::pathUtf8(wav), 1'700'000'000'000'000, import);
+        if (placed) {
+            auto drop = dropAudio(*document->view().current(), other, 0, "Frozen", import);
+            placed = drop.refusal.empty() && document->ops().submit(std::move(drop.ops)).ok && document->synchronise();
+        }
+        frame();
+        check(placed && latencyMenu(*otherStrip), "SC-1723: prepare a track with Keep Latency on before freezing");
+        frame();
+        document->prepare(48000, 128);
+        document->configureTrackRenderDispatch([](std::function<void()>) {});
+        const bool froze = document->freezeTrack(other);
+        std::int64_t tickNow = 0;
+        const auto waited = test::waitWhileAdvancing(
+            [&] { return document->trackRenderRunning(); }, [&] { document->tick(++tickNow); },
+            std::chrono::seconds(60), std::chrono::seconds(300));
+        frame();
+        const auto *frozenTrack = root.reader().findTrack(other);
+        check(froze && waited.finished && frozenTrack && frozenTrack->frozen && keeps(other),
+              "SC-1723: freeze the third track in the selection");
+        if (frozenTrack && frozenTrack->frozen) {
+            selection.track = midi;
+            selection.toTrack = other;
+            strip->keepLatency.onClick();
+            frame();
+            const auto frozenStep = document->ops().nextUndo();
+            check(bothKeep(false) && keeps(other) && root.error().empty() && frozenStep && frozenStep->opCount == 2,
+                  "SC-1723: Keep Latency across a selection containing a frozen track updates unfrozen tracks and skips the frozen one");
+            if (bothKeep(false)) {
+                check(root.command(AppCommands::Undo), "SC-1723: undo Keep Latency with a frozen track selected");
+                frame();
+            }
+            check(document->unfreezeTrack(other), "SC-1723: unfreeze the third track after testing Keep Latency");
+            frame();
+        }
+        document->release();
+        otherStrip = stripOf(root.mixerView, other);
+        if (!otherStrip)
+            return;
+    }
 
     otherStrip->mouseDown(pressAt(*otherStrip, {4.f, 7.f}, juce::ModifierKeys::leftButtonModifier));
     otherStrip->mouseUp(pressAt(*otherStrip, {4.f, 7.f}));
