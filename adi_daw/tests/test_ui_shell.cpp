@@ -12977,6 +12977,19 @@ void clipViewDeleteKeepsClip(AppCommands &commands, const std::filesystem::path 
         return kept;
     };
     check(sample.hasKeyboardFocus(true) && clipKept(), "SC-682: a click on the waveform gives it the keyboard");
+    check(root.namesBar.width.isShowing() && root.namesBar.height.isShowing(), "SC-1721: both Arrangement buttons are visible");
+    if (root.namesBar.width.isShowing() && root.namesBar.height.isShowing()) {
+        root.arrangement.geometry.scale = 500.;
+        root.arrangement.geometry.height = 300;
+        root.arrangement.geometry.heights.clear();
+        sample.time.zoom(2., 100.);
+        const auto sampleScaleBefore = sample.time.scale;
+        clickThroughPeer(peer, root.namesBar.width, root.namesBar.width.getLocalBounds().getCentre());
+        clickThroughPeer(peer, root.namesBar.height, root.namesBar.height.getLocalBounds().getCentre());
+        check(sample.hasKeyboardFocus(true) && root.arrangement.geometry.scale != 500. &&
+                  root.arrangement.geometry.height != 300 && sample.time.scale == sampleScaleBefore,
+              "SC-1721: Arrangement W and H buttons still optimize the Arrangement when Sample Editor has focus");
+    }
     checkPanelClipboard(commands, root, peer, "the waveform with no Warp marker chosen");
     check(press(), "SC-682: Delete with no Warp marker chosen leaves the open clip");
     check(!deleteMenuActive() && menuDelete(),

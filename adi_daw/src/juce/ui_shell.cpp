@@ -2433,8 +2433,8 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
     namesBar.returns.onClick = [this] { command(AppCommands::ToggleReturnTracks); };
     namesBar.mixer.onClick = [this] { command(AppCommands::ToggleTrackMixer); };
     namesBar.delay.onClick = [this] { command(AppCommands::ToggleTrackOptions); };
-    namesBar.height.onClick = [this] { command(AppCommands::OptimizeHeight); };
-    namesBar.width.onClick = [this] { command(AppCommands::OptimizeWidth); };
+    namesBar.height.onClick = [this] { if (isEnabled()) arrangement.command(AppCommands::OptimizeHeight); };
+    namesBar.width.onClick = [this] { if (isEnabled()) arrangement.command(AppCommands::OptimizeWidth); };
     namesBar.automation.onClick = [this] { setAutomationMode(!automationMode_); };
     namesBar.lock.onClick = [this] { command(AppCommands::LockEnvelopes); };
     namesBar.lock.setToggleState(commands_.envelopesLocked(), juce::dontSendNotification);
