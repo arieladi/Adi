@@ -2879,6 +2879,24 @@ void shifterMidiBypassReset() {
     const auto afterRelease=runTwo();
     check(dft(afterRelease,440.0)>dft(afterRelease,880.0)*4.0,
           "Shifter release followed by same-rate prepare centers pitch bend");
+    // A format change without an intervening release() must also center pitch bend.
+    graph.pushInputEvent(id,{0,EventType::NoteExpression,0,static_cast<std::uint16_t>(ExpressionDim::Pitch),0,0,2.0});
+    const auto beforeFormat=runTwo();
+    check(dft(beforeFormat,880.0)>dft(beforeFormat,440.0)*4.0,"Shifter is bent again before format change");
+    shifter->prepare(48000,1024);
+    const auto unchanged=runTwo();
+    check(dft(unchanged,880.0)>dft(unchanged,440.0)*4.0,"Repeated prepare in the same format preserves bend");
+    shifter->prepare(96000,1024);
+    shifter->prepare(48000,1024);
+    const auto afterFormat=runTwo();
+    check(dft(afterFormat,440.0)>dft(afterFormat,880.0)*4.0,
+          "Shifter format-change prepare without release centers pitch bend");
+    graph.pushInputEvent(id,{0,EventType::NoteExpression,0,static_cast<std::uint16_t>(ExpressionDim::Pitch),0,0,2.0});
+    const auto beforeResize=runTwo();
+    check(dft(beforeResize,880.0)>dft(beforeResize,440.0)*4.0,"Shifter is bent before buffer resize");
+    shifter->prepare(48000,2048);
+    const auto afterResize=runTwo();
+    check(dft(afterResize,440.0)>dft(afterResize,880.0)*4.0,"Buffer-only prepare centers pitch bend");
 }
 // A song or preset from a stranger can nest a device's state without end; the reader refuses it as damaged.
 void deeplyNestedState() {

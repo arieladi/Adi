@@ -650,6 +650,7 @@ public:
         applyParameters(true);publishLatency();
         router_.configure(expressionRouteFor(routeChoice_.load(std::memory_order_acquire)),engine::ExpressionCaps{},15);
         router_.reset();
+        if(!native_->usesTypedMidi() && info_.midi)native_->resetMidi();
         bypassResetPending_.store(false,std::memory_order_relaxed);
         rate_=rate;frames_=frames;prepared_=true;
     }
