@@ -319,6 +319,23 @@ std::string validatedContent(Store &store, const Payload &captured) {
 }
 } // namespace
 bool undoDefinitelyWithinBudget(SQLite::Database &db, const UndoRetentionPolicy &policy) {
+    // SC-1100: Every charged field below occupies space in the same database,
+    // including uncheckpointed pages. Add the per-row overhead separately.
+    // Bare COUNT(*) counts B-tree cells without decoding the history. Even
+    // counting every op as a separate step is often comfortably under budget.
+    // A large song, a tight cap or many grouped ops still get the exact check.
+    SQLite::Statement bound(db,
+        "SELECT (SELECT count(*) FROM ops), page_count * page_size + "
+        "40 * ((SELECT count(*) FROM history_snapshots) + (SELECT count(*) FROM op_branches)) "
+        "FROM pragma_page_count, pragma_page_size");
+    if (bound.executeStep()) {
+        const auto rows = bound.getColumn(0).getInt64();
+        const auto bytes = bound.getColumn(1).getInt64();
+        if (rows <= policy.maxTransactions && bytes > 0 && bytes <= policy.maxBytes &&
+            rows <= (policy.maxBytes - bytes) / 80)
+            return true;
+    }
+
     // Only the references followed by checkpointBytes can charge stored rows.
     // A baseline alone must not count the history's plug-in states twice.
     SQLite::Statement totals(db, std::string("SELECT COUNT(DISTINCT txn_id),COALESCE(SUM(") +

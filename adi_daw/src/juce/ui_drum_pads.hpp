@@ -112,6 +112,7 @@ struct DevicePanelView::DrumPads final : juce::Component, juce::FileDragAndDropT
             // Scrolling rebinds this cell, but the drag still belongs to the pressed note.
             dragKey = listen.isVisible() && grid.current() ? key : -1;
             grid.selectNote(key);
+            if (dragKey >= 0 && grid.isShowing()) grid.grabKeyboardFocus();
         }
         void mouseDrag(const juce::MouseEvent &e) override {
             const int to = grid.keyAt(e.getEventRelativeTo(&grid).getPosition());
@@ -238,6 +239,15 @@ struct DevicePanelView::DrumPads final : juce::Component, juce::FileDragAndDropT
     }
     bool keyPressed(const juce::KeyPress &key) override {
         const auto code = key.getKeyCode();
+        if (code == juce::KeyPress::escapeKey) {
+            for (auto &cell : cells) {
+                if (cell->dragKey < 0) continue;
+                cell->dragKey = -1;
+                cell->moving = false;
+                highlight(-1);
+                return true;
+            }
+        }
         if (code!=juce::KeyPress::upKey && code!=juce::KeyPress::downKey) return false;
         const int step = padModifierDown(key.getModifiers()) ? 4 : 16;
         show(first + (code==juce::KeyPress::upKey ? step : -step));

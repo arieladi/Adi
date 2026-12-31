@@ -75,6 +75,7 @@ class MetronomeVolumeRow final : public juce::PopupMenu::CustomComponent, privat
         slider_.setSkewFactor(2.27);
         slider_.setSliderSnapsToMousePosition(false);
         slider_.enableValueEdits(0., 1.);
+        slider_.enableDragEscape();
         slider_.applyInputSettings(root.commandSettings());
         // The click's floor is silence (ADR-0278 d12), so it reads -inf as Cue Volume's does.
         slider_.textFromValueFunction = [cue](double db) {
@@ -97,7 +98,7 @@ class MetronomeVolumeRow final : public juce::PopupMenu::CustomComponent, privat
             else
                 slider_.setValue(shown_, juce::dontSendNotification);
         };
-        slider_.onDragEnd = commit;
+        slider_.onDragEnd = [this, commit] { if (!slider_.isCancellingDrag()) commit(); };
         slider_.onValueChange = [this, commit] {
             if (!slider_.isValueDragging() && !slider_.isDiscreteEdit())
                 commit();
@@ -136,6 +137,8 @@ class MetronomeVolumeRow final : public juce::PopupMenu::CustomComponent, privat
                 (void)entry_.keyPressed(key);
             return true;
         }
+        if (code == juce::KeyPress::escapeKey && slider_.cancelValueDrag())
+            return true;
         const auto mods = key.getModifiers();
         const bool step = steps_ && (code == juce::KeyPress::upKey || code == juce::KeyPress::downKey) &&
                           !mods.isAltDown() && !mods.isCtrlDown() && !mods.isCommandDown();
@@ -491,6 +494,7 @@ BarValue::BarValue(const juce::String &value, char separator, int parts, bool wh
     setScrollWheelEnabled(false);
     enableValueEdits(std::nullopt, 1.);
     setTypedEntryOnClick(true);
+    enableDragEscape();
     onDragStart = [this] { setValue(0., juce::dontSendNotification); };
     onValueChange = [this, wholeBpmDrag] {
         if (isValueDragging() && !isDiscreteEdit() && adjust) {
@@ -503,7 +507,7 @@ BarValue::BarValue(const juce::String &value, char separator, int parts, bool wh
         setValue(0., juce::dontSendNotification);
         preview_.clear();
         repaint();
-        if (!isDiscreteEdit() && adjust && steps != 0.)
+        if (!isCancellingDrag() && !isDiscreteEdit() && adjust && steps != 0.)
             adjust(wholeBpmDrag ? 0 : part_, steps, true);
     };
     onValueStep = [this](double steps) {
