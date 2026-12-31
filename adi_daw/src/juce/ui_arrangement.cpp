@@ -1550,6 +1550,7 @@ void ArrangementView::applyView() {
     geometry.meters = &reader().meters();
     refreshTree();
     leaveOut();
+    clearHiddenTakeState();
     // A title being renamed stays on its track, wherever the new rows put it.
     if (headers.renaming() != 0)
         headers.beginRename(headers.renaming(), false);
@@ -1631,6 +1632,27 @@ void ArrangementView::firstShownIfHidden() {
             break;
         }
 }
+void ArrangementView::clearHiddenTakeState() {
+    const auto open = [this](std::int64_t track) {
+        const auto *target = reader().findTrack(track);
+        return target != nullptr && geometry.takeLanesOpen(*target);
+    };
+    if (takeSelection && !open(takeSelection->track))
+        takeSelection.reset();
+    if (takeHeaderTarget && !open(takeHeaderTarget->track))
+        takeHeaderTarget.reset();
+    std::vector<std::int64_t> hidden;
+    for (const auto &entry : auditionedTakes)
+        if (!open(entry.first))
+            hidden.push_back(entry.first);
+    for (const auto track : hidden)
+        if (const auto audition = auditionedTakes.find(track); audition != auditionedTakes.end()) {
+            if (reader().findTrack(track) == nullptr)
+                auditionedTakes.erase(audition);
+            else
+                toggleTakeAudition(track, audition->second);
+        }
+}
 void ArrangementView::chooseView(std::int64_t group) {
     root.state().viewGroup = group;
     applyView();
@@ -1708,6 +1730,7 @@ void ArrangementView::toggleFold(std::int64_t track) {
         auto &folded = geometry.foldedTracks;
         if (folded.erase(track) == 0)
             folded.insert(track);
+        clearHiddenTakeState();
         geometry.scrollY = std::min(geometry.scrollY, geometry.maxScroll(reader()));
         changed();
         return;
@@ -1716,6 +1739,7 @@ void ArrangementView::toggleFold(std::int64_t track) {
     if (folded.erase(track) == 0)
         folded.insert(track);
     leaveOut();
+    clearHiddenTakeState();
     // Live keeps the selection in sight: a track folded away gives it to its group.
     if (!geometry.shown(geometry.selection.track) && geometry.shown(track)) {
         geometry.selection.track = track;
@@ -4122,7 +4146,7 @@ bool ArrangementView::canDeleteTakeHeader() const {
         return false;
     const auto snapshot = root.current();
     const auto *track = snapshot ? snapshot->findTrack(takeHeaderTarget->track) : nullptr;
-    return supportsTakeLanes(track) && !track->frozen && track->frozenByGroup == 0 &&
+    return supportsTakeLanes(track) && geometry.takeLanesOpen(*track) && !track->frozen && track->frozenByGroup == 0 &&
            std::ranges::any_of(track->takeLanes, [lane = takeHeaderTarget->lane](const auto &candidate) {
                return candidate.id == lane;
            });

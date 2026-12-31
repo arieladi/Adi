@@ -31092,6 +31092,88 @@ void arrangementTakeLanes(AppCommands &commands, const std::filesystem::path &di
     const auto *restored = root.reader().findTrack(1);
     check(restored && restored->takeLanes.size() == 3 && restored->takeClips.size() == 2,
           "SC-253: one Undo restores the deleted lane and its take");
+
+    // Folding a track, folding its group, or switching Project View hides its take lanes:
+    // audition turns off and take selection/header focus clear without losing shownTakeLanes.
+    check(arrangement.toggleTakeAudition(1, 31) && arrangement.takeAuditioned(1, 31),
+          "audition a take lane before folding the track");
+    arrangement.takeSelection = ArrangementView::TakeSelection{1, 31, 0, bar};
+    arrangement.takeHeaderTarget = ArrangementView::TakeHeaderTarget{1, 31};
+    arrangement.toggleFold(1);
+    check(!arrangement.takeAuditioned(1, 31) && auditions.back() == std::pair<std::int64_t, std::int64_t>{1, 0} &&
+              !arrangement.takeSelection && !arrangement.takeHeaderTarget && !arrangement.canDeleteTakeHeader(),
+          "folding a track clears its take audition, take selection and take header target");
+    arrangement.toggleFold(1);
+    check(geo.takeLanesOpen(*root.reader().findTrack(1)), "unfolding the track still restores its open take lanes");
+
+    store->db().exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(40,'group','Bus A',2),(41,'group','Bus B',3);"
+                     "UPDATE tracks SET parent_id=40,index_in_parent=0 WHERE id=1;");
+    view.refresh(*store);
+    root.frame();
+    arrangement.applyView();
+    check(arrangement.toggleTakeAudition(1, 31) && arrangement.takeAuditioned(1, 31),
+          "audition a take lane inside a group before folding the group");
+    arrangement.takeSelection = ArrangementView::TakeSelection{1, 31, 0, bar};
+    arrangement.takeHeaderTarget = ArrangementView::TakeHeaderTarget{1, 31};
+    arrangement.toggleFold(40);
+    check(!arrangement.takeAuditioned(1, 31) && auditions.back() == std::pair<std::int64_t, std::int64_t>{1, 0} &&
+              !arrangement.takeSelection && !arrangement.takeHeaderTarget && !arrangement.canDeleteTakeHeader(),
+          "folding a group clears take audition, selection and header target on hidden child tracks");
+    arrangement.toggleFold(40);
+    check(arrangement.toggleTakeAudition(1, 32) && arrangement.takeAuditioned(1, 32),
+          "audition a take lane before switching Project View away from its group");
+    arrangement.takeSelection = ArrangementView::TakeSelection{1, 32, 0, bar};
+    arrangement.takeHeaderTarget = ArrangementView::TakeHeaderTarget{1, 32};
+    arrangement.chooseView(41);
+    check(!arrangement.takeAuditioned(1, 32) && auditions.back() == std::pair<std::int64_t, std::int64_t>{1, 0} &&
+              !arrangement.takeSelection && !arrangement.takeHeaderTarget && !arrangement.canDeleteTakeHeader(),
+          "switching Project View clears take audition, selection and header target on tracks outside the view");
+
+    // Hiding a track via a project model change (moving into a folded group or Redo) runs applyView()
+    // on the next frame and must also clear hidden take audition, selection and header target.
+    arrangement.chooseView(0);
+    arrangement.toggleFold(41);
+    check(arrangement.toggleTakeAudition(1, 31) && arrangement.takeAuditioned(1, 31),
+          "audition a take lane before moving its track into a folded group");
+    arrangement.takeSelection = ArrangementView::TakeSelection{1, 31, 0, bar};
+    arrangement.takeHeaderTarget = ArrangementView::TakeHeaderTarget{1, 31};
+    check(root.submitEdit("track.setParent", {{"id", 1}, {"parent", 41}}, "Move Track"),
+          "move the track into the folded group");
+    root.frame();
+    check(!arrangement.takeAuditioned(1, 31) && auditions.back() == std::pair<std::int64_t, std::int64_t>{1, 0} &&
+              !arrangement.takeSelection && !arrangement.takeHeaderTarget && !arrangement.canDeleteTakeHeader() &&
+              geo.shownTakeLanes.contains(1),
+          "moving a track into a folded group clears hidden take state on frame while keeping shownTakeLanes");
+    check(root.command(AppCommands::Undo), "undo moving the track into the folded group");
+    root.frame();
+    check(geo.takeLanesOpen(*root.reader().findTrack(1)) &&
+              arrangement.toggleTakeAudition(1, 31) && arrangement.takeAuditioned(1, 31),
+          "undoing the move restores open take lanes so audition can be re-enabled");
+    arrangement.takeSelection = ArrangementView::TakeSelection{1, 31, 0, bar};
+    arrangement.takeHeaderTarget = ArrangementView::TakeHeaderTarget{1, 31};
+    check(root.command(AppCommands::Redo), "redo moving the track back into the folded group");
+    root.frame();
+    check(!arrangement.takeAuditioned(1, 31) && auditions.back() == std::pair<std::int64_t, std::int64_t>{1, 0} &&
+              !arrangement.takeSelection && !arrangement.takeHeaderTarget && !arrangement.canDeleteTakeHeader(),
+          "redoing the move back into a folded group clears hidden take state again");
+    // Deleting an auditioned track must prune UI audition silently without calling setTakeLaneAudition.
+    check(root.command(AppCommands::Undo), "restore track to unfolded group before deletion check");
+    root.frame();
+    root.setTakeLaneAudition = [&](std::int64_t track, std::int64_t lane) {
+        if (root.reader().findTrack(track) == nullptr)
+            return false;
+        auditions.emplace_back(track, lane);
+        return true;
+    };
+    check(arrangement.toggleTakeAudition(1, 31) && arrangement.takeAuditioned(1, 31),
+          "audition a take lane before deleting its track");
+    const auto auditionCallsBeforeDelete = auditions.size();
+    root.say({});
+    check(root.submitEdit("track.delete", {{"id", 1}}, "Delete Track"), "delete the auditioned track");
+    root.frame();
+    check(!arrangement.takeAuditioned(1, 31) && auditions.size() == auditionCallsBeforeDelete &&
+              root.error().empty(),
+          "deleting an auditioned track clears UI take state without invoking audition failure");
 }
 
 void arrangementAudioCompGestures(AppCommands &commands, const std::filesystem::path &dir) {
