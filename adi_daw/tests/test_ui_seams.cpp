@@ -850,6 +850,22 @@ void metersCountBars() {
     check((bars == std::vector<std::pair<std::int64_t, std::int64_t>>{{11 * q, 4}, {14 * q, 5}, {15 * q, 6}}),
           "only the bars in the range, still numbered from the start");
     bars.clear();
+    constexpr std::int64_t far = 1'000'000'000LL * q;
+    ui::forEachBar(far, far + 8 * q, {}, [&bars](std::int64_t tick, std::int64_t bar) { bars.emplace_back(tick, bar); });
+    check((bars == std::vector<std::pair<std::int64_t, std::int64_t>>{
+              {far, 250'000'001}, {far + 4 * q, 250'000'002}, {far + 8 * q, 250'000'003}}),
+          "forEachBar skips directly to far-right views with exact bar numbers");
+    bars.clear();
+    constexpr std::int64_t maxTick = std::numeric_limits<std::int64_t>::max();
+    constexpr std::int64_t barTicks = 4 * q;
+    constexpr std::int64_t lastBarIndex = maxTick / barTicks;
+    ui::forEachBar((lastBarIndex - 1) * barTicks, maxTick, {},
+                   [&bars](std::int64_t tick, std::int64_t bar) { bars.emplace_back(tick, bar); });
+    check((bars == std::vector<std::pair<std::int64_t, std::int64_t>>{
+              {(lastBarIndex - 1) * barTicks, lastBarIndex},
+              {lastBarIndex * barTicks, lastBarIndex + 1}}),
+          "forEachBar visits bars near INT64_MAX without signed overflow");
+    bars.clear();
     ui::forEachBar(-6 * q, 4 * q, meters, [&bars](std::int64_t tick, std::int64_t bar) { bars.emplace_back(tick, bar); });
     check((bars == std::vector<std::pair<std::int64_t, std::int64_t>>{{0, 1}, {4 * q, 2}}),
           "forEachBar keeps clamping negative ticks at zero by default");

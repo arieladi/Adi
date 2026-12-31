@@ -118,13 +118,25 @@ void forEachBar(std::int64_t from, std::int64_t to, const std::vector<textproj::
         const auto barTicks = meter->barTicks();
         if (barTicks <= 0)
             return;
-        const auto end = next < meters.size() ? meters[next].start_ticks : to + barTicks;
-        for (auto t = start; t < end && t <= to; t += barTicks, ++bars)
-            if (t >= lower)
-                visit(t, bars + 1);
-        if (next >= meters.size())
+        const bool hasNext = next < meters.size() && meters[next].start_ticks <= to;
+        const auto limit = hasNext ? meters[next].start_ticks - 1 : to;
+        const auto advance = lower > start ? lower - start : std::int64_t{0};
+        const auto skip = advance / barTicks + (advance % barTicks != 0 ? 1 : 0);
+        if (skip <= (limit - start) / barTicks) {
+            std::int64_t t = start + skip * barTicks;
+            std::int64_t bar = bars + skip;
+            for (;;) {
+                visit(t, bar + 1);
+                if (barTicks > limit - t)
+                    break;
+                t += barTicks;
+                ++bar;
+            }
+        }
+        if (!hasNext)
             return;
-        // The change starts a new bar; the short bar before it was counted by the loop.
+        const auto span = meters[next].start_ticks - start;
+        bars += span / barTicks + (span % barTicks != 0 ? 1 : 0);
         start = meters[next].start_ticks;
         meter = &meters[next];
         ++next;
