@@ -2632,6 +2632,7 @@ std::unique_ptr<juce::Slider> MixerStrip::makeSend(std::size_t index) {
     // the mouse lets go (its row and id come with the commit).
     knob->onDragStart = [this, index, control = knob.get()] {
         dragging_ = true;
+        cancelled_ = false;
         if (control->isDiscreteEdit())
             return;
         focusIfShowing(*this);
@@ -2734,7 +2735,9 @@ bool MixerStrip::keyPressed(const juce::KeyPress &key) {
             if (!stopped)
                 if (auto *knob = dynamic_cast<ValueSlider *>(send.get()); knob && knob->cancelValueDrag())
                     stopped = true;
-        if (wasLive && !stopped)
+        if (stopped)
+            cancelled_ = false;
+        else if (wasLive)
             cancelled_ = true;
         if (wasLive && alive)
             frame(true);

@@ -268,6 +268,51 @@ static bool sameSlotVolumes(const ClipProject& a, const ClipProject& b) noexcept
     return std::ranges::all_of(a.rows.slotClips, [&](const auto& clip) { return sameStoredVolume(a, b, clip.id); });
 }
 
+static const groove::Pattern* slotGroovePattern(const groove::Pool& pool, std::int64_t clipId) noexcept {
+    const auto assigned = pool.assignments.find(clipId);
+    if (assigned == pool.assignments.end()) return nullptr;
+    const auto pattern = pool.patterns.find(assigned->second);
+    return pattern == pool.patterns.end() ? nullptr : &pattern->second;
+}
+
+static bool sameGroovePattern(const groove::Pattern& x, const groove::Pattern& y) noexcept {
+    return x.length == y.length && x.base == y.base && x.quantize == y.quantize &&
+        x.timing == y.timing && x.random == y.random && x.velocity == y.velocity &&
+        std::ranges::equal(x.notes, y.notes, [](const NoteRecord& p, const NoteRecord& q) noexcept {
+            return p.start_ticks == q.start_ticks && p.dur_ticks == q.dur_ticks && p.note_id == q.note_id &&
+                p.key == q.key && p.vel_on == q.vel_on && p.vel_off == q.vel_off &&
+                p.channel == q.channel && p.flags == q.flags && p.probability == q.probability &&
+                p.tuning_cents == q.tuning_cents && p.reserved == q.reserved;
+        });
+}
+
+static bool sameGrooveAmount(const ClipProject& a, const ClipProject& b) noexcept {
+    if (!a.grooveAmount && !b.grooveAmount) return a.grooves.amount == b.grooves.amount;
+    if (!a.grooveAmount || !b.grooveAmount) return false;
+    return a.grooveAmount->defaultValue == b.grooveAmount->defaultValue &&
+        std::ranges::equal(a.grooveAmount->points, b.grooveAmount->points,
+            [](const PlacedPoint& p, const PlacedPoint& q) noexcept {
+                return p.sample == q.sample && p.value == q.value &&
+                    p.tension == q.tension && p.curve == q.curve && p.beatPosition == q.beatPosition;
+            });
+}
+
+static bool sameSlotGroove(const ClipProject& a, const ClipProject& b, std::int64_t clipId) noexcept {
+    const auto audio = std::ranges::find(a.rows.audioClips, clipId, &rows::AudioClip::clipId);
+    if (audio == a.rows.audioClips.end() || !audio->warpEnabled) return true;
+    const auto* left = slotGroovePattern(a.grooves, clipId);
+    const auto* right = slotGroovePattern(b.grooves, clipId);
+    if (!left && !right) return true;
+    if (!left || !right) return false;
+    return sameGroovePattern(*left, *right) && sameGrooveAmount(a, b);
+}
+
+static bool sameSlotGrooves(const ClipProject& a, const ClipProject& b) noexcept {
+    return std::ranges::all_of(a.rows.slotClips, [&](const auto& clip) noexcept {
+        return clip.kind != "audio" || sameSlotGroove(a, b, clip.id);
+    });
+}
+
 static bool sameSlotAudio(const ClipProject& a, const ClipProject& b) noexcept {
     return std::ranges::all_of(a.rows.slotClips, [&](const auto& clip) {
         if (clip.kind != "audio") return true;
@@ -290,7 +335,7 @@ static bool sameSlotAudio(const ClipProject& a, const ClipProject& b) noexcept {
 bool sameStoredLaunchSources(const ClipProject& a, const ClipProject& b) {
     return a.session && b.session && a.folder == b.folder &&
         a.rows.slotClips == b.rows.slotClips && sameSlotAudio(a, b) &&
-        sameSlotVolumes(a, b) &&
+        sameSlotVolumes(a, b) && sameSlotGrooves(a, b) &&
         std::ranges::equal(a.session->tracks(), b.session->tracks()) &&
         std::ranges::equal(a.session->scenes(), b.session->scenes()) &&
         std::ranges::equal(a.session->slots(), b.session->slots()) &&
@@ -317,7 +362,7 @@ bool sameStoredWarpSource(const ClipProject& a, const ClipProject& b, std::int64
     const auto left = std::ranges::find(a.rows.slotClips,id,&rows::Clip::id);
     const auto right = std::ranges::find(b.rows.slotClips,id,&rows::Clip::id);
     return left != a.rows.slotClips.end() && right != b.rows.slotClips.end() && left->gainDb == right->gainDb &&
-        sameStoredAudioBacking(a,b,id) && sameStoredVolume(a,b,id);
+        sameStoredAudioBacking(a,b,id) && sameStoredVolume(a,b,id) && sameSlotGroove(a,b,id);
 }
 
 bool sameLaunchSource(const ClipProject& a, const ClipProject& b) noexcept {
@@ -325,7 +370,7 @@ bool sameLaunchSource(const ClipProject& a, const ClipProject& b) noexcept {
     if (&a == &b) return true;
     if (!a.session || !b.session || a.folder != b.folder ||
         a.rows.slotClips != b.rows.slotClips || !sameSlotAudio(a, b) ||
-        !sameSlotVolumes(a,b))
+        !sameSlotVolumes(a,b) || !sameSlotGrooves(a, b))
         return false;
     if (!std::ranges::equal(a.rows.tracks,b.rows.tracks,[](const auto& left, const auto& right) {
             return left.id == right.id && left.kind == right.kind;

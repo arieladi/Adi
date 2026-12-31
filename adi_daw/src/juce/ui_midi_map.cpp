@@ -431,8 +431,8 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
         };
         if (target.ownerKind == "device") {
             if (target.paramRef == kDeviceActivatorParamRef) {
-                overrideAcceptedLane();
-                root.submitEdit("device.setEnabled", {{"id", id}, {"enabled", next >= .5}}, "Change Device Activator");
+                if (root.submitEdit("device.setEnabled", {{"id", id}, {"enabled", next >= .5}}, "Change Device Activator"))
+                    overrideAcceptedLane();
                 return;
             }
             if (!root.devices.gesture || target.nativeParamId.empty())
@@ -447,17 +447,17 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
                 return;
             }
         } else if (target.paramRef == "mute") {
-            overrideAcceptedLane();
-            root.activateTrack(id, false);
+            if (root.activateTrack(id, false))
+                overrideAcceptedLane();
             return;
         } else {
             const bool pan = target.paramRef == "pan", send = target.ownerKind == "routing";
             const char *label = pan ? "Change Track Panning" : send ? "Change Send Level" : "Change Track Volume";
             if (!root.beginBoundDrag || !root.boundDrag || !root.endBoundDrag) {
-                overrideAcceptedLane();
                 // A standalone window has no live document coordinator.
-                root.submitEdit(pan ? "mixer.setPan" : send ? "routing.setGain" : "mixer.setVolume",
-                                {{"id", id}, {pan ? "pan" : "db", writtenAutomationValue(target, next)}}, label);
+                if (root.submitEdit(pan ? "mixer.setPan" : send ? "routing.setGain" : "mixer.setVolume",
+                                    {{"id", id}, {pan ? "pan" : "db", writtenAutomationValue(target, next)}}, label))
+                    overrideAcceptedLane();
                 return;
             }
             if (turn && !root.boundDrag(binding.id, next)) {
