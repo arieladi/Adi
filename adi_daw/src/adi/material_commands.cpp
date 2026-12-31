@@ -47,6 +47,7 @@
 #include <iterator>
 #include <limits>
 #include <set>
+#include <span>
 #include <map>
 #include <stdexcept>
 
@@ -772,6 +773,53 @@ void renderDry(engine::ClipPlayback& playback, engine::Transport& transport, std
         if (track.capture)
             track.gain = -track.capture->finish(track.wav,audio::WavFormat::Float32,audio::WavDither::None,0,service).appliedGainDb;
 }
+// The new file already contains the tempo changes. Map its source frames
+// back to the project clock so playback does not stretch a ramp a second time.
+std::vector<WarpMarker> consolidationMarkers(const edit::TimeMap& time, std::span<const rows::TempoEvent> events,
+                                             std::int64_t start, std::int64_t end, std::uint32_t rate,
+                                             std::int64_t first, std::int64_t length) {
+    if (end <= start) throw std::runtime_error("Consolidate range is shorter than one musical tick");
+    std::vector<WarpMarker> markers{{0,0}};
+    const auto frameAt = [&](std::int64_t tick) {
+        return static_cast<double>(time.nanos(tick)) * 1.e-9 * rate - static_cast<double>(first);
+    };
+    // Within a tempo segment, time per tick is monotone. As in Warp playback,
+    // split at a quarter-frame of midpoint error before rounding to samples.
+    const auto segment = [&](auto&& self, std::int64_t left, double a, std::int64_t right, double b,
+                             bool ramp) -> void {
+        if (ramp && right - left > 1 && std::llround(b) - std::llround(a) > 1) {
+            const auto middle = left + (right - left) / 2;
+            const auto frame = frameAt(middle);
+            const auto fraction = static_cast<double>(middle - left) / static_cast<double>(right - left);
+            if (std::llround(frame) > std::llround(a) && std::llround(frame) < std::llround(b) &&
+                std::abs(frame - std::lerp(a,b,fraction)) > 0.25) {
+                self(self,left,a,middle,frame,true);
+                self(self,middle,frame,right,b,true);
+                return;
+            }
+        }
+        const auto rounded = std::llround(b);
+        if (right == end || rounded <= markers.back().sourceFrame || rounded >= length) return;
+        if (markers.size() + 1 >= 1000000) throw std::runtime_error("Consolidate needs too many Warp markers");
+        markers.push_back({rounded,right-start});
+    };
+    auto previous = start;
+    auto frame = frameAt(start);
+    bool ramp = false;
+    for (const auto& event : events) {
+        if (event.posTicks >= end) break;
+        if (event.posTicks > previous) {
+            const auto next = frameAt(event.posTicks);
+            segment(segment,previous,frame,event.posTicks,next,ramp);
+            previous = event.posTicks;
+            frame = next;
+        }
+        ramp = event.curve == 1 || event.curve == 2;
+    }
+    segment(segment,previous,frame,end,frameAt(end),ramp);
+    markers.push_back({length,end-start});
+    return markers;
+}
 }
 
 MaterialEdit prepareAudioConsolidation(Store& store, const RangeSelection& selection, std::uint32_t rate,
@@ -862,6 +910,9 @@ MaterialEdit prepareAudioConsolidation(Store& store, const RangeSelection& selec
                 track.capture = std::make_unique<render::NormalizationCapture>(track.scratch->directory/"raw",rate,2,settings);
             }
         }
+        std::vector<WarpMarker> markers;
+        if (std::any_of(tracks.begin(),tracks.end(),[](const DryTrack& track) { return track.warp; }))
+            markers = consolidationMarkers(time,model.tempo,tick,time.ticks(end),rate,first,length);
         renderDry(playback,transport,tracks,rate,first,length,control);
         edit_plan::Options placement{static_cast<double>(rate),{}};
         placement.policy.automationFollowsClips = false;
@@ -880,13 +931,6 @@ MaterialEdit prepareAudioConsolidation(Store& store, const RangeSelection& selec
             options.clipId = track.clip;
             options.warp = track.warp;
             options.at = track.warp ? TimePoint{0,tick} : TimePoint{1,begin};
-            std::vector<WarpMarker> markers{{0,0}};
-            for (const auto& point : model.tempo) {
-                const auto frame = sample(time.nanos(point.posTicks))-first;
-                if (frame>markers.back().sourceFrame && frame<length && point.posTicks>tick)
-                    markers.push_back({frame,point.posTicks-tick});
-            }
-            markers.push_back({length,time.ticks(end)-tick});
             auto add = prepareAudio(store,options,rate,nullptr,&hashes,nullptr,&markers);
             if (!add.edit.ok) throw std::runtime_error(add.edit.error);
             auto files = add.files.front();

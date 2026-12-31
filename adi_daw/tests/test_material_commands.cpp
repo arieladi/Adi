@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cmath>
 #include "adi/digest.hpp"
+#include "adi/edit_time.hpp"
 #include "adi/history.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/blake3.hpp"
@@ -1136,6 +1137,120 @@ void dryTracks() {
           db.execAndGet("SELECT count(*) FROM media_files").getInt()==2 && History(store).undo().ok &&
           digestProject(store).text==before, "SC-178: two dry tracks share identical media and one Undo");
 }
+void dryTempoRamp() {
+    // A pulse halfway through the source must stay at the same frame on each ramp.
+    for (const auto curve : {1, 2}) {
+        Project p;
+        auto& store = *p.store;
+        auto& db = store.db();
+        constexpr auto bar = textproj::kWhole;
+        constexpr std::uint32_t frames = 48000;
+        db.exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm,curve,tension) VALUES(0,120," +
+                std::to_string(curve) + ",0.65),(" + std::to_string(4 * bar) + ",60,0,0)");
+        auto options = p.options();
+        std::vector<float> pulse(static_cast<std::size_t>(frames) * 2, 0.0f);
+        for (int d = -32; d <= 32; ++d) {
+            const float v = 0.8f * (1.0f - static_cast<float>(std::abs(d)) / 33.0f);
+            const auto idx = static_cast<std::size_t>(static_cast<int>(frames / 2) + d) * 2;
+            pulse[idx] = pulse[idx + 1] = v;
+        }
+        {
+            audio::WavWriter writer(options.source, 48000, 2, audio::WavFormat::Float32);
+            writer.write(pulse.data(), frames);
+            writer.close();
+        }
+        auto add = clip_edit::prepareImportAudio(store, options, 48000);
+        check(clip_edit::commitMaterial(store, add).ok, "tempo ramp consolidate imports source");
+        db.exec("UPDATE clips SET time_base=0,pos_ticks=0,pos_ns=NULL,length_ns=NULL,length_ticks=" +
+                std::to_string(4 * bar) + " WHERE id=7");
+        const auto initMap = audio::writeWarpMap(
+            std::vector<WarpMarker>{{0, 0}, {static_cast<std::int64_t>(frames), 4 * bar}}, frames);
+        SQLite::Statement setWarp(db, "UPDATE audio_clips SET warp_enabled=1,warp_mode='re-pitch',warp_markers=? WHERE clip_id=7");
+        setWarp.bind(1, initMap.bytes.data(), static_cast<int>(initMap.bytes.size()));
+        setWarp.exec();
+
+        const auto findPeakNearBeat8 = [&] {
+            const auto windowStart = std::llround(edit::TimeMap(db).seconds(2 * bar) * 48000.0) - 1024;
+            constexpr int windowFrames = 2048;
+            engine::Session session;
+            engine::SessionSpec spec{2, 48000, 512};
+            spec.offline = true;
+            session.graph().setFadeFrames(0);
+            if (!session.load(store, {}, spec)) throw std::runtime_error(session.error());
+            session.transport().locate(windowStart);
+            session.transport().play();
+            std::vector<float> left(static_cast<std::size_t>(windowFrames), 0.0f);
+            for (int off = 0; off < windowFrames; off += 512) {
+                if (!session.clips()->prime()) throw std::runtime_error("prime tempo ramp window");
+                std::array<float, 512> l{}, r{};
+                float* out[]{l.data(), r.data()};
+                engine::AudioIo io;
+                io.out = out;
+                io.numOut = 2;
+                io.frames = 512;
+                session.process(io);
+                std::copy(l.begin(), l.end(), left.begin() + static_cast<std::ptrdiff_t>(off));
+            }
+            int bestIndex = 0;
+            float bestLevel = 0.0f;
+            for (int i = 0; i < windowFrames; ++i) {
+                const float level = std::abs(left[static_cast<std::size_t>(i)]);
+                if (level > bestLevel) {
+                    bestLevel = level;
+                    bestIndex = i;
+                }
+            }
+            return std::pair<std::int64_t, float>{windowStart + bestIndex, bestLevel};
+        };
+
+        const auto [beforeAt, beforeLevel] = findPeakNearBeat8();
+        check(beforeLevel > 0.4f, "warped pulse plays at the midpoint in musical time");
+
+        auto dry = clip_edit::prepareAudioConsolidation(store, {{21}, {0, 0}, {0, 4 * bar}}, 48000);
+        const auto committed = clip_edit::commitMaterial(store, dry);
+        if (!committed.ok) std::printf("tempo ramp consolidate: %s\n", committed.error.c_str());
+        check(committed.ok, "warped clip consolidates across a tempo ramp");
+        if (committed.ok) {
+            SQLite::Statement q(db, "SELECT src_len_frames,warp_markers FROM audio_clips WHERE clip_id<>7");
+            if (!q.executeStep()) throw std::runtime_error("missing consolidated warped clip");
+            const auto newFrames = static_cast<std::uint64_t>(q.getColumn(0).getInt64());
+            const auto blob = q.getColumn(1);
+            const auto map = audio::readWarpMap(
+                std::span(static_cast<const std::byte*>(blob.getBlob()), static_cast<std::size_t>(blob.getBytes())),
+                newFrames);
+            check(static_cast<bool>(map) && map.markers.size() > 2,
+                  "consolidated warped clip writes interior Warp markers along the tempo ramp");
+            q.reset();
+            const auto [afterAt, afterLevel] = findPeakNearBeat8();
+            check(afterLevel > 0.4f && std::abs(afterAt - beforeAt) <= 4,
+                  "consolidated warped clip keeps the pulse on-grid across the tempo ramp without double-warping");
+            check(History(store).undo().ok, "tempo ramp consolidate undoes cleanly");
+        }
+    }
+
+    // Case B: a tempo point sitting on time.ticks(end) with a sub-tick nanosecond end must not
+    // emit duplicate ticks and fail WarpMapError::Order.
+    {
+        Project p;
+        auto& store = *p.store;
+        auto& db = store.db();
+        constexpr std::int64_t eventTick = 4064;
+        constexpr std::int64_t endNs = 2114752; // at 20->15 BPM, ticks(endNs)==4064 while sample(endNs)==102 > sample(nanos(4064))==101
+        db.exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,20,0),(" +
+                std::to_string(eventTick) + ",15,0)");
+        auto add = clip_edit::prepareImportAudio(store, p.options(), 48000);
+        check(clip_edit::commitMaterial(store, add).ok, "sub-tick end consolidate imports source");
+        db.exec("UPDATE clips SET time_base=0,pos_ticks=0,pos_ns=NULL,length_ns=NULL,length_ticks=" +
+                std::to_string(textproj::kPPQ) + " WHERE id=7");
+        const auto initMap = audio::writeWarpMap(std::vector<WarpMarker>{{0, 0}, {1024, textproj::kPPQ}}, 1024);
+        SQLite::Statement setWarp(db, "UPDATE audio_clips SET warp_enabled=1,warp_mode='re-pitch',warp_markers=? WHERE clip_id=7");
+        setWarp.bind(1, initMap.bytes.data(), static_cast<int>(initMap.bytes.size()));
+        setWarp.exec();
+        auto dry = clip_edit::prepareAudioConsolidation(store, {{21}, {1, 0}, {1, endNs}}, 48000);
+        check(dry.edit.ok && clip_edit::commitMaterial(store, dry).ok,
+              "warped consolidate ending sub-tick past a tempo point commits without duplicate-tick Order error");
+    }
+}
 void dryTempoRegions() {
     Project p;
     auto& store = *p.store;
@@ -1181,6 +1296,7 @@ void dryTempoRegions() {
           std::any_of(fast.begin(),fast.begin()+frames,audible) &&
           std::none_of(fast.begin()+frames,fast.end(),audible),
           "SC-178: equal-length cuts at 120 and 240 BPM have different audio and the faster cut ends in silence");
+    dryTempoRamp();
 }
 void dryConsolidation() {
     for (const auto mode : {"gap", "fade", "warp", "cut"}) {
