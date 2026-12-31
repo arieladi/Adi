@@ -15,6 +15,7 @@ struct CueSettings {
 };
 std::string monitorOutputRef(int first, bool mono);
 CueSettings readCueSettings(const Store&);
+void cleanCueSettings(SQLite::Database&);
 bool cueModeApply(OpContext&,const Payload&,std::string&);
 bool cueOutputApply(OpContext&,const Payload&,std::string&);
 bool mainOutputApply(OpContext&,const Payload&,std::string&);

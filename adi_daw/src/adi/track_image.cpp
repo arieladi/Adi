@@ -4,6 +4,7 @@
 #include "adi/clip_fade_shapes.hpp"
 #include "adi/clip_property_ops.hpp"
 #include "adi/clip_volume.hpp"
+#include "adi/cue_settings.hpp"
 #include "adi/session_schema.hpp"
 #include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/edit_rows.hpp"
@@ -839,6 +840,7 @@ void deleteTrack(SQLite::Database& db,std::int64_t root) {
         removeArm.reset();
     }
     removeImage(db, catalog, image);
+    cleanCueSettings(db);
 }
 void restoreTrack(SQLite::Database& db,std::int64_t root,const Payload& packet) {
     restoreImage(db, "tracks", root, packet);
