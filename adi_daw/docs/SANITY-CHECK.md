@@ -1122,6 +1122,7 @@ Faults and small gaps found by checking ADI against the Live 12 public manual (c
 | SC-1610 | When a mixed take can only place MIDI, retrying after the recording folder is writable recovers the audio without duplicating the MIDI. | A | **Done on branch** | `mixedMidiOnlyRecoveryReceipt`, `recording::commit`, `prepareInterrupted` and `discoverInterrupted` | recording | 1 | beside SC-1404 |
 | SC-1611 | A newer plug-in without an old knob can still follow another window's edits and save after a local turn. | B | **Done on branch** | `newerPluginVersionDroppedParameter` and `ParamOps::followOutsideEdits` | plugins | 2 | beside SC-1203 |
 | SC-1612 | Cue and scope timing stay on the last published latency until the new latency is complete. | A | **Done on branch** | `dynamicRebuildAndRetapSyncCueTapsAndProblems`, `Graph::pinPhysicalPdc` and `Session::syncGraphPresentation` | engine | 1 | beside SC-1208 |
+| SC-1613 | Recovering an interrupted loop keeps the expression of a note held into the next pass. | B | **Done on branch** | `midiCrashRecovery` and `MidiRecording::fromRecovered` | recording | 2 | beside SC-1403 |
 
 ### MIDI clips and Note Editor, 30 December 2026
 

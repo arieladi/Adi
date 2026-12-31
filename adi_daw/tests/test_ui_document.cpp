@@ -16424,7 +16424,7 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
         return std::nullopt;
     };
     const auto runCase = [&](const char *mode, const char *slug, bool mixed, bool loop, bool corruptTail,
-                             bool emptyAudio = false) {
+                             bool emptyAudio = false, bool heldLoopExpr = false) {
         std::string error;
         const auto project = dir / (std::string(slug) + ".adi");
         const auto workFolder = dir / (std::string(slug) + "-work");
@@ -16475,6 +16475,35 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
             out << payload;
             out.close();
             check(out.good(), "SC-1403: the earlier span and recorded events are on disk");
+        }
+        if (heldLoopExpr && loop) {
+            const auto live = findTakeIn(workFolder);
+            check(live.has_value(), "SC-1403: loop take with held pass-0 note is discoverable");
+            if (!live) return;
+            const auto journal = live->directory / "midi.jsonl";
+            std::ifstream in(journal, std::ios::binary);
+            std::string payload;
+            bool sawWrap = false, keptPassOneSpan = false;
+            for (std::string line; std::getline(in, line);) {
+                if (!sawWrap) {
+                    payload += line + '\n';
+                    if (line.find("\"kind\":\"wrap\"") != std::string::npos) sawWrap = true;
+                } else if (!keptPassOneSpan && line.find("\"kind\":\"span\"") != std::string::npos) {
+                    payload += line + '\n';
+                    keptPassOneSpan = true;
+                    break;
+                }
+            }
+            in.close();
+            check(sawWrap && keptPassOneSpan, "SC-1403: truncated loop fixture keeps wrap and initial pass-1 span");
+            const auto exprTick = textproj::kPPQ + textproj::kPPQ / 4;
+            payload += "{\"schema\":1,\"recordingId\":\"" + live->recordingId +
+                       "\",\"kind\":\"expr\",\"track\":0,\"pass\":0,\"index\":1,\"dim\":1,\"time\":" +
+                       std::to_string(exprTick) + ",\"val\":0.75}\n";
+            std::ofstream out(journal, std::ios::binary | std::ios::trunc);
+            out << payload;
+            out.close();
+            check(out.good(), "SC-1403: pass-1 expression on held pass-0 note written after stale pass-1 span");
         }
         if (corruptTail && fs::is_directory(workFolder)) {
             for (const auto &entry : fs::directory_iterator(workFolder)) {
@@ -16545,10 +16574,22 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
         const bool has67 = details.clip && std::ranges::any_of(details.clip->notes, [](const auto &n) {
             return n.key == 67 && n.velocity > 0 && n.durationTicks >= 1;
         });
-        const bool has72 = !loop || (details.clip && std::ranges::any_of(details.clip->notes, [](const auto &n) {
+        const bool has72 = !loop || heldLoopExpr ||
+                           (details.clip && std::ranges::any_of(details.clip->notes, [](const auto &n) {
             return n.key == 72 && n.velocity > 0;
         }));
         const bool hasExpr = details.clip && !details.clip->noteExpressions.curves.empty();
+        if (heldLoopExpr) {
+            const auto held67 = details.clip
+                ? std::ranges::find_if(details.clip->notes, [](const auto &n) { return n.key == 67; })
+                : std::vector<engine::ClipNote>::const_iterator{};
+            const bool hasHeld67Expr = details.clip && held67 != details.clip->notes.end() &&
+                std::ranges::any_of(details.clip->noteExpressions.curves, [&](const auto &curve) {
+                    return curve.noteId == held67->id && !curve.points.empty() &&
+                           curve.points.back().time_ticks == textproj::kPPQ + textproj::kPPQ / 4;
+                });
+            check(hasHeld67Expr, "SC-1403: pass-1 expression on a note held across loop wrap survives stale span");
+        }
         bool hasCc = false;
         if (midiClipId != 0) {
             const auto controls = controllers::readLanes(doc->store(), midiClipId);
@@ -16621,6 +16662,7 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
     runCase("mixed-linear", "sc680-mixed-linear", true, false, false);
     runCase("mixed-linear", "sc680-mixed-empty-audio", true, false, false, true);
     runCase("midi-loop", "sc680-midi-loop", false, true, true);
+    runCase("midi-loop", "sc1403-held-loop-expr", false, true, false, false, true);
     runCase("midi-loop-quantized", "sc680-quantized", false, true, false);
 }
 

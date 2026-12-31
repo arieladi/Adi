@@ -610,6 +610,28 @@ struct ProjectDocument::MidiRecording {
                 for (const auto &lane : material.controllerPoints)
                     for (const auto &point : lane.second)
                         cover(point.timeTicks, 1);
+                if (midi->loop && midi->loopEndTick > midi->loopBeginTick) {
+                    const auto lapTicks = midi->loopEndTick - midi->loopBeginTick;
+                    for (const auto &[heldId, held] : midi->tracks[i].held) {
+                        (void)heldId;
+                        if (held.pass >= midi->tracks[i].completed.size()) continue;
+                        const auto &earlier = midi->tracks[i].completed[held.pass];
+                        if (held.index >= earlier.notes.size()) continue;
+                        const auto &note = earlier.notes[held.index];
+                        const auto laps = static_cast<std::int64_t>(midi->tracks[i].completed.size() - held.pass);
+                        if (laps > (std::numeric_limits<std::int64_t>::max)() / lapTicks) continue;
+                        const auto wrapped = laps * lapTicks;
+                        for (const auto &[key, points] : earlier.expression) {
+                            if (points.empty() || key.first != note.id) continue;
+                            const auto tail = points.back().time_ticks - wrapped;
+                            // closeHeldNotes measures from the recorded onset, even when
+                            // quantizePass has already moved the note in its completed pass.
+                            const auto onset = midi->preview[i].notes[shownIndex(midi->tracks[i], held)].start;
+                            if (tail <= 0 || onset <= (std::numeric_limits<std::int64_t>::max)() - tail)
+                                requiredEnd = std::max(requiredEnd, onset + tail);
+                        }
+                    }
+                }
             }
             if (midi->loop)
                 requiredEnd = std::min(requiredEnd, midi->loopEndTick);
