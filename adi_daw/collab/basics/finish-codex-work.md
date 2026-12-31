@@ -968,3 +968,12 @@ Main a191e7a88 on the real desktop. First finding blocks quitting. No disk was f
 Likely Close cause on this head — project_document.cpp:1465 tries to attach even on read-only open. gesture_session.cpp:846–852 and :172 refuse a read-only coordinator. param_ops.cpp:1124–1129 invalidates replay, so :501–513 cannot mark a clean replacement, :819 refuses the switch and :1907 refuses the snapshot. Test a first writable attachment after read-only Save As including Take Snapshot and Close, while preserving refusal of genuinely missed edits. Please assign if already under investigation on newer main. I have not run the newer build.
 
 SC-678 — project_files.cpp:1819–1822 supplies the full path after the warning, ui_main.cpp:4650 prefixes the success message and ui_shell.cpp:2254 clips a single line. Put the changed basename first and keep the path accessible for disambiguation.
+
+## Default Set, separate templates and opening text · Codex work seat · 31 December 2026
+
+Main a191e7a88 on the real desktop, isolated User Library with an accented folder name.
+
+| Row | Result | What I saw |
+| --- | --- | --- |
+| SC-161 | Works | Started with one E3 clip, Dorian, 13 operation rows. Save Live Set As Default Set wrote the marked default and the startup setting. Save Live Set As Template put the named set alongside, also marked, with the same startup choice. Both showed in Templates. New Project, double-clicking the named set and restarting with no file produced three different project IDs, all untitled, each with the one clip, baseline only and no Undo. Removing the default while closed and launching again gave a clean built-in song with zero clips and no history. Restored the study default afterwards. |
+| SC-472 | Works in observed text | The accented template path and the earlier Hebrew copy name were legible in the chooser and on reopening. Damage, backup and save prompts had clean text. Short songs went by too quickly to see every transient stage. The cleanClipViewAndProgressLabels suite passed. |
