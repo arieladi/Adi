@@ -411,6 +411,55 @@ void groupSelectionBounce() {
           "SC-532: the group bounce preserves the audible post-mixer signal");
     check(History(store).undo().ok && digestProject(store).text == state, "one Undo restores the group selection");
 }
+void groupBounceFollowsAudioRouting() {
+    Project p;
+    auto &store = *p.store;
+    auto &db = store.db();
+    // Child 21 keeps its explicit route to Group 41 (outside Group 10).
+    // Child 22 routes into Group 10 by default, and top-level track 23 routes into Group 10 explicitly.
+    db.exec("INSERT INTO tracks(id,kind,name,parent_id,index_in_parent) VALUES(23,'audio','External',NULL,3);"
+            "INSERT INTO mixer_strip(track_id,volume_db,pan) VALUES(22,-3,-0.25),(23,-6,0.5);"
+            "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,origin) "
+            "VALUES(81,'track',23,'track',10,'main','user');");
+    const auto addClip = [&](std::int64_t track, std::int64_t clipId, std::int64_t mediaId) {
+        clip_edit::ImportOptions options;
+        options.source = p.projectDirectory / "input.wav";
+        options.track = track;
+        options.clipId = clipId;
+        options.mediaId = mediaId;
+        options.at = {1, 0};
+        auto imported = clip_edit::prepareImportAudio(store, options, 48000);
+        if (!clip_edit::commitMaterial(store, imported).ok)
+            throw std::runtime_error("group routing bounce fixture");
+    };
+    addClip(22, 9, 109);
+    addClip(23, 10, 110);
+    const auto state = digestProject(store).text;
+    auto job = p.options().job;
+    job.beginSample = 192;
+    job.endSample = 672;
+    const auto before = hear(p, "group-routing-before", engine::Precision::Float32, &job);
+    auto bounced = clip_edit::prepareBounceSelection(store, p.options(), {{10}, {1, 4000000}, {1, 14000000}}, {}, loader());
+    check(bounced.ready(), bounced.error().empty() ? "bounce a group with redirected and incoming tracks" : bounced.error().c_str());
+    if (!bounced.ready()) return;
+    const auto result = clip_edit::commitTrackBounce(store, bounced, 7);
+    check(result.ok, result.error.empty() ? "commit group bounce with redirected and incoming tracks" : result.error.c_str());
+    if (!result.ok) return;
+    check(db.execAndGet("SELECT count(*) FROM clips WHERE track_id=21").getInt() == 1 &&
+              db.execAndGet("SELECT muted FROM clips WHERE id=7").getInt() == 0,
+          "a child routed outside the group is neither split nor muted");
+    check(db.execAndGet("SELECT count(*) FROM clips WHERE track_id=22 AND muted=1 AND pos_ns=4000000").getInt() == 1 &&
+              db.execAndGet("SELECT count(*) FROM clips WHERE track_id=23 AND muted=1 AND pos_ns=4000000").getInt() == 1,
+          "both the grouped child and the external track feeding the group mute over the bounced range");
+    const auto after = hear(p, "group-routing-after", engine::Precision::Float32, &job);
+    bool matches = before.size() == after.size() && !before.empty();
+    for (std::size_t i = 0; i < after.size() && matches; ++i)
+        matches = std::abs(before[i] - after[i]) < 1e-6f;
+    check(matches && std::any_of(before.begin(), before.end(), [](float value) { return value != 0; }),
+          "group bounce neither silences redirected children nor doubles incoming external tracks");
+    check(History(store).undo().ok && digestProject(store).text == state,
+          "one Undo restores redirected and incoming tracks around the group bounce");
+}
 void freezeSource(Project &p, std::int64_t track, std::int64_t endSample, bool wholeGroup = false) {
     auto &store = *p.store;
     render::FreezeCaptureSpec spec;
@@ -1170,6 +1219,7 @@ int main() {
         wetCopy();
         groupMutedOrExternalSoloBounce();
         groupSelectionBounce();
+        groupBounceFollowsAudioRouting();
         frozenWetCopy();
         linearClipRoundedEndBounce();
         frozenSelectionCoverage();

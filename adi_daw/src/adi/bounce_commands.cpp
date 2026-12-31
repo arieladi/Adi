@@ -10,6 +10,7 @@
 #include <map>
 #include <set>
 #include <tuple>
+#include <vector>
 #include "adi/render/admitted_render.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/engine/plan.hpp"
@@ -156,6 +157,14 @@ void isolateBounce(Store &store, render::Control &control, const rows::Model &mo
     // Skipped clips must not feed a later selected clip's effects.
     update("UPDATE clips SET muted=1 WHERE id=?", omit);
 }
+std::set<std::int64_t> routedGroupTracks(const rows::Model &model, std::int64_t group) {
+    const auto plan = engine::planGraph(model);
+    MainFeeds incoming;
+    for (const auto &edge : plan.edges)
+        if (edge.kind == "main" || edge.kind == "default")
+            incoming[plan.nodes[edge.to].trackId].push_back(plan.nodes[edge.from].trackId);
+    return bounceGroupSources(incoming, group);
+}
 void isolateTrack(Store &store, render::Control &control, std::int64_t source, bool group) {
     if (control.pinnedProject) return;
     if (!group) {
@@ -166,7 +175,7 @@ void isolateTrack(Store &store, render::Control &control, std::int64_t source, b
         if (!sender.executeStep()) return;
     }
     const auto model = rows::readModel(store);
-    auto tracks = group ? freeze::groupMembers(model, source) : std::set<std::int64_t>{source};
+    auto tracks = group ? routedGroupTracks(model, source) : std::set<std::int64_t>{source};
     isolateBounce(store, control, model, std::move(tracks), group ? source : 0, {});
 }
 } // namespace
@@ -360,14 +369,14 @@ TrackBounce prepareBounceSelection(Store &store, const TrackBounceOptions &setti
         std::int64_t group = 0;
         for (const auto &track : model.tracks) {
             if (track.frozen) frozen[track.id] = track.id;
-            if (selected.empty() && tracks.size()==1 && tracks.contains(track.id) && track.kind=="group") {
+            if (selected.empty() && tracks.size()==1 && tracks.contains(track.id) && track.kind=="group")
                 group = track.id;
-                tracks = freeze::groupMembers(model,group);
-            }
         }
         // Group members share the root's cache even though their own frozen flag is clear.
         for (const auto &[root,members] : freeze::groups(store.db()))
             for (const auto &member : members) frozen[member.id] = root;
+        if (group != 0)
+            tracks = frozen.contains(group) ? freeze::groupMembers(model, group) : routedGroupTracks(model, group);
         std::vector<std::int64_t> omit;
         std::set<std::int64_t> uncovered;
         for (const auto &clip : model.clips) {

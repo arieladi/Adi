@@ -3,8 +3,27 @@
 #include "adi/engine/plan.hpp"
 #include <algorithm>
 #include <cstdint>
+#include <set>
+#include <unordered_map>
+#include <vector>
 
 namespace adi {
+// Walk only main outputs. A send or sidechain must not cause its source
+// clips to be muted when the selected Group is bounced.
+using MainFeeds = std::unordered_map<std::int64_t, std::vector<std::int64_t>>;
+inline std::set<std::int64_t> bounceGroupSources(const MainFeeds &incoming, std::int64_t group) {
+    std::vector<std::int64_t> todo{group};
+    std::set<std::int64_t> members{group};
+    while (!todo.empty()) {
+        const auto target = todo.back();
+        todo.pop_back();
+        if (const auto found = incoming.find(target); found != incoming.end())
+            for (const auto source : found->second)
+                if (members.insert(source).second)
+                    todo.push_back(source);
+    }
+    return members;
+}
 // Audio From is an input endpoint, separate from send and sidechain edges.
 inline bool hasPreFxListener(const engine::GraphPlan &plan, std::int64_t track, bool removeDevices) {
     return std::ranges::any_of(plan.edges, [&](const auto &edge) {

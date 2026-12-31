@@ -31687,6 +31687,36 @@ void trackRenderMenu(AppCommands &commands, const std::filesystem::path &dir) {
     check(enabled(menuFor(20), "Bounce to New Track") == true,
           "SC-532: a time selection on the group includes its child clips");
     selection = {};
+    check(root.submitEdit("track.create", {{"id", 21}, {"kind", "group"}, {"name", "Routed Bus"}}, "Create Track") &&
+              root.submitEdit("track.create", {{"id", 22}, {"kind", "audio"}, {"name", "Child"}, {"parent", 21}}, "Create Track") &&
+              root.submitEdit("track.create", {{"id", 23}, {"kind", "audio"}, {"name", "External"}}, "Create Track") &&
+              root.submitEdit("clip.create", {{"id", 92}, {"track", 22}, {"kind", "audio"}, {"pos", 0}, {"length", textproj::kWhole}}, "Create Clip") &&
+              root.submitEdit("clip.create", {{"id", 93}, {"track", 23}, {"kind", "audio"}, {"pos", 0}, {"length", textproj::kWhole}}, "Create Clip") &&
+              document->synchronise(),
+          "set up a group with an audio child and an external audio track for routing-aware bounce gating");
+    root.frame();
+    selection = {};
+    selection.track = 21;
+    selection.end = textproj::kWhole;
+    check(enabled(menuFor(21), "Bounce to New Track") == true,
+          "a group with a child feeding it enables Bounce to New Track");
+    selection = {};
+    check(root.setTrackAudioOutput(22, 1) && document->synchronise(), "route the grouped child out to Main");
+    root.frame();
+    selection = {};
+    selection.track = 21;
+    selection.end = textproj::kWhole;
+    check(enabled(menuFor(21), "Bounce to New Track") == false,
+          "a group whose children route outside disables Bounce to New Track");
+    selection = {};
+    check(root.setTrackAudioOutput(23, 21) && document->synchronise(), "route the external audio track into the group");
+    root.frame();
+    selection = {};
+    selection.track = 21;
+    selection.end = textproj::kWhole;
+    check(enabled(menuFor(21), "Bounce to New Track") == true,
+          "a group fed by an external audio track enables Bounce to New Track");
+    selection = {};
     selection.track = 2;
     selection.clip = 91;
     const juce::KeyPress bounceKey('b', juce::ModifierKeys::commandModifier, 0);

@@ -8,6 +8,7 @@
 #include "adi/drum_pad.hpp"
 #include "adi/mix_functions.hpp"
 #include "adi/consolidate.hpp"
+#include "adi/bounce_routing.hpp"
 #include "adi/engine/midi_input_route.hpp"
 #include "adi/engine/plan.hpp"
 #include "adi/ui/playback_problems.hpp"
@@ -50,6 +51,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <set>
 #include <sqlite3.h>
 #include <string_view>
 #include <unordered_map>
@@ -4422,7 +4424,30 @@ std::optional<clip_edit::RangeSelection> AdiRootComponent::renderSelection(bool 
         const auto *group = current->findTrack(sel.track);
         if (!group || !geo.shown(sel.track) || !canRenderTrack(TrackRenderAction::BounceToNewTrack, *group))
             return {};
-        const auto members = arrangement.tree().shows(sel.track);
+        std::set<std::int64_t> members;
+        if (group->frozen || group->frozenByGroup != 0) {
+            members = arrangement.tree().shows(sel.track);
+        } else {
+            MainFeeds incoming;
+            for (const auto &track : current->tracks) {
+                if (track->kind == "master" || track->kind == "vca" ||
+                    track->audioOutputMode != rows::TrackAudioOutputMode::Normal)
+                    continue;
+                std::int64_t destination = 0;
+                if (track->audioOutput) {
+                    const auto *parent = track->parent != 0 ? current->findTrack(track->parent) : nullptr;
+                    const bool illegalGroupedReturn = track->kind == "return" && parent &&
+                                                      parent->kind == "group" && *track->audioOutput != track->parent;
+                    if (!illegalGroupedReturn && current->findTrack(*track->audioOutput) != nullptr)
+                        destination = *track->audioOutput;
+                }
+                if (destination == 0 && track->parent != 0 && current->findTrack(track->parent) != nullptr)
+                    destination = track->parent;
+                if (destination != 0)
+                    incoming[destination].push_back(track->id);
+            }
+            members = bounceGroupSources(incoming, sel.track);
+        }
         for (const auto &member : current->tracks)
             if (member->kind != "master" && members.contains(member->id))
                 for (const auto &clip : member->clips)
