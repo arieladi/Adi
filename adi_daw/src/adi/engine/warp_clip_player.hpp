@@ -181,7 +181,7 @@ private:
             const auto view = clockView(placement, lap);
             const auto fromFrame = view.processorFrame(from), toFrame = view.processorFrame(to);
             const auto [begin, end] = std::minmax(fromFrame,toFrame);
-            add(forLap(players_,lap,player_)->sourceRange(begin, end, view.clock()));
+            forLap(players_,lap,player_)->sourceRanges(begin, end, view.clock()).each(add);
         };
         if (firstLap == lastLap) {
             range(first, last, firstLap);
@@ -195,21 +195,12 @@ private:
         if (lastLap > firstLap+1)
             range(lapBoundary(placement, firstLap+1), lapBoundary(placement, firstLap+2)-1, firstLap+1);
         if (lastLap > firstLap+2 && !loopRanges_.empty()) {
-            const auto interior = changedLoopRange(firstLap+2,lastLap);
-            if (interior.first < interior.last) add(interior);
+            changedLoopRanges(firstLap+2,lastLap,add);
         }
     }
 
-private:
-    // Store the union over each subtree of changed maps. The callback
-    // queries a half-open lap interval in logarithmic time, even for very
-    // short loops. Unchanged maps continue to share a single range.
-    static audio::WarpSourceRange unite(audio::WarpSourceRange a, audio::WarpSourceRange b) noexcept {
-        if (a.first >= a.last) return b;
-        if (b.first >= b.last) return a;
-        return {std::min(a.first,b.first), std::max(a.last,b.last)};
-    }
-
+    // Keep wraps disjoint in the tree as well as the two partial laps.
+    // A half-open query still visits only logarithmically many subtrees.
     void prepareLoopRanges() {
         const auto n = players_.size();
         if (!n || loopLength_ <= 0) return;
@@ -221,26 +212,28 @@ private:
             if (end <= first) continue;
             const auto view = clockView(arrangement_,lap);
             const auto a = view.processorFrame(first), b = view.processorFrame(end-1);
-            loopRanges_[n+i] = voice->sourceRange(std::min(a,b),std::max(a,b),view.clock());
+            loopRanges_[n+i] = voice->sourceRanges(std::min(a,b),std::max(a,b),view.clock());
         }
-        for (auto i=n-1; i>0; --i)
-            loopRanges_[i] = unite(loopRanges_[2*i],loopRanges_[2*i+1]);
+        for (auto i=n-1; i>0; --i) {
+            auto& parent = loopRanges_[i];
+            parent = loopRanges_[2*i];
+            loopRanges_[2*i+1].each([&](audio::WarpSourceRange span) { parent.add(span); });
+        }
     }
 
-    [[nodiscard]] audio::WarpSourceRange changedLoopRange(double first, double end) const noexcept {
+    template<class Add>
+    void changedLoopRanges(double first, double end, Add&& add) const noexcept {
         const auto leaf = [&](double lap) {
             const auto* start = players_.data();
             const auto* at = std::lower_bound(start,start+players_.size(),lap,
                 [](const auto& change,double value) { return change.first < value; });
             return players_.size()+static_cast<std::size_t>(at-start);
         };
-        audio::WarpSourceRange result;
         const auto* ranges = loopRanges_.data();
         for (auto a=leaf(first), b=leaf(end); a<b; a/=2,b/=2) {
-            if (a%2) result = unite(result,ranges[a++]);
-            if (b%2) result = unite(result,ranges[--b]);
+            if (a%2) ranges[a++].each(add);
+            if (b%2) ranges[--b].each(add);
         }
-        return result;
     }
 
     struct ClockView {
@@ -380,7 +373,7 @@ private:
     WarpLaps laps_;
     std::int64_t preserveGridStep_ = 0;
     LapChanges<std::unique_ptr<audio::StreamingWarp>> players_;
-    std::vector<audio::WarpSourceRange> loopRanges_;
+    std::vector<audio::WarpSourceRanges> loopRanges_;
     std::uint32_t sourceRate_;
     std::uint16_t channels_;
     double endTick_, loopStart_, loopLength_;

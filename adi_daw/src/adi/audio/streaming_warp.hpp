@@ -4,6 +4,7 @@
 #include "adi/audio/warp.hpp"
 #include "adi/audio/warp_map.hpp"
 
+#include <algorithm>
 #include <array>
 #include <limits>
 #include <span>
@@ -57,6 +58,40 @@ struct WarpSourceRange {
     std::int64_t last = 0; // exclusive
 };
 
+// A Beats window can include two fragments at each boundary plus
+// complete slices between them. Retain up to the page cache's eight
+// disjoint spans when combining multiple maps in a loop range tree.
+struct WarpSourceRanges {
+    std::array<WarpSourceRange, 8> spans{};
+    std::size_t count = 0;
+
+    void add(WarpSourceRange next) noexcept {
+        if (next.first >= next.last) return;
+        for (std::size_t i = 0; i < count;) {
+            const auto item = spans[i];
+            if (item.last < next.first || next.last < item.first) {
+                ++i;
+                continue;
+            }
+            next.first = std::min(next.first, item.first);
+            next.last = std::max(next.last, item.last);
+            spans[i] = spans[--count];
+        }
+        if (count == spans.size()) {
+            // More spans than pages. Keep a conservative bound for the excess.
+            auto& last = spans.back();
+            last.first = std::min(last.first, next.first);
+            last.last = std::max(last.last, next.last);
+        } else {
+            spans[count++] = next;
+        }
+    }
+    template<class Add>
+    void each(Add&& emit) const noexcept {
+        for (std::size_t i = 0; i < count; ++i) emit(spans[i]);
+    }
+};
+
 /// Native warp players use a source-window-relative reader and an exact
 /// output-frame/clip-tick clock. The clock can change between calls. A caller
 /// redirects clip loops by changing the clock at each wrap, including within
@@ -88,6 +123,11 @@ public:
         return sourceRange(outputFrame, outputFrame, clock);
     }
 
+    /// Emit compact PCM ranges covering inclusive output frames without
+    /// spanning skipped interiors across Beats tail wraps or turnarounds.
+    [[nodiscard]] WarpSourceRanges sourceRanges(std::int64_t firstOutputFrame, std::int64_t lastOutputFrame,
+                                                 WarpStreamClock) const noexcept;
+
     [[nodiscard]] double sourceAtTick(double tick) const noexcept;
     [[nodiscard]] double tickAtSource(double frame) const noexcept;
 
@@ -105,7 +145,8 @@ private:
     [[nodiscard]] SliceLocation sliceAtFrame(double frame, WarpStreamClock) const noexcept;
     [[nodiscard]] double sliceStartFrame(std::size_t slice, WarpStreamClock) const noexcept;
     [[nodiscard]] double beatsReadAt(double local, double span) const noexcept;
-    [[nodiscard]] std::pair<double, double> beatsRange(double first, double last, SliceLocation, WarpStreamClock) const noexcept;
+    [[nodiscard]] WarpSourceRange clipSourceRange(double begin, double end) const noexcept;
+    void emitBeatsRanges(double first, double last, SliceLocation, WarpStreamClock, WarpSourceRanges&) const noexcept;
     [[nodiscard]] double maxFramesPerTick(double firstTick, double lastTick) const noexcept;
     void sampleFrame(WarpStreamInput, double position, std::span<float>) const noexcept;
     void sincFrame(WarpStreamInput, double position, double cutoff, std::span<float>) const noexcept;

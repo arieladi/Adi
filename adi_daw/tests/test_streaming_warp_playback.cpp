@@ -604,6 +604,97 @@ void reverseRePitch(bool ramp) {
                 ramp ? "ramp" : "steady", ramp ? 2 : 1, rate, static_cast<long long>(worst));
 }
 
+void beatsLongSliceTurnaround() {
+    constexpr std::uint32_t barFrames = 4 * framesPerBeat;
+    constexpr std::int64_t barTicks = 4 * quarter;
+    {
+        // Four 500-frame laps cross a Forward wrap. The third lap has its
+        // own map, reached only through the tree of complete interior laps.
+        const WarpArrangementClock clock(std::span<const rows::TempoEvent>{}, sourceRate);
+        const std::vector<WarpMarker> normal{{0, 0}, {barFrames, 8 * quarter}};
+        const std::vector<WarpMarker> shifted{{0, 0}, {barFrames - 50, 7 * quarter}, {barFrames, 8 * quarter}};
+        audio::WarpRenderPlan plan;
+        plan.mode = audio::WarpMode::Beats;
+        plan.sourceFrames = barFrames;
+        plan.transients = {0};
+        plan.transientLoop = audio::TransientLoop::Forward;
+        WarpClipPlayer player(clock, plan, normal, sourceRate, 1, 0, 8 * quarter,
+                              barTicks - quarter / 96, quarter / 48, false, nullptr, {{2, shifted}});
+        bool attack = false, tail = false, unused = false;
+        player.sourceRanges(95750, 97749, [&](audio::WarpSourceRange span) noexcept {
+            const auto covers = [&](std::int64_t frame) { return span.first <= frame && frame < span.last; };
+            attack |= covers(480);
+            tail |= covers(95999);
+            unused |= covers(48000);
+        });
+        check(attack && tail && !unused, "SC-1245: partial and groove-changed laps skip the unplayed slice interior");
+    }
+    for (const int loopMode : {2, 1}) {
+        test::TempDirectory temporary{"streaming_warp", "beats_long_slice"};
+        const auto wav = temporary.path() / "bar.wav";
+        std::vector<float> pcm(static_cast<std::size_t>(barFrames) * 2);
+        for (std::uint32_t i = 0; i < barFrames; ++i) {
+            const float value = static_cast<float>(0.5 * std::sin(2.0 * std::numbers::pi * 220.0 * static_cast<double>(i) / sourceRate));
+            pcm[static_cast<std::size_t>(i) * 2] = value;
+            pcm[static_cast<std::size_t>(i) * 2 + 1] = value;
+        }
+        {
+            audio::WavWriter writer(wav, sourceRate, 2, audio::WavFormat::Float32);
+            writer.write(pcm.data(), barFrames);
+            writer.close();
+        }
+        const auto digest = media::blake3File(wav);
+        if (!digest) throw std::runtime_error("hash long-slice Beats fixture");
+        StoreError error{};
+        auto store = Store::createEmpty(temporary.path() / "song.adi", error);
+        if (!store) throw std::runtime_error(toString(error));
+        auto& db = store->db();
+        db.exec("INSERT INTO project(id,name,sample_rate) VALUES(1,'Long slice',48000);"
+                "INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,90.0,0);"
+                "INSERT INTO tracks(id,kind,name) VALUES(1,'audio','Beats'),(9,'master','Main')");
+        SQLite::Statement mediaRow(db, "INSERT INTO media_files(id,hash_blake3,rel_path,format,sample_rate,channels,frames) "
+                                       "VALUES(1,?,'bar.wav','wav',48000,2,?)");
+        mediaRow.bind(1, digest.hex);
+        mediaRow.bind(2, static_cast<std::int64_t>(barFrames));
+        mediaRow.exec();
+        SQLite::Statement clip(db, "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(7,1,'audio',0,?)");
+        clip.bind(1, barTicks);
+        clip.exec();
+        const auto map = audio::writeWarpMap(std::vector<WarpMarker>{{0, 0}, {static_cast<std::int64_t>(barFrames), barTicks}}, barFrames);
+        if (!map) throw std::runtime_error("write long-slice Beats map");
+        SQLite::Statement warp(db, "INSERT INTO audio_clips(clip_id,media_id,src_len_frames,warp_enabled,warp_mode,warp_markers) "
+                                   "VALUES(7,1,?,1,'beats',?)");
+        warp.bind(1, static_cast<std::int64_t>(barFrames));
+        warp.bind(2, map.bytes.data(), static_cast<int>(map.bytes.size()));
+        warp.exec();
+        SQLite::Statement settings(db, "INSERT INTO clip_warp_settings(clip_id,preserve,loop_mode,transient_envelope) VALUES(7,1,?,100)");
+        settings.bind(1, loopMode);
+        settings.exec();
+
+        Session session;
+        SessionSpec spec{2, static_cast<double>(sourceRate), maxFrames};
+        spec.precision = Precision::Float32;
+        session.graph().setFadeFrames(0);
+        if (!session.load(*store, {}, spec)) throw std::runtime_error(session.error());
+        // Seek right before local = 96,000 so block [95,744, 96,256) crosses the turnaround/wrap.
+        session.transport().locate(95744);
+        session.transport().play();
+        std::vector<StereoFrame> block(1024);
+        render(session, Precision::Float32, block, 512);
+        float firstHalfPeak = 0.0f;
+        float secondHalfPeak = 0.0f;
+        for (std::size_t i = 0; i < 256; ++i)
+            firstHalfPeak = std::max(firstHalfPeak, std::abs(block[i].left));
+        for (std::size_t i = 256; i < 512; ++i)
+            secondHalfPeak = std::max(secondHalfPeak, std::abs(block[i].left));
+        check(session.clips()->underrunSamples() == 0 && session.clips()->readErrors() == 0 &&
+              firstHalfPeak > 0.2f && secondHalfPeak > 0.2f,
+              loopMode == 2
+                  ? "Beats Back-and-Forth on a 1-bar slice crosses turnaround without cache overflow or dropout"
+                  : "Beats Forward on a 1-bar slice crosses wrap without cache overflow or dropout");
+    }
+}
+
 void reverseBeatsAttacks() {
     constexpr double firstBpm = 120, lastBpm = 140, slope = (lastBpm-firstBpm)/4;
     const auto sampleAtBeat = [&](double beat) {
@@ -1001,6 +1092,7 @@ int main(int argc, char **argv) {
         if (groups.begin("ramp", "typed-complex")) typedTempo("complex", 12 * 8192 + 64, 160);
         if (groups.begin("ramp", "local-tempo")) r3UsesLocalTempoDomain();
         if (groups.begin("steady", "steady-beats")) steadyTempo("beats", 120.0);
+        if (groups.begin("steady", "beats-long-slice")) beatsLongSliceTurnaround();
         if (groups.begin("steady", "steady-repitch")) steadyTempo("re-pitch", 100.0);
         if (groups.begin("reverse", "reverse-constant")) reverseRePitch(false);
         if (groups.begin("reverse", "reverse-ramp")) reverseRePitch(true);

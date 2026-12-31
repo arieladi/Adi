@@ -234,30 +234,84 @@ static double pitchDistance(double start, double end, WarpStreamClock clock) noe
                                        clock.tickAtFrame(clock.context,end));
 }
 
-std::pair<double, double> StreamingWarp::beatsRange(double first, double last, SliceLocation slice,
-                                                    WarpStreamClock clock) const noexcept {
+WarpSourceRange StreamingWarp::clipSourceRange(double begin, double end) const noexcept {
+    if (!std::isfinite(begin) || !std::isfinite(end) || end <= begin) return {};
+    if (nativeCutoff_ != 0) {
+        const auto radius = std::min(static_cast<double>(maxSincHalfSpan), sincHalfWidth_ / nativeCutoff_);
+        begin -= radius;
+        end += radius;
+    }
+    const auto length = static_cast<double>(sourceFrames_);
+    const auto first = static_cast<std::int64_t>(std::clamp(std::floor(begin), 0.0, length));
+    const auto last = static_cast<std::int64_t>(std::clamp(std::ceil(end), 0.0, length));
+    return first < last ? WarpSourceRange{first, last} : WarpSourceRange{};
+}
+
+void StreamingWarp::emitBeatsRanges(double first, double last, SliceLocation slice,
+                                    WarpStreamClock clock, WarpSourceRanges& ranges) const noexcept {
+    const auto send = [&](double begin, double end) noexcept {
+        ranges.add(clipSourceRange(begin, end + 2));
+    };
     const double localFirst = std::max(0.0, pitchDistance(slice.outputFrame, first, clock) * pitch_);
     const double localLast = pitchDistance(slice.outputFrame, last, clock) * pitch_;
     const double start = static_cast<double>(slices_[slice.index].frame);
     const double span = static_cast<double>(slices_[slice.next].frame - slices_[slice.index].frame);
     const double a = beatsReadAt(localFirst, span);
     const double b = beatsReadAt(localLast, span);
-    const double infinity = std::numeric_limits<double>::infinity();
-    if (localLast < localFirst || a < 0) return {infinity, -infinity};
-    if (localLast < span || first == last)
-        return {start + a, start + b};
-    if (transientLoop_ == TransientLoop::Off)
-        return {start + a, start + span};
+    if (localLast < localFirst || a < 0) return;
+    if (localLast < span || first == last) {
+        send(start + a, start + b);
+        return;
+    }
+    if (transientLoop_ == TransientLoop::Off) {
+        send(start + a, start + span);
+        return;
+    }
 
-    // The interval may cross a tail wrap or PingPong turnaround. Only that
-    // portion of the source slice that can actually play needs paging.
+    // Only emit the regions actually read across a tail wrap or PingPong turnaround.
     const double begin = std::min(span - 1, std::max(1.0, attackFrames_));
     const double body = span - begin;
-    const double leg = transientLoop_ == TransientLoop::Forward ? body : body - 1;
-    if (localFirst >= span && (leg == 0 || std::floor((localFirst - begin) / leg) ==
-                                           std::floor((localLast - begin) / leg)))
-        return {start + std::min(a, b), start + std::max(a, b)};
-    return {start + std::min(a, begin), start + span};
+    if (transientLoop_ == TransientLoop::Forward) {
+        if (localFirst >= span && a <= b &&
+            std::floor((localFirst - begin) / body) == std::floor((localLast - begin) / body)) {
+            send(start + a, start + b);
+            return;
+        }
+        if (localLast - localFirst < body) {
+            send(start + a, start + span);
+            send(start + begin, start + b);
+            return;
+        }
+        send(start + std::min(a, begin), start + span);
+        return;
+    }
+    if (body <= 1) {
+        send(start + std::min(a, begin), start + (localFirst < span ? span : begin));
+        return;
+    }
+    const double leg = body - 1;
+    if (localFirst < span) {
+        if (localLast - span < leg - 1) {
+            send(start + std::min(a, b), start + span);
+            return;
+        }
+        send(start + std::min(a, begin), start + span);
+        return;
+    }
+    const double leg0 = std::floor((localFirst - begin) / leg);
+    const double leg1 = std::floor((localLast - begin) / leg);
+    if (leg0 == leg1) {
+        send(start + std::min(a, b), start + std::max(a, b));
+        return;
+    }
+    if (leg1 == leg0 + 1) {
+        if (std::fmod(leg0, 2.0) == 0.0)
+            send(start + std::min(a, b), start + span);
+        else
+            send(start + begin, start + std::max(a, b));
+        return;
+    }
+    send(start + std::min(a, begin), start + span);
 }
 
 void StreamingWarp::sampleFrame(WarpStreamInput input, double position, std::span<float> output) const noexcept {
@@ -483,9 +537,10 @@ void StreamingWarp::renderReversedTexture(std::int64_t outputFrame, WarpStreamIn
     renderTexture(frame, input, clock, output.first(std::min<std::size_t>(channels_, output.size())), &cursor);
 }
 
-WarpSourceRange StreamingWarp::sourceRange(std::int64_t firstOutputFrame, std::int64_t lastOutputFrame,
-                                         WarpStreamClock clock) const noexcept {
-    if (!clock.tickAtFrame || !clock.frameAtTick || lastOutputFrame < firstOutputFrame) return {};
+WarpSourceRanges StreamingWarp::sourceRanges(std::int64_t firstOutputFrame, std::int64_t lastOutputFrame,
+                                             WarpStreamClock clock) const noexcept {
+    WarpSourceRanges ranges;
+    if (!clock.tickAtFrame || !clock.frameAtTick || lastOutputFrame < firstOutputFrame) return ranges;
     const double first = static_cast<double>(firstOutputFrame);
     const double last = static_cast<double>(lastOutputFrame);
     const auto at = [&](double frame) { return sourceAtTick(clock.tickAtFrame(clock.context, frame)); };
@@ -496,20 +551,17 @@ WarpSourceRange StreamingWarp::sourceRange(std::int64_t firstOutputFrame, std::i
         const auto a = sliceAtFrame(first, clock);
         const auto b = sliceAtFrame(last, clock);
         if (a.index == b.index) {
-            const auto range = beatsRange(first, last, a, clock);
-            begin = range.first;
-            end = range.second + 2;
+            emitBeatsRanges(first, last, a, clock, ranges);
         } else {
-            const auto firstRange = beatsRange(first, sliceStartFrame(a.next, clock) - 1, a, clock);
-            const auto lastRange = beatsRange(b.outputFrame, last, b, clock);
-            begin = std::min(firstRange.first, lastRange.first);
-            end = std::max(firstRange.second, lastRange.second) + 2;
+            emitBeatsRanges(first, sliceStartFrame(a.next, clock) - 1, a, clock, ranges);
             if (b.index > a.next) {
-                begin = std::min(begin, static_cast<double>(slices_[a.next].frame));
-                end = std::max(end, static_cast<double>(slices_[b.index].frame) + 2);
+                const auto mid = clipSourceRange(static_cast<double>(slices_[a.next].frame),
+                                                 static_cast<double>(slices_[b.index].frame) + 2);
+                ranges.add(mid);
             }
+            emitBeatsRanges(b.outputFrame, last, b, clock, ranges);
         }
-        break;
+        return ranges;
     }
     case WarpMode::Texture: {
         const double half = static_cast<double>(grain_) / 2;
@@ -562,17 +614,26 @@ WarpSourceRange StreamingWarp::sourceRange(std::int64_t firstOutputFrame, std::i
         break;
     }
     default:
-        return {};
+        return ranges;
     }
-    if (!std::isfinite(begin) || !std::isfinite(end) || end <= begin) return {};
-    if (nativeCutoff_ != 0) {
-        const auto radius = std::min(static_cast<double>(maxSincHalfSpan), sincHalfWidth_ / nativeCutoff_);
-        begin -= radius;
-        end += radius;
-    }
-    const auto length = static_cast<double>(sourceFrames_);
-    return {static_cast<std::int64_t>(std::clamp(std::floor(begin), 0.0, length)),
-            static_cast<std::int64_t>(std::clamp(std::ceil(end), 0.0, length))};
+    ranges.add(clipSourceRange(begin, end));
+    return ranges;
+}
+
+WarpSourceRange StreamingWarp::sourceRange(std::int64_t firstOutputFrame, std::int64_t lastOutputFrame,
+                                           WarpStreamClock clock) const noexcept {
+    WarpSourceRange combined{};
+    bool any = false;
+    sourceRanges(firstOutputFrame, lastOutputFrame, clock).each([&](WarpSourceRange range) noexcept {
+        if (!any) {
+            combined = range;
+            any = true;
+        } else {
+            combined.first = std::min(combined.first, range.first);
+            combined.last = std::max(combined.last, range.last);
+        }
+    });
+    return combined;
 }
 
 } // namespace adi::audio
