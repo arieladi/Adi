@@ -2553,8 +2553,9 @@ void Graph::processWithExcludedTracks(const AudioIo& io, std::span<const std::in
         const auto index = static_cast<std::size_t>(&s - slots_.data());
         const auto arrival = delayCompensation_ ? pdcActiveArrival_[index] : 0;
         // A device hears its automation at its own arrival, on the clock of the audio it is handed,
-        // whether or not it is told the song position (SC-702). Parked, a device that is not told it
-        // reads at the playhead, as the strip does (SC-695).
+        // whether or not it is told the song position (SC-702). Parked, every device reads at the
+        // playhead, its Device Activator too, as the strip does (SC-695, SC-828); DeviceAutomation
+        // applies that for the told ones, whose arrival it is still handed.
         const bool atArrival = s.node->wantsDeviceTransport() || (io.transport && io.transport->playing);
         if (s.bypassStateBlock != renderBlock_) {
             s.bypassStateBlock = renderBlock_;
@@ -2567,13 +2568,6 @@ void Graph::processWithExcludedTracks(const AudioIo& io, std::span<const std::in
                                              : s.node->eventFlow();
         }
         s.node->sourceEvents(s.events, frames);
-<<<<<<< HEAD
-        // A device hears its automation at its own arrival, on the clock of the audio it is handed,
-        // whether or not it is told the song position (SC-702). Parked, every device reads at the
-        // playhead, as the strip does (SC-695); DeviceAutomation applies that for the told ones too.
-        const bool atArrival = s.node->wantsDeviceTransport() || (io.transport && io.transport->playing);
-=======
->>>>>>> origin/main
         if (source)
             source->emitAtInput(s.events, frames, atArrival ? arrival : 0);
         if(!s.events.empty())std::fill_n(s.eventOrigins.data(),s.events.size(),nullptr);
