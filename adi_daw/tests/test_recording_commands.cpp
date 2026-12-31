@@ -2760,7 +2760,7 @@ void recoverSongDelay() {
     }
 }
 void refuseReboundRecoveryFile() {
-    using recording_recovery::rejectWindowsReparse;
+    using media::detail::rejectWindowsReparse;
     check(!rejectWindowsReparse(false, 0) && rejectWindowsReparse(true, 0) &&
           rejectWindowsReparse(true, 0xA000000CU) && rejectWindowsReparse(true, 0xA0000003U) &&
           rejectWindowsReparse(true, 0xA000001DU), "unknown tags, links and junctions stay refused");

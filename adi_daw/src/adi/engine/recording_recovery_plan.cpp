@@ -17,7 +17,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <windows.h>
+#include "adi/media/windows_file.hpp"
 #else
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -66,8 +66,16 @@ void ordinary(const fs::path& path, bool directory) {
         refuse("expected an ordinary " + std::string(directory ? "directory" : "file"));
 #if defined(_WIN32)
     const DWORD attributes = GetFileAttributesW(path.c_str());
-    if (attributes == INVALID_FILE_ATTRIBUTES || rejectWindowsReparse((attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0, 0))
-        refuse("reparse points and inaccessible paths are not recovery inputs");
+    if (attributes == INVALID_FILE_ATTRIBUTES) refuse("inaccessible recovery path");
+    if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        const auto handle = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (handle == INVALID_HANDLE_VALUE) refuse("inaccessible recovery path");
+        const bool allowed = media::detail::permitsWindowsFilter(handle);
+        (void)CloseHandle(handle);
+        if (!allowed) refuse("reparse links are not recovery inputs");
+    }
 #endif
 }
 fs::path checkedDirectory(const fs::path& directory) {
@@ -154,9 +162,7 @@ std::string readText(const fs::path& path) {
         OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (file.value == INVALID_HANDLE_VALUE)
         refuse("cannot open metadata for reading");
-    BY_HANDLE_FILE_INFORMATION info{};
-    if (!GetFileInformationByHandle(file.value, &info) ||
-        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0)
+    if (!media::detail::openWindowsContents(file.value, path, FILE_SHARE_READ))
         refuse("metadata is not an ordinary file");
 #else
     file.value = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
@@ -912,13 +918,11 @@ void appendMidiRecords(const fs::path& directory, std::string_view recordingId,
     const auto path = owned / "midi.jsonl";
     NativeFile file;
 #if defined(_WIN32)
-    file.value = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,
+    file.value = CreateFileW(path.c_str(), FILE_APPEND_DATA | FILE_READ_ATTRIBUTES, FILE_SHARE_READ, nullptr,
         OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (file.value == INVALID_HANDLE_VALUE)
         refuse("cannot open MIDI journal for append");
-    BY_HANDLE_FILE_INFORMATION info{};
-    if (!GetFileInformationByHandle(file.value, &info) ||
-        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0)
+    if (!media::detail::openWindowsContents(file.value, path, FILE_SHARE_READ, true))
         refuse("MIDI journal is not an ordinary file");
     DWORD written = 0;
     if (!WriteFile(file.value, payload.data(), static_cast<DWORD>(payload.size()), &written, nullptr) ||
@@ -957,9 +961,7 @@ RecoveredMidiJournal readMidiJournal(const fs::path& directory, std::string_view
         OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (file.value == INVALID_HANDLE_VALUE)
         refuse("cannot open MIDI journal for reading");
-    BY_HANDLE_FILE_INFORMATION info{};
-    if (!GetFileInformationByHandle(file.value, &info) ||
-        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0)
+    if (!media::detail::openWindowsContents(file.value, path, FILE_SHARE_READ))
         refuse("MIDI journal is not an ordinary file");
 #else
     file.value = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);

@@ -7,11 +7,6 @@
 #include <vector>
 
 namespace adi::engine::recording_recovery {
-// Recovery currently rejects every reparse point, regardless of its tag.
-[[nodiscard]] constexpr bool rejectWindowsReparse(bool reparse, std::uint32_t /*tag*/) noexcept {
-    return reparse;
-}
-
 // Versioned, immutable pre-capture intent. Target i owns only take-i.wav; no
 // serialized path is ever resolved. First accepted placement is separate from
 // this prepared phase because count-in can finish after begin() returns.
@@ -83,7 +78,7 @@ void writeGaps(const std::filesystem::path& directory, std::string_view recordin
 [[nodiscard]] std::vector<RecordedGap> readGaps(const std::filesystem::path& directory,
                                                 std::string_view recordingId);
 // Acquires the exclusive lifetime marker BEFORE reading any recovery metadata.
-// Active captures, unknown fields/versions/files, links/reparse points and
+// Active captures, unknown fields/versions/files, links, name-surrogate reparse points and
 // changed take identities refuse. Missing start.json is a valid unstarted plan.
 // No WAV repair, deletion, project access or automatic discovery happens here.
 [[nodiscard]] OwnedPlan openInactive(const std::filesystem::path& directory);
