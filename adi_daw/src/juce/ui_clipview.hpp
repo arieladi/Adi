@@ -486,6 +486,7 @@ class NoteEditor final : public juce::Component {
     int clampedRowDelta(int rowDelta) const noexcept;
     int steppedKey(int key, int rowDelta) const noexcept;
     std::uint64_t anchor_ = 0;
+    double smoothKeyHeightWheel_ = 0.;
 };
 
 // Live's Sample Editor (manual 8.1.3): the clip's audio on the time ruler.

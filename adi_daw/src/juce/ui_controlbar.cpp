@@ -607,6 +607,7 @@ bool BarValue::keyPressed(const juce::KeyPress &key) {
 void BarValue::mouseDown(const juce::MouseEvent &e) {
     if (isEnabled() && !e.mods.isPopupMenu()) {
         fineRemainder_ = 0.;
+        smoothWheel_ = 0.;
         part_ = partAt(e.position.x);
     }
     ValueSlider::mouseDown(e);
@@ -615,7 +616,22 @@ bool BarValue::wheelAt(float x, const juce::MouseWheelDetails &wheel) {
     if (!isEnabled() || !adjust || isValueDragging() || wheel.deltaY == 0 || wheel.isInertial)
         return false;
     part_ = partAt(x);
-    adjust(part_, wheel.deltaY > 0 ? 1 : -1, true);
+    int steps = wheel.deltaY > 0 ? 1 : -1;
+    if (wheel.isSmooth) {
+        constexpr double kSmoothStep = 0.25;
+        if (part_ != smoothWheelPart_ || (smoothWheel_ > 0. && wheel.deltaY < 0.f) ||
+            (smoothWheel_ < 0. && wheel.deltaY > 0.f))
+            smoothWheel_ = 0.;
+        smoothWheelPart_ = part_;
+        smoothWheel_ += static_cast<double>(wheel.deltaY);
+        steps = static_cast<int>(std::trunc(smoothWheel_ / kSmoothStep));
+        if (steps == 0)
+            return true;
+        smoothWheel_ -= static_cast<double>(steps) * kSmoothStep;
+    } else {
+        smoothWheel_ = 0.;
+    }
+    adjust(part_, steps, true);
     repaint();
     return true;
 }

@@ -98,6 +98,8 @@ class BarValue final : public ValueSlider {
     char separator_;
     int parts_, part_ = 0;
     double fineRemainder_ = 0.;
+    double smoothWheel_ = 0.;
+    int smoothWheelPart_ = -1;
     bool focusRing_ = false;
     engine::CountInPosition countIn_;
 };

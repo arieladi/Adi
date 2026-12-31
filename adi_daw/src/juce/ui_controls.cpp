@@ -409,8 +409,9 @@ void ValueSlider::mouseDrag(const juce::MouseEvent &event) {
     jumpTo_.reset();
     // Software peers deliver drag events without a native cursor to reposition.
     const auto *peer = getPeer();
-    if (peer && peer->getNativeHandle() && !penTablet_ && !unboundedMouse_ && !positionalDrag_ && axis_ != DragAxis::Rotary &&
-        event.source.isDragging() && event.source.canDoUnboundedMovement()) {
+    if (peer && peer->getNativeHandle() && !unboundedMouse_ && !positionalDrag_ && axis_ != DragAxis::Rotary &&
+        event.source.isDragging() &&
+        allowsUnboundedMouseDrag(penTablet_, event.source.isPen(), event.source.canDoUnboundedMovement())) {
         unboundedMouse_ = event.source;
         unboundedMouse_->enableUnboundedMouseMovement(true, true);
     }

@@ -3950,11 +3950,25 @@ bool NoteEditor::resizeNoteLane(const juce::MouseEvent& e, float factor) {
 void NoteEditor::mouseWheelMove(const juce::MouseEvent &e, const juce::MouseWheelDetails &w) {
     if (resizeNoteLane(e,1.f+w.deltaY)) return;
     const auto area = notesArea();
-    if (e.mods.isAltDown())
+    if (e.mods.isAltDown()) {
         // Alt/Option and the wheel zoom the key tracks (manual 10.2).
-        keys.zoom(keys.keyHeight + (w.deltaY > 0 ? 2 : -2), e.y - area.getY(), area.getHeight());
-    else if (!timeWheel(time, e, w, area, panel.root.commands().zoomOnSelection(),
-                        [this] { return wheelZoomAnchor(); }))
+        if (w.deltaY == 0.f) return;
+        int steps = w.deltaY > 0 ? 1 : -1;
+        if (w.isSmooth) {
+            constexpr double kSmoothZoomStep = 0.15;
+            if ((smoothKeyHeightWheel_ > 0. && w.deltaY < 0.f) || (smoothKeyHeightWheel_ < 0. && w.deltaY > 0.f))
+                smoothKeyHeightWheel_ = 0.;
+            smoothKeyHeightWheel_ += static_cast<double>(w.deltaY);
+            steps = static_cast<int>(std::trunc(smoothKeyHeightWheel_ / kSmoothZoomStep));
+            if (steps == 0)
+                return;
+            smoothKeyHeightWheel_ -= static_cast<double>(steps) * kSmoothZoomStep;
+        } else {
+            smoothKeyHeightWheel_ = 0.;
+        }
+        keys.zoom(keys.keyHeight + steps * 2, e.y - area.getY(), area.getHeight());
+    } else if (!timeWheel(time, e, w, area, panel.root.commands().zoomOnSelection(),
+                          [this] { return wheelZoomAnchor(); }))
         keys.scrollBy(static_cast<int>(std::lround(-w.deltaY * 180.f)), area.getHeight());
     else {
         panel.root.arrangement.followPaused = true; // a scroll or zoom in time pauses Follow

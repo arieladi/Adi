@@ -26339,6 +26339,53 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
         check(note(2).velocity == 122 && note(2).startTicks == beat && note(2).key == 64 && undoIs("Change Velocity", 1) && ed.selected() == Ids({2}),
               "released: the velocity is set and the note has not moved");
 
+        {
+            // Touchpad smooth scroll must accumulate deltaY instead of firing a full step and Undo commit per tick.
+            const double bpmBefore = root.bpm();
+            const auto txnBefore = submitter.nextUndo()->txnId;
+            juce::MouseWheelDetails smoothTick{};
+            smoothTick.deltaY = 0.02f;
+            smoothTick.isSmooth = true;
+            for (int i = 0; i < 10; ++i)
+                check(root.transport.tempo.wheelAt(4.f, smoothTick), "smooth tempo tick is consumed");
+            root.frame();
+            check(std::abs(root.bpm() - bpmBefore) < 1e-9 && submitter.nextUndo()->txnId == txnBefore,
+                  "sub-threshold smooth touchpad ticks on Tempo do not spam steps or Undo commits");
+            for (int i = 0; i < 3; ++i)
+                root.transport.tempo.wheelAt(4.f, smoothTick);
+            root.frame();
+            check(std::abs(root.bpm() - (bpmBefore + 1.)) < 1e-9 && submitter.nextUndo()->txnId != txnBefore,
+                  "crossing the smooth threshold steps Tempo once in one Undo commit");
+            check(root.command(AppCommands::Undo), "Undo the smooth Tempo step");
+            root.frame();
+            check(std::abs(root.bpm() - bpmBefore) < 1e-9 && submitter.nextUndo()->txnId == txnBefore,
+                  "one Undo reverses the single smooth Tempo step");
+
+            const int heightBefore = ed.keys.keyHeight;
+            const auto centre = ed.notesArea().getCentre().toFloat();
+            juce::MouseWheelDetails tinySmooth{};
+            tinySmooth.deltaY = 0.01f;
+            tinySmooth.isSmooth = true;
+            for (int i = 0; i < 10; ++i)
+                ed.mouseWheelMove(pressAt(ed, centre, juce::ModifierKeys::altModifier), tinySmooth);
+            check(ed.keys.keyHeight == heightBefore,
+                  "sub-threshold smooth Alt+wheel ticks do not slam Note Editor key height");
+            for (int i = 0; i < 6; ++i)
+                ed.mouseWheelMove(pressAt(ed, centre, juce::ModifierKeys::altModifier), tinySmooth);
+            check(ed.keys.keyHeight == heightBefore + 2,
+                  "crossing the smooth Alt+wheel threshold steps Note Editor key height once");
+            juce::MouseWheelDetails discreteDown{};
+            discreteDown.deltaY = -1.f;
+            ed.mouseWheelMove(pressAt(ed, centre, juce::ModifierKeys::altModifier), discreteDown);
+            check(ed.keys.keyHeight == heightBefore,
+                  "discrete Alt+wheel zooms Note Editor key height back immediately");
+
+            check(!ValueSlider::allowsUnboundedMouseDrag(false, true, true) &&
+                      !ValueSlider::allowsUnboundedMouseDrag(true, false, true) &&
+                      ValueSlider::allowsUnboundedMouseDrag(false, false, true),
+                  "absolute pen input never enables unbounded cursor wrapping even with Pen Tablet Mode off");
+        }
+
         // Draw Mode in the lane (manual 10.5.12.1).
         ed.select({});
         ed.setDrawMode(true);
