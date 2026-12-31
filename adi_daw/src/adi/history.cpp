@@ -673,7 +673,7 @@ History::Result History::moveTo(std::optional<std::int64_t> target, std::int64_t
         // without new metadata; otherwise keep an unheld departing tip once.
         const auto tip = tipOf(db, here);
         const auto targetTip = tipOf(db, target);
-        const auto pending = history_detail::capturePendingRedoTip(
+        auto pending = history_detail::capturePendingRedoTip(
             store_, here == tip && tip == targetTip ? here : std::nullopt);
         // A named snapshot keeps a stored root addressable through compaction.
         // An unheld childless root still needs a branch when its head moves.
@@ -687,6 +687,10 @@ History::Result History::moveTo(std::optional<std::int64_t> target, std::int64_t
             throw std::runtime_error("could not move the undo head");
         if (target && target == targetTip)
             history_detail::finishPendingRedoTip(db, *target);
+        if (history_detail::upgradeBuiltinRangesForCheckpoint(store_, true)) {
+            target = head();
+            pending.reset();
+        }
         freeze::validate(store_);
         auto delivery = finishApplied(applied, store_, target);
         history_detail::recordPendingRedoTip(db, pending);
@@ -747,7 +751,7 @@ History::Result History::switchToBranch(std::int64_t branchId, StoredRestore acc
         SQLite::Transaction txn(db);
         const auto tip = tipOf(db, here);
         const auto targetTip = tipOf(db, target);
-        const auto pending = history_detail::capturePendingRedoTip(
+        auto pending = history_detail::capturePendingRedoTip(
             store_, here == tip && tip == targetTip ? here : std::nullopt);
         if (tip && tip != here && tip != targetTip) {
             using namespace std::chrono;
@@ -769,6 +773,10 @@ History::Result History::switchToBranch(std::int64_t branchId, StoredRestore acc
         up.exec();
         if (target && target == targetTip)
             history_detail::finishPendingRedoTip(db, *target);
+        if (history_detail::upgradeBuiltinRangesForCheckpoint(store_, true)) {
+            target = head();
+            pending.reset();
+        }
         history_detail::syncCurrentRoot(store_);
         freeze::validate(store_);
         auto delivery = finishApplied(applied, store_, target);
@@ -1030,7 +1038,7 @@ History::Result History::revertToSnapshot(std::int64_t snapshotId, std::int64_t 
         // the current branch's head is about to leave it, so name it now.
         const auto tip = tipOf(db, here);
         const auto targetTip = tipOf(db, target);
-        const auto pending = history_detail::capturePendingRedoTip(
+        auto pending = history_detail::capturePendingRedoTip(
             store_, here == tip && tip == targetTip ? here : std::nullopt);
         if (tip && tip != targetTip)
             keepBranchTip(store_, here, *tip, "before revert to '" + name + "'", nowUtc);
@@ -1049,6 +1057,10 @@ History::Result History::revertToSnapshot(std::int64_t snapshotId, std::int64_t 
         if (hasEditorState) plugin_editor_save::activateSnapshot(db, snapshotId);
         if (target && target == targetTip)
             history_detail::finishPendingRedoTip(db, *target);
+        if (history_detail::upgradeBuiltinRangesForCheckpoint(store_, true)) {
+            target = head();
+            pending.reset();
+        }
         freeze::validate(store_);
         auto delivery = finishApplied(applied, store_, target);
         history_detail::recordPendingRedoTip(db, pending);

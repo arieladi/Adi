@@ -1093,3 +1093,9 @@ Faults and small gaps found by checking ADI against the Live 12 public manual (c
 | SC-847 | When Start lies inside a loop at bar 1, the Note Editor shows the earlier loop content, grid and wrapped playhead. `metersCountBars` checks 3/4, 4/4 and triplet snapping. `clipViewClipTime` checks the view, panning, ruler and grid. | B | Done | `src/adi/ui/arrangement_geometry.hpp`, `src/adi/ui/meters.hpp`, `src/juce/ui_clipview.cpp` | clips | 2 | Note Editor |
 | SC-848 | In Fold to Scale and Fold to Notes, vertical moves follow visible rows. `clipViewTime` covers arrows, drag and copy of an interval in C Major, Shift+Up by an octave and a step across hidden pitches. | B | Done | `src/adi/ui/note_edits.hpp`, `src/juce/ui_clipview.cpp` | midi | 2 | Note Editor |
 | SC-849 | The Envelopes tab draws the held value before the first MIDI breakpoint. `clipControllerEnvelope` compares the level on either side of a single Channel Pressure point. | C | Done | `src/juce/ui_clip_controller.cpp` | midi | 3 | Note Editor |
+
+### Undo, text and keyboards, 31 December 2026
+
+| SC | Basic, and what happens today | Grade | State | Where | Queue | Wave | Row |
+|---|---|---|---|---|---|---|---|
+| SC-1260 | When I open an older song, its frozen tracks still play and can be unfrozen individually. I can return to saved snapshots, other branches and kept Redo states. A safety copy keeps the original edits when an upgrade replaces old steps with stored baselines. | A | Done | store.cpp, history.cpp and history_roots.cpp. testBuiltinRangeUpgradePreservesFreezeAndHistory and testBuiltinUpgradeAfterCompaction | project | 1 | Undo |
