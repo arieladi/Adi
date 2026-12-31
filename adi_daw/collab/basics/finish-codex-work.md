@@ -977,3 +977,20 @@ Main a191e7a88 on the real desktop, isolated User Library with an accented folde
 | --- | --- | --- |
 | SC-161 | Works | Started with one E3 clip, Dorian, 13 operation rows. Save Live Set As Default Set wrote the marked default and the startup setting. Save Live Set As Template put the named set alongside, also marked, with the same startup choice. Both showed in Templates. New Project, double-clicking the named set and restarting with no file produced three different project IDs, all untitled, each with the one clip, baseline only and no Undo. Removing the default while closed and launching again gave a clean built-in song with zero clips and no history. Restored the study default afterwards. |
 | SC-472 | Works in observed text | The accented template path and the earlier Hebrew copy name were legible in the chooser and on reopening. Damage, backup and save prompts had clean text. Short songs went by too quickly to see every transient stage. The cleanClipViewAndProgressLabels suite passed. |
+
+## Three selected hits, file size, focus and the missing Envelopes button · Codex work seat · 31 December 2026
+
+Main a191e7a88 again on the real desktop. A 30-clip 1.24 song upgraded to 1.30 with a safety copy. The RAM and envelope checks then used a separate copy with the pending 1.34 and 1.35 tables.
+
+| Row | Result | What I saw |
+| --- | --- | --- |
+| SC-170 | Works | Started with spare pages. File stayed at 6,844,416 bytes with 1,513 pages free after editing. Close reduced it to 643,072 bytes with zero free pages. Integrity and references passed. All 30 clips and the pitch edit reopened and Undo and Redo still worked. |
+| SC-208 | Works | Three hits at 0, −3 and 0 dB showed an asterisk. Double-click reset all, one Undo restored the mix, Enter left it alone. Drag gave −5.5, −8.5 and −5.5 dB. One Undo restored all. Pitch to −4 affected all three. After reopen Undo gave three zeros and Redo three −4s. |
+| SC-681 | Works | With those clips selected, Delete in User Library and Backspace on Snapshots left the pitch step and all clips intact. Edit > Delete was grey in both places. |
+| SC-219 | Works on staged copy | Hidden on 1.30. Half-lit with just hit two in RAM on the staged copy, one click set all three. Undo left only hit two, Redo and reopen kept all three. |
+| SC-217 | Works partly on staged copy | At 1200 by 720 with Browser shown and Device View hidden, warp a single neutral-pitch kick at 120 in Beats with RAM. No Envelopes button. Hide Browser, open Envelopes, draw Sample Offset at about +4 and −4 sixteenths. Reselect with one pixel of movement and the same 38 operations and two points remain. Show Browser. The graph stays but the way back to the waveform disappears from both header and accessible controls. Hiding Browser brings it back. Transposition and the offset slope both survived reopening. |
+| SC-682 | Works | Edit > Delete took just the midpoint Warp marker. A second Delete left all clips intact. Undo restored the marker. The menu removed only the selected positive offset point. Undo restored both. Escape then Delete after adding a Transposition point left both lanes, history and clips intact. |
+
+SC-217 cause — ui_clipview.cpp:5624–5627 hides the switch unless 84 pixels remain after it. With the Browser back even the Beats Envelope 100 control has gone. Reserve space for the switch ahead of optional header details or put the switch on the next row.
+
+Clarification to the earlier read-only case — the protected 1.24 study includes the staged object_info table, empty. Zero devices. I will also test a protected current file without staged tables.
