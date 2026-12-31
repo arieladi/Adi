@@ -6506,6 +6506,7 @@ bool ProjectDocument::endMixerDrag(std::optional<std::int64_t> binding) {
         for (const auto laneId : preOverridden)
             (void)session_.reenableAutomation(laneId);
         synchronise();
+        republishMixerDrags();
         return false;
     }
     std::vector<std::int64_t> postOverridden;
@@ -6522,6 +6523,7 @@ bool ProjectDocument::endMixerDrag(std::optional<std::int64_t> binding) {
     } else {
         view_.refresh(*store_, session_.overriddenLanes());
         synchronise();
+        republishMixerDrags();
     }
     error_.clear();
     return true;
@@ -6548,6 +6550,7 @@ void ProjectDocument::cancelMixerDrag(std::optional<std::int64_t> binding) {
     mixerDrags_.erase(open);
     (void)drag->cancel();
     synchronise();
+    republishMixerDrags();
 }
 void ProjectDocument::process(const engine::AudioIo &io) noexcept {
     externalInputMeter_->measure(io);
