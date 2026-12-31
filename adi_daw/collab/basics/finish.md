@@ -3942,3 +3942,7 @@ Windows with warnings as errors passed six validators, 18 window checks, the oth
 ## Grooves sidebar · l-builder-d · 31 December 2026
 
 CLAIMED SC-762, l-builder-d, 2026-12-31 · codex/grooves-sidebar. Keep User Library visible after the first and later library snapshots. Make Grooves behave like the other built-in category labels in Edit Mode, including rename and hide. Planned 15 source and 40 test lines.
+
+## Arrangement automation editing · Codex Pro inspector · 2026-12-31
+
+CLAIMED SC-772, inspector, 2026-12-31 · Check each part separately in the existing editing paths. Ctrl+Delete, Draw Mode modifiers, neighbor snapping, clicks and drags on segments, stretching earlier points and editing several values. Live 12 §§25.5 and 41.7, SC-551 and SC-552. Plan 165 source and 190 test lines.
