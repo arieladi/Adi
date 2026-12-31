@@ -94,7 +94,7 @@ void insertAutomationTime(Store& store,RowEdits& plan,clip_edit::CopyIds& ids,co
             if(exact)held=a.curve==0?a.value:b.value;
             else {
                 const auto begin=sampleAt(a.time),end=sampleAt(b.time);
-                const double fraction = end > begin ?
+                const double fraction = end > begin && cutSample > begin && cutSample < end ?
                     std::clamp(time.automationPhase(base, begin, end, cutSample, rate), 0.0, 1.0) :
                     static_cast<double>(at-a.time)/static_cast<double>(b.time-a.time);
                 held=engine::curveSliceValue(a.value,b.value,fraction,a.curve,a.tension,&slice,laneFloor);
@@ -189,8 +189,10 @@ void deleteAutomationTime(Store& store,RowEdits& plan,clip_edit::CopyIds& ids,co
         };
         auto fraction=[&](std::size_t index,std::int64_t position) {
             const auto first=sampleAt(points[index].time),last=sampleAt(points[index+1].time),at=sampleAt(position);
-            if(last<=first || at<=first || at>=last)throw std::runtime_error("Delete Time boundary is below automation sample precision");
-            return time.automationPhase(base, first, last, at, rate);
+            if(last>first && at>first && at<last)
+                return std::clamp(time.automationPhase(base, first, last, at, rate), 0.0, 1.0);
+            const auto span=points[index+1].time-points[index].time;
+            return span>0 ? std::clamp(static_cast<double>(position-points[index].time)/static_cast<double>(span), 0.0, 1.0) : 0.0;
         };
         std::uint64_t nextId=1;
         auto freshId=[&]() {

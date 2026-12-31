@@ -214,6 +214,44 @@ void boundaryClustersAndMetadata() {
     db.exec("UPDATE automation_segment_ranges SET future=X'0001FF'");
     check(p.commit(clip_edit::prepareDeleteTime(*p.store,q,2*q,48000)),"split a range carrying future metadata into two slices");
     check(p.integer("SELECT count(*) FROM automation_segment_ranges WHERE hex(future)<>'0001FF'")==0,"both split slices retain unknown source-range columns");
+    {
+        Project sub;auto& sdb=sub.store->db();
+        sdb.exec("INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,value_domain) VALUES"
+                 "(91,'track',21,'pan','real'),(92,'track',22,'pan','real'),(93,'track',21,'volume','real')");
+        AutomationPoint a{},b{},c{};
+        a.time=0;a.value=-1.0;a.curve=1;a.point_id=1;
+        b.time=4*q;b.value=1.0;b.curve=0;b.point_id=2;
+        check(sub.store->putAutomationData(91,{},writeStream<AutomationPoint>(FourCC::Automation,
+              std::vector<AutomationPoint>{a,b})),"write linear lane");
+        a.curve=3;a.tension=0.4f;
+        check(sub.store->putAutomationData(93,{},writeStream<AutomationPoint>(FourCC::Automation,
+              std::vector<AutomationPoint>{a,b})),"write curved lane spanning sample 0 to bar 2");
+        c.time=15;c.value=-0.8;c.curve=3;c.tension=0.4f;c.point_id=3;
+        check(sub.store->putAutomationData(92,{},writeStream<AutomationPoint>(FourCC::Automation,
+              std::vector<AutomationPoint>{a,c,b})),"write curved lane with two points in sample 0");
+        const auto before=digestProject(*sub.store).text;
+        // 10 ticks at 120 BPM / 48 kHz rounds to sample 0 (same sample as tick 0 and tick 15).
+        check(sub.commit(clip_edit::prepareInsertSilence(*sub.store,10,q,48000)),
+              "Insert Silence within half a sample of a curved breakpoint commits");
+        check(engine::AutomationProgram(rows::readModel(*sub.store),48000).problems().empty(),
+              "sub-sample Insert Silence leaves valid automation");
+        check(sub.integer("SELECT count(*) FROM automation_segment_ranges r JOIN automation_data d ON d.id=r.data_id "
+                          "WHERE d.lane_id=92 AND ((r.record_index=0 AND abs(r.progress_end-2.0/3.0)<1e-9) "
+                          "OR (r.record_index=2 AND abs(r.progress_begin-2.0/3.0)<1e-9))")==2,
+              "a split at tick 10 of 15 keeps both curved slices at two thirds");
+        check(History(*sub.store).undo().ok && digestProject(*sub.store).text==before,"Undo sub-sample Insert Silence");
+        check(sub.commit(clip_edit::prepareDeleteTime(*sub.store,10,2*q,48000)),
+              "Delete Time within half a sample of linear and curved breakpoints commits");
+        check(engine::AutomationProgram(rows::readModel(*sub.store),48000).problems().empty(),
+              "sub-sample Delete Time leaves valid automation");
+        check(History(*sub.store).undo().ok && digestProject(*sub.store).text==before,"Undo sub-sample Delete Time");
+        const auto copied=clip_edit::copyTime(*sub.store,10,2*q,48000);
+        check(copied.ok && sub.commit(clip_edit::preparePasteTime(*sub.store,copied,2*q,48000)),
+              "Copy Time and Paste Time across sub-sample automation borders commit");
+        check(engine::AutomationProgram(rows::readModel(*sub.store),48000).problems().empty(),
+              "sub-sample Paste Time leaves valid automation");
+        check(History(*sub.store).undo().ok && digestProject(*sub.store).text==before,"Undo sub-sample Paste Time");
+    }
 }
 void guardsAndCollapsedLoops() {
     Project p;auto& db=p.store->db();

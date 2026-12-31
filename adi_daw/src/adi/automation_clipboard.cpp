@@ -84,8 +84,10 @@ Envelope cutEnvelope(SQLite::Database& db, const Payload& lane, const TimeMap& t
     Envelope copied;copied.header=original.header;copied.trailer=original.trailer;
     auto fraction=[&](std::size_t index,std::int64_t position) {
         const auto first=sampleAt(time,base,points[index].time,rate),last=sampleAt(time,base,points[index+1].time,rate),at=sampleAt(time,base,position,rate);
-        if(last<=first || at<first || at>last)throw std::runtime_error("time clipboard boundary is below automation sample precision");
-        return time.automationPhase(base, first, last, at, rate);
+        if(last>first && at>first && at<last)
+            return std::clamp(time.automationPhase(base, first, last, at, rate), 0.0, 1.0);
+        const auto span=points[index+1].time-points[index].time;
+        return span>0 ? std::clamp(static_cast<double>(position-points[index].time)/static_cast<double>(span), 0.0, 1.0) : 0.0;
     };
     auto value=[&](std::int64_t position,bool incoming) {
         if(points.empty())return lane.at("default_value").get<double>();
