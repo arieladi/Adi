@@ -3930,3 +3930,11 @@ SC-728 · `waveformLoopRepeats` and `sampleEditorMouse`. Planned 35 source and 5
 Eight document checks and three Arrangement checks failed first. All 260 document and 1,706 Arrangement checks then passed. Full run through #1022 with warnings as errors, six validators, 18 window suites, four export and four plug-in probes passed. All 27 GUI targets and native export passed. Of 444 core tests, progressive decode failed its WAV loop comparison and passed three whole reruns alone on the same commit (19.97, 20.66 and 21.07 s). The optional loudness check was skipped. No changes to playback.
 
 For win: codex/warp-loop-display at 223cee8e1f404f6639841c299b1532101ee50631 is ready
+
+## Sample Editor keyboard actions · Codex Pro inspector · 2026-12-31
+
+SC-770 · clipWarpSwitchWithOnsets, --beat-origin-only. Ctrl/Cmd with Left or Right selects an interior Warp marker, plain arrows move one grid step or one screen pixel with snapping off. Delete and Backspace remove markers in the selected time in one Undo without deleting the clip. Z fits the selection, X restores the view, W fits the source and H scales the displayed waveform using cached peaks across all channels without changing gain. Plan 110 source and 95 test lines, final +112/−7 source and +96/−2 tests. No format or playback change.
+
+For win: codex/sc770-sample-keys at 6e0e0c35c is ready against 1d85573d6. The test alone on 08e9b1c8c failed 8/321 checks. Fixed one shadow warning before push. All 326 focused checks passed and I inspected the pictures before and after fitting. At landing check with SC-764 on codex/selected-latency-reverse-cpu, especially the arrow direction and deletion on reversed material. No text conflict in a trial merge calculation.
+
+Windows with warnings as errors passed six validators, 18 window checks, the other 24 GUI targets, four export and four plug-in checks. Core 441 passed, optional FFmpeg loudness skipped. In the shared run adi_pitch_playback_tests failed on prime clip (60.69 s) and adi_render_queue_tests failed the SC-414 comparison (167.29 s). Both passed three consecutive runs alone on the same commit, 10.99, 9.06 and 10.10 s for pitch, 58.28, 37.58 and 181.56 s for the queue. The focused run printed the harness assertion probe and two 32-byte debug allocations. GCC and Clang not run here.
