@@ -678,6 +678,13 @@ bool LaunchMidiTrack::render(const LaunchBlock& block, const LaunchSection& sect
     auto expressionBlocked = false;
     for (auto cursor = first; cursor < end;) {
         auto sample = item == boundaries.end() ? end : projection.sample(item->tick);
+        if (!moving) {
+            for (const auto& voice : active_) {
+                if (!voice.runtimeId || voice.releasing || voice.played.end == voice.note.end) continue;
+                const auto offSample = projection.sample(voice.played.end);
+                if (offSample >= cursor && offSample < sample) sample = offSample;
+            }
+        }
         auto controllerSample = end;
         if (controls.send && !knots.empty() && !controlsBlocked) {
             const auto knot = std::lower_bound(knots.begin(),knots.end(),cursor,[&](auto tick,auto frame) {
@@ -714,6 +721,15 @@ bool LaunchMidiTrack::render(const LaunchBlock& block, const LaunchSection& sect
             for (auto& voice : active_) {
                 if (voice.runtimeId && !voice.releasing && voice.index == edge->note &&
                     voice.played.end == edge->tick && !stop(voice, out, offset)) {
+                    clip_ = 0;
+                    return false;
+                }
+            }
+        }
+        if (!moving) {
+            for (auto& voice : active_) {
+                if (voice.runtimeId && !voice.releasing && voice.played.end != voice.note.end &&
+                    projection.sample(voice.played.end) == sample && !stop(voice, out, offset)) {
                     clip_ = 0;
                     return false;
                 }

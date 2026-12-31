@@ -46,6 +46,7 @@
 #include "adi/ui/send_edits.hpp"
 #include "adi/row_ids.hpp"
 #include "adi/ui/audio_drop.hpp"
+#include "adi/ui/automation_mode.hpp"
 #include "adi/ui/automation_override.hpp"
 #include "adi/ui/snapshot_reader.hpp"
 #include "adi/ui/track_edits.hpp"
@@ -3086,6 +3087,35 @@ void soloRules() {
     check(ui::activateTracks(tracks, 1, {}).refusal == "Main has no Track Activator." &&
               ui::activateTracks(tracks, 3, {3}).ops.front().label == "Deactivate Track",
           "Main refused; the step named as before");
+    engine::Snapshot muteSnap;
+    muteSnap.tracks = tracks;
+    auto muteLane = std::make_shared<engine::AutomationLaneNode>();
+    muteLane->id = 40;
+    muteLane->ownerKind = "track";
+    muteLane->ownerId = 3;
+    muteLane->paramRef = "mute";
+    muteLane->valueDomain = "enum";
+    muteLane->enabled = true;
+    auto muteData = std::make_shared<engine::AutomationEnvelopeNode>();
+    engine::AutomationPointNode p0{};
+    p0.id = 1;
+    p0.time = 0;
+    p0.value = 1.0;
+    p0.curve = 1;
+    engine::AutomationPointNode p1{};
+    p1.id = 2;
+    p1.time = 1000;
+    p1.value = 0.0;
+    p1.curve = 0;
+    muteData->points = {p0, p1};
+    muteLane->envelopes.push_back(muteData);
+    muteSnap.automationLanes.push_back(muteLane);
+    const auto followedMute = ui::followedLane(muteSnap, "track", 3, "mute", 750);
+    check(followedMute.automated && !followedMute.overridden && followedMute.value &&
+              *followedMute.value == 1.0,
+          "followedLane evaluates track mute automation with Hold semantics");
+    check(followedMute.value && ui::activateTracks(tracks, 3, {3}, *followedMute.value >= 0.5).ops.empty(),
+          "clicking an automated-off Track Activator targets Active instead of muting it");
 }
 
 // Live's Undo History (manual 5.4.2; A5): a step restored is undone or redone to, or its branch

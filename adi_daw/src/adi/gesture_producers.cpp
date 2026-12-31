@@ -150,6 +150,7 @@ struct RelativeCaptured final : Origin {
         ScalarTarget target;
         std::unique_ptr<const Origin> origin;
         double native = 0, coordinate = 0;
+        bool overriddenOrigin = false;
     };
     ScalarControlDomain domain;
     std::vector<Entry> entries;
@@ -218,6 +219,10 @@ class RelativeScalarProducer final : public Producer {
                     : std::vector<std::int64_t>{selection_.driver};
             auto result = std::make_unique<RelativeCaptured>();
             result->domain = selection_.domain;
+            for (const auto &entry : selection_.startCoordinates) {
+                if (!std::isfinite(entry.second))
+                    throw std::runtime_error("relative scalar origin must be finite");
+            }
             const auto def = definition(selection_.kind);
             bool driver = false;
             for (const auto id : targets) {
@@ -239,9 +244,17 @@ class RelativeScalarProducer final : public Producer {
                     result->driver = result->entries.size();
                     driver = true;
                 }
+                double coordinate = std::clamp(native, result->domain.minimum, result->domain.maximum);
+                bool overriddenOrigin = false;
+                if (const auto found = std::find_if(selection_.startCoordinates.begin(),
+                                                    selection_.startCoordinates.end(),
+                                                    [id](const auto &pair) { return pair.first == id; });
+                    found != selection_.startCoordinates.end()) {
+                    coordinate = std::clamp(found->second, result->domain.minimum, result->domain.maximum);
+                    overriddenOrigin = true;
+                }
                 result->entries.push_back(
-                    {target, std::move(origin.value), native,
-                     std::clamp(native, result->domain.minimum, result->domain.maximum)});
+                    {target, std::move(origin.value), native, coordinate, overriddenOrigin});
             }
             if (!driver)
                 throw std::runtime_error("relative scalar driver was not captured");
@@ -273,12 +286,16 @@ class RelativeScalarProducer final : public Producer {
             Proposal result;
             for (std::size_t i = 0; i < before->entries.size(); ++i) {
                 const auto &entry = before->entries[i];
+                const bool parkedSilence =
+                    i != before->driver && domain.silence &&
+                    (entry.overriddenOrigin ? entry.coordinate <= domain.minimum
+                                            : entry.native <= domain.minimum);
                 double wanted = entry.native;
-                // Returning to Begin restores its exact raw native value, even
-                // when its display coordinate was clamped. Other floored gains
-                // stay parked; moving the driver itself may leave silence.
-                if (change != 0 &&
-                    !(i != before->driver && domain.silence && entry.native <= domain.minimum)) {
+                // Returning to Begin restores an unautomated target's exact raw native
+                // value, even when its display coordinate was clamped. Automated targets
+                // start from their sounding coordinate instead of the hidden baseline.
+                // Other floored gains stay parked; moving the driver itself may leave silence.
+                if ((entry.overriddenOrigin || change != 0) && !parkedSilence) {
                     const auto position = i == before->driver
                                               ? value->value
                                               : shifted(entry.coordinate, change, domain);
