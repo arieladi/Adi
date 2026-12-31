@@ -38,6 +38,16 @@ namespace {std::atomic<long> allocations{0};std::atomic<bool> countAllocations{f
 void adi::test::countReplacedNew() noexcept {
     if(countAllocations.load(std::memory_order_relaxed))allocations.fetch_add(1,std::memory_order_relaxed);
 }
+namespace adi::engine {
+struct GraphPdcTestAccess {
+    static void retry(Session& owner) { owner.presentationPending_ = true; }
+    static void stallApplied(Graph& g) { g.appliedLatencySequence_.fetch_add(1, std::memory_order_acq_rel); }
+    static void finishApplied(Graph& g) { g.appliedLatencySequence_.fetch_add(1, std::memory_order_release); }
+    static void setAllSlotLatencies(Graph& g, std::int32_t value) {
+        for (auto& cell : g.slotLatency_) cell.store(value, std::memory_order_release);
+    }
+};
+}
 namespace {
 using namespace adi;using namespace adi::engine;
 int checks=0,failures=0;
@@ -1228,6 +1238,31 @@ void dynamicRebuildAndRetapSyncCueTapsAndProblems() {
                       return p.find("graph rebuild failed") != std::string::npos;
                   }),
                   "same-tick retap+failure surfaces failed dynamic rebuild in Session::problems()");
+        }
+    }
+
+    // 4. An odd appliedLatencySequence must not publish torn ScopeTap latencies before retrying on tick.
+    {
+        Fixture torn;
+        torn.effects(40);
+        check(torn.load(), "odd-sequence fixture loads");
+        auto tornTap = torn.session.openScope(9, 1.0, ScopePoint::PostFader);
+        check(tornTap && tornTap->latency() == 40, "odd-sequence scope starts at 40 latency");
+        Graph* tornGraph = torn.session.graph().currentGraph();
+        check(tornGraph != nullptr, "odd-sequence fixture has an active graph");
+        if (tornTap && tornGraph) {
+            GraphPdcTestAccess::stallApplied(*tornGraph);
+            GraphPdcTestAccess::setAllSlotLatencies(*tornGraph, 100);
+            GraphPdcTestAccess::retry(torn.session);
+            torn.session.tick(0);
+            check(torn.session.graph().currentGraph() == tornGraph,
+                  "presentation retry keeps the graph that is publishing its latency");
+            check(tornTap->latency() == 40,
+                  "odd appliedLatencySequence does not publish half-written ScopeTap latencies");
+            GraphPdcTestAccess::finishApplied(*tornGraph);
+            torn.session.tick(100);
+            check(tornTap->latency() == 140,
+                  "owner tick publishes the synced ScopeTap latency once appliedLatencySequence turns even");
         }
     }
 }

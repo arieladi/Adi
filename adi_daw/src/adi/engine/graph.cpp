@@ -1046,8 +1046,9 @@ void Graph::pinPhysicalPdc(std::uint64_t block) noexcept {
         slotArrival_[i].store(pdcActiveArrival_[i],std::memory_order_release);
         slotLatencyKnown_[i].store(pdcCandidate_[declarations+i] != 0, std::memory_order_release);
     }
+    graphLatency_.store(pdcCandidate_.back(),std::memory_order_release);
     appliedLatencySequence_.fetch_add(1, std::memory_order_release);
-    graphLatency_.store(pdcCandidate_.back(),std::memory_order_release);pdcApplied_=pdcCandidateVersion_;
+    pdcApplied_=pdcCandidateVersion_;
     glides_.fetch_add(1,std::memory_order_release);
 }
 

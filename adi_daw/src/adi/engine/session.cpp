@@ -32,6 +32,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <map>
 #include <numbers>
 #include <limits>
@@ -2786,12 +2787,16 @@ void Session::syncGraphPresentation() {
     const auto sequence = current ? current->appliedLatencySequence() : 0;
     presentationPending_ = true;
     try {
+        if ((sequence & 1u) != 0) {
+            refreshProblems();
+            return;
+        }
         const bool published = cueMonitor_.publish(cueSettings_, spec_.sampleRate, spec_.maxFrames,
                                                    spec_.channels, spec_.performanceState, current);
         attachTaps();
         refreshProblems();
-        if (!published || (sequence & 1u) != 0 ||
-            (current && current->appliedLatencySequence() != sequence)) return;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (!published || (current && current->appliedLatencySequence() != sequence)) return;
         presentedGeneration_ = graph_.currentGeneration();
         presentedLatencySequence_ = sequence;
         presentationPending_ = false;
