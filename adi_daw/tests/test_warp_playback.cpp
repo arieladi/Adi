@@ -17,6 +17,8 @@
 #include "adi/engine/clip_playback.hpp"
 #include "adi/engine/warp_onset_cache.hpp"
 #include "adi/engine/warp_projection.hpp"
+#include "adi/engine/warp_clip_player.hpp"
+#include "adi/engine/warp_r3_pages.hpp"
 #include "adi/store.hpp"
 #include "adi/store_rows.hpp"
 #include "adi/clip_commands.hpp"
@@ -830,17 +832,103 @@ void audioClipEnvelopeHistory() {
     check(save() && saved(7).points.empty() && history.undo().ok && saved(7).id==before.id,
           "SC-217: clearing and undoing an envelope restores its row");
 }
+void grooveLoopEdges() {
+    const WarpArrangementClock clock(std::span<const rows::TempoEvent>{},48000);
+    const std::vector<WarpMarker> first{{0,0},{12000,q/2},{24000,q}};
+    const std::vector<WarpMarker> longer{{0,0},{18000,q/2},{24000,q}};
+    audio::WarpRenderPlan plan;
+    plan.sourceFrames=24000;
+    plan.mode=audio::WarpMode::RePitch;
+    WarpClipPlayer player(clock,plan,first,48000,1,0,q,0,q/2,false,nullptr,{{2,longer},{3,first}});
+    const auto peak=player.sourceFrameAt(35999);
+    bool covered=false;
+    player.sourceRanges(0,47999,[&](audio::WarpSourceRange range) {
+        if (static_cast<double>(range.first)<=peak && peak<static_cast<double>(range.last)) covered=true;
+    });
+    check(peak>17990 && covered,"DF-W83: prefetch includes the wider third lap of a four-lap block");
+
+    // Only the extended source interval contains signal. Looping the first
+    // physical source window forever cannot reproduce this second attack.
+    plan.mode=audio::WarpMode::Complex;
+    WarpR3Pages pages(plan,48000,1,first,clock,0,q,0,q/2,24000,nullptr,
+                      WarpR3Pages::InputClock::Source,{{1,longer}});
+    const WarpR3Source reader{nullptr,[](void*,std::uint64_t start,float* output,std::uint32_t count) {
+        for (std::uint32_t i=0;i<count;++i) {
+            const auto n=start+i;
+            output[i]=n>=13000 && n<17000 ? static_cast<float>(0.25*std::sin(0.07*static_cast<double>(n))) : 0.f;
+        }
+    }};
+    std::vector<float> pcm(24000);
+    check(pages.render(0,24000,pcm.data(),reader) &&
+          std::any_of(pcm.begin()+12000,pcm.end(),[](float x){return std::abs(x)>0.01f;}),
+          "DF-W83: R3 reads audio past the first lap's physical loop end when that end moves");
+}
+
+void grooveLoopModes() {
+    const auto render=[](const char* mode,int reverse,int pitch,double first,double second) {
+        Fixture f;
+        auto& db=f.store->db();
+        test::applyGrooves(db);
+        db.exec("UPDATE clips SET pos_ticks=720720,loop_enabled=1,loop_start_ticks=0,"
+                "loop_len_ticks=5765760,length_ticks=11531520;"
+                "INSERT INTO clip_warp_settings(clip_id,preserve,loop_mode,transient_envelope) VALUES(7,16,0,10)");
+        SQLite::Statement config(db,"UPDATE audio_clips SET warp_mode=?,reverse=?,transpose_semis=?");
+        config.bind(1,mode); config.bind(2,reverse); config.bind(3,pitch); config.exec();
+        OpRequest add;
+        add.opType="groove.set";
+        add.payload=groove::edit(1,groove::swings().at(-5));
+        if (!OpJournal(*f.store).commit(add).ok) throw std::runtime_error("add loop groove");
+        db.exec("INSERT INTO clip_grooves VALUES(7,1);"
+                "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,value_domain,unit,min_value,max_value) "
+                "VALUES(1,'track',9,'grooveAmount','real','%',0,130)");
+        const std::array<AutomationPoint,2> amounts{{{7*q/8,first,0,1,0,0,1},{9*q/8,second,0,1,0,0,2}}};
+        const auto lane=writeStream<AutomationPoint>(FourCC::Automation,amounts,1,StreamFlags::SortedByTime);
+        if (!f.store->putAutomationData(1,std::nullopt,lane)) throw std::runtime_error("loop amount lane");
+        f.load(Precision::Float64);
+        return f.render(51000,Precision::Float64);
+    };
+    const auto compare=[&](const char* mode,int reverse,int pitch,const char* label) {
+        try {
+            const auto varied=render(mode,reverse,pitch,100,0);
+            const auto straight=render(mode,reverse,pitch,0,0);
+            // Compare inside lap two to avoid any automatic boundary fades.
+            check(!std::equal(varied.begin()+8000,varied.begin()+52000,straight.begin()+8000) &&
+                   std::equal(varied.begin()+56000,varied.begin()+100000,straight.begin()+56000),label);
+        } catch (const std::exception& e) {
+            std::printf("%s\n",e.what());
+            check(false,label);
+        }
+    };
+    compare("beats",0,0,"DF-W83: Beats Preserve grid slices follow the current lap");
+    compare("complex",1,0,"DF-W83: reversed loops use the second lap's prepared media");
+    compare("complexPro",0,15,"DF-W83: high transposition switches prepared media at the placed loop edge");
+    for (const auto* mode:{"tones","complex","complexPro"}) {
+        // At double duration the first lap just fits R3. Swinging the
+        // second lap stretches one interval beyond the realtime limit.
+        try {
+            const auto output=render(mode,0,0,0,100);
+            check(std::any_of(output.begin()+68000,output.end(),[](double x){return std::abs(x)>0.01;}),
+                  "DF-W83: later out-of-range R3 laps play through the prepared fallback");
+        } catch (const std::exception& e) {
+            std::printf("%s: %s\n",mode,e.what());
+            check(false,"DF-W83: check R3 ratios beyond lap zero before playback");
+        }
+    }
+}
 void grooveAudio() {
-    const auto render = [](bool assign, bool written, bool warp, bool sparse = false) {
+    grooveLoopEdges();
+    grooveLoopModes();
+    const auto render = [](bool assign, bool written, bool warp, bool sparse = false, bool varying = false, bool loop = false) {
         Fixture f;
         auto& db = f.store->db();
         test::applyGrooves(db);
         db.exec("UPDATE audio_clips SET warp_mode='re-pitch'");
         if (!warp) db.exec("UPDATE audio_clips SET warp_enabled=0");
+        if (loop) db.exec("UPDATE clips SET loop_enabled=1,loop_start_ticks=0,loop_len_ticks=5765760,length_ticks=11531520");
         const auto& swing = groove::swings().at(-5);
         const auto odd = written ? swing.notes.back().start_ticks : q/4;
         const auto map = audio::writeWarpMap(sparse ? std::vector<WarpMarker>{{0,0},{12000,q}} :
-            std::vector<WarpMarker>{{0,0},{3000,odd},{6000,q/2},{9000,q/2+odd},{12000,q}},12000);
+            std::vector<WarpMarker>{{0,0},{3000,odd},{6000,q/2},{9000,varying ? 3*q/4 : q/2+odd},{12000,q}},12000);
         SQLite::Statement update(db,"UPDATE audio_clips SET warp_markers=?");
         update.bind(1,map.bytes.data(),static_cast<int>(map.bytes.size()));
         update.exec();
@@ -850,10 +938,17 @@ void grooveAudio() {
             add.payload = groove::edit(1,swing);
             if (!OpJournal(*f.store).commit(add).ok) throw std::runtime_error("add audio groove");
             db.exec("INSERT INTO clip_grooves VALUES(7,1)");
+            if (varying) {
+                db.exec("INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,value_domain,unit,min_value,max_value) "
+                        "VALUES(1,'track',9,'grooveAmount','real','%',0,130)");
+                const std::array<AutomationPoint,2> amounts{{{q/4,100.,0,1,0,0,1},{3*q/4,0.,0,1,0,0,2}}};
+                const auto lane = writeStream<AutomationPoint>(FourCC::Automation,amounts,1,StreamFlags::SortedByTime);
+                if (!f.store->putAutomationData(1,std::nullopt,lane)) throw std::runtime_error("audio amount lane");
+            }
         }
         const auto before = db.execAndGet("SELECT hex(warp_markers) FROM audio_clips").getString();
         f.load(Precision::Float64);
-        const auto output = f.render(24000,Precision::Float64);
+        const auto output = f.render(loop ? 48000 : 24000,Precision::Float64);
         check(db.execAndGet("SELECT hex(warp_markers) FROM audio_clips").getString() == before,
               "SC-240: audition preserves authored Warp markers");
         if (assign && warp) {
@@ -875,6 +970,15 @@ void grooveAudio() {
     check(straight != expected && expected == heard,
           "SC-240: a live groove sounds like moving the two offbeat Warp markers");
     check(render(true,false,true,true)==expected, "SC-240: a two-anchor source gains offbeat Warp markers");
+    const auto firstOnly = render(false,true,true,false,true);
+    check(firstOnly != straight && firstOnly != expected && render(true,false,true,false,true) == firstOnly &&
+          render(true,false,true,true,true) == firstOnly,
+          "DF-W83: Main moves the first offbeat only, with authored or generated Warp markers");
+    auto twoPasses = render(false,true,true,false,true,true);
+    const auto bothStraight = render(false,false,true,false,false,true);
+    std::copy(bothStraight.begin()+48000,bothStraight.end(),twoPasses.begin()+48000);
+    check(render(true,false,true,false,true,true) == twoPasses,
+          "DF-W83: an audio repeat reads Main at its own tick and the second lap stays straight");
     check(render(true,false,false) == render(false,false,false),
           "SC-240: Warp off bypasses the assignment");
 }

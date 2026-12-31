@@ -5,10 +5,12 @@
 #include "adi/device_key_routes.hpp"
 #include "adi/device_copy.hpp"
 #include "adi/ui/project_document.hpp"
+#include "adi/ui/routing_commit.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/store.hpp"
 #include "juce/builtin_host.hpp"
 #include "juce/device_core.hpp"
+#include "chain_mix_fixture.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
@@ -292,7 +294,12 @@ void preparedAndDocument(){
     const auto* reader=session.clips();
     doc->tick(1);target=doc->parameterFeed().current()->front();
     const auto before=instance->prepares;
-    check(doc->setDeviceKey(target,2,"post_fx"),"document source and tap use actual prepared graph authority");
+    const bool initialKey=doc->setDeviceKey(target,2,"post_fx");
+    check(initialKey,"document source and tap use actual prepared graph authority");
+    if (!initialKey) {
+        std::printf("key refused: %s\n",doc->error().c_str());
+        return;
+    }
     check(continuous() && reader==session.clips(),"first routed block retains every programme sample and the timeline reader");
     const auto* graph=session.graph().currentGraph();
     check(adopt()!=gesture::PresentationState::Refused && graph==session.graph().currentGraph() &&
@@ -627,7 +634,7 @@ void graph(Precision precision, int channels, const char *tap) {
     check(!refused->problems().empty(),
           "unavailable key input is named rather than silently substituted");
     // A same-track Pre FX key is not a track-junction cycle. A downstream
-    // Post Mixer self-key really is a concrete node cycle, rejected by Graph.
+    // Post Mixer self-key closes a concrete cycle, so omit that key during realization.
     auto self = model;
     self.routing.front().srcId = 3;
     self.routing.front().keyTap = "pre_fx";
@@ -644,17 +651,153 @@ void graph(Precision precision, int channels, const char *tap) {
     self.routing.front().keyTap = "post_mixer";
     auto loop = realize(planGraph(self), options);
     loop->graph().prepare(48000, 256);
-    check(loop->ok() && !loop->graph().ok(),
-          "downstream self-key is rejected as a real node cycle");
+    check(loop->ok() && loop->graph().ok() && !loop->problems().empty() &&
+              loop->problems().front().find("cycle") != std::string::npos,
+          "downstream self-key is dropped as a cycle problem while the graph stays playable");
     options.keyTapFor = [](std::int64_t, Tap) -> std::optional<Node *> { return std::nullopt; };
     auto missing = realize(plan, options);
     check(!missing->problems().empty(), "unavailable tap differs from an available junction tap");
+}
+enum class KeyEdit { Move, MovePre, Send, Group, Tap, Reopen };
+void cyclicEdit(KeyEdit which) {
+    Fixture f;
+    f.store->db().exec("INSERT INTO tracks(id,kind,name) VALUES(4,'return','Return A'),(5,'group','Group G');"
+                       "INSERT INTO plugin_refs(id,format,uid,name) VALUES(77,'internal','owned-key-fixture','Key fixture');"
+                       "UPDATE devices SET plugin_ref_id=77 WHERE id=30");
+    const auto file = f.temp.path() / "keys.adi";
+    f.store.reset();
+    const auto loader = [](const DeviceRequest &, std::string &) { return std::make_unique<KeyInstance>(); };
+    std::string error;
+    auto doc = ui::ProjectDocument::open(file, false, loader, error);
+    check(doc != nullptr, "open sidechain edit fixture");
+    if (!doc) return;
+    doc->tick(0);
+    const auto feed = doc->parameterFeed().current();
+    check(feed && feed->size() == 1, "the target has a live device");
+    if (!feed || feed->size() != 1) return;
+    const auto source = which == KeyEdit::Send ? 4 : which == KeyEdit::Tap ? 3 :
+                        which == KeyEdit::Move || which == KeyEdit::MovePre ? 2 : 5;
+    const auto tap = which == KeyEdit::Tap || which == KeyEdit::MovePre ? "pre_fx" :
+                     which == KeyEdit::Move ? "post_fx" : "post_mixer";
+    const bool bound = doc->setDeviceKey(feed->front(), source, tap);
+    check(bound, "bind a legal source before changing routing");
+    if (!bound) {
+        std::printf("key setup failed: %s\n",doc->error().c_str());
+        return;
+    }
+    const auto before = OpJournal(doc->store()).headSeq();
+    const auto unchanged = [&] { return OpJournal(doc->store()).headSeq() == before && doc->synchronise(); };
+    if (which == KeyEdit::Move || which == KeyEdit::MovePre) {
+        const bool moved = doc->moveDevice(doc->parameterFeed().current()->front(), 2, std::nullopt);
+        if (which == KeyEdit::MovePre)
+            check(moved && doc->ops().undo().ok && doc->synchronise(),
+                  "moving onto an upstream Pre FX key remains legal and undoable");
+        else
+            check(!moved && unchanged(), "moving onto a Post FX key refuses without advancing history");
+    } else if (which == KeyEdit::Send) {
+        const auto sent = doc->ops().submit(op("routing.connect",
+            {{"id", 50}, {"srcKind", "track"}, {"src", 3}, {"dstKind", "track"}, {"dst", 4}, {"kind", "send"}}));
+        check(!sent.ok && unchanged(), "a send into the key return refuses without advancing history");
+    } else if (which == KeyEdit::Group) {
+        const auto group = doc->ops().submit(op("track.setParent", {{"id", 3}, {"parent", 5}}));
+        check(!group.ok && unchanged(), "grouping under the key source refuses without advancing history");
+        // The mixer checks the track plan first. Device-key cycles can only
+        // be determined by the document's second hook on this transaction.
+        bool checkedPlan = false;
+        const auto grouped = ui::submitRoutingBatch(doc->ops(),
+            {op("track.rename", {{"id", 3}, {"name", "Changed"}}),
+             op("track.setParent", {{"id", 3}, {"parent", 5}})},
+            [&](const rows::Model&, std::string&) { checkedPlan = true; return true; });
+        check(checkedPlan && !grouped.ok && unchanged() &&
+                  doc->store().db().execAndGet("SELECT name FROM tracks WHERE id=3").getString() == "Programme",
+              "SC-800: both mixer and key checks run and the key cycle rolls back the full group edit");
+    } else if (which == KeyEdit::Tap) {
+        const auto id = doc->store().db().execAndGet("SELECT id FROM routing WHERE kind='sidechain'").getInt64();
+        const auto batch = doc->ops().submit(std::vector<OpRequest>{
+            op("track.rename", {{"id", 3}, {"name", "Changed"}}),
+            op("routing.setKeyTap", {{"id", id}, {"tap", "post_mixer"}})});
+        check(!batch.ok && unchanged() &&
+                  doc->store().db().execAndGet("SELECT name FROM tracks WHERE id=3").getString() == "Programme",
+              "a cyclic key tap rolls back the entire batch");
+    } else {
+        doc->store().db().exec("UPDATE tracks SET parent_id=5 WHERE id=3");
+        doc.reset();
+        auto reopened = ui::ProjectDocument::open(file, false, loader, error);
+        check(reopened && !reopened->session().model().routing.empty(),
+              "a stored cycle reopens with the route still available for repair");
+    }
+}
+void cyclicDisconnectAndRackEnable() {
+    const auto loader = [](const DeviceRequest &, std::string &) { return std::make_unique<KeyInstance>(); };
+    {
+        Fixture f;
+        f.store->db().exec("INSERT INTO tracks(id,kind,name) VALUES(5,'group','Group G');"
+                           "UPDATE tracks SET parent_id=5 WHERE id=3;"
+                           "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,enabled) "
+                           "VALUES(50,'track',3,'track',1,'main',1);"
+                           "INSERT INTO plugin_refs(id,format,uid,name) VALUES(77,'internal','owned-key-fixture','Key fixture');"
+                           "UPDATE devices SET plugin_ref_id=77 WHERE id=30");
+        const auto file = f.temp.path() / "keys.adi";
+        f.store.reset();
+        std::string error;
+        auto doc = ui::ProjectDocument::open(file, false, loader, error);
+        check(doc != nullptr, "open grouped disconnect fixture");
+        if (!doc) return;
+        doc->tick(0);
+        const auto feed = doc->parameterFeed().current();
+        check(feed && feed->size() == 1 && doc->setDeviceKey(feed->front(), 5, "post_mixer"),
+              "bind parent group key while child track routes explicitly to Main");
+        const auto before = OpJournal(doc->store()).headSeq();
+        const auto disconnected = doc->ops().submit(op("routing.disconnect", {{"id", 50}}));
+        check(!disconnected.ok && OpJournal(doc->store()).headSeq() == before && doc->synchronise() &&
+                  doc->store().db().execAndGet("SELECT count(*) FROM routing WHERE id=50").getInt() == 1,
+              "disconnecting an explicit main route that restores a cyclic parent-group path is refused");
+    }
+    {
+        Fixture f;
+        const bool staged = test::installDrumChains(*f.store);
+        check(staged, "install staged Drum Rack tables");
+        if (!staged) return;
+        f.store->db().exec("INSERT INTO tracks(id,kind,name) VALUES(4,'return','Return A');"
+                           "INSERT INTO plugin_refs(id,format,uid,name) VALUES(77,'internal','owned-key-fixture','Key fixture');"
+                           "UPDATE devices SET plugin_ref_id=77 WHERE id=30;"
+                           "INSERT INTO devices(id,chain_id,ord,name,enabled,is_rack,rack_kind) "
+                           "VALUES(20,3,1,'Drums',0,1,'drum');"
+                           "INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES(23,20,0,'Pad'),(21,20,1,'Drum Return');"
+                           "INSERT INTO rack_drum_chains(chain_id,receive_note,play_note,choke_group,is_return) "
+                           "VALUES(23,36,36,NULL,0),(21,NULL,NULL,NULL,1);"
+                           "INSERT INTO rack_chain_sends(id,chain_id,return_chain_id,return_track_id,gain_db) "
+                           "VALUES(24,23,21,NULL,0.0),(22,21,NULL,4,0.0)");
+        const auto file = f.temp.path() / "keys.adi";
+        f.store.reset();
+        std::string error;
+        auto doc = ui::ProjectDocument::open(file, false, loader, error);
+        check(doc != nullptr, "open disabled drum rack fixture");
+        if (!doc) return;
+        doc->tick(0);
+        const auto feed = doc->parameterFeed().current();
+        const ui::DevicePanelData *target = nullptr;
+        if (feed)
+            for (const auto &d : *feed)
+                if (d.id == 30)
+                    target = &d;
+        check(target != nullptr && doc->setDeviceKey(*target, 4, "post_mixer"),
+              "bind Return A key while downstream Drum Rack feeding Return A is bypassed");
+        const auto before = OpJournal(doc->store()).headSeq();
+        const auto enabled = doc->ops().submit(op("device.setEnabled", {{"id", 20}, {"enabled", true}}));
+        check(!enabled.ok && OpJournal(doc->store()).headSeq() == before && doc->synchronise() &&
+                  doc->store().db().execAndGet("SELECT enabled FROM devices WHERE id=20").getInt() == 0,
+              "enabling a bypassed Drum Rack that feeds a sidechain source back into its track is refused");
+    }
 }
 } // namespace
 int main() {
     try {
         persistence();
         preparedAndDocument();
+        for (auto which : {KeyEdit::Move, KeyEdit::MovePre, KeyEdit::Send, KeyEdit::Group, KeyEdit::Tap, KeyEdit::Reopen})
+            cyclicEdit(which);
+        cyclicDisconnectAndRackEnable();
         resumeRefusedKeyPreparation();
         nativeKeyThroughDeviceCallback(NativeKeyTarget::Eq);
 #if ADI_WITH_PD

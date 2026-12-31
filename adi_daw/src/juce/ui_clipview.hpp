@@ -86,6 +86,8 @@ class NoteEditor final : public juce::Component {
     juce::Rectangle<int> laneDivider() const noexcept;
     // A batch from outside the editor's own gestures (the Pitch and Time panel): one undo step.
     bool apply(NoteEdit edit) { return commit(std::move(edit)); }
+    using Build = std::function<NoteEdit(const engine::ClipDetails &, const std::vector<std::uint64_t> &)>;
+    bool applyAcross(const Build &build) { return commit(across(build)); }
     // The trim tool (ADR-0241 d2, from Cubase's Trim tool; the header's switch): a stroke down
     // across notes cuts each one it crosses where the stroke is, on the grid; one undo step.
     bool trimMode() const noexcept { return trimMode_; }
@@ -379,6 +381,8 @@ class NoteEditor final : public juce::Component {
     StretchPart stretchPart_ = StretchPart::None;
     std::int64_t stretchA_ = 0, stretchB_ = 0, stretchP_ = 0, stretchNow_ = 0;
     Selection stretchNotes_;
+    std::map<std::int64_t, Selection> stretchOtherNotes_;
+    std::size_t selectedNoteCount() const noexcept;
     std::vector<std::uint64_t> stretchTargets() const;
     std::int64_t stretchMap(std::int64_t songTick) const noexcept;
     // A drag on the time ruler or the piano: where the pointer last was, and the zoom's count.
@@ -415,14 +419,19 @@ class NoteEditor final : public juce::Component {
     void handleDrag();
     juce::Rectangle<int> selectedVelocityFrame() const noexcept;
     juce::Rectangle<int> handleBox(LaneHandle, juce::Rectangle<int> frame) const noexcept;
+    struct MultiEdit {
+        NoteEdit edit;
+        std::vector<std::pair<std::int64_t, std::vector<std::uint64_t>>> otherSelect;
+    };
     bool commit(NoteEdit);
-    using Build = std::function<NoteEdit(const engine::ClipDetails &, const std::vector<std::uint64_t> &)>;
-    NoteEdit across(const Build &) const;
+    bool commit(MultiEdit);
+    MultiEdit across(const Build &) const;
     engine::ClipNote dragged(const engine::ClipNote &) const noexcept;
     const Selection *selectionFor(std::int64_t clip) const noexcept;
     Selection &otherSelection(std::int64_t clip);
     bool snapping(const juce::ModifierKeys &) const noexcept;
     ClipViewPanel &panel;
+    void updateTimeBounds() noexcept;
     bool fitPending_ = false;
     mutable std::vector<juce::Rectangle<int>> labels_;
     Selection selected_;
@@ -461,6 +470,7 @@ class NoteEditor final : public juce::Component {
     bool trimMode_ = false;
     std::vector<std::pair<std::uint64_t, std::int64_t>> trimPreview_;
     std::vector<std::pair<std::uint64_t, int>> shapePreview_;
+    std::map<std::int64_t, std::vector<std::pair<std::uint64_t, int>>> otherShapePreview_;
     juce::Point<int> from_, to_;
     // The press is anchored to the content while the edge under the pointer scrolls.
     double dragLeft_ = 0, dragScale_ = 1;
@@ -474,7 +484,9 @@ class NoteEditor final : public juce::Component {
     void scrollDrag(juce::Rectangle<int> area);
     void updateDrag(const juce::MouseEvent &, bool scroll);
     std::int64_t dragTicks_ = 0;
-    int dragKeys_ = 0;
+    int dragKeys_ = 0, dragRows_ = 0;
+    int clampedRowDelta(int rowDelta) const noexcept;
+    int steppedKey(int key, int rowDelta) const noexcept;
     std::uint64_t anchor_ = 0;
 };
 
