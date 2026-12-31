@@ -37,7 +37,7 @@ bool keepChannelConfig(settings::AppSettings &, const std::string &device, bool 
 // Opens the current device with the channels its records keep in use: the input device's record
 // for the inputs, the output device's for the outputs, Live's default where none is kept. The
 // device manager's error, empty when it opened or nothing changed.
-juce::String useChannelConfig(juce::AudioDeviceManager &, const settings::AppSettings &);
+juce::String useChannelConfig(juce::AudioDeviceManager &, const settings::AppSettings &, bool inputPermitted = true);
 // SC-08: remember only a device that we closed on focus loss. A device turned
 // off by the user or lost to a driver error must not be opened by a focus change.
 struct BackgroundAudio {
@@ -76,9 +76,17 @@ juce::String openAudioDevice(juce::AudioDeviceManager &, const juce::AudioDevice
                              const std::function<void(const std::string &)> &openingDevice = {});
 // Opens the configured or default input for recording, beside the running output. Call after permission.
 juce::String openRecordingInput(juce::AudioDeviceManager &, const settings::AppSettings &);
-// SC-383: `audio.inputDevice` when the user chose No Device: no input, never the system's (which is the
-// empty name, what a first run keeps).
+// SC-378: reopens a returning device with its saved rate, buffer and Channel Configuration,
+// keeping the active side when only the other side returned.
+juce::String reopenReturnedAudioDevice(juce::AudioDeviceManager &, const settings::AppSettings &,
+                                       const juce::String &chosenOutput, const juce::String &chosenInput,
+                                       bool inputPermitted = true);
+// SC-383: `audio.inputDevice` / `audio.outputDevice` when the user chose No Device: closed on that
+// side, never the system default (which is the empty name a first run keeps).
 inline constexpr const char *kNoInputDevice = "No Device";
+inline constexpr const char *kNoOutputDevice = "No Device";
+// Input-only devices can clock the transport. Sample audition also needs an active output.
+std::string audioPlaybackProblem(juce::AudioIODevice *, bool engineOff, bool preview);
 // The head of the Settings window's Audio page, as Live 11's (measured 2026-10-27): Audio
 // Device (driver type, input and output devices, Channel Configuration), Sample Rate, and
 // Latency (buffer size, the input, output and overall latencies). It drives the application's
@@ -114,8 +122,9 @@ class AudioDevicePage final : public juce::Component, public SettingsPageHead, p
     // The name in the Input Config instructions, independent of the saved setup key.
     juce::String inputConfigName() const;
     // A setup attempt or a saved Input/Output Config edit, including names alone.
-    // The acknowledgement is true only if the device accepted the setup.
-    std::function<void(bool applied)> onSetupChanged;
+    // `applied` is true when the action succeeded; `deviceChanged` is true only when the
+    // device manager actually changed its active setup and will notify its listeners.
+    std::function<void(bool applied, bool deviceChanged)> onSetupChanged;
     std::function<void(const settings::ChannelConfig &)> onOutputConfig;
     // The system's microphone permission as the page reads and asks for it; the system's own by default.
     struct MicrophoneHooks {
@@ -141,7 +150,7 @@ class AudioDevicePage final : public juce::Component, public SettingsPageHead, p
     void changeListenerCallback(juce::ChangeBroadcaster *) override;
     // Shows the manager's state: its drivers, devices, rates, buffer sizes and latencies.
     void refresh();
-    void finishSetupChange();
+    void finishSetupChange(bool deviceChanged);
     void apply(const std::function<void(juce::AudioDeviceManager::AudioDeviceSetup &)> &);
     // Opens the Input Config or Output Config dialog for the device in use on that side.
     void openConfig(bool inputs);

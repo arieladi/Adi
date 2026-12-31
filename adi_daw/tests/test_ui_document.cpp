@@ -166,6 +166,47 @@ void newerSongKeepsMpeOutput(const std::filesystem::path &dir) {
     }
 }
 
+void detachedTransportStopsPlayback(const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ui::ProjectDocument::open(dir / "detached-transport.adi", true, {}, error);
+    check(document != nullptr, "SC-385: open project for detached transport stop test");
+    if (!document) return;
+    document->prepare(48000.0, 512);
+    check(document->mailbox().post(ui::TransportMailbox::Command::Play), "SC-385: queue Play");
+    std::array<float, 512> l{}, r{};
+    float *out[]{l.data(), r.data()};
+    engine::AudioIo io{};
+    io.out = out;
+    io.numOut = 2;
+    io.frames = 512;
+    document->process(io);
+    check(document->mailbox().playing() && document->mailbox().desiredPlaying(),
+          "SC-385: transport is playing before turning Audio Engine off");
+    const auto stopped = document->mailbox().position();
+    document->stopDetachedTransport();
+    check(document->mailbox().playing(), "SC-865: never take ownership from a running driver");
+    document->release();
+    document->stopDetachedTransport();
+    check(!document->mailbox().playing() && !document->mailbox().desiredPlaying() &&
+              !document->session().transport().playing(),
+          "SC-385: detaching the audio engine stops playback and clears Play state");
+    check(document->mailbox().post(ui::TransportMailbox::Command::Play), "SC-385: queue Play while detached");
+    check(document->mailbox().post(ui::TransportMailbox::Command::Locate, 7777) &&
+              document->mailbox().post(ui::TransportMailbox::Command::PlaySelection, textproj::kPPQ, 2 * textproj::kPPQ),
+          "SC-865: queue a locate and a beat selection while detached");
+    document->stopDetachedTransport();
+    check(!document->mailbox().desiredPlaying() && document->mailbox().settled(),
+          "SC-385: queued commands are discarded while detached");
+    document->prepare(48000.0, 512);
+    io.streamTimeSamples = 512;
+    document->process(io);
+    check(!document->mailbox().playing() && !document->session().transport().playing(),
+          "SC-385: turning Audio Engine back on does not unexpectedly resume prior playback");
+    check(document->mailbox().position() == stopped && document->session().transport().playbackRemaining() == 0,
+          "SC-865: stale detached Locate and Play Selection cannot move the stopped playhead");
+    document->release();
+}
+
 // SC-384: a rate or buffer the engine cannot use is said in plain words, once, and cleared when a usable
 // format runs again.
 void unusableFormatSaid(const std::filesystem::path &dir) {
@@ -180,7 +221,15 @@ void unusableFormatSaid(const std::filesystem::path &dir) {
     check(low && low->find("32000 Hz") != std::string::npos && low->find("44.1 kHz") != std::string::npos &&
               low->find("Settings > Audio") != std::string::npos,
           "SC-384: 32 kHz is said: ADI needs 44.1 kHz or more, and where to choose");
+    check(document->mailbox().sampleRate() == 48000.0 && document->session().spec().sampleRate == 48000.0,
+          "SC-860: a refused 32 kHz prepare keeps the mailbox and session at the last valid rate");
     check(!document->takeFormatProblem().has_value(), "SC-384: said once");
+    document->prepare(44100.5, 512);
+    const auto fractional = document->takeFormatProblem();
+    check(fractional && fractional->find("whole-number") != std::string::npos &&
+              fractional->find("Settings > Audio") != std::string::npos &&
+              document->mailbox().sampleRate() == 48000.0 && document->session().spec().sampleRate == 48000.0,
+          "SC-860: a non-integer rate is reported and keeps the mailbox at the last valid rate");
     document->prepare(48000.0, 8192);
     const auto big = document->takeFormatProblem();
     check(big && big->find("8192") != std::string::npos && big->find("4096") != std::string::npos,
@@ -382,6 +431,72 @@ void deviceGraphWorkers(const std::filesystem::path &dir) {
     check(driver.open(*document, 48000, 256, minimum).opened && workerCount() == 2,
           "graph workers: a restarted device reapplies its actual grant");
     driver.close();
+}
+void rateChangePreservesContinueAndSelection(const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ui::ProjectDocument::open(dir / "rate-continue-selection.adi", true, {}, error);
+    check(document != nullptr, "SC-382: open project for Continue and PlaySelection rate test");
+    if (!document) return;
+    document->prepare(44100.0, 512);
+    std::array<float, 512> l{}, r{};
+    float *out[]{l.data(), r.data()};
+    engine::AudioIo io{};
+    io.out = out;
+    io.numOut = 2;
+    io.frames = 512;
+    // Play from 4.0 s at 44.1 kHz, then Stop so stoppedAt_ records the stop position.
+    const std::int64_t start44 = 4 * 44100;
+    check(document->mailbox().post(ui::TransportMailbox::Command::Locate, start44) &&
+              document->mailbox().post(ui::TransportMailbox::Command::Play),
+          "SC-382: start playback at 4.0 s (44.1 kHz)");
+    document->process(io);
+    io.streamTimeSamples += io.frames;
+    check(document->mailbox().post(ui::TransportMailbox::Command::Stop), "SC-382: stop playback");
+    document->process(io);
+    io.streamTimeSamples += io.frames;
+    const std::int64_t stopped44 = document->mailbox().position();
+    const auto expected96 = static_cast<std::int64_t>(
+        std::llround(static_cast<long double>(stopped44) / 44100.0L * 96000.0L));
+    // Switch to 96 kHz: mailbox position and Continue stop point must both reflect 96 kHz.
+    document->prepare(96000.0, 512);
+    check(document->mailbox().position() == expected96,
+          "SC-382: prepare republishes the rescaled position to the mailbox");
+    check(document->mailbox().post(ui::TransportMailbox::Command::Continue), "SC-382: post Continue at 96 kHz");
+    document->process(io);
+    io.streamTimeSamples += io.frames;
+    check(document->mailbox().playing() && document->mailbox().position() == expected96 + 512,
+          "SC-382: Continue resumes at the same song time at 96 kHz instead of jumping to raw 44.1 kHz samples");
+    check(document->mailbox().post(ui::TransportMailbox::Command::Stop), "SC-382: stop after Continue");
+    document->process(io);
+    io.streamTimeSamples += io.frames;
+    // PlaySelection across a rate change (44.1 kHz -> 96 kHz) must preserve its end boundary.
+    document->prepare(44100.0, 512);
+    // At default 120 BPM, one quarter note (kPPQ ticks) is 0.5 s: 22050 samples at 44.1 kHz, 48000 at 96 kHz.
+    check(document->mailbox().post(ui::TransportMailbox::Command::PlaySelection, 0, textproj::kPPQ),
+          "SC-382: start PlaySelection of one beat at 44.1 kHz");
+    document->process(io);
+    io.streamTimeSamples += io.frames;
+    check(document->mailbox().playing() && document->session().transport().playbackRemaining() > 0,
+          "SC-382: PlaySelection is running with a finite end boundary");
+    document->prepare(96000.0, 512);
+    check(document->session().transport().playing() && document->session().transport().playbackRemaining() > 0,
+          "SC-382: rate change keeps PlaySelection's end boundary instead of clearing it");
+    for (int block = 0; block < 100 && document->mailbox().playing(); ++block) {
+        document->process(io);
+        io.streamTimeSamples += io.frames;
+    }
+    check(!document->mailbox().playing() && document->mailbox().position() == 48000,
+          "SC-382: PlaySelection still stops at 0.5 s (48000 samples) after switching to 96 kHz");
+    // The final 96 kHz sample and its end both round to one second at 44.1 kHz.
+    auto &clock = document->session().transport();
+    clock.locate(95999);
+    clock.play();
+    clock.setPlaybackEnd(96000);
+    document->prepare(44100.0, 512);
+    document->process(io);
+    check(!document->mailbox().playing() && document->mailbox().position() == 44100,
+          "SC-867: an end rounded onto the playhead stops there without opening an unlimited selection");
+    document->release();
 }
 double bin(const std::array<float, 2048> &data, int k) {
     std::complex<double> sum{};
@@ -16811,10 +16926,12 @@ int main(int argc, char **argv) {
     if (groups.begin("takes", "document-lifetime") && !documentLifetime(temp))
         return 1;
     groups.run("devices", "deviceGraphWorkers", [&] { deviceGraphWorkers(temp.path()); });
+    groups.run("devices", "detachedTransportStopsPlayback", [&] { detachedTransportStopsPlayback(temp.path()); });
     groups.run("devices", "unusableFormatSaid", [&] { unusableFormatSaid(temp.path()); });
     groups.run("devices", "newerSongKeepsMpeOutput", [&] { newerSongKeepsMpeOutput(temp.path()); });
     groups.run("devices", "refusedBeginOwnership", [&] { refusedBeginOwnership(temp.path()); });
     groups.run("devices", "playbackProblemProjection", [&] { playbackProblemProjection(); });
+    groups.run("devices", "rateChangePreservesContinueAndSelection", [&] { rateChangePreservesContinueAndSelection(temp.path()); });
     groups.run("devices", "interruptedStartup", [&] { interruptedStartup(temp.path()); });
     groups.run("devices", "heldOffAfterACrash", [&] { heldOffAfterACrash(temp.path()); });
     groups.run("devices", "rememberedRouteStartsANewInstance", [&] { rememberedRouteStartsANewInstance(temp.path()); });

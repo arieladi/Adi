@@ -2,6 +2,7 @@
 #include "test_groups.hpp"
 #include "wait_for_event.hpp"
 #include "../src/juce/app_audio_page.hpp"
+#include "adi/engine/sample_preview.hpp"
 #include "../src/juce/app_midi_ports.hpp"
 #include "../src/juce/builtin_host.hpp"
 #include "../src/juce/builtin_samples.hpp"
@@ -60933,6 +60934,8 @@ struct ListedAudioType final : juce::AudioIODeviceType {
                                                      : "") {}
         int ins, outs;
         bool inclusiveInputs, oversizedFirstGrant;
+        bool *badFirstOpen = nullptr;
+        bool handsFree = false, rejectFormatRetry = false;
         bool firstOpen = true;
         double currentRate;
         int currentBuffer = 256;
@@ -60952,8 +60955,11 @@ struct ListedAudioType final : juce::AudioIODeviceType {
         }
         juce::StringArray getOutputChannelNames() override { return names(outs); }
         juce::StringArray getInputChannelNames() override { return names(inclusiveInputs ? 2 : ins); }
-        juce::Array<double> getAvailableSampleRates() override { return {32000., 44100., 48000.}; }
+        juce::Array<double> getAvailableSampleRates() override {
+            return handsFree ? juce::Array<double>{16000.} : juce::Array<double>{32000., 44100., 48000.};
+        }
         juce::Array<int> getAvailableBufferSizes() override {
+            if (badFirstOpen) return {128, 384, 512, 8192};
             return oversizedFirstGrant ? juce::Array<int>{128, 384, 1024, 8192} : juce::Array<int>{256, 512};
         }
         int getDefaultBufferSize() override { return oversizedFirstGrant ? 8192 : 256; }
@@ -60962,6 +60968,15 @@ struct ListedAudioType final : juce::AudioIODeviceType {
             activeOuts = within(out, outs);
             currentRate = rate;
             currentBuffer = oversizedFirstGrant && firstOpen ? 8192 : buffer;
+            if (rejectFormatRetry && badFirstOpen && !*badFirstOpen && rate >= 44100.)
+                return "Retry refused.";
+            if (handsFree) {
+                currentRate = 16000.;
+                currentBuffer = 256;
+            } else if (badFirstOpen && std::exchange(*badFirstOpen, false)) {
+                currentRate = 32000.;
+                currentBuffer = 8192;
+            }
             firstOpen = false;
             return {};
         }
@@ -60987,6 +61002,7 @@ struct ListedAudioType final : juce::AudioIODeviceType {
     juce::String unavailableOutput;
     double nativeRate = 48000.;
     bool reportsInactiveInputs = false, requireSafeBufferRetry = false, combinedDevice = false;
+    bool badFirstOpen = false, dropRateOnInput = false, rejectFormatRetry = false;
     int inputAttempts = 0;
     int defaultIn;
     bool refused, held; // held: every output is in use by another program (SC-375, the walk's A35)
@@ -61004,8 +61020,13 @@ struct ListedAudioType final : juce::AudioIODeviceType {
     juce::AudioIODevice *createDevice(const juce::String &out, const juce::String &in) override {
         if (in.isNotEmpty())
             ++inputAttempts;
-        return new Device(out, in, refused, held || (unavailableOutput.isNotEmpty() && out == unavailableOutput),
-                          nativeRate, getTypeName(), reportsInactiveInputs, requireSafeBufferRetry);
+        auto *result = new Device(out, in, refused, held || (unavailableOutput.isNotEmpty() && out == unavailableOutput),
+                                  nativeRate, getTypeName(), reportsInactiveInputs, requireSafeBufferRetry);
+        if (badFirstOpen)
+            result->badFirstOpen = &badFirstOpen;
+        result->handsFree = dropRateOnInput && in.isNotEmpty();
+        result->rejectFormatRetry = rejectFormatRetry;
+        return result;
     }
 };
 void combinedAudioInputName(const std::filesystem::path &dir) {
@@ -61088,6 +61109,78 @@ void combinedAudioInputName(const std::filesystem::path &dir) {
               "DF-W51: Input Config saves under the displayed name and activates only channel two");
     }
 }
+void combinedDriverPreservesInputsAndConfig(const std::filesystem::path &dir) {
+    settings::AppSettings prefs(appdata::App::Daw, dir / "combined-use-config.json");
+    auto custom = settings::defaultChannelConfig(2, 2);
+    custom.monoInputs[0] = {1, true, "Vocal"};
+    custom.monoInputs[1] = {2, false, ""};
+    custom.stereoInputs[0] = {1, false, ""};
+    std::string why;
+    check(keepChannelConfig(prefs, "Interface", true, custom, why),
+          "combined driver: save custom Input Config under device name");
+    juce::AudioDeviceManager manager;
+    auto driver = std::make_unique<ListedAudioType>(juce::StringArray{"Interface"}, 0);
+    driver->outs = juce::StringArray{"Interface"};
+    driver->reportsInactiveInputs = true;
+    driver->combinedDevice = true;
+    manager.addAudioDeviceType(std::move(driver));
+    check(openAudioDevice(manager, audioStartupSetup(prefs), prefs, false).isEmpty(),
+          "combined driver: open interface without separate inputDeviceName");
+    auto *combined = dynamic_cast<ListedAudioType::Device *>(manager.getCurrentAudioDevice());
+    check(combined != nullptr && manager.getAudioDeviceSetup().inputDeviceName.isEmpty(),
+          "combined driver: setup.inputDeviceName is empty");
+    if (!combined) return;
+    combined->activeIns.setRange(0, 2, true);
+    const auto visible = readExternalAudioInputs(manager, prefs);
+    check(visible.size() == 1 && visible[0].label == "Vocal" && visible[0].channels == std::vector<std::uint32_t>{0},
+          "combined driver: readExternalAudioInputs resolves saved Input Config under device name");
+    check(useChannelConfig(manager, prefs).isEmpty(), "combined driver: useChannelConfig succeeds");
+    const auto *after = manager.getCurrentAudioDevice();
+    check(after != nullptr && manager.getAudioDeviceSetup().inputDeviceName == "Interface" &&
+              after->getActiveInputChannels().toInteger() == 1,
+          "combined driver: useChannelConfig binds the interface and preserves saved active inputs");
+    // Changing sample rate from an unnamed combined input must also keep the saved active inputs.
+    auto reset = manager.getAudioDeviceSetup();
+    reset.inputDeviceName.clear();
+    reset.inputChannels.clear();
+    check(manager.setAudioDeviceSetup(reset, true).isEmpty(),
+          "combined driver: return to unnamed combined input before rate change");
+    combined = dynamic_cast<ListedAudioType::Device *>(manager.getCurrentAudioDevice());
+    if (!combined) return;
+    combined->activeIns.setRange(0, 2, true);
+    AudioDevicePage page(manager, prefs);
+    AudioDevicePage::MicrophoneHooks hooks;
+    hooks.permission = [] { return AudioInputPermission::granted; };
+    page.setMicrophoneHooks(hooks);
+    juce::ComboBox *rateBox = nullptr;
+    for (auto *child : page.getChildren())
+        if (auto *box = dynamic_cast<juce::ComboBox *>(child); box && box->getTitle() == "In/Out Sample Rate")
+            rateBox = box;
+    check(rateBox != nullptr && rateBox->getItemText(1) == "44100",
+          "combined driver: locate Sample Rate chooser");
+    if (!rateBox) return;
+    rateBox->setSelectedId(2, juce::sendNotificationSync);
+    auto *afterRate = manager.getCurrentAudioDevice();
+    check(page.error().isEmpty() && afterRate != nullptr && afterRate->getCurrentSampleRate() == 44100. &&
+              afterRate->getActiveInputChannels().toInteger() == 1,
+          "combined driver: changing sample rate keeps saved active inputs instead of zeroing them");
+
+    check(manager.setAudioDeviceSetup(reset, true).isEmpty(), "SC-864: reset before checking No Device");
+    combined = dynamic_cast<ListedAudioType::Device *>(manager.getCurrentAudioDevice());
+    check(combined != nullptr, "SC-864: the combined device remains open");
+    if (!combined) return;
+    combined->activeIns.setRange(0, 2, true);
+    check(prefs.set("audio.inputDevice", kNoInputDevice, {}, why) &&
+              readExternalAudioInputs(manager, prefs).empty() && useChannelConfig(manager, prefs).isEmpty() &&
+              manager.getAudioDeviceSetup().inputDeviceName.isEmpty(),
+          "SC-864: explicit No Device hides even active unnamed inputs and prevents binding them");
+    check(prefs.set("audio.inputDevice", std::string{}, {}, why), "SC-864: allow the system input again");
+    hooks.permission = [] { return AudioInputPermission::denied; };
+    page.setMicrophoneHooks(hooks);
+    rateBox->setSelectedId(2, juce::sendNotificationSync);
+    check(manager.getAudioDeviceSetup().inputDeviceName.isEmpty(),
+          "SC-864: a rate change with denied permission cannot bind the combined input");
+}
 void releaseBackgroundAudio(const std::filesystem::path &dir) {
     settings::AppSettings store(appdata::App::Daw, dir / "background-audio.json");
     constexpr auto key = "audio.releaseDeviceInBackground";
@@ -61168,6 +61261,148 @@ void linuxBackendChooser(const std::filesystem::path &dir) {
     panel.restoreDefaults();
     check(audioStartupDriver(saved).empty(), "SC-393: Restore Defaults clears the backend and driver together");
 #endif
+}
+void noAudioDeviceGuardsAndOutputNoDevice(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "no-audio-device.adi", true, {}, error);
+    check(document != nullptr, "no-device: open project document");
+    if (!document) return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands,
+                          document->views(), document->sessionState(), "no-audio-device");
+    root.audioPlaybackUnavailable = [] { return audioPlaybackProblem(nullptr, false, false); };
+    auto &sel = root.arrangement.geometry.selection;
+    sel.start = 0;
+    sel.end = textproj::kPPQ;
+    sel.marked = true;
+    check(!root.command(AppCommands::PlayStop) && !document->mailbox().desiredPlaying() &&
+              document->mailbox().settled() && root.error().find("Settings > Audio") != std::string::npos,
+          "no-device: PlayStop refuses without queueing Play into the mailbox");
+    check(!root.command(AppCommands::ContinuePlay) && !document->mailbox().desiredPlaying() &&
+              document->mailbox().settled() && root.error().find("Settings > Audio") != std::string::npos,
+          "no-device: ContinuePlay refuses without queueing Continue");
+    check(!root.command(AppCommands::PlaySelection) && !document->mailbox().desiredPlaying() &&
+              document->mailbox().settled() && root.error().find("Settings > Audio") != std::string::npos,
+          "no-device: PlaySelection refuses without queueing selection playback");
+    check(!root.playFrom(0) && !document->mailbox().desiredPlaying() && document->mailbox().settled() &&
+              root.error().find("Settings > Audio") != std::string::npos,
+          "no-device: playFrom refuses without queueing playback");
+    document->release();
+
+    const auto prefsFile = dir / "output-no-device.json";
+    settings::AppSettings prefs(appdata::App::Daw, prefsFile);
+    juce::AudioDeviceManager manager;
+    manager.addAudioDeviceType(std::make_unique<ListedAudioType>(juce::StringArray{"Mic"}, 0));
+    check(openAudioDevice(manager, audioStartupSetup(prefs), prefs, false).isEmpty() &&
+              manager.getCurrentAudioDevice() != nullptr,
+          "no-device: open initial Speakers output");
+    AudioDevicePage page(manager, prefs);
+    juce::ComboBox *outputBox = nullptr;
+    for (auto *child : page.getChildren())
+        if (auto *box = dynamic_cast<juce::ComboBox *>(child); box && box->getTitle() == "Audio Output Device")
+            outputBox = box;
+    check(outputBox != nullptr, "no-device: locate Audio Output Device chooser");
+    if (!outputBox) return;
+    outputBox->setSelectedId(1, juce::sendNotificationSync);
+    check(manager.getCurrentAudioDevice() == nullptr && prefs.get("audio.outputDevice") == "No Device",
+          "no-device: selecting No Device closes output and stores kNoOutputDevice");
+    settings::AppSettings reloaded(appdata::App::Daw, prefsFile);
+    check(reloaded.get("audio.outputDevice") == "No Device",
+          "no-device: kNoOutputDevice is saved to disk even when no device stays open");
+    check(openAudioDevice(manager, audioStartupSetup(reloaded), reloaded, false).isEmpty() &&
+              manager.getCurrentAudioDevice() == nullptr,
+          "no-device: next launch keeps Audio Output Device closed instead of reopening Speakers");
+    // Replugging an explicit input while Output is No Device must not keep a fallback output open.
+    settings::AppSettings fallbackPrefs(appdata::App::Daw, dir / "output-no-device-fallback.json");
+    check(openAudioDevice(manager, audioStartupSetup(fallbackPrefs), fallbackPrefs, false).isEmpty() &&
+              manager.getAudioDeviceSetup().outputDeviceName == "Speakers",
+          "no-device: simulate fallback Speakers open before input returns");
+    check(reopenReturnedAudioDevice(manager, reloaded, {}, "Mic", true).isEmpty(),
+          "no-device: returning input reopens cleanly with Output set to No Device");
+    const auto *inputOnly = manager.getCurrentAudioDevice();
+    check(inputOnly != nullptr && manager.getAudioDeviceSetup().outputDeviceName.isEmpty() &&
+              manager.getAudioDeviceSetup().inputDeviceName == "Mic" &&
+              inputOnly->getActiveOutputChannels().isZero() && !inputOnly->getActiveInputChannels().isZero(),
+          "no-device: returning input keeps Output closed instead of keeping fallback Speakers");
+    {
+        juce::AudioDeviceManager::AudioDeviceSetup forPreview;
+        forPreview.inputDeviceName = "Mic";
+        forPreview.sampleRate = 48000.;
+        forPreview.bufferSize = 256;
+        check(manager.initialise(2, 0, nullptr, false, {}, &forPreview).isEmpty() &&
+                  manager.getCurrentAudioDevice() && manager.getCurrentAudioDevice()->getActiveOutputChannels().isZero(),
+              "SC-871: preview fixture has a running input and no active outputs");
+        engine::SamplePreview preview;
+        check(audioPlaybackProblem(manager.getCurrentAudioDevice(), false, false).empty() &&
+                  !audioPlaybackProblem(manager.getCurrentAudioDevice(), true, false).empty(),
+              "SC-871: input only can clock playback while the engine is on");
+        if (audioPlaybackProblem(manager.getCurrentAudioDevice(), false, true).empty())
+            preview.play(dir / "silent-audition.wav");
+        check(preview.status().phase == engine::SamplePreview::Phase::Idle,
+              "SC-871: a device with no active outputs leaves sample preview idle");
+    }
+    // A failed attempt to close only the output must leave the working choice saved.
+    {
+        settings::AppSettings prior(appdata::App::Daw, dir / "refused-no-output.json");
+        std::string reason;
+        check(prior.set("audio.outputDevice", "Speakers", {}, reason) &&
+                  prior.set("audio.inputDevice", "Mic", {}, reason) && prior.save(reason),
+              "SC-871: save both devices before trying to close just the output");
+        juce::AudioDeviceManager duplex;
+        auto fake = std::make_unique<ListedAudioType>(juce::StringArray{"Mic"}, 0);
+        auto *const backend = fake.get();
+        duplex.addAudioDeviceType(std::move(fake));
+        check(openAudioDevice(duplex, audioStartupSetup(prior), prior, true).isEmpty() &&
+                  duplex.getAudioDeviceSetup().inputDeviceName == "Mic",
+              "SC-871: open both sides before the refused change");
+        AudioDevicePage chooser(duplex, prior);
+        AudioDevicePage::MicrophoneHooks hooks;
+        hooks.permission = [] { return AudioInputPermission::granted; };
+        chooser.setMicrophoneHooks(hooks);
+        backend->refused = true;
+        juce::ComboBox *outputs = nullptr;
+        for (auto *child : chooser.getChildren())
+            if (auto *box = dynamic_cast<juce::ComboBox *>(child); box && box->getTitle() == "Audio Output Device")
+                outputs = box;
+        if (outputs) outputs->setSelectedId(1, juce::sendNotificationSync);
+        settings::AppSettings kept(appdata::App::Daw, dir / "refused-no-output.json");
+        check(outputs && chooser.error().isNotEmpty() && prior.get("audio.outputDevice") == "Speakers" &&
+                  kept.get("audio.outputDevice") == "Speakers",
+              "SC-871: if input-only open fails, the output setting survives in memory and on disk");
+    }
+    const auto openMicAlone = [&](bool missingOutput, bool rejectRetry, bool handsFree) {
+        settings::AppSettings micPrefs(appdata::App::Daw, dir / "mic-only.json");
+        std::string reason;
+        check(micPrefs.set("audio.outputDevice", missingOutput ? "Speakers" : "No Device", {}, reason) &&
+                  micPrefs.set("audio.inputDevice", "Mic", {}, reason) &&
+                  micPrefs.set("audio.sampleRate", 48000, {}, reason) &&
+                  micPrefs.set("audio.bufferSize", 512, {}, reason),
+              "SC-871: configure microphone with a closed or unavailable output");
+        juce::AudioDeviceManager mic;
+        auto fake = std::make_unique<ListedAudioType>(juce::StringArray{"Mic"}, 0, false, missingOutput);
+        fake->badFirstOpen = !handsFree;
+        fake->rejectFormatRetry = rejectRetry;
+        fake->dropRateOnInput = handsFree;
+        mic.addAudioDeviceType(std::move(fake));
+        const auto why = openAudioDevice(mic, audioStartupSetup(micPrefs), micPrefs, true);
+        const auto *current = mic.getCurrentAudioDevice();
+        if (handsFree || rejectRetry) {
+            check(why.isNotEmpty() && current == nullptr && !why.contains("is open."),
+                  missingOutput ? "SC-871: close an unplayable fallback input"
+                                : "SC-871: close an unplayable input even when Output is No Device");
+        } else {
+            const auto actual = mic.getAudioDeviceSetup();
+            check(current && current->getActiveOutputChannels().isZero() &&
+                      !current->getActiveInputChannels().isZero() && actual.sampleRate == 44100. &&
+                      actual.bufferSize == 512 && why.isNotEmpty() == missingOutput,
+                  missingOutput ? "SC-871: a fallback microphone negotiates a usable format"
+                                : "SC-871: No Device on output negotiates a usable input-only format");
+        }
+    };
+    for (const bool missing : {false, true}) {
+        openMicAlone(missing, false, false);
+        openMicAlone(missing, true, false);
+        openMicAlone(missing, false, true);
+    }
 }
 // The first launch follows the device's rate and waits to open a microphone until recording needs it.
 void firstRunAudioInput(const std::filesystem::path &dir) {
@@ -61297,6 +61532,32 @@ void firstRunAudioInput(const std::filesystem::path &dir) {
               "recording after permission uses the saved microphone rather than the system default");
     }
 }
+void savedRateNegotiationAndInputFormatGuard(const std::filesystem::path &dir) {
+    settings::AppSettings prefs(appdata::App::Daw, dir / "saved-rate-headset.json");
+    std::string why;
+    check(prefs.set("audio.sampleRate", 48000, {}, why) && prefs.set("audio.bufferSize", 512, {}, why),
+          "SC-381: save sampleRate and bufferSize as on second launch");
+    juce::AudioDeviceManager manager;
+    auto type = std::make_unique<ListedAudioType>(juce::StringArray{"Headset Mic"}, 0);
+    type->outs = juce::StringArray{"Headset Stereo"};
+    auto *const driver = type.get();
+    driver->badFirstOpen = true;
+    manager.addAudioDeviceType(std::move(type));
+    check(openAudioDevice(manager, audioStartupSetup(prefs), prefs, false).isEmpty() &&
+              manager.getAudioDeviceSetup().sampleRate == 44100. &&
+              manager.getAudioDeviceSetup().bufferSize == 512,
+          "SC-381: openAudioDevice still negotiates a playable rate and buffer after audio.sampleRate is saved");
+    driver->badFirstOpen = false;
+    driver->dropRateOnInput = true;
+    check(openAudioDevice(manager, audioStartupSetup(prefs), prefs, false).isEmpty() &&
+              manager.getAudioDeviceSetup().sampleRate == 48000.,
+          "SC-381: open headset output-only at 48 kHz before pressing Record");
+    const auto recErr = openRecordingInput(manager, prefs);
+    check(recErr.contains("16000 Hz") && recErr.contains("Settings > Audio") &&
+              manager.getAudioDeviceSetup().inputDeviceName.isEmpty() &&
+              manager.getAudioDeviceSetup().sampleRate == 48000.,
+          "SC-381: openRecordingInput refuses a 16 kHz hands-free drop and rolls back to 48 kHz output");
+}
 // SC-375 and the walk's A35: when the output cannot be opened at launch (unplugged, or held by another
 // program), the box names the device and the cause, and a free input is not dropped with it; a device
 // chosen afterwards in Settings then plays at once, which the application makes sure of by attaching its
@@ -61356,6 +61617,76 @@ void playbackProblemNotices(AppCommands &commands, const std::filesystem::path &
               !root.devices.hasPlaybackProblem(21) && root.status.audioSettings.isVisible(),
           "when playback problems clear, their marks and action go away and Audio Settings remains available");
 }
+void replugRestoresSavedFormatAndChannels(const std::filesystem::path &dir) {
+    settings::AppSettings store(appdata::App::Daw, dir / "replug-return.json");
+    std::string why;
+    check(store.set("audio.outputDevice", "Interface", {}, why) &&
+              store.set("audio.inputDevice", "Interface", {}, why) &&
+              store.set("audio.sampleRate", 44100, {}, why) &&
+              store.set("audio.bufferSize", 256, {}, why),
+          "SC-378: save interface rate and buffer");
+    juce::AudioDeviceManager manager;
+    auto driver = std::make_unique<ListedAudioType>(juce::StringArray{"Interface", "USB Mic"}, 0);
+    driver->outs = juce::StringArray{"Speakers", "Interface"};
+    manager.addAudioDeviceType(std::move(driver));
+    // Fallback Speakers opened output-only at 48 kHz / 512 samples with inputChannels cleared by useChannelConfig.
+    juce::AudioDeviceManager::AudioDeviceSetup fallback;
+    fallback.outputDeviceName = "Speakers";
+    fallback.sampleRate = 48000.;
+    fallback.bufferSize = 512;
+    check(openAudioDevice(manager, fallback, store, false).isEmpty() &&
+              manager.getAudioDeviceSetup().inputChannels.isZero(),
+          "SC-378: fallback Speakers opens output-only with cleared input channel mask");
+    check(reopenReturnedAudioDevice(manager, store, "Interface", "Interface", true).isEmpty(),
+          "SC-378: returning interface reopens cleanly");
+    const auto restored = manager.getAudioDeviceSetup();
+    const auto *device = manager.getCurrentAudioDevice();
+    check(restored.outputDeviceName == "Interface" && restored.inputDeviceName == "Interface" &&
+              restored.sampleRate == 44100. && restored.bufferSize == 256 && device != nullptr &&
+              device->getActiveInputChannels().countNumberOfSetBits() == 2 &&
+              device->getActiveOutputChannels().countNumberOfSetBits() == 2,
+          "SC-378: returning interface restores saved rate, buffer, input and output channels");
+    // If only an explicit input returns while output is the system default (empty), keep the working output open.
+    check(openAudioDevice(manager, fallback, store, false).isEmpty(),
+          "SC-378: reopen Speakers before input-only return");
+    check(reopenReturnedAudioDevice(manager, store, {}, "USB Mic", true).isEmpty(),
+          "SC-378: returning input with empty chosenOutput reopens cleanly");
+    const auto inputBack = manager.getAudioDeviceSetup();
+    const auto *afterInput = manager.getCurrentAudioDevice();
+    check(inputBack.outputDeviceName == "Speakers" && inputBack.inputDeviceName == "USB Mic" &&
+              afterInput != nullptr && afterInput->getActiveOutputChannels().countNumberOfSetBits() == 2 &&
+              afterInput->getActiveInputChannels().countNumberOfSetBits() == 2,
+          "SC-378: returning input preserves the working system output instead of silencing it");
+    // With no saved sampleRate and an open default recording input, returning output uses native rate
+    // instead of keeping the fallback rate and preserves the active default input.
+    settings::AppSettings unsavedRate(appdata::App::Daw, dir / "replug-unsaved-rate.json");
+    check(unsavedRate.set("audio.outputDevice", "Interface", {}, why),
+          "SC-378: configure explicit output with unset rate and system-default input");
+    juce::AudioDeviceManager::AudioDeviceSetup withMic = fallback;
+    withMic.inputDeviceName = "USB Mic";
+    withMic.sampleRate = 44100.;
+    check(openAudioDevice(manager, withMic, unsavedRate, true).isEmpty(),
+          "SC-378: open fallback output with active system recording mic at 44.1 kHz");
+    check(reopenReturnedAudioDevice(manager, unsavedRate, "Interface", {}, true).isEmpty(),
+          "SC-378: returning output reopens cleanly without saved rate");
+    const auto nativeBack = manager.getAudioDeviceSetup();
+    check(nativeBack.outputDeviceName == "Interface" && nativeBack.inputDeviceName == "USB Mic" &&
+              nativeBack.sampleRate == 48000.,
+          "SC-378: unset saved rate resets to the returning device's native rate and keeps active default input");
+
+    manager.closeAudioDevice();
+    check(!manager.getCurrentAudioDevice(), "SC-863: unplug with no fallback leaves no device open");
+    check(reopenReturnedAudioDevice(manager, store, "Interface", "Interface", true).isEmpty() &&
+              manager.getCurrentAudioDevice() && manager.getAudioDeviceSetup().sampleRate == 44100. &&
+              manager.getAudioDeviceSetup().bufferSize == 256 &&
+              manager.getCurrentAudioDevice()->getActiveInputChannels().countNumberOfSetBits() == 2 &&
+              manager.getCurrentAudioDevice()->getActiveOutputChannels().countNumberOfSetBits() == 2,
+          "SC-863: a returning device restores the saved format and both sides with no fallback");
+    check(reopenReturnedAudioDevice(manager, store, "Interface", {}, false).isEmpty() &&
+              manager.getCurrentAudioDevice() && manager.getAudioDeviceSetup().inputDeviceName.isEmpty() &&
+              manager.getCurrentAudioDevice()->getActiveInputChannels().isZero(),
+          "SC-863: returning playback does not reopen the input without microphone permission");
+}
 void heldOutputKeepsInput(const std::filesystem::path &dir) {
     settings::AppSettings fresh(appdata::App::Daw, dir / "held-output-audio.json");
     juce::AudioDeviceManager manager;
@@ -61375,6 +61706,45 @@ void heldOutputKeepsInput(const std::filesystem::path &dir) {
               device->getActiveInputChannels().countNumberOfSetBits() == 2,
           "the free input is open, inputs 1/2 on, though the output is not");
     check(why.contains("Settings"), "and it says where to choose another output");
+}
+void failedOrNoOpAudioEditDoesNotArmUserChoice(const std::filesystem::path &dir) {
+    settings::AppSettings prefs(appdata::App::Daw, dir / "audio-user-choice.json");
+    juce::AudioDeviceManager manager;
+    auto driver = std::make_unique<ListedAudioType>(juce::StringArray{"Mic"}, 0);
+    auto *const type = driver.get();
+    type->outs = juce::StringArray{"Interface", "Busy Output", "Speakers"};
+    type->unavailableOutput = "Busy Output";
+    manager.addAudioDeviceType(std::move(driver));
+    check(openAudioDevice(manager, audioStartupSetup(prefs), prefs, false).isEmpty(),
+          "SC-378: open initial interface");
+    AudioDevicePage page(manager, prefs);
+    bool lastApplied = false, lastDeviceChanged = false;
+    int calls = 0;
+    page.onSetupChanged = [&](bool applied, bool deviceChanged) {
+        lastApplied = applied;
+        lastDeviceChanged = deviceChanged;
+        ++calls;
+    };
+    juce::ComboBox *output = nullptr;
+    for (auto *child : page.getChildren())
+        if (auto *box = dynamic_cast<juce::ComboBox *>(child); box && box->getTitle() == "Audio Output Device")
+            output = box;
+    check(output != nullptr, "SC-378: locate Audio Output Device chooser");
+    if (!output) return;
+    // Selecting a held output fails: must not arm deviceChanged.
+    check(output->getItemText(2) == "Busy Output" && output->getItemText(3) == "Speakers",
+          "SC-378: output chooser lists the expected test devices");
+    output->setSelectedId(3, juce::sendNotificationSync);
+    check(calls == 1 && !lastApplied && !lastDeviceChanged && page.error().isNotEmpty(),
+          "SC-866: a refused output choice leaves the next automatic change alone");
+    // Selecting a valid different output succeeds and arms deviceChanged.
+    output->setSelectedId(4, juce::sendNotificationSync);
+    check(calls == 2 && lastApplied && lastDeviceChanged && page.error().isEmpty(),
+          "SC-378: a real output change reports both applied and deviceChanged");
+    const auto before = manager.getAudioDeviceSetup();
+    output->onChange();
+    check(calls == 3 && lastApplied && !lastDeviceChanged && manager.getAudioDeviceSetup() == before,
+          "SC-866: applying the same output does not mark the next hotplug as a user choice");
 }
 void deviceOutputGrantPublication() {
     struct Processor final : engine::BlockProcessor {
@@ -61403,12 +61773,28 @@ void deviceOutputGrantPublication() {
     bridge.audioDeviceIOCallbackWithContext(nullptr, 0, nullptr, 4, 1, {});
     check(processor.rendered.enabled == sparseGrant.enabled && processor.rendered.trackStereoPairs == 0,
           "SC-628: a restarted driver keeps track pairs silent until Output Config is published");
-    bridge.setTrackStereoPairs(1u << 6);
-    bridge.setMonoOutputs(0b1100);
+    check(bridge.takeOutputConfigNeeded() && !bridge.takeOutputConfigNeeded(),
+          "SC-861: each fresh grant requests Output Config once");
+    const auto applyOutputs = [&] {
+        bridge.setTrackStereoPairs(1u << 6);
+        bridge.setMonoOutputs(0b1100);
+    };
+    applyOutputs();
     bridge.audioDeviceIOCallbackWithContext(nullptr, 0, nullptr, 4, 1, {});
     check(processor.rendered == engine::OutputChannelMap{0b11001100, 1u << 6, 0b1100} &&
               bridge.configuredOutputs() == processor.rendered,
           "SC-628: Output Config can split 3/4 without disabling either physical channel");
+    // Poll the owner after a live driver restart with no device-list notification.
+    bridge.audioDeviceAboutToStart(&driver);
+    check(bridge.configuredOutputs() && bridge.configuredOutputs()->trackStereoPairs == 0 &&
+              bridge.configuredOutputs()->monoOutputs == 0,
+          "SC-628: a restart cannot inherit another device's channel choices");
+    if (bridge.takeOutputConfigNeeded())
+        applyOutputs();
+    (void)bridge.takeDeviceProblem();
+    bridge.audioDeviceIOCallbackWithContext(nullptr, 0, nullptr, 4, 1, {});
+    check(processor.rendered == engine::OutputChannelMap{0b11001100, 1u << 6, 0b1100},
+          "SC-861: after the owner polls a live restart, stereo 7/8 and mono 3 and 4 sound again");
     configure({});
     check(duringPrepare == sparseGrant && bridge.physicalOutputChannels() == engine::OutputChannelMap{0},
           "restarting keeps the previous complete grant until the new grant is ready, including an empty grant");
@@ -61419,6 +61805,7 @@ void deviceOutputGrantPublication() {
           "the complete grant preserves all 64 output bits");
     bridge.audioDeviceStopped();
     check(!bridge.physicalOutputChannels(), "a stopped device has no output grant");
+    check(!bridge.takeOutputConfigNeeded(), "SC-861: stopping cancels a pending output refresh");
 }
 void missingCueOutputStatus(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
@@ -62521,13 +62908,16 @@ int main(int argc, char **argv) {
         runFixture("transport", "releaseBackgroundAudio", [&] { releaseBackgroundAudio(temp.path()); });
         runFixture("transport", "linuxBackendChooser", [&] { linuxBackendChooser(temp.path()); });
         runFixture("transport", "firstRunAudioInput", [&] { firstRunAudioInput(temp.path()); });
+        runFixture("transport", "savedRateNegotiationAndInputFormatGuard", [&] { savedRateNegotiationAndInputFormatGuard(temp.path()); });
         runFixture("transport", "playbackProblemNotices", [&] { playbackProblemNotices(commands, temp.path()); });
+        runFixture("transport", "noAudioDeviceGuardsAndOutputNoDevice", [&] { noAudioDeviceGuardsAndOutputNoDevice(commands, temp.path()); });
         runFixture("transport", "arrangementRulerAndGrid", [&] { arrangementRulerAndGrid(commands, temp.path()); });
         runFixture("transport", "keyboardTimelineZoom", [&] { keyboardTimelineZoom(commands, temp.path()); });
         runFixture("transport", "sharedValueSlider", [&] { sharedValueSlider(temp.path()); });
         runFixture("transport", "classicScopeValueControl", [&] { classicScopeValueControl(commands); });
         runFixture("transport", "arrangementRulerNavigation", [&] { arrangementRulerNavigation(temp.path()); });
         runFixture("transport", "arrangementScrollZoomPersistBudget", [&] { arrangementScrollZoomPersistBudget(temp.path()); });
+        runFixture("transport", "replugRestoresSavedFormatAndChannels", [&] { replugRestoresSavedFormatAndChannels(temp.path()); });
         runFixture("transport", "heldOutputKeepsInput", [&] { heldOutputKeepsInput(temp.path()); });
         runFixture("transport", "deviceOutputGrantPublication", deviceOutputGrantPublication);
         runFixture("transport", "missingCueOutputStatus", [&] { missingCueOutputStatus(commands, temp.path()); });
@@ -62535,6 +62925,7 @@ int main(int argc, char **argv) {
         runFixture("transport", "controlBarAdjustments", [&] { controlBarAdjustments(commands, temp.path()); });
         runFixture("transport", "lateBlockInfo", [&] { lateBlockInfo(temp.path()); });
         runFixture("transport", "controlBarFeedback", [&] { controlBarFeedback(temp.path()); });
+        runFixture("transport", "failedOrNoOpAudioEditDoesNotArmUserChoice", [&] { failedOrNoOpAudioEditDoesNotArmUserChoice(temp.path()); });
         runFixture("transport", "selectedTrackScrollsIntoView", [&] { selectedTrackScrollsIntoView(commands, temp.path()); });
         runFixture("transport", "anchoredTrackResize", [&] { anchoredTrackResize(commands, temp.path()); });
         runFixture("transport", "newerProjectCommands", [&] { newerProjectCommands(commands, temp.path()); });
@@ -62742,6 +63133,7 @@ int main(int argc, char **argv) {
         runFixture("settings", "agentSettingsAvailability", [&] { agentSettingsAvailability(temp.path()); });
         runFixture("settings", "settingsAvailabilityAndTestTone", [&] { settingsAvailabilityAndTestTone(temp.path()); });
         runFixture("settings", "combinedAudioInputName", [&] { combinedAudioInputName(temp.path()); });
+        runFixture("settings", "combinedDriverPreservesInputsAndConfig", [&] { combinedDriverPreservesInputsAndConfig(temp.path()); });
         runFixture("settings", "settingsPluginScan", [&] { settingsPluginScan(temp.path()); });
         runFixture("settings", "undoHistoryWindow", [&] { undoHistoryWindow(commands, temp.path()); });
         runFixture("settings", "undoHistoryKeptRedo", undoHistoryKeptRedo);
@@ -66566,15 +66958,39 @@ int main(int argc, char **argv) {
         table.rebuild();
         check(table.rows()[0]->switches[0]->getToggleState() != midiPortDefault("track"), "the table shows what is kept");
         {
-            // SC-405: every switch does something, or is not a switch.
+            // SC-405 / SC-59: every switch does something, or is not a switch.
             const auto &in = table.rows()[0]->switches, &out = table.rows()[1]->switches;
-            check(in[0]->isEnabled() && in[3]->isEnabled() && !in[1]->isEnabled() && !in[2]->isEnabled() &&
-                      in[1]->getTooltip().contains("sync") && in[2]->getTooltip().contains("Remote"),
-                  "an input's Track and MPE are switches; Sync and Remote, read by nothing yet, are dimmed and say why");
+            check(in[0]->isEnabled() && in[2]->isEnabled() && in[3]->isEnabled() && !in[1]->isEnabled() &&
+                      in[1]->getTooltip().contains("sync"),
+                  "an input's Track, Remote (SC-59) and MPE are switches; Sync is dimmed and says why");
             check(out[0]->isEnabled() && !out[1]->isEnabled() && !out[2]->isEnabled() && !out[3]->isEnabled() &&
                       out[1]->getTooltip().contains("sync") && out[2]->getTooltip().contains("Remote") &&
                       out[3]->getTooltip().contains("input"),
                   "an output's Track switch enables hardware routing; Sync, Remote and MPE are dimmed and say why");
+            posted.clear();
+            auto &remote = *in[2];
+            if (remote.isEnabled()) {
+                remote.setToggleState(true, juce::dontSendNotification);
+                remote.onClick();
+            }
+            for (auto &job : posted)
+                job();
+            check(midiPortSwitches(settings.get("midi.ports"), "in:port-1").remote &&
+                      portHost.ports()[0].switches.remote && table.error().empty(),
+                  "SC-862: clicking Remote on a MIDI input enables it in settings and on the port host");
+            table.rebuild();
+            auto &again = *table.rows()[0]->switches[2];
+            check(again.getToggleState() && !table.rows()[1]->switches[2]->getToggleState(),
+                  "SC-862: the rebuilt table keeps Remote on the input alone");
+            posted.clear();
+            if (again.isEnabled()) {
+                again.setToggleState(false, juce::dontSendNotification);
+                again.onClick();
+            }
+            for (auto &job : posted)
+                job();
+            check(!portHost.ports()[0].switches.remote && changes == 3 && table.error().empty(),
+                  "SC-862: switching Remote back off reaches the input without changing the output");
         }
         check(settings.get("midi.ports")["in:port-1"].value("name", std::string()) == "Keystation 61",
               "the record keeps the port's name (N61)");
@@ -66611,6 +67027,22 @@ int main(int argc, char **argv) {
         portHost.refresh();
         check(writes == 1, "a record that agrees is not written again");
         check(settings.set("midi.ports", settings::Value::object(), {}, refused), "the records cleared again");
+    }
+    {
+        // A different MIDI device arriving at a reused identifier must not inherit the old device's switches.
+        std::string refused;
+        auto displaced = settings::Value::object();
+        displaced["in:shared"] = {{"track", true}, {"mpe", true}, {"remote", true}, {"name", "MIDI Keyboard"}};
+        check(settings.set("midi.ports", displaced, {}, refused), "seed displaced keyboard record");
+        MidiPortHost::Port pads;
+        pads.id = "in:shared";
+        pads.name = "Pad Controller";
+        pads.input = true;
+        MidiPortHost portHost([&settings] { return settings.get("midi.ports"); }, {pads});
+        check(portHost.ports().size() == 1 && !portHost.ports()[0].switches.track &&
+                  !portHost.ports()[0].switches.mpe && !portHost.ports()[0].switches.remote,
+              "MidiPortHost does not apply a displaced device's switches to a different device on the same id");
+        check(settings.set("midi.ports", settings::Value::object(), {}, refused), "clear displaced test record");
     }
     {
         // SC-52: the saved keyboard is still connected when a second one of the same model arrives.

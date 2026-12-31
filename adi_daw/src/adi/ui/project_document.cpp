@@ -5930,20 +5930,32 @@ void ProjectDocument::configureGraphWorkers(std::function<std::uint32_t(std::int
 }
 void ProjectDocument::prepare(double rate, std::int32_t frames) {
     deviceStopped_.store(false, std::memory_order_release);
-    engineRate_ = rate;
-    engineFrames_ = frames;
+    const bool wasSelection = session_.transport().playing() && session_.transport().playbackRemaining() > 0;
     if (graphWorkerCount_)
         session_.prepareWithGraphWorkers(rate, frames, graphWorkerCount_(frames), graphWorkerMinimumFrames_);
     else
         session_.prepare(rate, frames);
+    if (session_.deviceFormatReady()) {
+        engineRate_ = rate;
+        engineFrames_ = frames;
+        if (mailbox_.sampleRate() != rate) {
+            mailbox_.setSampleRate(rate);
+            mailbox_.publish(session_.transport(), {}, wasSelection && !session_.transport().playing());
+        }
+    }
     // SC-384: the engine refuses a format outside 44.1 to 768 kHz or above 4096 frames (ADR-0157), and the
     // reason stayed inside the session while the window showed nothing. It is said in plain words.
     std::string problem;
-    const auto hz = static_cast<long long>(std::llround(rate));
-    if (!(rate >= 44100.0) || rate > 768000.0)
-        problem = "ADI cannot run at " + std::to_string(hz) + " Hz: it needs 44.1 kHz to 768 kHz. Choose another "
-                  "sample rate in Settings > Audio.";
-    else if (frames > 4096)
+    if (!std::isfinite(rate) || rate < 0. || rate > std::numeric_limits<int>::max())
+        problem = "Choose a sample rate between 44.1 kHz and 768 kHz in Settings > Audio.";
+    else if (rate < 44100.0 || rate > 768000.0)
+        problem = "ADI cannot run at " + std::to_string(std::llround(rate)) + " Hz: it needs 44.1 kHz to 768 kHz. "
+                  "Choose another sample rate in Settings > Audio.";
+    else if (!engine::supportedDeviceRate(rate))
+        problem = "Choose a whole-number sample rate in Settings > Audio.";
+    else if (frames <= 0)
+        problem = "Choose a Buffer Size between 1 and 4096 samples in Settings > Audio.";
+    else if (!engine::supportedDeviceBuffer(frames))
         problem = "ADI cannot run with a buffer of " + std::to_string(frames) + " samples: 4096 at most. Choose a "
                   "smaller Buffer Size in Settings > Audio.";
     {
@@ -5953,7 +5965,6 @@ void ProjectDocument::prepare(double rate, std::int32_t frames) {
             formatPending_ = problem;
         }
     }
-    mailbox_.setSampleRate(rate);
     refreshLimiterReductionSources();
     analysis_->refreshSources(true);
 }
@@ -5967,6 +5978,12 @@ void ProjectDocument::release() {
     mailbox_.publish(session_.transport(), {});
     playbackActivity_.release();
     deviceStopped_.store(true, std::memory_order_release);
+}
+void ProjectDocument::stopDetachedTransport() noexcept {
+    if (!deviceStopped_.load(std::memory_order_acquire))
+        return;
+    mailbox_.stopDetached(session_.transport());
+    playbackActivity_.release();
 }
 bool ProjectDocument::landTakeHere() {
     return waitForTake(false);
@@ -6605,6 +6622,10 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
     if (refuseDuringExport()) return false;
     if (recording_ || landing_) {
         error_ = recording_ ? "Recording is already running." : "The last take is still being saved.";
+        return false;
+    }
+    if (!session_.deviceFormatReady()) {
+        error_ = "Choose a supported sample rate and Buffer Size in Settings > Audio before recording.";
         return false;
     }
     if (performedTempoActive_) {
