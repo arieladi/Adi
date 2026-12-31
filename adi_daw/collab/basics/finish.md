@@ -4161,3 +4161,7 @@ CLAIMED SC-1649, core-1, 31 December 2026. Plan 125 lines on codex/notes-and-tak
 CLAIMED SC-1650, core-1, 31 December 2026. Plan 50 lines on codex/notes-and-takes.
 CLAIMED SC-1651, core-1, 31 December 2026. Plan 305 lines on codex/notes-and-takes.
 CLAIMED SC-1652, core-1, 31 December 2026. Plan 80 lines on codex/notes-and-takes.
+
+## Essential extensions · repairs · 2026-12-31
+
+CLAIMED SC-739, repairs, 2026-12-31 · codex/required-extension on #1023. Check the read-only notice and Save As when an essential extension cannot be read. Preserve normal Save As for protected files and the rules for future minor versions. Plan 23 source and 52 test lines.
