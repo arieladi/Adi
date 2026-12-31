@@ -4094,3 +4094,28 @@ CLAIMED SC-1619, core-2, 31 December 2026. codex/session-day-review Keep copied 
 CLAIMED SC-1620, core-2, 31 December 2026. codex/session-day-review Refresh latency when recording clears audition. ui_document, planned +94/-0 plus register.
 CLAIMED SC-1621, core-2, 31 December 2026. codex/session-day-review Keep held notes during a late graph change. gesture_playback, planned +82/-5 plus register.
 CLAIMED SC-1622, core-2, 31 December 2026. codex/session-day-review Wait for launch audio readiness. launch_audio_runtime, planned +9/-12 plus register.
+
+## Settings, keys and MIDI controllers · repairs · 2026-12-31
+
+Lines added to source/tests, planned → final. Register entries counted separately.
+
+SC-1020 · 17/34 → 21/56 · midiInputFeedCases. Recover from a dropped Note Off before or during playback. Keep Track voices during Remote bursts.
+SC-1021 · 18/22 → 15/96 · settingsAvailabilityAndTestTone and controlBarMidiMap. Reacquire after outside moves. Retain Pick-Up and Value Scaling through pending feedback and consecutive tempo changes.
+SC-1022 · 22/14 → 33/32 · midiLearnModes. Accelerated encoders, neutral steps, correction after a misleading first pair and single-step Undo.
+SC-1023 · 38/42 → 38/53 · midiMapMode. Changed port identifiers, duplicate names, original mappings and Focus Dial.
+SC-1024 · 153/78 → 145/99 · testConcurrentInstancesMergeAndRetry. Merge independent edits and resets, keep legacy delay limits and retry after contention.
+SC-1025 · 80/120 → 87/114 · audioRestoreDefaults and linuxBackendChooser. Restore while open or stopped, refuse during recording or export and select the preferred Linux backend while stopped.
+SC-1026 · 88/48 → 88/48 · clipViewClipTime. Remapped Note Editor actions, original keys and menus.
+SC-1027 · 25/75 → 26/84 · computerMidiKeyboard, deviceCompareCommands and deviceClipboard. Shifted shortcuts across layouts and in Arrangement, repeat protection.
+SC-1028 · 27/89 → 77/127 · deleteArrangementSelection, clipViewDeleteKeepsClip and clipFades. Remapped Sample Editor, Arrangement and track keys, fade deletion through the menu.
+SC-1029 · 3/22 → 3/22 · settingsAvailabilityAndTestTone. Value box, Loop/Warp Short Samples and Transient sensitivity. SC-08 remains partial.
+
+Test-only 45b5c9b60 reproduced all ten faults at 100% and 150% with 46 failures per scale. Inspected software pictures at both scales. The full Windows run at 48030c6ab found the same delayed SC-59 Pick-Up failure in core and UI, repeated in all three isolated reruns in each build. Fixed pending feedback. Test-only 549db8bd1 reproduced all five review findings, including lease timing and ring storage. Fixed them in the affected row commits.
+
+Before the merge, focused Windows build 3230f48d3 passed 1,200 checks at each scale. Inspected software pictures during the repairs. Forcing all nine shell parts to 150% gave the same 84 failures in seven parts as main 1d85573d6 with the same scale changes. Both focused runs logged the intentional assertion probe and the two 32-byte debug allocations at exit.
+
+Merged #1023. The first build found an obsolete device-choice flag. The combined editor test also tried to insert a Warp marker after switching to MIDI. Kept the new device tracking and ran the sample checks before SC-787 leaves the audio clip. The merged focused tests passed on the Mac at 100% and 150% on 43f3ba69e. Scale and picture helpers stay local.
+
+Windows full run PASS on 61b745fae. Six validators, 444 core with one optional loudness skip, 18 UI, four export and four plug-in suites. Warnings as errors. Mac app build and all 27 GUI targets passed on 61b745fae. The first run passed 11 tests including settings, all shell parts and window state. The remaining 25 GUI targets passed in 31 tests including all document parts.
+
+For win: codex/settings-day at 61b745fae is ready on #1023. Overlap with codex/midi-tool-preview in Clip View, file actions and the shell. Keep shortcut dispatch and pending note edits together. Check Shift+B and Shift+A on the canvas with the computer keyboard on, reassign Delete in both editors, turn a mapped tempo knob twice before a frame and restore audio defaults with the engine off. Simulated drivers only. Live hardware and real Linux backend selection remain unverified.
