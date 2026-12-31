@@ -4382,7 +4382,8 @@ std::pair<std::int64_t, std::int64_t> SampleEditor::sourceRange(std::int64_t fro
     const auto *node = panel.node();
     if (node && node->loopEnabled && node->audio && node->audio->mediaInfo) {
         const auto rate = static_cast<double>(node->audio->mediaInfo->sampleRate.value_or(0));
-        const ClipSourceMap source(*node, panel.root.reader().tempo(), rate, std::span<const WarpMarker>(markers_));
+        const ClipSourceMap source(*node, panel.root.reader().tempo(), rate, panel.root.editRate(),
+                                   std::span<const WarpMarker>(markers_));
         if (const auto repeated = source.repeatedRangeAcross(from, to)) {
             const auto rulerTick = [&](const ClipSourceMap::LoopPosition &position) {
                 return position.warpTicks ? std::llround(*position.warpTicks) : sourceSecondsToTicks(position.seconds);
@@ -4398,7 +4399,8 @@ std::int64_t SampleEditor::playheadTick(std::int64_t arrangementTick) const {
     const auto *node = panel.node();
     if (node && node->loopEnabled && node->audio && node->audio->mediaInfo) {
         const auto rate = static_cast<double>(node->audio->mediaInfo->sampleRate.value_or(0));
-        const ClipSourceMap source(*node, panel.root.reader().tempo(), rate, std::span<const WarpMarker>(markers_));
+        const ClipSourceMap source(*node, panel.root.reader().tempo(), rate, panel.root.editRate(),
+                                   std::span<const WarpMarker>(markers_));
         if (const auto repeated = source.repeatedPositionAt(arrangementTick))
             return repeated->warpTicks ? std::llround(*repeated->warpTicks) : sourceSecondsToTicks(repeated->seconds);
     }

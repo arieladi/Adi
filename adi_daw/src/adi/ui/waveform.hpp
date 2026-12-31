@@ -447,7 +447,7 @@ class ClipSourceMap {
     };
 
     // A caller already holding the clip's parsed Warp map can borrow it for a frame.
-    ClipSourceMap(const engine::ClipNode &clip, const engine::TempoMap *tempo, double sampleRate,
+    ClipSourceMap(const engine::ClipNode &clip, const engine::TempoMap *tempo, double sampleRate, double outputRate = 0.,
                   std::optional<std::span<const WarpMarker>> parsed = std::nullopt)
         : pos_(clip.posTicks), offsetTicks_(clip.contentOffsetTicks),
           rate_(clip.audio->warpEnabled ? sampleRate : audio::pitchedSampleRate(sampleRate, clip.audio->transposeSemis)), tempo_(tempo),
@@ -465,7 +465,7 @@ class ClipSourceMap {
                 offsetSeconds_ = secondsFrom(pos_, offsetTicks_);
         }
         if (clip.loopEnabled) {
-            setLoop(clip);
+            setLoop(clip, outputRate > 0. ? outputRate : sampleRate);
             if (!audio_.warpEnabled && loopLength_ == 0. && std::isfinite(offsetSeconds_) &&
                 offsetSeconds_ * rate_ >= static_cast<double>(audio_.sourceLengthFrames))
                 offsetSeconds_ = 0.; // ClipPlayback's fallback for an invalid legacy loop.
@@ -626,7 +626,7 @@ class ClipSourceMap {
         const double error = std::numeric_limits<double>::epsilon() * cycles * 8.;
         return std::floor(cycles + error);
     }
-    bool streamsLoop(const engine::ClipNode &clip, std::span<const WarpMarker> map) const {
+    bool streamsLoop(const engine::ClipNode &clip, std::span<const WarpMarker> map, double outputRate) const {
         const auto mode = audio::parseWarpMode(audio_.warpMode);
         if (!mode)
             return false;
@@ -637,11 +637,12 @@ class ClipSourceMap {
         // pitch, format and every stretch ratio, including the laps after a tempo change.
         const auto channels = audio_.mediaInfo ? audio_.mediaInfo->channels.value_or(1) : 1;
         if (audio_.reverse || map.size() < 2 || !(rate_ <= std::numeric_limits<std::uint32_t>::max()) ||
-            channels < 1 || channels > std::numeric_limits<std::uint16_t>::max())
+            !(outputRate <= std::numeric_limits<std::uint32_t>::max()) || channels < 1 ||
+            channels > std::numeric_limits<std::uint16_t>::max())
             return false;
         audio::WarpRenderPlan plan;
         plan.mode = *mode;
-        plan.outputRate = static_cast<std::uint32_t>(rate_);
+        plan.outputRate = static_cast<std::uint32_t>(outputRate);
         plan.transposeSemis = audio_.transposeSemis;
         plan.formantScale = std::exp2(audio_.formantShift / 12.);
         if (!audio::RealtimeWarpR3::supports(plan, static_cast<std::uint32_t>(rate_), static_cast<std::uint16_t>(channels)))
@@ -655,7 +656,7 @@ class ClipSourceMap {
         const auto [low, high] = clock.framesPerTickRange(static_cast<double>(warpOrigin_), end);
         return engine::WarpR3Pages::supportsRatios(map, low, high);
     }
-    void setLoop(const engine::ClipNode &clip) {
+    void setLoop(const engine::ClipNode &clip, double outputRate) {
         const auto start = clip.loopStartTicks, length = clip.loopLengthTicks.value_or(0);
         if (start < 0 || length < 0 || length > std::numeric_limits<std::int64_t>::max() - start)
             return;
@@ -688,7 +689,7 @@ class ClipSourceMap {
         if (!(beginSeconds >= 0. && endSeconds > beginSeconds && beginFrame != endFrame &&
               std::min(beginFrame, endFrame) >= 0. && std::max(beginFrame, endFrame) <= static_cast<double>(audio_.sourceLengthFrames)))
             return;
-        loopInTicks_ = !map.empty() && streamsLoop(clip, map);
+        loopInTicks_ = !map.empty() && streamsLoop(clip, map, outputRate);
         loopStart_ = loopInTicks_ ? static_cast<double>(start) : beginSeconds;
         loopLength_ = loopInTicks_ ? static_cast<double>(length) : endSeconds - beginSeconds;
         loopFirstFrame_ = static_cast<double>(audio_.sourceStartFrames) + beginFrame;

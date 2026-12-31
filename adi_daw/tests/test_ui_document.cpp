@@ -14107,6 +14107,15 @@ void waveformLoopRepeats(const std::filesystem::path &dir) {
         const auto fast = changedFrame();
         check(slow && near(*slow, 100. + 24000. * 12. / 11.) && fast && near(*fast, 24100. + 24000. * .24),
               "SC-1740: both stretch limits use the prepared clock across the tempo change");
+        auto resampled = complex;
+        const std::array resampledMarkers{WarpMarker{0, 0}, WarpMarker{88200, 4 * beat}};
+        resampled.audio->sourceLengthFrames = 88200;
+        resampled.audio->mediaInfo->sampleRate = 44100;
+        resampled.audio->warpMarkers = audio::writeWarpMap(resampledMarkers, 88200).bytes;
+        resampled.posTicks = resampled.contentOffsetTicks = 7 * beat / 2;
+        const auto firstFrame = ui::ClipSourceMap(resampled, snapshot->tempo.get(), 44100, 48000).frameAt(resampled.posTicks);
+        check(firstFrame && near(*firstFrame, 22150),
+              "SC-1741: the first curve point of a split 44.1 kHz loop at 48 kHz follows the prepared clock");
         complex.audio->formantShift = 37.;
         const auto shifted = complexFrame();
         complex.audio->formantShift = 0.;
