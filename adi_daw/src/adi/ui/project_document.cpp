@@ -964,9 +964,9 @@ bool ProjectDocument::pollProjectWrites() {
 struct ProjectDocument::DeviceBanks final : AppliedObserver {
     struct Stream {
         std::string hash, hint;
-        // Only a role that has no row yet needs its live opening bytes.
-        // Stored samples stay in the project's content pool.
         std::vector<std::byte> opener;
+        // The other bank can outlive the last Undo step holding this blob.
+        std::shared_ptr<const std::vector<std::byte>> stored;
     };
     struct Values {
         std::map<std::string, double> params;
@@ -989,8 +989,10 @@ struct ProjectDocument::DeviceBanks final : AppliedObserver {
         return instance.identity().format == "internal" &&
                instance.identity().uid == "org.adidaw.builtin.auto-filter";
     }
-    static std::shared_ptr<const Values> settings(const rows::Model &model, std::int64_t id,
-                                                   const device::DeviceInstance &instance) {
+    // Repeated switches can hold the same sample in several Undo entries.
+    std::map<std::string, std::weak_ptr<const std::vector<std::byte>>> blobs;
+    std::shared_ptr<const Values> settings(const Store &store, const rows::Model &model,
+                                           std::int64_t id, const device::DeviceInstance &instance) {
         auto result = std::make_shared<Values>();
         const bool filter = isFilter(instance);
         for (const auto &param : model.pluginParams) {
@@ -1001,8 +1003,18 @@ struct ProjectDocument::DeviceBanks final : AppliedObserver {
                 std::round(param.real.value_or(param.normalized * 9)) / 10 : param.normalized;
             result->params.emplace(param.paramId, value);
         }
-        for (const auto &row : model.pluginState)
-            if (row.deviceId == id) result->streams.emplace(row.role, Stream{row.hash, row.formatHint, {}});
+        for (const auto &row : model.pluginState) {
+            if (row.deviceId != id) continue;
+            auto &cached = blobs[row.hash];
+            auto bytes = cached.lock();
+            if (!bytes) {
+                if (auto data = store.getStateBlob(row.hash)) {
+                    bytes = std::make_shared<const std::vector<std::byte>>(std::move(*data));
+                    cached = bytes;
+                }
+            }
+            result->streams.emplace(row.role, Stream{row.hash, row.formatHint, {}, std::move(bytes)});
+        }
         // Removing a plugin_state row alone does not unload the playing sample.
         // Keep the original empty slot so switching back can actually load it.
         for (const auto &role : instance.stateRoles()) {
@@ -1013,7 +1025,7 @@ struct ProjectDocument::DeviceBanks final : AppliedObserver {
             const auto hash = media::blake3Bytes(data);
             if (hash)
                 result->streams.emplace(role, Stream{hash.hex, role.starts_with("sample:") ?
-                    "adi.builtin.sample.cbor.v1" : "internal", {data.begin(), data.end()}});
+                    "adi.builtin.sample.cbor.v1" : "internal", {data.begin(), data.end()}, {}});
         }
         return result;
     }
@@ -1044,7 +1056,7 @@ void ProjectDocument::refreshBanks() {
         if (!entry || entry->retired || entry->resolvedFormat != "internal" || !findBuiltin(entry->resolvedUid)) continue;
         if (const auto *instance = session_.instanceFor(row.id); instance && instance->loaded())
             active.emplace(row.id, DeviceBanks::State{*row.pluginRefId, false,
-                                                      DeviceBanks::settings(model, row.id, *instance)});
+                                                      banks_->settings(*store_, model, row.id, *instance)});
     }
 }
 
@@ -3243,7 +3255,7 @@ bool ProjectDocument::compareDevice(const DevicePanelData &target, DeviceCompare
     const auto before = found->second;
     CommitOptions options;
     options.expectHead.emplace(OpJournal(*store_).headSeq());
-    const auto current = DeviceBanks::settings(session_.model(), id, *instance);
+    const auto current = banks_->settings(*store_, session_.model(), id, *instance);
     if (action == DeviceCompare::Copy) {
         found->second.other = current;
         error_.clear();
@@ -3254,8 +3266,14 @@ bool ProjectDocument::compareDevice(const DevicePanelData &target, DeviceCompare
     OpTransactionInputs inputs;
     std::set<std::string> included;
     const auto attach = [&](const DeviceBanks::Stream &stream) {
-        if (!stream.opener.empty() && included.insert(stream.hash).second)
+        if (!included.insert(stream.hash).second) return;
+        if (!stream.opener.empty()) {
             inputs.stateBlobs.push_back({stream.hash, stream.opener});
+        } else if (stream.stored) {
+            SQLite::Statement exists(store_->db(), "SELECT 1 FROM state_blobs WHERE hash_blake3=?");
+            exists.bind(1, stream.hash);
+            if (!exists.executeStep()) inputs.stateBlobs.push_back({stream.hash, *stream.stored});
+        }
     };
     const char *label = before.b ? "Compare: Switch to A" : "Compare: Switch to B";
     bool loadsControls = false;

@@ -3165,6 +3165,35 @@ void colorDeviceUndo(const std::filesystem::path &dir) {
         const auto both = head();
         check(cabBank(Compare::Copy) && cabBank(Compare::Switch) && sampleState() == otherSample && head() == both,
               "SC-298: copying B to A includes its sample and leaves the equal switch out of Undo");
+
+        // SC-1262. A still holds the colour just copied from B. Replace B's
+        // sample and retire the operations that kept A's stream in the pool.
+        auto &store = document->store();
+        const auto savedHash = store.db().execAndGet(
+            "SELECT state_hash FROM plugin_state WHERE stream_role='sample:1' AND device_id=" +
+            std::to_string(cabId)).getString();
+        check(store.getStateBlob(savedHash).has_value() && document->assignSample(cabId, 1, first, 11),
+              "SC-1262: replace the stored B sample after copying it to A");
+        const auto replacement = sampleState();
+        for (const char *name : {"First change", "Second change"}) {
+            OpRequest rename;
+            rename.opType = "project.setName";
+            rename.payload = {{"name", name}};
+            check(document->ops().submit(rename).ok && document->synchronise(),
+                  "SC-1262: advance beyond the sample replacement");
+        }
+        UndoRetentionPolicy small;
+        small.maxTransactions = 1;
+        const auto compact = History(store).setUndoRetentionPolicy(small);
+        check(compact.ok && compact.removedOps > 0 && !store.getStateBlob(savedHash),
+              "SC-1262: compaction removed A's sample from the project pool");
+        check(History(store).setUndoRetentionPolicy({}).ok, "SC-1262: allow new Undo steps");
+        const bool restored = cabBank(Compare::Switch);
+        check(restored && replacement != otherSample && sampleState() == otherSample && store.getStateBlob(savedHash),
+              "SC-1262: A restores its sample and stored bytes after compaction");
+        check(restored && navigate(true) && sampleState() == replacement &&
+                  navigate(false) && sampleState() == otherSample,
+              "SC-1262: Undo and Redo still switch both live samples");
     }
     document->release();
 #else
