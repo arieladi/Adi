@@ -39,6 +39,11 @@ struct ProgressiveHooks {
     // May throw; must return promptly on cancellation (the token is the job's).
     std::function<void(std::uint64_t,std::stop_token)> checkpoint;
 };
+// Only this admission refusal permits a synchronous cache fallback.
+class ProgressiveCapacity final : public DecodeError {
+public:
+    ProgressiveCapacity() : DecodeError(DecodeProblem::Unsupported, "progressive job capacity reached") {}
+};
 class ProgressiveDecoder {
 public:
     // Cache must outlive the decoder AND every returned file. All destruction
@@ -56,6 +61,7 @@ public:
     // damaged cached PCM. The supplied info is the current inspected header.
     [[nodiscard]] std::shared_ptr<ProgressiveFile> openSaved(const std::filesystem::path&,
         const PcmStreamInfo&, std::string_view savedBlake3, std::stop_token={});
+    [[nodiscard]] DecodeCache& cache() noexcept;
     // Whole-file source digests attempted by admission and worker threads.
     [[nodiscard]] std::uint64_t sourceHashReads() const noexcept;
 private:

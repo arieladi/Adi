@@ -4,6 +4,7 @@
 #include "adi/engine/midi_expression_clock.hpp"
 
 #include "adi/engine/clip_details.hpp"
+#include "adi/engine/automation.hpp"
 #include "adi/engine/curves.hpp"
 #include "adi/engine/midi_controllers.hpp"
 
@@ -108,7 +109,8 @@ std::optional<LaunchMidiClip> LaunchMidiClip::prepare(
     std::int64_t clipId, std::span<const rows::Note> input,
     std::span<const NoteExpressionCurve* const> expression,
     std::span<const controllers::Lane* const> controllers, std::vector<std::string>* problems, MidiProgram selectors,
-    const rows::Clip* region) {
+    const rows::Clip* region, std::shared_ptr<const AutomationLaneProgram> amount,
+    std::vector<groove::PreparedHit> hits) {
     if (clipId <= 0 || input.size() > maximumNotes)
         return std::nullopt;
 
@@ -116,17 +118,38 @@ std::optional<LaunchMidiClip> LaunchMidiClip::prepare(
     clip.id_ = clipId;
     clip.selectors_ = selectors;
     clip.notes_.reserve(input.size());
+    if (!hits.empty()) {
+        if (!amount || hits.size() != input.size()) return std::nullopt;
+        clip.moving_ = std::make_shared<Moving>();
+        auto& moving = *clip.moving_;
+        moving.amount = std::move(amount);
+        moving.hits = std::move(hits);
+        // Each note contributes at most one new attack and release,
+        // plus one release retained from a previous amount.
+        moving.edges.resize(3 * input.size());
+        // Both shifts are affine in the amount. The random release can
+        // additionally be rounded up to the minimum playable duration.
+        for (const auto& hit : moving.hits) {
+            const auto bound = std::abs(hit.correction) + 1.3 * (std::abs(hit.timing) + hit.radius);
+            const auto padding = hit.radius > 0 ? textproj::kPPQ / 480 : 0;
+            moving.reach = std::max<std::int64_t>(moving.reach, std::llround(bound) + padding + 1);
+        }
+    }
     // The launch can start before or inside the loop. Prepare both sets of
     // tickets here so no group scan or allocation is needed in the callback.
     const auto launchStart = region ? region->contentOffsetTicks : -tickLimit;
     auto limit = lastTick;
     if (region) {
+        clip.startTick_ = region->contentOffsetTicks;
         const auto endOf = [](std::int64_t first, std::int64_t length) {
             return length > 0 && first <= lastTick - length ? first + length : lastTick;
         };
         if (region->loopEnabled) {
             clip.loopStart_ = region->loopStartTicks;
-            limit = endOf(clip.loopStart_, region->loopLenTicks.value_or(0));
+            const auto loopLength = region->loopLenTicks.value_or(0);
+            limit = endOf(clip.loopStart_, loopLength);
+            if (loopLength > 0 && clip.startTick_ >= limit)
+                clip.startTick_ = clip.loopStart_ + (clip.startTick_ - limit) % loopLength;
         } else {
             limit = region->endMarkerTicks.value_or(endOf(launchStart, region->lengthTicks.value_or(0)));
         }
@@ -152,6 +175,7 @@ std::optional<LaunchMidiClip> LaunchMidiClip::prepare(
         off.value = static_cast<double>(row.velOff) / 127.0;
         const auto end = row.startTicks + row.durTicks;
         clip.notes_.push_back({row.startTicks, end, end, row.noteId, on, off, row.tuningCents});
+        if (clip.moving_) clip.notes_.back().hit = static_cast<std::size_t>(&row - input.data());
         auto& chance = clip.notes_.back().chance;
         chance = {row.variation, row.probability};
         if (chance.variation.playOne) {
@@ -325,6 +349,9 @@ bool LaunchMidiTrack::release(EventList& out, std::int32_t offset, LaunchMidiCon
     if (complete) {
         clip_ = 0;
         controllerIdentity_ = 0;
+        suppressCc_ = false;
+        suppressPitch_ = false;
+        suppressStartTick_ = 0;
     }
     return complete;
 }
@@ -343,7 +370,7 @@ void LaunchMidiTrack::emitOn(const Voice& item, float velocity, EventList& out, 
     }
 }
 
-void LaunchMidiTrack::start(const LaunchMidiClip& clip, std::size_t index, float velocity,
+void LaunchMidiTrack::start(const LaunchMidiClip& clip, std::size_t index, Attack played, float velocity,
                             EventList& out, std::int32_t offset, LaunchMidiVoiceIds ids) noexcept {
     if (velocity <= 0.0f)
         return;
@@ -358,7 +385,7 @@ void LaunchMidiTrack::start(const LaunchMidiClip& clip, std::size_t index, float
             empty = &item;
     }
     const auto& note = clip.notes_[index];
-    double attack = note.on.value;
+    double attack = played.velocity;
     auto chance = note.chance;
     if (loopPass_) {
         chance.rank = note.loopRank;
@@ -379,6 +406,7 @@ void LaunchMidiTrack::start(const LaunchMidiClip& clip, std::size_t index, float
     }
     *empty = {note, id, index, clip.id(), revision_};
     empty->attack = attack;
+    empty->played = played;
     empty->expressionFresh = note.expressionIdentity != 0;
     emitOn(*empty, velocity, out, offset);
 }
@@ -470,7 +498,8 @@ void LaunchMidiTrack::noteOffRejected(const Event& event) noexcept {
 
 bool LaunchMidiTrack::render(const LaunchBlock& block, const LaunchSection& section, std::int32_t baseOffset,
                              const LaunchMidiClip* clip, LaunchMidiRevision revision,
-                             LaunchMidiVoiceIds ids, EventList& out, LaunchMidiControllers controls) noexcept {
+                             LaunchMidiVoiceIds ids, EventList& out, LaunchMidiControllers controls,
+                             LaunchMidiChase chase) noexcept {
     constexpr auto lastOffset = std::numeric_limits<std::int32_t>::max();
     if (section.track != track_ || block.sample < 0 || block.frames <= 0 ||
         block.sample > lastTick - block.frames || baseOffset < 0 || baseOffset > lastOffset - block.frames ||
@@ -518,7 +547,7 @@ bool LaunchMidiTrack::render(const LaunchBlock& block, const LaunchSection& sect
                 item.revision.program = revision.program;
             }
         }
-        if ((restart || item.releasing || projection.sample(item.note.end) <= first) &&
+        if ((restart || item.releasing || projection.sample(item.played.end) <= first) &&
             !stop(item, out, firstOffset)) {
             clip_ = 0;
             return false;
@@ -528,13 +557,35 @@ bool LaunchMidiTrack::render(const LaunchBlock& block, const LaunchSection& sect
     if (chaseControls && (controllerIdentity_ || clip->controllerIdentity_) && controls.reset &&
         !controls.reset(controls.context,out,firstOffset)) return false;
     if (section.framesSinceStart == 0 && (section.run != run_ || clip_ == 0) &&
+        (chase.programChange || section.sourceTick == clip->startTick_) &&
         !sendMidiProgram(out, firstOffset, clip->selectors_)) return false;
+    if (restart) {
+        suppressCc_ = !chase.controllers;
+        suppressPitch_ = !chase.pitchBend;
+        suppressStartTick_ = section.sourceTick;
+    } else if (controllerIdentity_ != clip->controllerIdentity_) {
+        suppressCc_ = false;
+        suppressPitch_ = false;
+    }
     auto controlsBlocked = false;
     const auto emitControllers = [&](std::int64_t sample, std::int32_t offset) {
         const auto tick = std::max(static_cast<double>(section.sourceTick),projection.sourceTick(sample,section));
         for (const auto& lane : std::span(clip->controls_.data(),clip->controls_.size())) {
             const std::span points(lane.points.data(),lane.points.size());
             const auto value = valueAt(points,projection,sample,0,tick,std::nullopt);
+            const bool laneSuppressed = lane.address >= kWheelAddress ? suppressPitch_ : suppressCc_;
+            if (laneSuppressed) {
+                const auto authored = std::lower_bound(points.begin(), points.end(), suppressStartTick_,
+                    [](const auto& point, std::int64_t at) { return point.tick < at; });
+                const bool reachedAuthored = authored != points.end() && projection.sample(authored->tick) <= sample;
+                if (!reachedAuthored) {
+                    const auto startSample = projection.sample(suppressStartTick_);
+                    const auto startValue = valueAt(points, projection, startSample, 0,
+                                                    static_cast<double>(suppressStartTick_), std::nullopt);
+                    if (value == startValue)
+                        continue;
+                }
+            }
             if (!controls.send(controls.context,out,offset,lane.address,value)) {
                 controlsBlocked = true;
                 return;
@@ -555,7 +606,7 @@ bool LaunchMidiTrack::render(const LaunchBlock& block, const LaunchSection& sect
     controllerIdentity_ = clip->controllerIdentity_;
 
     for (auto& item : active_) {
-        if (!item.runtimeId || !item.retry || item.releasing || projection.sample(item.note.end) <= first)
+        if (!item.runtimeId || !item.retry || item.releasing || projection.sample(item.played.end) <= first)
             continue;
         const auto owed = std::count_if(active_.begin(), active_.end(),
             [](const Voice& voice) { return voice.runtimeId && !voice.pending; });
@@ -568,16 +619,56 @@ bool LaunchMidiTrack::render(const LaunchBlock& block, const LaunchSection& sect
         }
     }
 
-    if ((restart || adopt) && !clip->notes_.empty()) {
+    const auto* moving = clip->moving_.get();
+    const auto attackAt = [&](std::size_t index) noexcept -> Attack {
+        const auto& note = clip->notes_[index];
+        if (!moving) return {note.start, note.end, note.on.value};
+        const auto amount = std::clamp(engine::valueAt(*moving->amount, projection.sample(note.start)), 0., 130.);
+        auto tick = note.start;
+        auto duration = note.end - note.start;
+        std::int64_t level = std::llround(note.on.value * 127.);
+        moving->hits[note.hit].apply(tick, level, amount, &duration);
+        return {tick, tick + duration, static_cast<double>(level) / 127.};
+    };
+    const auto reach = moving ? moving->reach : 0;
+    if (((restart && chase.notes) || adopt) && !clip->notes_.empty()) {
         const std::span notes{clip->notes_.data(), clip->notes_.size()};
-        const auto firstPossible = std::ranges::upper_bound(notes, section.sourceTick, {},
+        const auto firstPossible = std::ranges::upper_bound(notes, section.sourceTick - reach, {},
                                                            &LaunchMidiClip::Note::longestEnd);
-        for (auto item = firstPossible; item != notes.end() && item->start < section.sourceTick; ++item)
-            if (projection.sample(item->end) > first)
-                start(*clip, static_cast<std::size_t>(item - notes.begin()), velocity, out, firstOffset, ids);
+        for (auto item = firstPossible; item != notes.end() && item->start - reach < section.sourceTick; ++item) {
+            const auto index = static_cast<std::size_t>(item - notes.begin());
+            const auto played = attackAt(index);
+            if (played.start < section.sourceTick && projection.sample(played.end) > first)
+                start(*clip, index, played, velocity, out, firstOffset, ids);
+        }
     }
 
-    const std::span boundaries{clip->boundaries_.data(), clip->boundaries_.size()};
+    std::span<const LaunchMidiClip::Boundary> boundaries{clip->boundaries_.data(), clip->boundaries_.size()};
+    if (moving && !boundaries.empty()) {
+        // Search in authored order with conservative bounds, then order just
+        // the edges audible in this section. An early attack can precede its
+        // own automation point; both edges use that same original song tick.
+        auto edge = std::lower_bound(boundaries.begin(), boundaries.end(), first,
+            [&](const auto& b, auto sample) { return projection.sample(b.tick + reach) < sample; });
+        auto* const begin = clip->moving_->edges.data();
+        auto* last = begin;
+        for (const auto& voice : active_) {
+            if (!voice.runtimeId || voice.releasing) continue;
+            const auto release = projection.sample(voice.played.end);
+            if (release >= first && release < end) *last++ = {voice.played.end,voice.index,false};
+        }
+        for (; edge != boundaries.end() && projection.sample(edge->tick - reach) < end; ++edge) {
+            const auto played = attackAt(edge->note);
+            if (!edge->start && projection.sample(played.start) < first) continue;
+            const auto tick = edge->start ? played.start : played.end;
+            const auto sample = projection.sample(tick);
+            if (sample >= first && sample < end) *last++ = {tick, edge->note, edge->start};
+        }
+        std::sort(begin, last, [](const auto& a, const auto& b) {
+            return std::tie(a.tick,a.start,a.note) < std::tie(b.tick,b.start,b.note);
+        });
+        boundaries = {begin, last};
+    }
     auto item = std::lower_bound(boundaries.begin(), boundaries.end(), first,
         [&](const auto& boundary, auto sample) { return projection.sample(boundary.tick) < sample; });
     const std::span knots{clip->controlKnots_.data(),clip->controlKnots_.size()};
@@ -587,6 +678,13 @@ bool LaunchMidiTrack::render(const LaunchBlock& block, const LaunchSection& sect
     auto expressionBlocked = false;
     for (auto cursor = first; cursor < end;) {
         auto sample = item == boundaries.end() ? end : projection.sample(item->tick);
+        if (!moving) {
+            for (const auto& voice : active_) {
+                if (!voice.runtimeId || voice.releasing || voice.played.end == voice.note.end) continue;
+                const auto offSample = projection.sample(voice.played.end);
+                if (offSample >= cursor && offSample < sample) sample = offSample;
+            }
+        }
         auto controllerSample = end;
         if (controls.send && !knots.empty() && !controlsBlocked) {
             const auto knot = std::lower_bound(knots.begin(),knots.end(),cursor,[&](auto tick,auto frame) {
@@ -603,8 +701,8 @@ bool LaunchMidiTrack::render(const LaunchBlock& block, const LaunchSection& sect
                 for (const auto range : voice.note.expression) {
                     if (!range.count) continue;
                     const auto points = expression.subspan(range.first,range.count);
-                    const auto knot = nextKnot(points,projection,cursor,voice.note.start);
-                    if (knot != points.end()) sample = std::min(sample,projection.sample(voice.note.start+knot->tick));
+                    const auto knot = nextKnot(points,projection,cursor,voice.played.start);
+                    if (knot != points.end()) sample = std::min(sample,projection.sample(voice.played.start+knot->tick));
                 }
             }
         }
@@ -622,7 +720,16 @@ bool LaunchMidiTrack::render(const LaunchBlock& block, const LaunchSection& sect
                 continue;
             for (auto& voice : active_) {
                 if (voice.runtimeId && !voice.releasing && voice.index == edge->note &&
-                    !stop(voice, out, offset)) {
+                    voice.played.end == edge->tick && !stop(voice, out, offset)) {
+                    clip_ = 0;
+                    return false;
+                }
+            }
+        }
+        if (!moving) {
+            for (auto& voice : active_) {
+                if (voice.runtimeId && !voice.releasing && voice.played.end != voice.note.end &&
+                    projection.sample(voice.played.end) == sample && !stop(voice, out, offset)) {
                     clip_ = 0;
                     return false;
                 }
@@ -632,9 +739,11 @@ bool LaunchMidiTrack::render(const LaunchBlock& block, const LaunchSection& sect
             (sample == controllerSample || next != item) && (sample != first || !controlsAtFirst))
             emitControllers(sample,offset);
         for (auto edge = item; edge != next; ++edge) {
-            if (edge->start && (!restart || edge->tick >= section.sourceTick) &&
-                edge->tick < section.endSourceTick && projection.sample(clip->notes_[edge->note].end) > sample)
-                start(*clip, edge->note, velocity, out, offset, ids);
+            if (!edge->start || (restart && edge->tick < section.sourceTick) || edge->tick >= section.endSourceTick)
+                continue;
+            const auto played = attackAt(edge->note);
+            if (projection.sample(played.end) > sample)
+                start(*clip, edge->note, played, velocity, out, offset, ids);
         }
         if (!expression.empty() && !expressionBlocked) {
             const auto owed = std::count_if(active_.begin(),active_.end(),
@@ -646,21 +755,21 @@ bool LaunchMidiTrack::render(const LaunchBlock& block, const LaunchSection& sect
             for (auto& voice : active_) {
                 if (!voice.runtimeId || voice.releasing || !voice.note.expressionIdentity) continue;
                 const auto fresh = voice.expressionFresh;
-                const auto visibleStart = std::max(section.sourceTick,voice.note.start);
-                const auto startsHere = projection.sample(voice.note.start) == sample;
+                const auto visibleStart = std::max(section.sourceTick,voice.played.start);
+                const auto startsHere = projection.sample(voice.played.start) == sample;
                 const auto noteTick = fresh && (sample == first || startsHere)
-                    ? static_cast<double>(visibleStart - voice.note.start)
-                    : block.notePositionAtSample ? notePosition.relativeTo(projection.phase, voice.note.start)
-                    : fallbackTick - static_cast<double>(voice.note.start);
+                    ? static_cast<double>(visibleStart - voice.played.start)
+                    : block.notePositionAtSample ? notePosition.relativeTo(projection.phase, voice.played.start)
+                    : fallbackTick - static_cast<double>(voice.played.start);
                 voice.expressionFresh = false;
                 for (std::size_t d = 0; d < voice.note.expression.size(); ++d) {
                     const auto range = voice.note.expression[d];
                     if (!range.count) continue;
                     const auto points = expression.subspan(range.first,range.count);
-                    const auto knot = nextKnot(points,projection,sample,voice.note.start);
-                    const bool atKnot = knot != points.end() && projection.sample(voice.note.start+knot->tick) == sample;
+                    const auto knot = nextKnot(points,projection,sample,voice.played.start);
+                    const bool atKnot = knot != points.end() && projection.sample(voice.played.start+knot->tick) == sample;
                     if (!fresh && !atKnot && sample % expressionStep != 0) continue;
-                    const auto value = valueAt(points,projection,sample,voice.note.start,
+                    const auto value = valueAt(points,projection,sample,voice.played.start,
                         noteTick,visibleStart) + (d==0 ? voice.note.tuning/100.0 : 0.0);
                     if (voice.expressionSent[d] && voice.expressionValue[d] == value) continue;
                     if (out.capacity()-out.size() <= owed) {

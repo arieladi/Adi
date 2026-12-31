@@ -17,12 +17,21 @@
 
 #include "adi/engine/input_loss.hpp"
 #include <bit>
+#include <cmath>
 #include <cstdint>
 
 namespace adi::engine {
 
 struct TransportInfo;
 struct MidiHardwareSink;
+
+// ADR-0157. Check the driver's actual format before preparing playback or accepting a device.
+[[nodiscard]] inline bool supportedDeviceRate(double rate) noexcept {
+    return rate >= 44100. && rate <= 768000. && std::floor(rate) == rate;
+}
+[[nodiscard]] constexpr bool supportedDeviceBuffer(std::int32_t frames) noexcept {
+    return frames > 0 && frames <= 4096;
+}
 
 /// What the graph's buffers hold and its nodes process (ADR-0207 d2): the
 /// Processing Precision switch on the Audio page. 32 is Live's scheme, the

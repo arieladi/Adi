@@ -3,6 +3,7 @@
 // No native window, desktop input, audio device or reference plug-in is used.
 #include "../src/juce/ui_shell.hpp"
 #include "adi/ui/project_document.hpp"
+#include "adi/history.hpp"
 #include "juce/builtin_host.hpp"
 #include <cmath>
 #include "temp_directory.hpp"
@@ -157,6 +158,20 @@ void plottedGestures(AppCommands &commands, const std::filesystem::path &directo
         if (event == engine::ParameterPairEvent::Value) ++pairValueMoves;
         return doc->parameterPairGestureExpected(id, values, event, found->runtime, found->instance, pairOwner);
     };
+    for (const auto handle : {gain, frequency, point}) {
+        const auto head = History(doc->store()).head();
+        check(card.pressEqGraph(handle) && card.dragEqHandle(handle.translated(20.f, -12.f)) &&
+                  (std::abs(real("38") - 1000.) > .01 || std::abs(real("39")) > .001),
+              "each EQ handle previews at least one real parameter");
+        check(card.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) && !pairOwner &&
+                  std::abs(real("38") - 1000.) < .01 && std::abs(real("39")) < .001,
+              "Escape restores both coordinates on single and paired EQ handles");
+        check(!card.dragEqHandle(handle.translated(30.f, -16.f)), "no EQ move after Escape");
+        card.releaseEqHandle();
+        check(History(doc->store()).head() == head && std::abs(real("38") - 1000.) < .01 &&
+                  std::abs(real("39")) < .001, "late EQ release writes no parameter or Undo step");
+    }
+    pairValueMoves = 0;
     check(card.pressEqGraph(point) && pairOwner &&
               card.dragEqHandle(point.translated(20.f, -12.f)),
           "dragging the band itself previews Frequency and Gain under one owner");
@@ -283,8 +298,8 @@ void exercise(AppCommands &commands, const std::filesystem::path &directory) {
     const auto delayed = control->parameterGesture;
     control->slider.onDragStart(); control->slider.setValue(.6, juce::sendNotificationSync);
     panel->chooseFunctionBand(0);
-    check(events.size() == 3 && events.back().parameter == "band-23-0" && events.back().kind == engine::ParamEventKind::End &&
-              events.back().value == .6, "band selection ends the exact held parameter at its last accepted value");
+    check(events.size() == 3 && events.back().parameter == "band-23-0" && events.back().kind == engine::ParamEventKind::Cancel &&
+              events.back().value == .6, "band selection cancels the exact held parameter at its last accepted value");
     check(!delayed("band-23-0", engine::ParamEventKind::Value, .9), "a disposed band control cannot resume a delayed value");
     panel->chooseFunctionBand(23); control = findControl("band-23-0");
     control->slider.onDragStart();
@@ -338,7 +353,7 @@ void exercise(AppCommands &commands, const std::filesystem::path &directory) {
     events.clear(); control = findControl("band-23-25"); control->slider.onDragStart();
     publication = std::make_shared<ParameterPublication>(*publication);
     std::reverse(publication->begin(), publication->end()); strip.frame(2);
-    check(strip.panels.front().get() == panel && events.size() == 2 && events.back().kind == engine::ParamEventKind::End &&
+    check(strip.panels.front().get() == panel && events.size() == 2 && events.back().kind == engine::ParamEventKind::Cancel &&
               events.back().parameter == "band-23-25" && events.back().instance == 91,
           "chain reorder keeps selection and closes the exact retained edit owner");
     check(panel->selectedFunctionBand() == 23 && panel->selectedFunctionSection() == "detector" && actions == 0,
@@ -365,13 +380,13 @@ void groupSelections(AppCommands &commands, const std::filesystem::path &directo
     strip.targetCurrent = [&](std::int64_t id, const engine::DeviceRuntimeToken &, std::uint64_t instance) {
         return publication->front().id == id && publication->front().instance == instance;
     };
-    std::vector<Event> events; int actions = 0; bool changePageOnEnd = false;
+    std::vector<Event> events; int actions = 0; bool changePageOnCancel = false;
     DevicePanelView *panel = nullptr;
     strip.guardedGesture = [&](std::int64_t id, const std::string &parameter, engine::ParamEventKind kind,
                                 double value, const engine::DeviceRuntimeToken &, std::uint64_t instance) {
         events.push_back({id, parameter, kind, value, instance});
-        if (changePageOnEnd && kind == engine::ParamEventKind::End) {
-            changePageOnEnd = false; panel->chooseParameterPage("eq");
+        if (changePageOnCancel && kind == engine::ParamEventKind::Cancel) {
+            changePageOnCancel = false; panel->chooseParameterPage("eq");
         }
         return true;
     };
@@ -408,9 +423,9 @@ void groupSelections(AppCommands &commands, const std::filesystem::path &directo
     held->slider.onDragStart(); held->slider.setValue(.7, juce::sendNotificationSync);
     panel->chooseParameterPage("carve");
     check(events.size() == 3 && events.back().parameter == "node-9-threshold" &&
-          events.back().kind == engine::ParamEventKind::End && events.back().value == .7 &&
+          events.back().kind == engine::ParamEventKind::Cancel && events.back().value == .7 &&
           !late("node-9-threshold", engine::ParamEventKind::Value, .9),
-          "group change ends the exact held node and rejects a delayed disposed-control value");
+          "group change cancels the exact held node and rejects a delayed disposed-control value");
     events.clear(); panel->chooseParameterPage("focus"); panel->chooseFunctionSection("global");
     check(panel->controls.size() == 1 && find("focus-wet") && !panel->functionBand.isEnabled(),
           "global Focus fields use their own section and disable the irrelevant node selector");
@@ -441,10 +456,10 @@ void groupSelections(AppCommands &commands, const std::filesystem::path &directo
     check(panel->chooseParameterPage("focus") && panel->selectedFunctionBand() == 9 && panel->selectedFunctionSection() == "detector" &&
           panel->parameterPageUnavailableReason().empty() && panel->controls.size() == 1 && find("node-9-threshold"),
           "same-runtime metadata return restores the retained Focus selection");
-    events.clear(); find("node-9-threshold")->slider.onDragStart(); changePageOnEnd = true;
+    events.clear(); find("node-9-threshold")->slider.onDragStart(); changePageOnCancel = true;
     check(!panel->chooseFunctionBand(0) && panel->selectedParameterPage() == "eq" && panel->selectedFunctionBand() == 23 &&
-          panel->selectedFunctionSection() == "spectral" && events.size() == 2 && events.back().kind == engine::ParamEventKind::End,
-          "an End callback changing groups cannot apply the old node request to another group's selection");
+          panel->selectedFunctionSection() == "spectral" && events.size() == 2 && events.back().kind == engine::ParamEventKind::Cancel,
+          "a Cancel callback changing groups cannot apply the old node request to another group's selection");
     peer.removeChildComponent(&root); peer.removeFromDesktop();
 }
 void destructionDuringSelection(AppCommands &commands, const std::filesystem::path &directory, int action) {
@@ -463,7 +478,7 @@ void destructionDuringSelection(AppCommands &commands, const std::filesystem::pa
     strip->guardedGesture = [&](std::int64_t, const std::string &, engine::ParamEventKind kind,
                                  double, const engine::DeviceRuntimeToken &, std::uint64_t) {
         if (kind == engine::ParamEventKind::Begin) ++begins;
-        if (kind == engine::ParamEventKind::End) { ++ends; if (destroy) root.reset(); }
+        if (kind == engine::ParamEventKind::Cancel) { ++ends; if (destroy) root.reset(); }
         return true;
     };
     strip->frame(2); auto *panel = strip->panels.front().get();
@@ -472,7 +487,7 @@ void destructionDuringSelection(AppCommands &commands, const std::filesystem::pa
     const bool changed = action == 0 ? panel->chooseParameterPage("carve") :
                          action == 1 ? panel->chooseFunctionBand(0) : panel->chooseFunctionSection("detector");
     check(!changed && !root && !observed && begins == 1 && ends == 1,
-          "group, node and section selection stop safely when held End destroys their complete owner");
+          "group, node and section selection stop safely when held Cancel destroys their complete owner");
     peer.removeFromDesktop();
 }
 void destructionDuringFrame(AppCommands &commands, const std::filesystem::path &directory, bool reorder) {
@@ -500,7 +515,7 @@ void destructionDuringFrame(AppCommands &commands, const std::filesystem::path &
     strip->guardedGesture = [&](std::int64_t, const std::string &, engine::ParamEventKind kind,
                                  double, const engine::DeviceRuntimeToken &, std::uint64_t) {
         if (kind == engine::ParamEventKind::Begin) ++begins;
-        if (kind == engine::ParamEventKind::End) {
+        if (kind == engine::ParamEventKind::Cancel) {
             ++ends;
             if (destroy) root.reset();
         }
@@ -514,10 +529,10 @@ void destructionDuringFrame(AppCommands &commands, const std::filesystem::path &
     publication = std::make_shared<ParameterPublication>(*publication);
     if (reorder) std::reverse(publication->begin(), publication->end());
     else std::erase_if(publication->front().records, [](const auto &record) { return record.id == "band-0-0"; });
-    strip->frame(2); // End destroys root/strip synchronously inside this frame.
+    strip->frame(2); // Cancel destroys root/strip synchronously inside this frame.
     check(!root && !observed && ends == 1 && begins == 1,
-          reorder ? "reconciliation End can destroy the strip without local panels or a post-callback dereference"
-                  : "presentation-rebuild End can destroy the strip without resuming the outer frame");
+          reorder ? "reconciliation Cancel can destroy the strip without local panels or a post-callback dereference"
+                  : "presentation-rebuild Cancel can destroy the strip without resuming the outer frame");
     peer.removeFromDesktop();
 }
 } // namespace
