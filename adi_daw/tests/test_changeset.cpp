@@ -161,6 +161,7 @@ void testGuardrails() {
                                  })}});
     for (const auto& edit : {op("marker.setPrompt", {{"id", 1}, {"text", "New prompt"}}),
                             op("marker.create", {{"id", 2}, {"pos", 0}, {"prompt", "New prompt"}}),
+                            op("marker.delete", {{"id", 1}}),
                             splice, spliceDelete}) {
         auto markerEdit = begin(*f.store, "write a prompt", "m", kT0);
         markerEdit.ops.push_back(edit);
@@ -195,6 +196,16 @@ void testGuardrails() {
         check(applied.refusal == Refusal::OpNotAllowed && journal.headSeq() == markerHead,
               internalEdit.opType + " cannot commit from an agent");
     }
+    check(journal.commit(op("marker.create", {{"id", 3}, {"pos", 960}, {"note", "Plain note"}})).ok,
+          "seed marker without a prompt");
+    {
+        auto deletePlain = begin(*f.store, "remove plain marker", "m", kT0);
+        deletePlain.ops.push_back(op("marker.delete", {{"id", 3}}));
+        check(preview(*f.store, deletePlain).ok && apply(*f.store, deletePlain).ok,
+              "marker.delete remains allowed when the marker has an empty prompt");
+    }
+    check(edit::row(f.db(), "marker_details", 1) == markerBefore,
+          "the prompted marker survived after deleting the plain marker");
 
     const auto baselineOps = count(*f.store, "SELECT COUNT(*) FROM ops");
     Changeset empty = begin(*f.store, "nothing", "m", kT0);

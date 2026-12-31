@@ -332,6 +332,26 @@ std::string range(std::size_t start, std::size_t count) {
                       : std::to_string(first) + "," + std::to_string(count);
 }
 
+bool deletesNonemptyMarkerPrompt(Store& store, const Changeset& cs) {
+    if (std::none_of(cs.ops.begin(), cs.ops.end(), [](const OpRequest& op) {
+            return op.opType == "marker.delete";
+        })) return false;
+    auto& db = store.db();
+    if (!db.tableExists("marker_details")) return false;
+    SQLite::Statement query(db, "SELECT 1 FROM marker_details WHERE marker_id = ? AND length(CAST(prompt AS BLOB)) > 0");
+    for (const auto& q : cs.ops) {
+        if (q.opType != "marker.delete") continue;
+        const auto id = q.payload.find("id");
+        if (id == q.payload.end()) continue;
+        const auto markerId = int64Of(*id);
+        if (!markerId) continue;
+        query.reset();
+        query.bind(1, *markerId);
+        if (query.executeStep()) return true;
+    }
+    return false;
+}
+
 void dropReadTransactionNote(rows::Model& m) {
     // readModel opens its own read transaction; inside the preview's
     // transaction that is refused and noted, and harmless -- it reads the
@@ -437,6 +457,11 @@ Preview preview(Store& store, const Changeset& cs, const Limits& limits,
         return p;
     }
     if ((p.refusal = checkHead(store, cs, p.error)) != Refusal::None) return p;
+    if (deletesNonemptyMarkerPrompt(store, cs)) {
+        p.refusal = Refusal::OpNotAllowed;
+        p.error = "the agent may not delete a marker that holds a prompt";
+        return p;
+    }
 
     p.textBefore = textproj::projectStore(store).text;
 
@@ -516,6 +541,11 @@ ApplyResult apply(Store& store, const Changeset& cs, const Limits& limits,
             r.refusal = Refusal::NoRequestTable;
             r.error = "this file has no agent_requests table (schema 1.4); open it for "
                       "writing to upgrade it";
+            return r;
+        }
+        if (deletesNonemptyMarkerPrompt(store, cs)) {
+            r.refusal = Refusal::OpNotAllowed;
+            r.error = "the agent may not delete a marker that holds a prompt";
             return r;
         }
 
