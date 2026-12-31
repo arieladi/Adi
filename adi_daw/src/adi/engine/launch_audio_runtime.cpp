@@ -1001,6 +1001,24 @@ std::span<const LaunchRenderSlice> LaunchAudioRuntime::sectionsFor(std::int64_t 
                                : std::span<const LaunchRenderSlice>{ranges.midi.data(), ranges.midiSize};
 }
 
+LaunchAudioRuntime::MonitorSpan LaunchAudioRuntime::monitorSpan(std::int64_t track,
+                                                               std::int32_t offset) const noexcept {
+    constexpr MonitorSpan rest{AudioState::Arrangement, std::numeric_limits<std::int32_t>::max()};
+    if (!active_ || tracks_.empty()) return rest;
+    const auto* ids = tracks_.data();
+    const auto* end = ids + tracks_.size();
+    const auto* found = std::lower_bound(ids, end, track);
+    if (found == end || *found != track) return rest;
+    const auto& ranges = ranges_.data()[found - ids];
+    if (ranges.size == 0) return rest;
+    const auto* stop = ranges.items.data() + ranges.size;
+    const auto* range = std::upper_bound(ranges.items.data(), stop, offset,
+        [](std::int32_t at, const Range& item) { return at < item.offset + item.frames; });
+    if (range == stop) return rest;
+    if (offset < range->offset) return {AudioState::Arrangement, range->offset};
+    return {range->pcm ? AudioState::Clip : AudioState::Silence, range->offset + range->frames};
+}
+
 std::int32_t LaunchAudioRuntime::latencyForTrack(std::int64_t track) const noexcept {
     const auto forBank = [track](const LaunchAudioProject& bank) {
         const auto slots = bank.view().slots;

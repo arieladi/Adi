@@ -286,6 +286,13 @@ public:
     [[nodiscard]] bool dropsPinnedPages(const LaunchAudioRuntime* after, std::int64_t sample,
                                         std::int64_t track, std::int64_t clip, bool retainedOnly = false) const noexcept;
     [[nodiscard]] std::span<const LaunchRenderSlice> sectionsFor(std::int64_t track) const noexcept;
+    enum class AudioState : std::uint8_t { Arrangement, Clip, Silence };
+    struct MonitorSpan {
+        AudioState state = AudioState::Arrangement;
+        std::int32_t endOffset = 0;
+    };
+    /// Monitor Auto can reuse the answer to the next boundary in this block.
+    [[nodiscard]] MonitorSpan monitorSpan(std::int64_t track, std::int32_t offset) const noexcept;
 
 private:
     friend class LaunchAudioDriver;

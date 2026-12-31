@@ -234,9 +234,10 @@ struct Session::InputMonitors {
     public:
         Source(const InputMonitors& owner, const Transport& transport,
                const std::span<const std::int64_t>& recordingTracks, std::int64_t track,
-               std::optional<std::array<std::int32_t, 2>> sourceChannels, std::vector<ClipPlayback::SampleRange> ranges)
+               std::optional<std::array<std::int32_t, 2>> sourceChannels, std::vector<ClipPlayback::SampleRange> ranges,
+               const LaunchAudioRuntime* launchAudio = nullptr)
             : owner_(owner), transport_(transport), recordingTracks_(recordingTracks), track_(track),
-              channels_(sourceChannels), ranges_(std::move(ranges)) {
+              channels_(sourceChannels), ranges_(std::move(ranges)), launchAudio_(launchAudio) {
             std::sort(ranges_.begin(), ranges_.end());
             std::size_t count = 0;
             for (const auto& range : ranges_) {
@@ -261,6 +262,7 @@ struct Session::InputMonitors {
         std::int64_t track_;
         std::optional<std::array<std::int32_t, 2>> channels_;
         std::vector<ClipPlayback::SampleRange> ranges_;
+        const LaunchAudioRuntime* launchAudio_ = nullptr;
 
         template <class Sample>
         void copy(const NodeIo& io, const Sample* const* tapped, Sample* const* out) noexcept {
@@ -281,7 +283,7 @@ struct Session::InputMonitors {
                     std::fill_n(output, io.frames, Sample{});
                 }
             }
-            if (ranges_.empty() || !transport_.playing())
+            if ((ranges_.empty() && !launchAudio_) || !transport_.playing())
                 return;
             if (!recordingTracks_.empty()) {
                 const auto* first = recordingTracks_.data();
@@ -289,12 +291,20 @@ struct Session::InputMonitors {
                     return;
             }
             const auto* begin = ranges_.data();
-            const auto* end = begin + ranges_.size();
+            const auto* end = ranges_.empty() ? begin : begin + ranges_.size();
+            LaunchAudioRuntime::MonitorSpan span;
             for (std::int32_t i = io.blockOffset; i < io.blockOffset + io.frames; ++i) {
-                const auto sample = transport_.sampleAt(i);
-                const auto* after = std::upper_bound(begin, end, sample,
-                    [](std::int64_t at, const ClipPlayback::SampleRange& range) { return at < range.first; });
-                if (after != begin && sample < (after-1)->second)
+                if (launchAudio_ && i >= span.endOffset)
+                    span = launchAudio_->monitorSpan(track_, i);
+                if (span.state == LaunchAudioRuntime::AudioState::Silence) continue;
+                bool muted = span.state == LaunchAudioRuntime::AudioState::Clip;
+                if (!muted && begin != end) {
+                    const auto sample = transport_.sampleAt(i);
+                    const auto* after = std::upper_bound(begin, end, sample,
+                        [](std::int64_t at, const ClipPlayback::SampleRange& range) { return at < range.first; });
+                    muted = after != begin && sample < (after-1)->second;
+                }
+                if (muted)
                     for (std::int32_t c = 0; c < io.channels; ++c)
                         if (out[c]) out[c][i] = Sample{};
             }
@@ -1905,7 +1915,8 @@ void Session::prepareInputMonitors(TimingView& timing, const rows::Model& model,
         if (!timing.inputMonitors) timing.inputMonitors = std::make_shared<InputMonitors>();
         auto ranges = armedAuto ? clips.arrangementRanges(track.id) : std::vector<ClipPlayback::SampleRange>{};
         timing.inputMonitors->tracks.emplace(track.id, std::make_unique<InputMonitors::Source>(
-            *timing.inputMonitors, transport_, recordingAudioTracks_, track.id, channels, std::move(ranges)));
+            *timing.inputMonitors, transport_, recordingAudioTracks_, track.id, channels, std::move(ranges),
+            armedAuto ? timing.launchAudio.get() : nullptr));
         if (inputOnly) clips.useMonitoredInput(track.id);
     }
 }
@@ -2630,8 +2641,8 @@ bool Session::rebuild() {
                 spec_.channels, spec_.maxFrames, spec_.progressiveDecoder, spec_.synchronousClipReads,
                 ClipPlayback::WarpPlayback::Streaming, true); // Auto Fades in playback and every render
         }
-        prepareInputMonitors(*timing, model_, *nextClips);
         prepareLaunchAudio(*timing, model_, *nextClips);
+        prepareInputMonitors(*timing, model_, *nextClips);
     } catch (const std::exception& e) { error_ = e.what(); return false; }
     // ADR-0164: the automation this graph plays, bound to strips, less every
     // lane the user overrode. An override of a lane that is gone goes with it.

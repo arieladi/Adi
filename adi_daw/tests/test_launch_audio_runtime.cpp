@@ -6,6 +6,7 @@
 #include "adi/audio/io_audit.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/blob.hpp"
+#include "adi/engine/audio_recording.hpp"
 #include "adi/engine/graph.hpp"
 #include "adi/engine/launch_audio_runtime.hpp"
 #include "adi/engine/transport.hpp"
@@ -17,9 +18,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
+#include <thread>
 
 namespace {
 std::atomic<unsigned> allocations{0}, releases{0};
@@ -527,6 +530,80 @@ void fadeOldBankOnSameSampleStop() {
         "coincident stop wins without retaining or relaunching the run");
     require(frameMatches(fixture.output[0], oldBankValue(256)), "fade at the stop starts from the last playing bank and its original source frame");
 }
+
+void monitorAutoAndRecordingWithSession() {
+    Fixture fixture(LaunchQuantization::None);
+    fixture.store->db().exec("UPDATE tracks SET monitor_mode=2,record_armed=1 WHERE id IN (1,2)");
+    Session session;
+    fixture.load(session, Precision::Float32, true);
+    const std::array monitorInputs{RecordingTarget{trackOne, {0}}, RecordingTarget{trackTwo, {1}}};
+    require(session.setAudioMonitorInputs(monitorInputs), "bind live inputs to armed Monitor Auto tracks");
+    session.transport().play();
+
+    std::int64_t stream = 0;
+    std::array<float, blockFrames> inOne{}, inTwo{};
+    inOne.fill(0.5f);
+    inTwo.fill(0.0625f);
+    const float* inputs[]{inOne.data(), inTwo.data()};
+    bool matched = true;
+    const auto renderAndCheck = [&](std::int32_t size, float expected, const char* label) {
+        require(session.clips()->prime(), "prime Arrangement audio for monitor test");
+        std::array<float, 2 * blockFrames> pcm{};
+        float* out[]{pcm.data(), pcm.data() + blockFrames};
+        AudioIo io{out, inputs, 2, 2, size, stream};
+        { const audio::CallbackScope callback; session.process(io); }
+        stream += size;
+        for (std::int32_t i = 0; i < size; ++i) {
+            const auto idx = static_cast<std::size_t>(i);
+            if (std::abs(pcm[idx] - expected) > 1e-6f ||
+                std::abs(pcm[static_cast<std::size_t>(blockFrames) + idx] - expected) > 1e-6f) {
+                std::fprintf(stderr, "%s at %d, expected %.5f, got %.5f and %.5f\n",
+                             label, i, expected, pcm[idx], pcm[static_cast<std::size_t>(blockFrames) + idx]);
+                matched = false;
+                break;
+            }
+        }
+    };
+
+    // Track 1 has Arrangement (0.125) and Track 2 is empty -> Monitor Auto hears Track 1 Arrangement + Track 2 input.
+    renderAndCheck(64, 0.125f + 0.0625f, "baseline Arrangement plus empty-track Monitor Auto input");
+
+    // Playing Scene 1 plays Session clips on both Track 1 (0.25) and Track 2 (0.125): Monitor Auto must mute live input on Track 2 too.
+    require(session.postLaunchGesture(std::array{Fixture::scene(sceneOne)}), "launch Scene 1 on armed Monitor Auto tracks");
+    renderAndCheck(64, 0.25f + 0.125f, "Monitor Auto must mute live input while a Session clip plays on a track without Arrangement clips");
+
+    // Stopping Track 1 in Session leaves Track 1 silent over its Arrangement clip: Monitor Auto must let Track 1 live input (0.5) pass.
+    LaunchRequest stopOne;
+    stopOne.kind = LaunchRequestKind::StopTrack;
+    stopOne.track = trackOne;
+    stopOne.incarnation = incarnation;
+    require(session.postLaunchGesture(std::array{stopOne}), "stop Track 1 in Session over its Arrangement clip");
+    renderAndCheck(64, 0.5f + 0.125f, "Monitor Auto must pass live input when Session stops a track over an Arrangement clip");
+
+    // Starting Arrangement recording on both tracks while Track 2 still plays its Session clip must mute Session audio and monitor only live inputs.
+    AudioRecordingSpec recSpec;
+    recSpec.workFolder = fixture.folder.path();
+    recSpec.sampleRate = rate;
+    recSpec.maxFrames = static_cast<std::uint32_t>(blockFrames);
+    recSpec.ringFrames = 4096;
+    recSpec.targets = {{trackOne, {0}}, {trackTwo, {1}}};
+    std::string error;
+    require(session.startRecording(recSpec, error), "start Arrangement recording on armed Session tracks");
+    renderAndCheck(64, 0.5f + 0.0625f, "Arrangement recording must suppress Session audio playback on armed tracks");
+    session.recording().stop();
+    renderAndCheck(64, 0.5f + 0.125f, "stopping recording restores Session audio playback cleanly");
+    bool discarded = false;
+    for (int attempt = 0; attempt < 5000; ++attempt) {
+        if (auto taken = session.recording().poll()) {
+            (void)taken->discard();
+            discarded = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    require(discarded, "recording finishes and discards cleanly after stop");
+    require(matched, "Monitor Auto chooses the right source in every block");
+}
 } // namespace
 
 int main() {
@@ -543,6 +620,7 @@ int main() {
         renderAcrossPriorStep();
         fadeOldBankOnSameSampleStop();
         auditedStops();
+        monitorAutoAndRecordingWithSession();
         rejectsDuplicateSlotClip(fixture);
         require(allocations == 0 && releases == 0 && audio::callbackFileIo == io,
                 "Session launch callbacks allocate, release and read no files");

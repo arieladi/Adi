@@ -1429,10 +1429,15 @@ public:
         launchWide.resize(samples);
         launchReplaces.resize(static_cast<std::size_t>(maxFrames));
     }
+    [[nodiscard]] bool isRecording() const noexcept {
+        return recordingTracks && !recordingTracks->empty() &&
+            std::binary_search(recordingTracks->data(), recordingTracks->data() + recordingTracks->size(), track);
+    }
     void process(const NodeIo& io) noexcept override {
-        if(io.wide()) play<double>(io,io.out64);
-        else play<float>(io,io.out);
-        if (!launchAudio) return;
+        const bool recording = isRecording();
+        if(io.wide()) play<double>(io,io.out64,recording);
+        else play<float>(io,io.out,recording);
+        if (!launchAudio || recording) return;
         if (!launchDelay) {
             launchAudio->overlay(track, io);
         } else if (io.channels == channels && io.blockOffset >= 0 && io.frames >= 0 &&
@@ -1459,12 +1464,10 @@ public:
         launchDelay->mix(transport, io.blockOffset, io.frames, channelsOut.data(), launchReplaces.data(), output);
     }
     template <typename T>
-    void play(const NodeIo& io, T* const* out) noexcept {
+    void play(const NodeIo& io, T* const* out, bool recording) noexcept {
         SnapshotPublisher<PitchComparison>::AudioRead comparison(pitchComparisons);
         const auto* activeComparison = io.exporting ? nullptr : comparison.get();
         for(std::int32_t c=0;c<io.channels;++c) std::fill_n(out[c]+io.blockOffset,io.frames,T{0});
-        const bool recording = recordingTracks && !recordingTracks->empty() &&
-            std::binary_search(recordingTracks->data(), recordingTracks->data() + recordingTracks->size(), track);
         if(!transport.playing() || recording || (!clips.empty() && clips.front()->monitorInputOnly)){
             if(io.blockOffset==0) {
                 // Keep looking ahead while output is suppressed so playback can resume.
