@@ -628,7 +628,7 @@ class ClipSourceMap {
     }
     bool streamsLoop(const engine::ClipNode &clip, std::span<const WarpMarker> map, double outputRate) const {
         const auto mode = audio::parseWarpMode(audio_.warpMode);
-        if (!mode)
+        if (!mode || (audio_.hasPitchEdits && *mode != audio::WarpMode::RePitch))
             return false;
         if (*mode == audio::WarpMode::Beats || *mode == audio::WarpMode::Texture || *mode == audio::WarpMode::RePitch)
             return audio_.formantShift == 0.;
