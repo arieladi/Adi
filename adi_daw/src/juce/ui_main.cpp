@@ -4050,6 +4050,14 @@ class AdiApplication final : public juce::JUCEApplication,
             root_->say(error.toStdString());
         applyInputChannels();
     }
+    void selectPlatformAudioDriver() {
+#if JUCE_LINUX
+        // Use the same preference and fallback on startup and with the engine off.
+        (void)selectDefaultAudioDriver(manager_, settings_->get("audio.linuxBackend").get<std::string>());
+#else
+        (void)selectDefaultAudioDriver(manager_);
+#endif
+    }
     void attachAudio() {
         const auto setup = audioStartupSetup(*settings_);
         const auto requested = audioStartupDriver(*settings_);
@@ -4073,12 +4081,8 @@ class AdiApplication final : public juce::JUCEApplication,
             root_->say(std::move(message));
         };
         const bool matched = requested.empty() || selectAudioDriver(manager_, requested);
-#if JUCE_LINUX
-        // Prefer PipeWire/JACK on a fresh installation, with ALSA still available
-        // when the server is absent or its outputs will not open.
         if (requested.empty())
-            (void)selectAudioDriver(manager_, settings_->get("audio.linuxBackend").get<std::string>());
-#endif
+            selectPlatformAudioDriver();
         // SC-375: a driver or device that will not open is said, and the rest goes on: the callback below
         // is attached whatever opened, so a device chosen afterwards in Settings plays at once. Returning
         // here left it unattached, and a device chosen later opened, showed its latency and stayed
@@ -6019,6 +6023,29 @@ class AdiApplication final : public juce::JUCEApplication,
                         if (juce::JUCEApplicationBase::getInstance() == this && midiPorts_)
                             midiPorts_->refresh();
                     });
+                };
+                settingsWindow_->panel().canRestoreAudioDefaults = [this](std::string &why) {
+                    if (audioExport_ || (document_ && (document_->recording() || document_->landingTake()))) {
+                        why = "Stop recording or export before restoring Audio defaults.";
+                        report(why);
+                        return false;
+                    }
+                    return true;
+                };
+                settingsWindow_->panel().onRestoreAudioDefaults = [this] {
+                    if (noAudio_)
+                        return;
+                    userChoseDevice_ = true;
+                    holdingDevice_ = false;
+                    systemRecordingInput_ = true;
+                    if (root_)
+                        root_->status.setAudioDeviceProblem({});
+                    if (audioEngineOff_) {
+                        selectPlatformAudioDriver();
+                        return;
+                    }
+                    detachAudio();
+                    attachAudio();
                 };
             }
             // A test launch's Settings window (--smoke-settings) shows without the foreground too (WTS-01).

@@ -231,7 +231,7 @@ std::string audioStartupDriver(const settings::AppSettings &store) {
 #endif
     return store.get("audio.driverType").get<std::string>();
 }
-bool selectAudioDriver(juce::AudioDeviceManager &manager, const std::string &choice) {
+static juce::AudioIODeviceType *availableDriver(juce::AudioDeviceManager &manager, const std::string &choice) {
     for (auto *type : manager.getAvailableDeviceTypes()) {
         const auto name = type->getTypeName();
         if (!settings::driverSettingNames(choice, name.toStdString()))
@@ -242,11 +242,33 @@ bool selectAudioDriver(juce::AudioDeviceManager &manager, const std::string &cho
         // different type if this one had no devices and save that over the choice.
         if ((name == "JACK" || name == "ALSA") && type->getDeviceNames(false).isEmpty() &&
             type->getDeviceNames(true).isEmpty())
-            return false;
-        manager.setCurrentAudioDeviceType(name, true);
-        return true;
+            return nullptr;
+        return type;
     }
-    return false;
+    return nullptr;
+}
+bool selectAudioDriver(juce::AudioDeviceManager &manager, const std::string &choice) {
+    const auto *type = availableDriver(manager, choice);
+    if (!type)
+        return false;
+    manager.setCurrentAudioDeviceType(type->getTypeName(), true);
+    return true;
+}
+bool selectDefaultAudioDriver(juce::AudioDeviceManager &manager, const std::string &preferred) {
+    auto *type = preferred.empty() ? nullptr : availableDriver(manager, preferred);
+    if (!type)
+        for (auto *candidate : manager.getAvailableDeviceTypes())
+            if (!candidate->getDeviceNames(false).isEmpty() || !candidate->getDeviceNames(true).isEmpty()) {
+                type = candidate;
+                break;
+            }
+    if (!type)
+        return false;
+    // setCurrentAudioDeviceType restores the last setup for that type, even
+    // with zero channels requested. Select just the type, with no device names.
+    juce::XmlElement closed("DEVICESETUP");
+    closed.setAttribute("deviceType", type->getTypeName());
+    return manager.initialise(0, 0, &closed, false).isEmpty();
 }
 juce::AudioDeviceManager::AudioDeviceSetup audioStartupSetup(const settings::AppSettings &store) {
     juce::AudioDeviceManager::AudioDeviceSetup setup;

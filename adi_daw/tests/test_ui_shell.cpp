@@ -59028,6 +59028,7 @@ struct ListedAudioType final : juce::AudioIODeviceType {
     double nativeRate = 48000.;
     bool reportsInactiveInputs = false, requireSafeBufferRetry = false, combinedDevice = false;
     int inputAttempts = 0;
+    int deviceCreations = 0;
     int defaultIn;
     bool refused, held; // held: every output is in use by another program (SC-375, the walk's A35)
     juce::String nextOutput;
@@ -59042,6 +59043,7 @@ struct ListedAudioType final : juce::AudioIODeviceType {
     }
     bool hasSeparateInputsAndOutputs() const override { return !combinedDevice; }
     juce::AudioIODevice *createDevice(const juce::String &out, const juce::String &in) override {
+        ++deviceCreations;
         if (in.isNotEmpty())
             ++inputAttempts;
         return new Device(out, in, refused, held || (unavailableOutput.isNotEmpty() && out == unavailableOutput),
@@ -59165,6 +59167,105 @@ void releaseBackgroundAudio(const std::filesystem::path &dir) {
     check(update(true, false).isEmpty() && !open(),
           "SC-08: no repeated reopen attempts or opening a device we did not release");
 }
+void audioRestoreDefaults(const std::filesystem::path &dir) {
+    // Restore Defaults on Audio refuses cleanly while busy, then resets driver, device, and page.
+    settings::AppSettings restoreStore(appdata::App::Daw, dir / "audio-restore.json");
+    juce::AudioDeviceManager listedManager;
+    auto platformType = std::make_unique<ListedAudioType>(
+        juce::StringArray{"Interface"}, 0, false, false, "Listed Audio");
+    const auto *platform = platformType.get();
+    listedManager.addAudioDeviceType(std::move(platformType));
+    listedManager.addAudioDeviceType(std::make_unique<ListedAudioType>(
+        juce::StringArray{"ASIO Interface"}, 0, false, false, "ASIO"));
+    std::string why;
+    restoreStore.set("audio.driverType", std::string("ASIO"), {}, why);
+    restoreStore.set("audio.inputDevice", std::string("ASIO Interface"), {}, why);
+    restoreStore.set("audio.bufferSize", 256, {}, why);
+    restoreStore.set("audio.driverErrorCompensationMs", 12.5, {}, why);
+    check(selectAudioDriver(listedManager, audioStartupDriver(restoreStore)) &&
+              openAudioDevice(listedManager, audioStartupSetup(restoreStore), restoreStore, true).isEmpty() &&
+              listedManager.getCurrentAudioDeviceType() == "ASIO",
+          "open non-default ASIO driver with custom buffer and input before Restore Defaults");
+    AudioDevicePage *listedPage = nullptr;
+    SettingsPanel listedAudio(restoreStore, [&] {
+        auto head = std::make_unique<AudioDevicePage>(listedManager, restoreStore);
+        listedPage = head.get();
+        return head;
+    });
+    listedAudio.setSize(560, 680);
+    listedAudio.showPage("Audio");
+    bool audioBusy = true;
+    listedAudio.canRestoreAudioDefaults = [&](std::string &refused) {
+        if (audioBusy) {
+            refused = "Stop recording or export before restoring Audio defaults.";
+            return false;
+        }
+        return true;
+    };
+    int restoredAudio = 0;
+    listedAudio.onRestoreAudioDefaults = [&] {
+        ++restoredAudio;
+        listedManager.closeAudioDevice();
+        const auto requested = audioStartupDriver(restoreStore);
+        if (requested.empty())
+            (void)selectDefaultAudioDriver(listedManager);
+        else
+            (void)selectAudioDriver(listedManager, requested);
+        (void)openAudioDevice(listedManager, audioStartupSetup(restoreStore), restoreStore, false);
+    };
+    juce::ComboBox *listedDriver = nullptr, *listedInput = nullptr, *listedBuffer = nullptr;
+    if (listedPage != nullptr)
+        for (auto *child : listedPage->getChildren())
+            if (auto *box = dynamic_cast<juce::ComboBox *>(child)) {
+                if (box->getTitle() == "Driver Type") listedDriver = box;
+                if (box->getTitle() == "Audio Input Device") listedInput = box;
+                if (box->getTitle() == "Buffer Size") listedBuffer = box;
+            }
+    check(listedDriver && listedDriver->getText() == "ASIO" &&
+              listedInput && listedInput->getText() == "ASIO Interface" &&
+              listedBuffer && listedBuffer->getText() == "256 Samples",
+          "AudioDevicePage reflects the custom driver and device settings before Restore Defaults");
+    listedAudio.restoreDefaults();
+    check(restoredAudio == 0 && listedManager.getCurrentAudioDeviceType() == "ASIO" &&
+              restoreStore.get("audio.driverType") == "ASIO" &&
+              restoreStore.get("audio.bufferSize") == 256 &&
+              listedAudio.help().contains("Stop recording or export"),
+          "Audio Restore Defaults refuses cleanly during recording or export without mutating settings");
+    audioBusy = false;
+    listedAudio.restoreDefaults();
+    check(!listedAudio.help().contains("Stop recording or export"),
+          "SC-1025: a successful retry clears the previous refusal");
+    check(restoredAudio == 1 && listedManager.getCurrentAudioDeviceType() == "Listed Audio" &&
+              restoreStore.get("audio.driverType").get<std::string>().empty() &&
+              restoreStore.get("audio.bufferSize") == 512 &&
+              restoreStore.get("audio.inputDevice").get<std::string>().empty() &&
+              restoreStore.get("audio.driverErrorCompensationMs") == 0.0 &&
+              listedDriver && listedDriver->getText() == "Listed Audio" &&
+              listedInput && listedInput->getSelectedId() == 1 &&
+              listedBuffer && listedBuffer->getText() == "512 Samples",
+          "Audio Restore Defaults resets settings, switches back to the default driver, and refreshes AudioDevicePage");
+    // With the audio engine off (SC-385), Restore Defaults resets the shown driver without reopening audio.
+    restoreStore.set("audio.driverType", std::string("ASIO"), {}, why);
+    restoreStore.set("audio.inputDevice", std::string("ASIO Interface"), {}, why);
+    check(selectAudioDriver(listedManager, "ASIO") &&
+              listedManager.getCurrentAudioDeviceType() == "ASIO",
+          "switch back to ASIO before testing engine-off Restore Defaults");
+    listedManager.closeAudioDevice();
+    const int openings = platform->deviceCreations;
+    listedAudio.onRestoreAudioDefaults = [&] {
+        ++restoredAudio;
+        (void)selectDefaultAudioDriver(listedManager);
+    };
+    listedAudio.restoreDefaults();
+    check(restoredAudio == 2 && listedManager.getCurrentAudioDevice() == nullptr &&
+              platform->deviceCreations == openings &&
+              listedManager.getCurrentAudioDeviceType() == "Listed Audio" &&
+              restoreStore.get("audio.driverType").get<std::string>().empty() &&
+              restoreStore.get("audio.inputDevice").get<std::string>().empty() &&
+              listedDriver && listedDriver->getText() == "Listed Audio" &&
+              listedInput && listedInput->getSelectedId() == 1,
+          "engine-off Audio Restore Defaults switches back to the default driver and refreshes the page without reopening audio");
+}
 void linuxBackendChooser(const std::filesystem::path &dir) {
     settings::AppSettings saved(appdata::App::Daw, dir / "linux-backend.json");
     juce::AudioDeviceManager manager;
@@ -59208,6 +59309,18 @@ void linuxBackendChooser(const std::filesystem::path &dir) {
     panel.restoreDefaults();
     check(audioStartupDriver(saved).empty(), "SC-393: Restore Defaults clears the backend and driver together");
 #endif
+    manager.closeAudioDevice();
+    const int beforeRestore = jack->deviceCreations;
+    check(selectDefaultAudioDriver(manager, "ALSA") && manager.getCurrentAudioDeviceType() == "ALSA" &&
+              !manager.getCurrentAudioDevice(), "SC-1025: an explicit Linux backend stays closed");
+    check(selectDefaultAudioDriver(manager, "PipeWire/JACK") && manager.getCurrentAudioDeviceType() == "JACK" &&
+              !manager.getCurrentAudioDevice() && jack->deviceCreations == beforeRestore,
+          "SC-1025: use the preferred server without reopening its previous device");
+    jack->nextOutput.clear();
+    jack->outs.clear();
+    check(selectDefaultAudioDriver(manager, "PipeWire/JACK") && manager.getCurrentAudioDeviceType() == "ALSA" &&
+              !manager.getCurrentAudioDevice() && jack->deviceCreations == beforeRestore,
+          "SC-1025: a stopped server falls back to ALSA without opening anything");
 }
 // The first launch follows the device's rate and waits to open a microphone until recording needs it.
 void firstRunAudioInput(const std::filesystem::path &dir) {
@@ -64793,6 +64906,7 @@ int main(int argc, char **argv) {
                 std::string unset;
                 settings.set("audio.inputDevice", std::string(), {}, unset);
             }
+            audioRestoreDefaults(settings.file().parent_path());
             // SC-380: Live's Hardware Setup under the device's lines; with no device open, there is no panel.
             // A device the suite opens (Windows Audio here) has no panel of its own either.
             check(page != nullptr && y("Channel Configuration") < y("Hardware Setup") && y("Hardware Setup") < y("Sample Rate") &&
