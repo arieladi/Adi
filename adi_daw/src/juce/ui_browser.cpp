@@ -221,7 +221,8 @@ BrowserPanel::BrowserPanel(AdiRootComponent &root) : root_(root) {
                 {"Categories", None, true}, {"All", All}, {"Sounds", Sounds},
                 {"Drums", Drums},
                 {"Instruments", Instruments}, {"Audio Effects", AudioFx}, {"MIDI Effects", MidiFx},
-                {"Pd Devices", Pd}, {"Plug-Ins", PlugIns}, {"Samples", Samples, false, true}, {"Templates", Templates},
+                {"Pd Devices", Pd}, {"Plug-Ins", PlugIns}, {"Clips", Clips}, {"Samples", Samples, false, true},
+                {"Templates", Templates},
                 {"Tunings", Tunings},
                 {{}, None, true}, {"Places", None, true}, {"User Library", User},
                 {"Add Folder...", AddFolder}};
@@ -1693,7 +1694,11 @@ void BrowserPanel::showGrooves() {
     choose(static_cast<int>(found - sidebar_.begin()));
 }
 void BrowserPanel::refreshGrooves() {
-    if (selected_ >= 0 && sidebar_[static_cast<std::size_t>(selected_)].glyph == Grooves) refill();
+    if (selected_ < 0)
+        return;
+    const auto glyph = sidebar_[static_cast<std::size_t>(selected_)].glyph;
+    if (glyph == Grooves || glyph == All)
+        refill();
 }
 juce::var BrowserPanel::grooveDescription(std::int64_t id) {
     juce::Array<juce::var> data;
@@ -1717,19 +1722,24 @@ void BrowserPanel::refillRows(const LibraryQuery &query, std::size_t earlyCap) {
     const auto &chosen = !hotSwap_ && selected_ >= 0 ? sidebar_[static_cast<std::size_t>(selected_)] : none;
     const bool all = chosen.glyph == All || !chosen.userLabel.empty();
     const bool sounds = chosen.glyph == Sounds;
-    if (chosen.glyph == Grooves) {
-        rows_.clear();
-        const auto append = [&](const auto& patterns) {
-            for (const auto& [key, pattern] : patterns) {
+    const auto appendGrooves = [&] {
+        const auto append = [&](const auto &patterns) {
+            for (const auto &[key, pattern] : patterns) {
+                if (!query.matches(pattern.name))
+                    continue;
                 Row row;
                 row.grooveId = key;
                 row.heading = juce::String::fromUTF8(pattern.name.c_str());
-                if (search.getText().trim().isEmpty() || row.heading.containsIgnoreCase(search.getText().trim())) rows_.push_back(std::move(row));
+                rows_.push_back(std::move(row));
             }
         };
         append(groove::swings());
         try { append(groove::read(root_.editStore().db()).patterns); }
-        catch (const std::exception& ex) { root_.say(ex.what()); }
+        catch (const std::exception &ex) { root_.say(ex.what()); }
+    };
+    if (chosen.glyph == Grooves) {
+        rows_.clear();
+        appendGrooves();
         if (library_ && !root_.grooves.swapping()) {
             std::vector<const LibraryFile *> files;
             library_->appendFiles(query, nullptr, files);
@@ -1769,9 +1779,24 @@ void BrowserPanel::refillRows(const LibraryQuery &query, std::size_t earlyCap) {
             shown_.push_back(&*revealedSample_);
     } else if (sounds) {
         queryLibrary(query, {nullptr, {}, {}, &devicePresets_}, hits);
+        // SC-763: only a known instrument can supply a sound. All still finds every preset.
+        if (!hits.presets.empty()) {
+            std::unordered_set<std::string> instruments;
+            for (const auto &device : browserCatalog())
+                if (device.instrument)
+                    instruments.insert(preset::deviceKey({"internal", std::string(device.uid), {}}));
+            for (const auto &plugin : pluginScan_.listing.plugins)
+                if (plugin.kind == PluginEntry::Kind::Instrument)
+                    instruments.insert(preset::deviceKey({plugin.format, plugin.uid, plugin.shellId}));
+            std::erase_if(hits.presets, [&](const auto *entry) { return !instruments.contains(entry->deviceKey); });
+        }
         std::ranges::sort(hits.presets, presetNameLess, [](const preset::Entry *entry) -> const preset::Entry & {
             return *entry;
         });
+    } else if (library_ && chosen.glyph == Clips) {
+        // Filter before the search limit, so ordinary projects cannot crowd out saved clips.
+        library_->appendFiles(query, nullptr, shown_);
+        std::erase_if(shown_, [](const auto *file) { return !isLibraryClip(*file); });
     } else if (library_ && chosen.glyph == Templates) {
         library_->appendFiles(query, nullptr, shown_, BrowserLibrarySnapshot::FileFilter::Templates, earlyCap);
     } else if (library_ && chosen.glyph == Tunings) {
@@ -1801,15 +1826,18 @@ void BrowserPanel::refillRows(const LibraryQuery &query, std::size_t earlyCap) {
     rows_.reserve(shown_.size());
     if (showPlugins && pluginScan_.phase == PluginScan::Phase::Scanning)
         rows_.push_back({nullptr, nullptr, juce::String::fromUTF8(pluginScanStatus(pluginScan_).c_str())});
-    if (browsePlace && library_) {
-        const auto folders = library_->folders(chosen.place);
-        if (!folders.empty())
-            appendPlaceRows(folders, 0, 0, openFolders_[chosen.place]);
-    } else {
+    const auto appendFiles = [&] {
         const auto base = rows_.size();
         rows_.resize(base + shown_.size());
         for (std::size_t i = 0; i < shown_.size(); ++i)
             rows_[base + i].file = shown_[i];
+    };
+    if (browsePlace && library_) {
+        const auto folders = library_->folders(chosen.place);
+        if (!folders.empty())
+            appendPlaceRows(folders, 0, 0, openFolders_[chosen.place]);
+    } else if (chosen.glyph != All) {
+        appendFiles();
     }
     // Audio Effects in Live's folders (manual 4.10), Pd Devices ADI's own, from the catalogue.
     const auto visiblePresets = [&](std::string_view format, std::string_view uid,
@@ -1949,6 +1977,11 @@ void BrowserPanel::refillRows(const LibraryQuery &query, std::size_t earlyCap) {
     for (const auto *entry : hits.presets)
         if (unusedPresets.contains(entry))
             rows_.push_back({nullptr, nullptr, {}, nullptr, 0, entry});
+    if (chosen.glyph == All) {
+        if (root_.grooves.available)
+            appendGrooves();
+        appendFiles();
+    }
     if (hotSwap_ && rows_.empty())
         rows_.push_back({nullptr, nullptr, samples ? "No matching samples" : "No matching devices or presets"});
 }
@@ -1958,8 +1991,8 @@ void BrowserPanel::noteEmptySearch() {
     if (hotSwap_ || !rows_.empty() || selected_ < 0 || LibraryQuery{search.getText().toStdString()}.empty())
         return;
     const auto &chosen = sidebar_[static_cast<std::size_t>(selected_)];
-    const bool library = chosen.samples || chosen.glyph == Templates || chosen.glyph == All || chosen.glyph == User || chosen.glyph == Drums ||
-                         !chosen.place.empty();
+    const bool library = chosen.samples || chosen.glyph == Templates || chosen.glyph == All || chosen.glyph == User ||
+                         chosen.glyph == Drums || chosen.glyph == Clips || !chosen.place.empty();
     rows_.push_back({nullptr, nullptr, !ready_ && library ? juce::String(kNoMatchesWhileIndexing)
                                                           : kNoMatchesIn + chosen.name});
 }
@@ -2568,7 +2601,9 @@ bool BrowserPanel::pluginsShown() const {
            (glyph == Favorite && firstPlugin != favoriteMarks_.end() && firstPlugin->first.starts_with("plugin:"));
 }
 void BrowserPanel::startSearchPluginScan() {
-    if (!hotSwap_ && scanPlugins && pluginScan_.phase == PluginScan::Phase::NotStarted && pluginsShown())
+    const bool sounds = selected_ >= 0 && sidebar_[static_cast<std::size_t>(selected_)].glyph == Sounds;
+    if (!hotSwap_ && scanPlugins && pluginScan_.phase == PluginScan::Phase::NotStarted &&
+        (pluginsShown() || (sounds && !devicePresets_.empty())))
         scanPlugins();
 }
 void BrowserPanel::setPluginScan(const PluginScan &scan) {
@@ -2585,6 +2620,11 @@ void BrowserPanel::setPluginScan(const PluginScan &scan) {
         pluginScan_.current = scan.current;
     } else {
         pluginScan_ = scan;
+    }
+    if (!hotSwap_ && selected_ >= 0 && sidebar_[static_cast<std::size_t>(selected_)].glyph == Sounds) {
+        if (!countOnly)
+            refill(-1, true);
+        return;
     }
     if (!(hotSwap_ ? !hotSwap_->samples : pluginsShown()))
         return;
@@ -3576,8 +3616,7 @@ bool BrowserPanel::removeSelectedTuning() {
 bool BrowserPanel::keyPressed(const juce::KeyPress &k) {
     const auto command = root_.commands().manager.getKeyMappings()->findCommandForKeyPress(k);
     if (!hotSwap_ && selected_ >= 0 && !addFolderFocused_ &&
-        (favoritesShown() || !sidebar_[static_cast<std::size_t>(selected_)].userLabel.empty()) &&
-        command == AppCommands::RenameTrack) {
+        sidebar_[static_cast<std::size_t>(selected_)].factoryName.isNotEmpty() && command == AppCommands::RenameTrack) {
         beginLabelRename(selected_);
         return true;
     }
