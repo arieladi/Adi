@@ -3957,3 +3957,17 @@ For win: codex/take-recovery at 0bdadb8fe is ready. codex/landing-40-core and co
 ## Unstretched audio and reversed grooves · Codex Pro recorder · 31 December 2026
 CLAIMED SC-777, recorder, 2026-12-31 · Test sample cancellation for unstretched Beats, Tones, Texture and Re-Pitch at source tempo, plus changes away and back and genuinely stretched controls. Plan +240 / -15.
 CLAIMED SC-755, recorder, 2026-12-31 · Place swing in playback order on reversed audio for audition and Commit Groove. Check sparse and interior markers, persistence and Undo. Plan +135 / -10. Coordinate at landing with the Groove Amount work in warp_commands.
+
+## Landing 41 review and join · core-2 · 31 December 2026
+
+CLAIMED SC-1580, core-2, 31 December 2026. codex/instruments-day-review Split compressor test stack. live_compressor, planned +5/-0 plus register.
+CLAIMED SC-1581, core-2, 31 December 2026. codex/instruments-day-review Limit all-off to active members. builtin_devices, planned +32/-2 plus register.
+CLAIMED SC-1582, core-2, 31 December 2026. codex/instruments-day-review Release stale zone voices and route zone size. builtin_devices, sampler, planned +58/-2 plus register.
+CLAIMED SC-1583, core-2, 31 December 2026. codex/instruments-day-review Reset MIDI when preparing devices. builtin_devices, planned +10/-0 plus register.
+CLAIMED SC-1584, core-2, 31 December 2026. codex/first-to-last Avoid preset test shadowing. ui_document, planned +2/-2 plus register.
+CLAIMED SC-1585, core-2, 31 December 2026. codex/first-to-last Keep subframe loop ends playable. warp_actions, planned +78/-10 plus register.
+CLAIMED SC-1586, core-2, 31 December 2026. codex/control-day-review Check routing cycles and handle synchronization failure. app_control, planned +100/-4 plus register.
+CLAIMED SC-1587, core-2, 31 December 2026. codex/control-day-review Keep concurrent one-time choices separate. consent, planned +62/-13 plus register.
+CLAIMED SC-1588, core-2, 31 December 2026. codex/control-day-review Protect marker instructions on deletion. changeset, planned +38/-0 plus register.
+CLAIMED SC-1589, core-2, 31 December 2026. codex/control-day-review Cache proposals and resolutions consistently. control_mcp, planned +10/-1 plus register.
+CLAIMED SC-1590, core-2, 31 December 2026. codex/control-day-review Honor agent tool deadlines. app_control, planned +31/-3 plus register.
