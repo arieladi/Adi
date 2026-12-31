@@ -92,9 +92,21 @@ inline LocatorEdit selected(const std::vector<Locator> &locators, std::int64_t i
 }
 } // namespace locator_edits_detail
 inline LocatorEdit deleteLocator(const engine::Snapshot &snapshot, std::int64_t id) {
-    auto edit = locator_edits_detail::selected(locatorsOf(snapshot), id, "delete");
-    if (edit.refusal.empty())
+    const auto locators = locatorsOf(snapshot);
+    auto edit = locator_edits_detail::selected(locators, id, "delete");
+    if (edit.refusal.empty()) {
         edit.ops.push_back(track_edits_detail::op("marker.delete", {{"id", id}}, "Delete Locator"));
+        const auto *deleted = locatorById(locators, id);
+        const bool anotherAtPos = std::any_of(locators.begin(), locators.end(), [deleted](const Locator &other) {
+            return other.id != deleted->id && other.pos == deleted->pos;
+        });
+        if (snapshot.transport.songStartTicks == deleted->pos && !anotherAtPos &&
+            snapshot.transport.loopStartTicks != deleted->pos)
+            edit.ops.push_back(
+                track_edits_detail::op("transport.editSongStart",
+                                       {{"on", false}, {"epoch", snapshot.transport.songStartEpoch}},
+                                       "Delete Locator"));
+    }
     return edit;
 }
 // A locator moved, by a drag or the arrows; never before the start nor onto another. In place, none.
@@ -115,6 +127,15 @@ inline LocatorEdit moveLocator(const engine::Snapshot &snapshot, std::int64_t id
         return edit;
     }
     edit.ops.push_back(track_edits_detail::op("marker.move", {{"id", id}, {"pos", to}}, "Move Locator"));
+    const bool anotherAtPos = std::any_of(locators.begin(), locators.end(), [l](const Locator &other) {
+        return other.id != l->id && other.pos == l->pos;
+    });
+    if (snapshot.transport.songStartTicks == l->pos && !anotherAtPos &&
+        snapshot.transport.loopStartTicks != l->pos)
+        edit.ops.push_back(
+            track_edits_detail::op("transport.editSongStart",
+                                   {{"on", true}, {"start", to}, {"epoch", snapshot.transport.songStartEpoch}},
+                                   "Move Locator"));
     return edit;
 }
 inline LocatorEdit renameLocator(const engine::Snapshot &snapshot, std::int64_t id, std::string_view name) {

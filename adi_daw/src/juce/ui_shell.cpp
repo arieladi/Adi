@@ -8260,6 +8260,24 @@ bool AdiRootComponent::submitTransport(LoopEdit edit) {
         return true;
     if (isRecording() && changesRecordingWindow(edit.ops))
         return fail(kRecordingLoopMessage);
+    if (const auto current = view_.current(); current && current->transport.songStartTicks) {
+        const auto range = std::find_if(edit.ops.begin(), edit.ops.end(), [](const OpRequest &op) {
+            return op.opType == "arranger.setLoopRange" && op.payload.contains("start") &&
+                   op.payload.at("start").is_number_integer();
+        });
+        if (range != edit.ops.end()) {
+            const auto oldStart = current->transport.loopStartTicks;
+            const auto newStart = range->payload.at("start").get<std::int64_t>();
+            if (*current->transport.songStartTicks == oldStart && newStart != oldStart &&
+                locatorAt(locatorsOf(*current), oldStart) == nullptr) {
+                OpRequest moveStart;
+                moveStart.opType = "transport.editSongStart";
+                moveStart.payload = {{"on", true}, {"start", newStart}, {"epoch", current->transport.songStartEpoch}};
+                moveStart.label = range->label;
+                edit.ops.push_back(std::move(moveStart));
+            }
+        }
+    }
     if (const auto result = submitter_.submit(std::move(edit.ops)); !result)
         return fail(result.error);
     if (afterEdit)

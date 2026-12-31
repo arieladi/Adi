@@ -34439,6 +34439,53 @@ void locators(AppCommands &commands, const std::filesystem::path &dir) {
               "SC-363: the loop brace menu saves the loop start");
         check(chooseSongStart(scrub.menu(-1, true)) && !root.reader().transport().songStartTicks,
               "SC-363: the loop brace menu clears its saved start");
+        // Moving or deleting the locator carrying Song Start follows or clears it atomically with Undo.
+        const auto framed = [&](bool ok) {
+            root.frame();
+            return ok;
+        };
+        const auto addedPos = posOf(added);
+        const auto movedPos = addedPos + q;
+        check(framed(root.toggleSongStart(addedPos)) && root.reader().transport().songStartTicks == addedPos,
+              "save Song Start on an independent locator");
+        check(framed(root.moveLocator(added, movedPos)) && root.reader().transport().songStartTicks == movedPos,
+              "moving the locator moves Song Start with it");
+        check(framed(root.command(AppCommands::Undo)) && posOf(added) == addedPos &&
+                  root.reader().transport().songStartTicks == addedPos &&
+                  framed(root.command(AppCommands::Redo)) && posOf(added) == movedPos &&
+                  root.reader().transport().songStartTicks == movedPos,
+              "Undo and Redo of Move Locator keep Song Start in sync");
+        check(framed(root.deleteLocator(added)) && !root.reader().transport().songStartTicks,
+              "deleting the locator clears Song Start instead of stranding it");
+        check(framed(root.command(AppCommands::Undo)) && posOf(added) == movedPos &&
+                  root.reader().transport().songStartTicks == movedPos,
+              "Undo of Delete Locator restores both locator and Song Start");
+        check(framed(root.command(AppCommands::Undo)) && posOf(added) == addedPos &&
+                  framed(root.toggleSongStart(addedPos)) && !root.reader().transport().songStartTicks,
+              "restore locator position and clear Song Start");
+        // Moving the Loop Brace carrying Song Start moves it with Undo, while resizing only the end keeps it.
+        check(framed(root.setLoopRange({8 * bar, 10 * bar})) && framed(root.toggleSongStart(8 * bar)) &&
+                  root.reader().transport().songStartTicks == 8 * bar,
+              "anchor Song Start on the Loop Brace away from locators");
+        check(framed(root.setLoopRange({10 * bar, 12 * bar})) && root.reader().transport().songStartTicks == 10 * bar,
+              "moving the Loop Brace shifts Song Start");
+        check(framed(root.setLoopRange({10 * bar, 13 * bar})) && root.reader().transport().songStartTicks == 10 * bar,
+              "changing only the end preserves Song Start");
+        check(framed(root.command(AppCommands::Undo)) && root.reader().transport().loopEndTicks == 12 * bar,
+              "undo the loop end change");
+        check(framed(root.command(AppCommands::Undo)) && root.reader().transport().loopStartTicks == 8 * bar &&
+                  root.reader().transport().songStartTicks == 8 * bar,
+              "Undo moves Song Start back with the Loop Brace");
+        check(framed(root.command(AppCommands::Redo)) && root.reader().transport().songStartTicks == 10 * bar,
+              "Redo of Loop Brace moves keeps Song Start in sync");
+        check(framed(root.command(AppCommands::Undo)) && root.reader().transport().loopStartTicks == 8 * bar &&
+                  root.reader().transport().songStartTicks == 8 * bar,
+              "undo the loop start change again");
+        check(framed(root.toggleSongStart(8 * bar)) && !root.reader().transport().songStartTicks,
+              "clear Song Start after anchor checks");
+        check(framed(root.command(AppCommands::Undo)) && root.reader().transport().loopStartTicks == loopStart &&
+                  !root.reader().transport().songStartTicks,
+              "restore original loop brace after anchor checks");
     }
     {
         using C = AppCommands;
