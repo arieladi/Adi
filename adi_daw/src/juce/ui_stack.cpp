@@ -1362,7 +1362,7 @@ bool StackTab::beginInteraction(const stack::ItemRef &target, stack::CaptureKind
     state_->interaction = capture.ref;
     return true;
 }
-bool StackTab::endInteraction(engine::ParameterPairEvent pairEnd) {
+bool StackTab::endInteraction(engine::ParameterPairEvent pairEnd, engine::ParamEventKind singleEnd) {
     if (state_->ending) return false;
     state_->ending = true;
     const juce::Component::SafePointer<StackTab> alive(this);
@@ -1379,7 +1379,7 @@ bool StackTab::endInteraction(engine::ParameterPairEvent pairEnd) {
             return false;
         }
     } else if (state_->began && state_->editData && !state_->parameter.empty()) {
-        root.devices.editExpected(*state_->editData, state_->parameter, engine::ParamEventKind::End, state_->lastValue);
+        root.devices.editExpected(*state_->editData, state_->parameter, singleEnd, state_->lastValue);
     }
     if (!alive) return accepted;
     state_->pairEdit.reset();
@@ -1443,7 +1443,7 @@ bool StackTab::editParameter(const stack::ItemRef &target, const std::string &pa
     if (state_->ending) return false;
     if (kind == engine::ParamEventKind::Begin) {
         // A reset/new control gesture during a held drag is a new gesture, not a new
-        // owner installed over an unclosed old one. End the exact original target first.
+        // owner installed over an unclosed old one. Cancel the exact original target first.
         if (state_->editData) endInteraction();
         if (!alive || state_->editData) return false;
         if (!beginInteraction(target, stack::CaptureKind::Drag)) return false;
@@ -1455,8 +1455,8 @@ bool StackTab::editParameter(const stack::ItemRef &target, const std::string &pa
     }
     if (!state_->interaction || state_->interaction->target != target ||
         state_->parameter != parameter || !state_->editData) return false;
-    if (kind == engine::ParamEventKind::End) {
-        endInteraction();
+    if (kind == engine::ParamEventKind::End || kind == engine::ParamEventKind::Cancel) {
+        endInteraction(engine::ParameterPairEvent::Cancel, kind);
         return true;
     }
     if (!validTarget(target) || model().captureStatus(*state_->interaction) != stack::CaptureStatus::Live) {
@@ -1464,26 +1464,39 @@ bool StackTab::editParameter(const stack::ItemRef &target, const std::string &pa
         return false;
     }
     const auto interaction = state_->interaction;
-    const bool accepted = root.devices.editExpected(*state_->editData, parameter, kind, value);
-    if (!alive || state_->interaction != interaction) return accepted;
+    const auto publication = state_->editPublication;
+    (void)publication; // Keep the target alive if Begin synchronously removes this row.
+    const auto *expected = state_->editData;
+    const juce::Component::SafePointer<AdiRootComponent> rootAlive(&root);
+    const bool accepted = root.devices.editExpected(*expected, parameter, kind, value);
+    if (!alive || state_->interaction != interaction) {
+        if (accepted && kind == engine::ParamEventKind::Begin && rootAlive)
+            rootAlive->devices.editExpected(*expected, parameter, engine::ParamEventKind::Cancel, value);
+        return false;
+    }
     if (accepted) state_->lastValue = value;
     if (kind == engine::ParamEventKind::Begin) state_->began = accepted;
     if (!accepted) endInteraction();
     return accepted;
 }
-void StackTab::cancelInteractions() {
+void StackTab::cancelInteractions(engine::ParamEventKind singleEnd) {
     if (!state_) return;
     ++state_->addMenuEpoch;
     if (state_->ending) return;
     const juce::Component::SafePointer<StackTab> alive(this);
     endRename(false);
     if (!alive) return;
-    endInteraction();
+    endInteraction(engine::ParameterPairEvent::Cancel, singleEnd);
     if (!alive) return;
     const auto layout = state_->layout;
     for (std::size_t r = 0; r < rows_.size(); ++r)
         for (std::size_t t = 0; t < rows_[r]->state_->tiles.size(); ++t) {
             const juce::Component::SafePointer<DevicePanelView> panel(rows_[r]->state_->tiles[t].view.get());
+            if (singleEnd == engine::ParamEventKind::Cancel) {
+                for (auto &control : panel->controls)
+                    if (control->slider.cancelValueDrag()) break;
+                if (!alive || state_->layout != layout || !panel) return;
+            }
             panel->cancelInteractions();
             if (!alive || state_->layout != layout) return;
         }

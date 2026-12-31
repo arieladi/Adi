@@ -5,6 +5,7 @@
 #include "adi/audio/warp.hpp"
 #include "adi/audio/warp_map.hpp"
 #include "adi/clip_image.hpp"
+#include "adi/edit_capture_schema.hpp"
 #include "adi/clip_volume.hpp"
 #include "adi/automation_time_edit.hpp"
 #include "adi/automation_clipboard.hpp"
@@ -122,7 +123,7 @@ Payload& ensurePlayback(Store& store,Payload& image) {
 }
 void retainDetails(edit::RowEdits& plan,const Payload& image) {
     const auto id=detail::signedInteger(image.at("id"));
-    for(const char* table:{"clip_playback_details","clip_warp_fade_domains",clip_volume::kTable})
+    for(const char* table:{"clip_playback_details","clip_warp_fade_domains","clip_properties",clip_volume::kTable})
         if(image.at("children").contains(table))
             for(const auto& row:image.at("children").at(table))plan.set(table,id,row);
 }
@@ -217,12 +218,18 @@ void packet(Store& store,PreparedEdit& result,const char* name,const char* label
     }
     result.sourceFile=filename(store);result.ok=true;
 }
+std::int64_t wrapCut(std::int64_t position, std::int64_t begin, std::int64_t end) {
+    if(begin>=0 && end>begin && position>=end)
+        return begin+(position-begin)%(end-begin);
+    return position;
+}
 struct ImageCut {
     const char* position=nullptr;
     const char* length=nullptr;
     std::int64_t first=0,last=0,cut=0,beforeTicks=0,afterTicks=0;
     std::int64_t fadeIn=0,fadeOut=0,rightOffsetTicks=0;
     std::optional<std::int64_t> rightOffsetNs;
+    std::optional<std::int64_t> rightEndMarkerTicks;
     bool rightBeforeEnd = true;
 };
 ImageCut calculateImageCut(Payload& image,TimePoint point,
@@ -248,6 +255,19 @@ ImageCut calculateImageCut(Payload& image,TimePoint point,
     if(result.fadeIn<0 || result.fadeOut<0)throw std::runtime_error("split needs valid existing fades");
     result.rightOffsetTicks=edit::addTime(detail::signedInteger(old.at("content_offset_ticks")),result.beforeTicks);
     const auto& children = image.at("children");
+    if (kind == "midi" && old.at("loop_enabled") != 0 && !old.at("loop_len_ticks").is_null()) {
+        const auto loopStart = detail::signedInteger(old.at("loop_start_ticks"));
+        const auto loopLen = detail::signedInteger(old.at("loop_len_ticks"));
+        if (loopStart >= 0 && loopLen > 0) {
+            const auto loopEnd = edit::addTime(loopStart, loopLen);
+            result.rightOffsetTicks = wrapCut(result.rightOffsetTicks, loopStart, loopEnd);
+            if (children.contains("clip_properties") && !children.at("clip_properties").empty()) {
+                const auto& marker = children.at("clip_properties").front().at("end_marker_ticks");
+                if (!marker.is_null() && detail::signedInteger(marker) <= result.rightOffsetTicks)
+                    result.rightEndMarkerTicks = loopEnd;
+            }
+        }
+    }
     std::optional<bool> beforePhysicalEnd;
     if(kind=="audio") {
         const auto* clock=playback(image);
@@ -291,6 +311,11 @@ void keepRight(Payload& image,const ImageCut& cut) {
     row[cut.position]=cut.cut;row[cut.length]=cut.last-cut.cut;row["fade_in_ticks"]=0;
     row["fade_out_ticks"]=std::min(cut.fadeOut,cut.afterTicks);
     row["content_offset_ticks"]=cut.rightOffsetTicks;
+    if (cut.rightEndMarkerTicks) {
+        auto& properties = image["children"]["clip_properties"];
+        if (properties.is_array() && !properties.empty())
+            properties.front()["end_marker_ticks"] = *cut.rightEndMarkerTicks;
+    }
     if(cut.rightOffsetNs) {
         auto* clock=playback(image);
         if(!clock)throw std::runtime_error("right clip lost its captured source clock");
@@ -298,11 +323,6 @@ void keepRight(Payload& image,const ImageCut& cut) {
     }
 }
 std::int64_t sourceSampleRate(Store& store,std::int64_t id);
-std::int64_t wrapCut(std::int64_t position, std::int64_t begin, std::int64_t end) {
-    if(begin>=0 && end>begin && position>=end)
-        return begin+(position-begin)%(end-begin);
-    return position;
-}
 std::optional<double> volumeCutFrame(Store& store, Payload& image, const ImageCut& cut) {
     const auto& sources=image.at("children").at("audio_clips");
     if(sources.empty())return std::nullopt;
@@ -503,7 +523,9 @@ std::string clipRangeQuery(const SQLite::Database& db, ClipLaneScope scope) {
     std::string select = "SELECT id FROM clips WHERE track_id=?";
     switch (scope) {
     case ClipLaneScope::MainLane:
-        select += " AND lane_id IS NULL";
+        // SC-1103: use the track index. The lane index also satisfies
+        // ORDER BY id but walks every main-lane clip for each track.
+        select += " AND +lane_id IS NULL";
         break;
     case ClipLaneScope::OneTake:
         select += " AND lane_id=?";
@@ -1471,6 +1493,7 @@ RangeCopy copyRangeImpl(Store& store,const RangeSelection& selection,double refe
         if(!compClock)storedClock.emplace(store.db());
         const auto& time=compClock?*compClock:*storedClock;
         CopyIds ids(store.db());OpContext context{store,store.db()};
+        std::optional<edit::CaptureSchema> schema;
         for(std::size_t track=0;track<selection.tracks.size();++track) {
             SQLite::Statement clips(store.db(),clipRangeQuery(store.db(), scope));clips.bind(1,selection.tracks[track]);
             if (lane)
@@ -1488,7 +1511,8 @@ RangeCopy copyRangeImpl(Store& store,const RangeSelection& selection,double refe
                 if(root.at(length).is_null())throw std::runtime_error("copy range needs finite clip extents");
                 const auto last=edit::addTime(first,detail::signedInteger(root.at(length)));
                 if(result.clearsRange && last<=begin)continue;
-                auto image=captureDeleted(context,id);
+                if (!schema) schema.emplace(store.db()).checkClipLinks(store.db());
+                auto image=captureDeleted(context,id,&*schema);
                 if (purpose == RangeCapture::Move) {
                     if (!root.at("alias_of").is_null() || !image.at("alias_links").empty())
                         throw std::runtime_error("Moving a time selection with linked clips is not supported.");
@@ -2224,14 +2248,24 @@ PreparedEdit preparePasteTime(Store& store,const TimeCopy& copy,std::int64_t atT
         mergePrepared(plan,ids,prepareInsertion(store,atTicks,copy.ticks,referenceRate,copy.nanos,false,edgeFades),fades);
         std::vector<Payload> filterClips;
         for(const auto& image:copy.material.images)ids.reserve("clips",detail::signedInteger(image.at("id")));
+        // Time edits return to their original tracks. If a copied take lane
+        // has gone away, its material must not be pasted over the main lane.
+        SQLite::Statement hasLane(db,"SELECT 1 FROM lanes WHERE id=? AND track_id=? AND kind='take'");
         for(const auto& original:copy.material.images) {
-            verifyMediaKeys(store,original);
             const auto track=original.at("trackIndex").get<std::size_t>();if(track>=copy.material.selection.tracks.size())throw std::runtime_error("clipboard track index differs");
+            const auto trackId=copy.material.selection.tracks[track];
+            const auto& lane=original.at("row").at("lane_id");
+            if(!lane.is_null()) {
+                hasLane.reset();
+                hasLane.bind(1,detail::signedInteger(lane));hasLane.bind(2,trackId);
+                if(!hasLane.executeStep())continue;
+            }
+            verifyMediaKeys(store,original);
             auto image=cloneForPaste(db,original,ids.next("clips"),ids,false,result.notice);auto& core=image["row"];
             const auto base=detail::signedInteger(core.at("time_base"));if(base!=0 && base!=1)throw std::runtime_error("copied clip has an unknown clock");
             const char* position=base==0?"pos_ticks":"pos_ns";
             core[position]=edit::addTime(base==0?atTicks:atNs,detail::signedInteger(core.at(position)));
-            core["track_id"]=copy.material.selection.tracks[track];core["lane_id"]=nullptr;createImage(plan,image);
+            core["track_id"]=trackId;core["lane_id"]=lane;createImage(plan,image);
             if(edgeFades)edit_plan::detail::appendEdgeFades(fades,core,original.value("cutIn",false),original.value("cutOut",false),time,"");
             if (image.contains("filterScales")) {
                 edit::stageFilterClip(store,plan,ids,image,false);
@@ -2472,12 +2506,25 @@ void trimFrozenStart(Payload& image,std::int64_t begin,const edit::TimeMap& time
     }
     const auto origin=tickAt(begin),last=tickAt(end);
     if(last<origin)throw std::runtime_error("left trim has an invalid musical span");
-    const auto offset=edit::addTime(oldOffset,origin-oldOrigin);
+    auto offset=edit::addTime(oldOffset,origin-oldOrigin);
     if(offset < -limit || offset > limit || (audio && !physical && offset<0))
         throw std::runtime_error("left trim source offset outside supported range");
     // An unlooped MIDI or warped clip must keep Start before its End marker.
     // Unwarped audio plays from its physical pins instead.
-    const auto& children=image.at("children");
+    auto& children=image.at("children");
+    if(!audio && row.at("loop_enabled")!=0 && !row.at("loop_len_ticks").is_null()) {
+        const auto loopStart=adi::detail::signedInteger(row.at("loop_start_ticks"));
+        const auto loopLen=adi::detail::signedInteger(row.at("loop_len_ticks"));
+        if(loopStart>=0 && loopLen>0) {
+            const auto loopEnd=edit::addTime(loopStart,loopLen);
+            offset=clip_edit::wrapCut(offset,loopStart,loopEnd);
+            if(children.contains("clip_properties") && !children.at("clip_properties").empty()) {
+                auto& marker=children.at("clip_properties").front().at("end_marker_ticks");
+                if(!marker.is_null() && adi::detail::signedInteger(marker)<=offset)
+                    marker=loopEnd;
+            }
+        }
+    }
     if((!audio || warpSource) && row.at("loop_enabled")==0 && children.contains("clip_properties") &&
        !children.at("clip_properties").empty() && !children.at("clip_properties")[0].at("end_marker_ticks").is_null() &&
        offset>=adi::detail::signedInteger(children.at("clip_properties")[0].at("end_marker_ticks")))

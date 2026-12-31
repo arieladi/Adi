@@ -8,6 +8,7 @@
 #include "adi/engine/timeline_clips.hpp"
 #include "adi/blob.hpp"
 #include "adi/groove.hpp"
+#include "adi/engine/automation.hpp"
 #include "adi/engine/midi_controllers.hpp"
 #include "adi/engine/snapshot.hpp"
 #include <algorithm>
@@ -158,6 +159,19 @@ public:
     std::vector<LaunchMidiClip> launchClips;
     std::int64_t launchTrack = 0;
     std::uint16_t pitchChase = 0;
+    std::atomic<const std::span<const std::int64_t>*> recordingTracks{nullptr};
+    static_assert(std::atomic<const std::span<const std::int64_t>*>::is_always_lock_free);
+    [[nodiscard]] bool mutedForRecording() const noexcept {
+        const auto* tracks = recordingTracks.load(std::memory_order_acquire);
+        if (!tracks || tracks->empty())
+            return false;
+        const auto* data = tracks->data();
+        const auto count = tracks->size();
+        for (std::size_t i = 0; i < count; ++i)
+            if (data[i] == launchTrack)
+                return true;
+        return false;
+    }
 
     [[nodiscard]] LaunchMidiRevision launchRevision() const noexcept {
         return {generation, controllerVersion->identity.route->generation};
@@ -727,9 +741,16 @@ public:
                         return 0;
                     return owner.prefix | ++owner.serial;
                 }};
+                const LaunchMidiChase launchChase{
+                    !chaseFlags || chaseFlags->notes.load(std::memory_order_relaxed),
+                    !chaseFlags || chaseFlags->controllers.load(std::memory_order_relaxed),
+                    !chaseFlags || chaseFlags->pitchBend.load(std::memory_order_relaxed),
+                    !chaseFlags || chaseFlags->programChange.load(std::memory_order_relaxed),
+                };
                 const auto dropped = launched->droppedNotes();
                 if (!launched->render(range.block, range.section, range.baseOffset,
-                                      launchClip(range.section.clip), launchRevision(), ids, out, midiControls)) {
+                                      launchClip(range.section.clip), launchRevision(), ids, out, midiControls,
+                                      launchChase)) {
                     state->expected = -1;
                     return;
                 }
@@ -772,6 +793,12 @@ public:
                                   flush(out, begin, newGeneration) && sendStopChannels(out, begin);
             if (released)
                 state->generation = generation;
+            state->expected = -1;
+            return released;
+        }
+        if (mutedForRecording()) {
+            pitchChase = 0;
+            const bool released = leaveArrangement(out, begin);
             state->expected = -1;
             return released;
         }
@@ -1028,18 +1055,18 @@ MidiClips::MidiClips(const rows::Model& model,Transport& transport,double rate,s
     :MidiClips(model,transport,rate,std::move(state),eventPathFor,NoteExpressionsRead{}) {}
 MidiClips::MidiClips(const rows::Model& model,Transport& transport,double rate,std::shared_ptr<MidiClipState> state,
                      const DeviceChainFn& eventPathFor,const NoteExpressionsRead& expressions,bool honorMonitoring,
-                     const groove::Pool* grooves)
-    :MidiClips(model,transport,rate,std::move(state),eventPathFor,expressions,honorMonitoring,nullptr,{},grooves) {}
+                     const groove::Pool* grooves,std::shared_ptr<const AutomationLaneProgram> amount)
+    :MidiClips(model,transport,rate,std::move(state),eventPathFor,expressions,honorMonitoring,nullptr,{},grooves,amount) {}
 MidiClips::MidiClips(const rows::Model& model,Transport& transport,double rate,std::shared_ptr<MidiClipState> state,
                      const DeviceChainFn& eventPathFor,const NoteExpressionsRead& expressions,
                      const MidiClips* previous,const std::set<std::int64_t>& changedTracks,
-                     const groove::Pool* grooves)
+                     const groove::Pool* grooves,std::shared_ptr<const AutomationLaneProgram> amount)
     :MidiClips(model,transport,rate,std::move(state),eventPathFor,expressions,
-               previous && previous->impl_->honorMonitoring,previous,changedTracks,grooves) {}
+               previous && previous->impl_->honorMonitoring,previous,changedTracks,grooves,amount) {}
 MidiClips::MidiClips(const rows::Model& model,Transport& transport,double rate,std::shared_ptr<MidiClipState> state,
                      const DeviceChainFn& eventPathFor,const NoteExpressionsRead& expressions,bool honorMonitoring,
                      const MidiClips* previous,const std::set<std::int64_t>& changedTracks,
-                     const groove::Pool* grooves)
+                     const groove::Pool* grooves,std::shared_ptr<const AutomationLaneProgram> amount)
     :impl_(std::make_shared<Impl>()) {
     if(!std::isfinite(rate)||rate<44100||rate>768000)throw std::runtime_error("MIDI session rate outside 44.1-768 kHz");
     impl_->state=state;
@@ -1079,25 +1106,41 @@ MidiClips::MidiClips(const rows::Model& model,Transport& transport,double rate,s
         source->monitorInputOnly = monitorInputOnly;
         source->launchTrack = track.id;
         source->launched = owned.launched;
+        if (previous) {
+            if (const auto old = previous->impl_->tracks.find(track.id); old != previous->impl_->tracks.end())
+                source->recordingTracks.store(old->second->recordingTracks.load(std::memory_order_relaxed),
+                                              std::memory_order_relaxed);
+        }
         if (impl_->launchRuntime && impl_->launchRuntime->hasTrack(track.id) && !monitorInputOnly)
             source->launchRuntime = impl_->launchRuntime;
         impl_->tracks.emplace(track.id, std::move(source));
     }
-    const auto project = [&](const rows::Note& raw, std::uint64_t index, std::uint64_t draw) {
+    const auto project = [&](const rows::Note& raw, std::uint64_t index, std::uint64_t draw,
+                             std::optional<double> level = {}) {
         auto n=raw;
         if (grooves) {
             if (const auto* pattern=grooves->forClip(n.clipId))
                 pattern->apply(n.clipId,n.noteId ? n.noteId : index,n.startTicks,n.velOn,
-                               grooves->amount,&n.durTicks,draw);
+                               level.value_or(grooves->amount),&n.durTicks,draw);
         }
         return n;
     };
     if (honorMonitoring) {
         impl_->problems.insert(impl_->problems.end(), model.slotProblems.begin(), model.slotProblems.end());
         std::map<std::int64_t, std::vector<rows::Note>> slotNotes;
+        std::map<std::int64_t, std::vector<groove::PreparedHit>> slotHits;
         std::uint64_t index=0;
-        for (const auto& note : model.slotNotes)
-            slotNotes[note.clipId].push_back(project(note,++index,state->firstDraw));
+        for (const auto& note : model.slotNotes) {
+            ++index;
+            const auto* pattern = amount && grooves ? grooves->forClip(note.clipId) : nullptr;
+            if (!pattern) {
+                slotNotes[note.clipId].push_back(project(note,index,state->firstDraw));
+                continue;
+            }
+            slotNotes[note.clipId].push_back(note);
+            slotHits[note.clipId].push_back(pattern->prepareHit(note.clipId, note.noteId ? note.noteId : index,
+                                                               note.startTicks, state->firstDraw));
+        }
         std::map<std::int64_t, std::vector<const NoteExpressionCurve*>> slotExpression;
         for (const auto& curve : expressions.curves)
             slotExpression[curve.clipId].push_back(&curve);
@@ -1115,7 +1158,8 @@ MidiClips::MidiClips(const rows::Model& model,Transport& transport,double rate,s
             const auto label = "clip_slots#" + std::to_string(clip.id) + ": ";
             std::vector<std::string> midiProblems;
             auto prepared = LaunchMidiClip::prepare(clip.id,notes,slotExpression[clip.id],slotControllers[clip.id],
-                                                    &midiProblems,clip.midiProgram,&clip);
+                                                    &midiProblems,clip.midiProgram,&clip,amount,
+                                                    std::move(slotHits[clip.id]));
             if (!prepared) {
                 impl_->problems.push_back(label + "invalid MIDI intervals; slot silent");
                 continue;
@@ -1265,7 +1309,26 @@ MidiClips::MidiClips(const rows::Model& model,Transport& transport,double rate,s
             const auto* pattern=grooves ? grooves->forClip(clip.id) : nullptr;
             for(const auto* record : notes->second) {
                 const auto index=static_cast<std::uint64_t>(record-model.notes.data())+1;
-                auto note=project(*record,index,state->firstDraw);
+                const auto automated = pattern && amount && !amount->points.empty();
+                // Evaluate the lane at each original attack, before quantization or Random.
+                // Validate the raw operands before adding a repeat offset or an end tick.
+                if (record->startTicks < -tickLimit || record->startTicks > tickLimit ||
+                    record->durTicks <= 0 || record->durTicks > tickLimit)
+                    throw std::runtime_error("invalid MIDI note time; clip silent");
+                const auto occurrence = [&](std::int64_t shift, std::uint64_t draw) {
+                    if (!automated) return project(*record,index,draw);
+                    const auto song = std::clamp<std::int64_t>(origin + shift + record->startTicks,0,tickLimit);
+                    const auto attack = checkedSample(std::max(0.,secondsAt(song)),rate);
+                    const auto level = std::clamp(valueAt(*amount,attack),0.,130.);
+                    auto projected = project(*record,index,draw,level);
+                    if (projected.startTicks < -tickLimit || projected.startTicks > tickLimit ||
+                        projected.durTicks <= 0 || projected.durTicks > tickLimit)
+                        throw std::runtime_error("invalid grooved MIDI note time; clip silent");
+                    return projected;
+                };
+                const auto offset = clip.contentOffsetTicks, lb = clip.loopStartTicks;
+                const auto firstShift = clip.loopEnabled && offset >= lb ? -((offset-lb)%loop)-lb : -offset;
+                auto note=occurrence(firstShift,state->firstDraw);
                 if((note.flags&1u)!=0)continue;
                 // ANOT starts are signed. A note crossing source zero is
                 // chased by add()'s visible-start clamp; an earlier finished
@@ -1313,10 +1376,10 @@ MidiClips::MidiClips(const rows::Model& model,Transport& transport,double rate,s
                 }
                 // Prefix before the loop plays once. Notes crossing a repeat
                 // boundary are released there, and chased at the next origin.
-                const auto lb=clip.loopStartTicks, le=lb+loop, offset=clip.contentOffsetTicks;
+                const auto le=lb+loop;
                 if(offset<lb)add(note.startTicks-offset,std::min(note.startTicks+note.durTicks,le)-offset,note.startTicks-offset);
                 auto firstRepeat=offset<lb?le-offset:-(offset-lb)%loop;
-                if (pattern && pattern->random>0) {
+                if (automated || (pattern && pattern->random>0)) {
                     // The prefix above already includes the first lap when starting before the loop.
                     if (offset>=lb) {
                         add(firstRepeat+std::max(note.startTicks,lb)-lb,firstRepeat+std::min(note.startTicks+note.durTicks,le)-lb,
@@ -1324,13 +1387,17 @@ MidiClips::MidiClips(const rows::Model& model,Transport& transport,double rate,s
                         firstRepeat+=loop;
                     }
                     if (firstRepeat>=length) continue;
-                    note=project(*record,index,state->repeatDraw);
+                    if (!automated) note=project(*record,index,state->repeatDraw);
                 }
-                if(note.startTicks>=le||note.startTicks+note.durTicks<=lb)continue;
+                if(!automated && (note.startTicks>=le||note.startTicks+note.durTicks<=lb))continue;
                 for(auto base=firstRepeat;base<length;base+=loop) {
+                    if(static_cast<std::uint64_t>((length-base)/loop)>maxOccurrences)throw std::runtime_error("MIDI repeat budget exceeded; clip silent");
+                    if (automated) {
+                        note=occurrence(base-lb,state->repeatDraw);
+                        if (note.startTicks>=le || note.startTicks+note.durTicks<=lb) continue;
+                    }
                     add(base+std::max(note.startTicks,lb)-lb,base+std::min(note.startTicks+note.durTicks,le)-lb,
                         base+note.startTicks-lb);
-                    if(static_cast<std::uint64_t>((length-base)/loop)>maxOccurrences)throw std::runtime_error("MIDI repeat budget exceeded; clip silent");
                 }
             }
             for (auto i = firstNote; i < source.notes.size(); ++i) {
@@ -1405,6 +1472,11 @@ std::uint64_t MidiClips::droppedControllers() const noexcept {
         count += source->state->droppedControls.load(std::memory_order_relaxed);
     }
     return count;
+}
+void MidiClips::muteWhileRecording(std::int64_t track,
+                                   const std::span<const std::int64_t>& recordingTracks) noexcept {
+    if (const auto found = impl_->tracks.find(track); found != impl_->tracks.end())
+        found->second->recordingTracks.store(&recordingTracks, std::memory_order_release);
 }
 std::vector<Node*> MidiClips::sourcesFor(std::int64_t id){const auto i=impl_->tracks.find(id);return i==impl_->tracks.end()?std::vector<Node*>{}:std::vector<Node*>{i->second.get()};}
 std::shared_ptr<std::uint16_t> MidiClips::pitchChaseFor(std::int64_t track) const noexcept {

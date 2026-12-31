@@ -422,24 +422,28 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
     // commits on release, as before.
     volume.onDragStart = [this] {
         dragging_ = true;
-        if (!volume.isDiscreteEdit())
+        if (!volume.isDiscreteEdit()) {
+            focusIfShowing(*this);
             beginLive(volume, gesture::ScalarKind::TrackVolume, track_, {kFloorDb, kTopDb, kSilenceDb},
                       "Change \"Track Volume\"");
+        }
     };
     pan.onDragStart = [this] {
         dragging_ = true;
-        if (!pan.isDiscreteEdit())
+        if (!pan.isDiscreteEdit()) {
+            focusIfShowing(*this);
             beginLive(pan, gesture::ScalarKind::TrackPan, track_, {-1, 1, std::nullopt}, "Change \"Track Panning\"");
+        }
     };
     volume.onDragEnd = [this] {
         dragging_ = false;
-        if (volume.isDiscreteEdit() || !endLive())
+        if (!volume.isCancellingDrag() && (volume.isDiscreteEdit() || !endLive()))
             panel_.submit("mixer.setVolume", {{"id", track_}, {"db", writtenVolume(volume.getValue())}},
                           "Change \"Track Volume\"");
     };
     pan.onDragEnd = [this] {
         dragging_ = false;
-        if (pan.isDiscreteEdit() || !endLive())
+        if (!pan.isCancellingDrag() && (pan.isDiscreteEdit() || !endLive()))
             panel_.submit("mixer.setPan", {{"id", track_}, {"pan", pan.getValue()}}, "Change \"Track Panning\"");
     };
     volume.onValueChange = [this] {
@@ -496,10 +500,13 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
     delay.setScrollWheelEnabled(false);
     delay.enableValueEdits(0, 1.);
     delay.applyInputSettings(panel_.root.commandSettings());
-    delay.onDragStart = [this] { dragging_ = true; };
+    delay.onDragStart = [this] {
+        dragging_ = true;
+        if (!delay.isDiscreteEdit()) focusIfShowing(*this);
+    };
     delay.onDragEnd = [this] {
         dragging_ = false;
-        commitDelay();
+        if (!delay.isCancellingDrag()) commitDelay();
     };
     delay.onValueChange = [this] {
         if (!dragging_)
@@ -522,10 +529,14 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
     };
     cueVolume.enableValueEdits(0, .1);
     cueVolume.applyInputSettings(panel_.root.commandSettings());
-    cueVolume.onDragStart = [this] { cueDragging_ = true; };
+    cueVolume.onDragStart = [this] {
+        cueDragging_ = true;
+        if (!cueVolume.isDiscreteEdit()) focusIfShowing(*this);
+    };
     cueVolume.onDragEnd = [this] {
         cueDragging_ = false;
-        panel_.root.setCueVolume(cueVolume.getValue(), cueVolume.isDiscreteEdit());
+        if (!cueVolume.isCancellingDrag())
+            panel_.root.setCueVolume(cueVolume.getValue(), cueVolume.isDiscreteEdit());
     };
     cueVolume.onValueChange = [this] {
         if (!cueDragging_)
@@ -2223,12 +2234,22 @@ void MixerStrip::itemDropped(const SourceDetails &details) {
     filesDropped(BrowserPanel::droppedFiles(details.description), details.localPosition.x, details.localPosition.y);
 }
 bool MixerStrip::isInterestedInFileDrag(const juce::StringArray &files) {
-    return track_ != 0 && isMediaFileDrag(files);
+    return track_ != 0 && (isMediaFileDrag(files) || isLibraryClipDrag(files));
 }
 void MixerStrip::fileDragEnter(const juce::StringArray &files, int, int) {
-    const bool instrument = files.size() == 1 && panel_.root.loadSampleInstrument &&
-                            panel_.root.sampleInstrumentTarget(track_);
-    setDropPreview(track_ != 0 && !files.isEmpty() && (kind_ == "audio" || instrument));
+    const auto current = panel_.root.current();
+    const auto *target = current && track_ != 0 ? current->findTrack(track_) : nullptr;
+    const auto &kind = target ? target->kind : kind_;
+    const bool libraryClip = isLibraryClipDrag(files) &&
+                             (kind == "audio" || kind == "midi" || kind == "instrument");
+    const auto midiCount = static_cast<int>(std::count_if(files.begin(), files.end(), isMidiFileDrop));
+    const int audioCount = files.size() - midiCount;
+    const bool takesMidi = midiCount > 0 && panel_.root.takesContent(track_, true);
+    const bool takesAudio = !libraryClip && audioCount > 0 && kind == "audio";
+    const bool instrument = !libraryClip && midiCount == 0 && audioCount == 1 &&
+                            panel_.root.loadSampleInstrument && panel_.root.sampleInstrumentTarget(track_);
+    setDropPreview(track_ != 0 && !files.isEmpty() &&
+                   (libraryClip || takesMidi || takesAudio || instrument));
 }
 void MixerStrip::fileDragExit(const juce::StringArray &) { setDropPreview(false); }
 void MixerStrip::filesDropped(const juce::StringArray &files, int, int) {
@@ -2240,7 +2261,8 @@ void MixerStrip::filesDropped(const juce::StringArray &files, int, int) {
         focusIfShowing(lanes.canvas);
     else
         focusIfShowing(*this);
-    panel_.root.dropAudioPaths(files, track_, lanes.geometry.selection.insert);
+    panel_.root.dropMediaPaths(files, track_, lanes.geometry.selection.insert,
+                               juce::ModifierKeys::currentModifiers.isCommandDown(), false);
 }
 std::optional<bool> MixerStrip::splitLine(const juce::MouseEvent &e) const noexcept {
     if (panel_.vertical() || track_ == 0 || e.eventComponent != this) return {};
@@ -2610,8 +2632,10 @@ std::unique_ptr<juce::Slider> MixerStrip::makeSend(std::size_t index) {
     // the mouse lets go (its row and id come with the commit).
     knob->onDragStart = [this, index, control = knob.get()] {
         dragging_ = true;
+        cancelled_ = false;
         if (control->isDiscreteEdit())
             return;
+        focusIfShowing(*this);
         const auto current = panel_.root.current();
         if (current && index < returns_.size())
             if (const auto *send = findSend(current->sends, track_, returns_[index]))
@@ -2620,7 +2644,7 @@ std::unique_ptr<juce::Slider> MixerStrip::makeSend(std::size_t index) {
     };
     knob->onDragEnd = [this, index, control = knob.get()] {
         dragging_ = false;
-        if (control->isDiscreteEdit() || !endLive())
+        if (!control->isCancellingDrag() && (control->isDiscreteEdit() || !endLive()))
             commitSend(index);
     };
     knob->onValueChange = [this, index, control = knob.get()] {
@@ -2649,8 +2673,21 @@ void MixerStrip::beginLive(const ValueSlider &control, gesture::ScalarKind kind,
     std::vector<std::int64_t> selected;
     const auto picked = panel_.root.arrangement.geometry.selectedTracks(panel_.root.reader());
     const bool together = std::find(picked.begin(), picked.end(), track_) != picked.end() && picked.size() > 1;
-    if (together && kind != gesture::ScalarKind::RoutingGain)
+    if (together && kind != gesture::ScalarKind::RoutingGain) {
         selected = picked;
+    } else if (together) {
+        if (const auto current = panel_.root.current()) {
+            const auto publication = panel_.root.devices.publication ? panel_.root.devices.publication() : nullptr;
+            selected = selectedSendRows(*current, id, picked, [&](const engine::TrackNode &peer) {
+                return hasAudioMixer(peer, publication.get());
+            });
+        }
+    }
+    if (kind == gesture::ScalarKind::RoutingGain &&
+        !panel_.root.checkSendPaths(selected.empty() ? std::vector<std::int64_t>{id} : selected)) {
+        cancelled_ = true;
+        return;
+    }
     // Begun where the rows stand: heard from the first move, and a click that does not move writes nothing.
     live_ = panel_.root.beginMixerDrag({kind, id, selected, domain}, std::nullopt, label);
     if (live_)
@@ -2682,12 +2719,30 @@ bool MixerStrip::keyPressed(const juce::KeyPress &key) {
     if (key == juce::KeyPress::escapeKey && cancelTitleDrag())
         return true;
     // Esc during a drag puts every value back (MX-23).
-    if (key == juce::KeyPress::escapeKey && live_) {
-        live_ = false;
-        cancelled_ = true;
-        if (panel_.root.cancelMixerDrag)
-            panel_.root.cancelMixerDrag();
-        return true;
+    if (key == juce::KeyPress::escapeKey) {
+        const juce::Component::SafePointer<MixerStrip> alive(this);
+        const bool wasLive = std::exchange(live_, false);
+        if (wasLive) {
+            cancelled_ = false;
+            if (panel_.root.cancelMixerDrag)
+                panel_.root.cancelMixerDrag();
+            if (!alive)
+                return true;
+        }
+        bool stopped = volume.cancelValueDrag() || pan.cancelValueDrag() || delay.cancelValueDrag() ||
+                       cueVolume.cancelValueDrag();
+        for (auto &send : sends_)
+            if (!stopped)
+                if (auto *knob = dynamic_cast<ValueSlider *>(send.get()); knob && knob->cancelValueDrag())
+                    stopped = true;
+        if (stopped)
+            cancelled_ = false;
+        else if (wasLive)
+            cancelled_ = true;
+        if (wasLive && alive)
+            frame(true);
+        if (wasLive || stopped)
+            return true;
     }
     return false;
 }
@@ -2704,19 +2759,24 @@ void MixerStrip::commitSend(std::size_t index) {
         return;
     const auto track = track_, returnTrack = returns_[index];
     const auto *existing = findSend(current->sends, track, returnTrack);
+    const double fallback = std::clamp(sendLevel(existing), kSendFloorDb, kSendTopDb);
     auto edit = setSend(*current, track, returnTrack, sends_[index]->getValue());
     if (!edit.refusal.empty()) {
         // A new row with no routing id left (N39): nothing lands, so the knob goes back to its row's
         // level, fully down without one, and the Status Bar says why.
-        sends_[index]->setValue(std::clamp(sendLevel(existing), kSendFloorDb, kSendTopDb),
-                                juce::dontSendNotification);
+        sends_[index]->setValue(fallback, juce::dontSendNotification);
         panel_.root.say(edit.refusal);
         return;
     }
     const auto safe = SafePointer<MixerStrip>(this);
     // A new send first acquires an automation target when its routing row lands.
     const bool followNewSend = !existing && panel_.root.automationMode();
-    if (panel_.root.submitEdits(std::move(edit.ops)) && safe && followNewSend && safe->track_ == track)
+    if (!panel_.root.submitRoutingEdits(std::move(edit.ops))) {
+        if (safe && safe->track_ == track && index < safe->sends_.size())
+            safe->sends_[index]->setValue(fallback, juce::dontSendNotification);
+        return;
+    }
+    if (safe && followNewSend && safe->track_ == track)
         safe->followSendAutomation(returnTrack);
 }
 void MixerStrip::enableSend(std::size_t index, bool on) {
@@ -2727,7 +2787,7 @@ void MixerStrip::enableSend(std::size_t index, bool on) {
     if (!edit.refusal.empty())
         panel_.root.say(edit.refusal);
     else
-        panel_.root.submitEdits(std::move(edit.ops));
+        panel_.root.submitRoutingEdits(std::move(edit.ops));
 }
 void MixerStrip::enableAllSends() {
     const auto current = panel_.root.current();
@@ -2737,7 +2797,7 @@ void MixerStrip::enableAllSends() {
     if (!edit.refusal.empty())
         panel_.root.say(edit.refusal);
     else
-        panel_.root.submitEdits(std::move(edit.ops));
+        panel_.root.submitRoutingEdits(std::move(edit.ops));
 }
 namespace {
 void unavailableMixerItem(juce::PopupMenu &menu, const char *text, const char *reason, const char *shortcut = "") {
@@ -2831,6 +2891,9 @@ void showSendAutomation(AdiRootComponent &root, std::int64_t track, std::int64_t
     const auto found = std::find(returns.begin(), returns.end(), destination);
     if (found == returns.end())
         return;
+    if (const auto *route = findSend(current->sends, track, destination);
+        route && !root.checkSendPaths({route->id}))
+        return;
     auto preparation = prepareSendAutomation(*current, track, destination);
     if (!preparation.refusal.empty()) {
         root.say(std::move(preparation.refusal));
@@ -2845,7 +2908,7 @@ void showSendAutomation(AdiRootComponent &root, std::int64_t track, std::int64_t
         preparation.ops.push_back(automation::createLane(lane));
         preparation.ops.front().label = "Add Automation Lane";
     }
-    if (!root.submitEdits(std::move(preparation.ops)))
+    if (!root.submitRoutingEdits(std::move(preparation.ops)))
         return;
     if (const auto snapshot = root.current())
         if (const auto *send = findSend(snapshot->sends, track, destination)) {
@@ -2864,7 +2927,8 @@ void armSendMidiMap(AdiRootComponent &root, std::int64_t track, std::int64_t des
     if (std::find(returns.begin(), returns.end(), destination) == returns.end())
         return;
     if (const auto *existing = findSend(current->sends, track, destination)) {
-        root.armMidiMap(sendTarget(existing->id, current->tracks, destination));
+        if (root.checkSendPaths({existing->id}))
+            root.armMidiMap(sendTarget(existing->id, current->tracks, destination));
         return;
     }
     auto preparation = prepareSendAutomation(*current, track, destination);
@@ -2872,7 +2936,7 @@ void armSendMidiMap(AdiRootComponent &root, std::int64_t track, std::int64_t des
         root.say(std::move(preparation.refusal));
         return;
     }
-    if (!root.submitEdits(std::move(preparation.ops)))
+    if (!root.submitRoutingEdits(std::move(preparation.ops)))
         return;
     if (const auto snapshot = root.current())
         if (const auto *send = findSend(snapshot->sends, track, destination))
@@ -2910,7 +2974,7 @@ juce::PopupMenu MixerStrip::sendMenuItems(std::size_t index) {
             returnsFor(snapshot->tracks, id, destinations);
             auto edit = adi::ui::enableAllSends(*snapshot, id, destinations, !on);
             if (edit.refusal.empty())
-                root.submitEdits(std::move(edit.ops));
+                root.submitRoutingEdits(std::move(edit.ops));
             else
                 root.say(std::move(edit.refusal));
         }
@@ -3174,7 +3238,7 @@ struct RackMixerStrip::DrumIO {
     RackMixerStrip &owner;
     juce::TextButton preview{">"};
     juce::ComboBox receive, choke;
-    juce::Slider play{juce::Slider::LinearBar, juce::Slider::TextBoxLeft};
+    ValueSlider play;
     rack::DrumMapping mapping;
     std::uint64_t generation = 0;
     bool updating = false;
@@ -3198,7 +3262,7 @@ struct RackMixerStrip::DrumIO {
         }
         setSliderRange(play, 0., 127., 1.);
         play.setTextBoxStyle(juce::Slider::TextBoxLeft, true, 40, 16);
-        play.setChangeNotificationOnlyOnRelease(true);
+        play.setSliderStyle(juce::Slider::LinearBar);
         play.textFromValueFunction = [](double v) { return juce::String(noteName(static_cast<int>(v))); };
         choke.addItem("None", 1);
         for (int group = 1; group <= 16; ++group) choke.addItem(juce::String(group), group+1);
@@ -3213,12 +3277,12 @@ struct RackMixerStrip::DrumIO {
             else next.receive = receive.getSelectedId()-1;
             write(next, "Change Receive Note");
         };
-        play.onValueChange = [this] {
+        play.commitOnRelease([this] {
             if (updating || !play.isEnabled()) return;
             auto next = mapping;
             next.play = static_cast<int>(play.getValue());
             write(next, "Change Play Note");
-        };
+        });
         choke.onChange = [this] {
             if (updating || !choke.isEnabled()) return;
             auto next = mapping;
@@ -3237,7 +3301,8 @@ struct RackMixerStrip::DrumIO {
         mapping = next;
         generation = owner.panel_.root.projectViewGeneration();
         receive.setSelectedId(static_cast<int>(mapping.receive.value_or(128))+1, juce::dontSendNotification);
-        play.setValue(static_cast<double>(mapping.play.value_or(mapping.receive.value_or(60))), juce::dontSendNotification);
+        if (!play.isValueDragging())
+            play.setValue(static_cast<double>(mapping.play.value_or(mapping.receive.value_or(60))), juce::dontSendNotification);
         choke.setSelectedId(static_cast<int>(mapping.choke.value_or(0))+1, juce::dontSendNotification);
         receive.setEnabled(editable);
         play.setEnabled(editable && mapping.receive.has_value());
@@ -3263,7 +3328,7 @@ struct RackMixerStrip::DrumIO {
 struct RackMixerStrip::DrumRoutes {
     RackMixerStrip &owner;
     struct Send {
-        juce::Slider level{juce::Slider::LinearBar, juce::Slider::TextBoxLeft};
+        ValueSlider level;
         std::int64_t id = 0, target = 0;
     };
     std::vector<std::unique_ptr<Send>> controls;
@@ -3331,12 +3396,12 @@ struct RackMixerStrip::DrumRoutes {
                 send.level.textFromValueFunction = [](double v) {
                     return v<=-150. ? juce::String("-inf") : juce::String(v,1);
                 };
-                send.level.setChangeNotificationOnlyOnRelease(true);
-                send.level.onValueChange = [this, &send] {
+                send.level.setSliderStyle(juce::Slider::LinearBar);
+                send.level.commitOnRelease([this, &send] {
                     if (!send.level.isEnabled()) return;
                     const double db = send.level.getValue();
                     write(send.id, db<=-150. ? 0 : send.target, db, false);
-                };
+                });
                 owner.addAndMakeVisible(send.level);
             }
             auto &send = *controls[i++];
@@ -3345,7 +3410,7 @@ struct RackMixerStrip::DrumRoutes {
             send.target = dest.id;
             send.level.setEnabled(editable);
             send.level.setTooltip(send.level.getTitle() + "  " + juce::String(dest.name) + " (dB)");
-            if (!send.level.isMouseButtonDown())
+            if (!send.level.isMouseButtonDown() && !send.level.isValueDragging())
                 send.level.setValue(send.id ? saved->gainDb : -150., juce::dontSendNotification);
         }
         controls.resize(i);
@@ -3387,6 +3452,7 @@ RackMixerStrip::RackMixerStrip(MixerPanel &panel, bool compact) : panel_(panel),
             dragging_ = true;
             live_ = cancelled_ = false;
             origin_ = control->getValue();
+            if (!control->isDiscreteEdit()) focusIfShowing(*this);
             auto &root = panel_.root;
             if (control->isDiscreteEdit() || !root.beginMixerDrag || !root.mixerDrag || !root.endMixerDrag) return;
             const bool level = control == &volume;
@@ -3395,10 +3461,10 @@ RackMixerStrip::RackMixerStrip(MixerPanel &panel, bool compact) : panel_(panel),
                                       : gesture::ScalarControlDomain{-1, 1, std::nullopt};
             live_ = root.beginMixerDrag({kind, chain_, {}, domain}, std::nullopt,
                                         level ? "Change Chain Volume" : "Change Chain Panning");
-            if (live_) focusIfShowing(*this);
         };
         control->onDragEnd = [this, control, write] {
             dragging_ = false;
+            if (control->isCancellingDrag()) return;
             if (std::exchange(cancelled_, false))
                 control->setValue(origin_, juce::dontSendNotification);
             else if (std::exchange(live_, false))
@@ -3458,11 +3524,20 @@ void RackMixerStrip::mouseDrag(const juce::MouseEvent &e) {
                                  &e.source);
 }
 bool RackMixerStrip::keyPressed(const juce::KeyPress &key) {
-    if (key != juce::KeyPress::escapeKey || !live_ || !panel_.root.cancelMixerDrag) return false;
-    live_ = false;
-    cancelled_ = true;
-    panel_.root.cancelMixerDrag();
-    return true;
+    if (key != juce::KeyPress::escapeKey) return false;
+    const juce::Component::SafePointer<RackMixerStrip> alive(this);
+    const bool wasLive = std::exchange(live_, false);
+    if (wasLive) {
+        cancelled_ = false;
+        if (panel_.root.cancelMixerDrag)
+            panel_.root.cancelMixerDrag();
+        if (!alive)
+            return true;
+    }
+    const bool stopped = volume.cancelValueDrag() || pan.cancelValueDrag();
+    if (wasLive && !stopped)
+        cancelled_ = true;
+    return wasLive || stopped;
 }
 void RackMixerStrip::bind(std::int64_t track, const engine::RackChainNode &node, int number, bool foldable,
                           bool showDrumIO, const DevicePanelData *routing) {

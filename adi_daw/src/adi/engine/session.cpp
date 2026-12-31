@@ -945,6 +945,7 @@ void Session::restoreState(const Store& store, const rows::Device& row,
     }
     for (const rows::PluginParam& p : model_.pluginParams) {
         if (p.deviceId != row.id) continue;
+        if (inst.listeningOnlyParam(p.paramId)) continue;
         auto want = valueOf(p);
         if (p.paramId == "1" && inst.identity().format == "internal" &&
             inst.identity().uid == "org.adidaw.builtin.auto-filter") {
@@ -1537,9 +1538,9 @@ SourceFn Session::playbackSources(ClipPlayback* clipSource, MidiClips* midiSourc
     };
 }
 
-bool Session::validateRouting(const rows::Model& candidate,std::string& error) {
+bool Session::validateRouting(const rows::Model& candidate,std::string& error, bool keyCyclesOnly) {
     RealizeOptions options;options.channels=spec_.channels;
-    const DeviceLayout layout(candidate);
+    DeviceLayout layout(candidate);
     options.devicesFor=[this,&layout](std::int64_t track){return trackChain(track,layout);};
     options.rackFor=[this,&layout](const Node& node){return rackPlacement(node,layout);};
     options.keyTapFor=[this,&layout](std::int64_t track,Tap tap)->std::optional<Node*> {
@@ -1566,6 +1567,19 @@ bool Session::validateRouting(const rows::Model& candidate,std::string& error) {
         return FeedbackNodes{&nodes[0], &nodes[1]};
     };
     auto draft=realize(planGraph(candidate),options);
+    if (keyCyclesOnly) {
+        if (draft->cyclicKeys().empty()) return true;
+        layout = DeviceLayout(model_); // A move also changes which nodes each track contains.
+        const auto baseline = realize(planGraph(model_), options);
+        const auto& previous = baseline->cyclicKeys();
+        for (const auto id : draft->cyclicKeys()) {
+            if (std::find(previous.begin(), previous.end(), id) == previous.end()) {
+                error = "That edit would feed a sidechain back into its own source. Change the sidechain first.";
+                return false;
+            }
+        }
+        return true;
+    }
     if(!draft->ok()){error=draft->error();return false;}
     if(!draft->problems().empty()) {
         const auto baseline=realize(planGraph(model_),options);
@@ -1628,7 +1642,7 @@ std::vector<LaunchTempoBank> Session::prepareSceneTempoBanks(const TimingView& t
             // period clock is suitable only for fixed source projections.
             if (bank && std::ranges::any_of(bank->view().slots,[&](const LaunchSlot& slot) {
                     const auto* pcm = bank->clip(slot.clip);
-                    return pcm && pcm->followsTempo();
+                    return pcm && (pcm->followsTempo() || pcm->hasGroove());
                 })) bank.reset();
             if (!bank) {
                 const TempoMap clock{{{0,period.bpm,0}}};
@@ -1956,9 +1970,10 @@ Node* Session::tapFor(std::int64_t trackId, Tap tap, const DeviceLayout& layout)
         case Tap::Tail:
             return nodes.empty() ? nullptr : nodes.back();
         case Tap::PostFader:
-            return strip;
         case Tap::PostMixer:
-            return at + 1 < nodes.size() ? nodes[at + 1] : strip;
+            // The console encoder after the strip belongs only to the
+            // main edge into its summing bus (ADR-0174).
+            return strip;
         case Tap::PostFx:
             return at > 0 && at <= nodes.size() ? nodes[at - 1] : nullptr;
         case Tap::PreFx: {
@@ -2212,7 +2227,7 @@ void Session::prepareMidiHardware(TimingView& timing, const rows::Model& model, 
     timing.midiHardwareRouting = key != 0 ? key : 1;
 }
 
-void Session::prepareMidiInput(TimingView& timing, const rows::Model& model, const MidiClips& clips) {
+void Session::prepareMidiInput(TimingView& timing, const rows::Model& model, MidiClips& clips) {
     if (!timing.spec.performanceState || timing.spec.exporting) return;
     const DeviceLayout layout(model);
     struct Target {
@@ -2246,6 +2261,9 @@ void Session::prepareMidiInput(TimingView& timing, const rows::Model& model, con
     for (const auto& track : model.tracks) {
         const bool midi = track.kind == "midi" || track.kind == "instrument";
         const bool armed = recordArmed(track);
+        // SC-245: silence old MIDI clips during replace recording on Monitor Auto and Off.
+        if (midi && armed && (track.monitorMode == 0 || track.monitorMode == 2))
+            clips.muteWhileRecording(track.id, recordingMidiReplaceTracks_);
         const auto filter = midi ? midiInputFilter(track.inputRef) : MidiInputFilter{};
         if (midi && !track.locked && !track.frozen && !frozenGroupChildren_.contains(track.id) &&
             (armed || track.monitorMode == 1) && timing.sampleRate >= 8000 && timing.sampleRate <= 768000) {
@@ -2599,8 +2617,11 @@ bool Session::rebuild() {
     // from time_signature_map, sorted by position and id.
     timing->signatures = playbackSignatures(model_);
     timing->prepareDeviceClockChanges();
+    auto suspended = overridden_;
+    suspended.insert(writingAutomation_.begin(), writingAutomation_.end());
     std::shared_ptr<ClipPlayback> nextClips;
     try {
+        clipProject_ = reprojectClipGrooves(clipProject_, playbackModel_, spec_.sampleRate, suspended);
         if (polledTempoSerial_ != 0) {
             nextClips = pollExternalSources(timing);
             if (!nextClips) return false;
@@ -2662,19 +2683,18 @@ bool Session::rebuild() {
     }
     prepareSourceReadiness(*timing, *nextClips);
     clips_ = std::move(nextClips);
-    auto suspended = overridden_;
-    suspended.insert(writingAutomation_.begin(), writingAutomation_.end());
     stripAutomation_ = bindStripAutomation(program, suspended);
     deviceAutomation_ = bindResolvedDeviceAutomation(program, suspended, model_);
+    const auto grooveLane = clipProject_ ? clipGrooveAmountLane(*clipProject_) : std::nullopt;
     for (auto it = overridden_.begin(); it != overridden_.end();) {
-        bool known = false;
+        bool known = grooveLane && *grooveLane == *it;
         for (const auto& [key, laneId] : stripAutomation_->laneFor) known = known || laneId == *it;
         for (const auto& [key, laneId] : stripAutomation_->sendLaneFor) known = known || laneId == *it;
         for (const auto& [key, laneId] : deviceAutomation_->laneFor) known = known || laneId == *it;
         it = known ? std::next(it) : overridden_.erase(it);
     }
     for (auto it = writingAutomation_.begin(); it != writingAutomation_.end();) {
-        bool known = false;
+        bool known = grooveLane && *grooveLane == *it;
         for (const auto& [key, laneId] : stripAutomation_->laneFor) known = known || laneId == *it;
         for (const auto& [key, laneId] : stripAutomation_->sendLaneFor) known = known || laneId == *it;
         for (const auto& [key, laneId] : deviceAutomation_->laneFor) known = known || laneId == *it;
@@ -2703,7 +2723,7 @@ bool Session::rebuild() {
         const auto eventPath = eventPathFor(model_, *timing);
         auto nextMidi = std::make_shared<MidiClips>(playbackModel_, transport_, spec_.sampleRate, midiState_,
                                               eventPath, clipNoteExpressions(*clipProject_),
-                                              spec_.performanceState && !spec_.exporting, &clipGrooves(*clipProject_));
+                                              spec_.performanceState && !spec_.exporting, &clipGrooves(*clipProject_), clipGrooveAmount(*clipProject_));
         if (timing->launchAudio) nextMidi->attachLaunchPlayback(timing->launchAudio);
         midi_ = std::move(nextMidi);
     } catch (const std::exception& e) { error_ = e.what(); return false; }
@@ -3005,7 +3025,9 @@ bool Session::readPlayback(const Store &store) {
             });
         });
         playbackModel_.auditionedTakeLanes = auditionedTakeLanes_;
-        clipProject_ = readClipProject(store, playbackModel_, storedLaunchIncarnation_ != 0);
+        auto suspended = overridden_;
+        suspended.insert(writingAutomation_.begin(), writingAutomation_.end());
+        clipProject_ = readClipProject(store, playbackModel_, storedLaunchIncarnation_ != 0, spec_.sampleRate, &suspended);
         if (read) read->commit();
         return true;
     } catch (const std::exception &e) {
@@ -3326,6 +3348,7 @@ bool Session::prepareLoad(const Store& store, DeviceLoader loader, SessionSpec s
     }
     spec_ = spec;
     automationArmed_ = spec_.automationArmed;
+    if (spec_.offline || spec_.exporting) overridden_ = spec_.overriddenAutomationLanes;
     transport_.setPlaybackBlocker(!borrowedSnapshot && spec.performanceState && !spec.exporting && !spec.offline
                                       ? render::heavyJobBlocksPlayback : nullptr);
     graph_.setPrecision(spec_.precision);   // ADR-0207 d2
@@ -3566,13 +3589,17 @@ std::optional<bool> Session::refreshLocalEdit(const Store& store, const ProjectV
             replaceNotes(candidate.notes);
             authoredNotes = candidate.notes;
         }
+        auto suspended = overridden_;
+        suspended.insert(writingAutomation_.begin(), writingAutomation_.end());
+        auto projected = reprojectClipGrooves(clipProject_, candidate, spec_.sampleRate, suspended);
         auto midi = std::make_shared<MidiClips>(candidate, transport_, spec_.sampleRate, midiState_,
-            eventPathFor(model_, *timing), clipNoteExpressions(*clipProject_), midi_.get(), affected,
-            &clipGrooves(*clipProject_));
+            eventPathFor(model_, *timing), clipNoteExpressions(*projected), midi_.get(), affected,
+            &clipGrooves(*projected), clipGrooveAmount(*projected));
         if (!view.storeCurrent(store)) return {};
         if (!devices_.publishSources(candidate, playbackSources(clips_.get(), midi.get(), timing))) return {};
         // The graph now owns the affected MIDI sources and the old timing.
         // No subsequent housekeeping failure can roll back that publication.
+        clipProject_ = std::move(projected);
         midi_ = std::move(midi);
         if (delta->kind == Kind::MidiPlacement) {
             authored->trackId = delta->toTrack;
@@ -3620,9 +3647,11 @@ bool Session::refresh(const Store& store) {
     const std::map<std::pair<std::int64_t, std::string>, double> paramsBefore = paramValues(model_);
     std::map<std::int64_t, double> sendsBefore;
     for (const auto& route : model_.routing) if (route.kind == "send") sendsBefore[route.id] = route.gainDb;
+    const auto previousClips = clipProject_;
     if (!readPlayback(store))
         return false;
     (void)applyLaunchedClipAutomationOverrides(false);
+    detectGrooveOverride(previousClips.get(), clipProject_.get(), writingAutomation_, overridden_);
     // ADR-0162: an automated strip value that changed is overridden. Compared
     // BEFORE the rebuild, so the new graph already plays the manual value.
     if (stripAutomation_) {
@@ -4464,7 +4493,9 @@ void Session::attachTaps() {
 void Session::bindOwnerNodes() {
     HearingFlags hearingFlags;
     hearingFlags.soloInPlace = cueSettings_.soloInPlace;
-    hearingFlags.soloIsCue = spec_.performanceState && cueSettings_.cueMode;
+    // Cue mode hides the stored Solo switches even when the render
+    // has no live cue bus. Keep the clean Main mix in both sessions.
+    hearingFlags.soloIsCue = cueSettings_.cueMode;
     hearingFlags.referenceTrack = cueSettings_.projectReferenceTrack;
     strips_.sync(model_, &transport_, stripAutomation_, spec_.delayCompensation, hearingFlags); // ADR-0163
     summing_.sync(model_);                                                                      // ADR-0174
@@ -4513,7 +4544,7 @@ void Session::setAutomationWriteState(bool armed, bool recording) noexcept {
 }
 
 bool Session::hasAutomationLane(std::int64_t laneId) const {
-    bool known = false;
+    bool known = clipProject_ && clipGrooveAmountLane(*clipProject_) == laneId;
     if (stripAutomation_)
         for (const auto& [key, id] : stripAutomation_->laneFor) known = known || id == laneId;
     if (stripAutomation_)
@@ -4757,6 +4788,7 @@ bool Session::prepareFormat(double sampleRate, std::int32_t maxFrames, bool work
         }
         spec_.sampleRate = sampleRate;
         spec_.maxFrames = maxFrames;
+        live_ = false;
     }
     return !loaded_ || rebuild();  // `process` writes silence until a project arrives
 }
@@ -4771,19 +4803,44 @@ bool Session::setPrecision(Precision p) {
     if (p == spec_.precision) return true;
     // A format change of its own: every buffer, sum and ring changes width,
     // so it is a new graph, never a change to the playing one (ADR-0207 d2).
+    const Precision previous = spec_.precision;
+    const auto previousChanges = stats_.formatChanges;
+    const auto previousEpoch = runtimeEpoch_;
     ++stats_.formatChanges;
     ++runtimeEpoch_;
     spec_.precision = p;
     graph_.setPrecision(p);
     if (!loaded_) return true;
-    return rebuild();
+    if (rebuild()) return true;
+    stats_.formatChanges = previousChanges;
+    runtimeEpoch_ = previousEpoch;
+    spec_.precision = previous;
+    graph_.setPrecision(previous);
+    // A failed preparation may already have handed the new precision
+    // to shared nodes. Re-prepare the old format and its Cancel graph
+    // before another fixed-format edit can use those nodes.
+    auto reason = std::move(error_);
+    const auto restored = rebuildGestureRuntime(gestureRuntime_, true);
+    if (!(restored ? *restored : rebuild()))
+        reason += ". Restoring the previous precision failed: " + error_;
+    error_ = std::move(reason);
+    return false;
 }
 
 bool Session::setDelayCompensation(bool on) {
     if(on==spec_.delayCompensation)return true;
+    const bool previous=spec_.delayCompensation;
     spec_.delayCompensation=on;graph_.setDelayCompensation(on);
     if(!loaded_)return true;
-    return rebuild();
+    if(rebuild())return true;
+    spec_.delayCompensation=previous;graph_.setDelayCompensation(previous);
+    // Returning the setting to its old value still advances the host
+    // configuration. A drag must be able to cancel under that revision.
+    auto reason = std::move(error_);
+    if (const auto restored = rebuildGestureRuntime(gestureRuntime_); restored && !*restored)
+        reason += ". Restoring delay compensation failed: " + error_;
+    error_ = std::move(reason);
+    return false;
 }
 
 TransportInfo Session::TimingView::at(const Transport& transport) const noexcept {
@@ -5048,6 +5105,7 @@ const TransportInfo* Session::TimingView::beginBlock()const noexcept {
 void Session::publishDriverClock() noexcept {
     static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
     static_assert(std::atomic<std::int64_t>::is_always_lock_free);
+    static_assert(std::atomic<double>::is_always_lock_free);
     static_assert(std::atomic<bool>::is_always_lock_free);
     // All fields and the sequence use one sequentially-consistent order. This
     // is a bounded atomic snapshot, never an audio-side lock or retry loop.
@@ -5057,6 +5115,10 @@ void Session::publishDriverClock() noexcept {
     driverLoopBegin_.store(transport_.looping() ? transport_.loopBegin() : 0);
     driverLoopEnd_.store(transport_.looping() ? transport_.loopEnd() : 0);
     driverRevision_.store(transport_.revision());
+    // prepareFormat relocates transport in the device clock. A graph can
+    // still carry the previous rate during an active gesture. The format
+    // changes only with the driver quiescent, like the transport relocation.
+    driverSampleRate_.store(spec_.sampleRate);
     driverPlaying_.store(transport_.playing());
     driverSelectionPlayback_.store(transport_.playbackRemaining() > 0);
     driverClockSequence_.fetch_add(1);
@@ -5071,6 +5133,7 @@ bool Session::readDriverClock(DriverClock& result) const noexcept {
         candidate.loopBegin = driverLoopBegin_.load();
         candidate.loopEnd = driverLoopEnd_.load();
         candidate.revision = driverRevision_.load();
+        candidate.sampleRate = driverSampleRate_.load();
         candidate.playing = driverPlaying_.load();
         candidate.selectionPlayback = driverSelectionPlayback_.load();
         if (driverClockSequence_.load() == before) { result = candidate; return true; }
@@ -5135,6 +5198,11 @@ void Session::retryReaderSwap() {
     if (!clock.playing || swap.readErrors() != 0 ||
         primePlayingPages(swap, *timing, clock, std::chrono::milliseconds(0), true))
         swap.setAwaitingPrime(false);
+}
+
+std::int64_t Session::tickAtSample(std::int64_t sample) const noexcept {
+    const auto* timing = dynamic_cast<const TimingView*>(graph_.currentTransportState());
+    return timing ? timing->tempo.secondsToTicks(static_cast<double>(sample) / timing->sampleRate) : 0;
 }
 
 Session::RenderBlock::RenderBlock(Session& session) noexcept
@@ -5324,6 +5392,7 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
     const auto* timing = dynamic_cast<const TimingView*>(graph_.transportState());
     if (!graph_.valid() || io.frames <= 0 || io.numIn < 0 || io.numOut < 0 ||
         (timing && io.frames > timing->spec.maxFrames)) {
+        if (captureRecording) session_.recording_->observeStopped();
         // A stopped device uses an empty callback to consume the meter's
         // pending reset. It renders no graph and advances no transport.
         if (io.frames == 0) session_.mainLoudness_.process(io);
@@ -5348,6 +5417,7 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
          static_cast<std::size_t>(io.numOut) > timing->outputSlice.size() ||
          io.streamTimeSamples < 0 ||
          io.streamTimeSamples > std::numeric_limits<std::int64_t>::max() - io.frames)) {
+        if (captureRecording) session_.recording_->observeStopped();
         SilenceProcessor silence;
         silence.process(io);
         return false;
@@ -5378,6 +5448,7 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
     }
     session_.playbackRunning_.store(session_.transport_.playing(), std::memory_order_release);
     AudioIo block = io;
+    std::span<const std::int64_t> midiReplaceTracks;
     if (timing) {
         block.transport = &timing->blockInfo;
         block.exporting = timing->spec.exporting;
@@ -5386,6 +5457,7 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
         const auto* playClock = timing->playQuantizeClock ? &*timing->playQuantizeClock : nullptr;
         session_.midiInput_->render(graph_, io, timing->midiInputRoutes, timing->midiHistories, session_.transport_,
                                     {{}, 0, playClock, timing->scales ? &*timing->scales : nullptr}, capture, punch, punchWindow);
+        if (capture) midiReplaceTracks = capture->replacingTracks();
         session_.midiInput_->renderPreview(graph_, io.frames, timing->midiPreviewRoutes, timing->sampleRate);
     }
     const auto* midiSink = timing && timing->spec.performanceState && !block.exporting && !io.exporting &&
@@ -5402,13 +5474,16 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
         const TimingView* timing;
         InputMonitors* monitors;
         const MidiHardwareSink* midi;
+        std::span<const std::int64_t> midiReplaceTracks;
     };
-    RenderContext renderContext{*this, block, timing, timing ? timing->inputMonitors.get() : nullptr, midiSink};
+    RenderContext renderContext{*this, block, timing, timing ? timing->inputMonitors.get() : nullptr,
+                                midiSink, midiReplaceTracks};
     const auto render = [](void* raw, std::span<const std::int64_t> tracks,
                            std::span<const std::int64_t> resampling, const AudioIo* mainOutput) noexcept {
         const auto& call = *static_cast<RenderContext*>(raw);
         auto& liveSession = call.driver.session_;
         liveSession.recordingAudioTracks_ = tracks;
+        liveSession.recordingMidiReplaceTracks_ = call.midiReplaceTracks;
         if (call.monitors) {
             call.monitors->input = call.block.in;
             call.monitors->channels = call.block.numIn;
@@ -5428,6 +5503,7 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
         if (runtime && launcher) runtime->finish(*launcher);
         liveSession.midiHardwareSink_ = nullptr;
         liveSession.recordingAudioTracks_ = {};
+        liveSession.recordingMidiReplaceTracks_ = {};
         if (call.monitors) {
             call.monitors->input = nullptr;
             call.monitors->channels = 0;
@@ -5508,6 +5584,13 @@ void Session::RenderBlock::processDropout(std::int64_t streamStart, std::int32_t
             AudioIo missing;
             missing.frames = count;
             missing.streamTimeSamples = streamStart;
+            // Pass the missing interval through the same span and punch tracking as
+            // a rendered slice. Queued MIDI input stays available to the next render.
+            if (timing && timing->spec.performanceState && !timing->spec.exporting) {
+                auto& midi = *session_.midiInputCapture_;
+                midi.beginSlice(missing, transport, session_.midiInput_->epoch(), punch, window);
+                midi.endSlice();
+            }
             session_.recording_->captureDropout(missing, transport, punch, window,
                                                 timing ? &timing->tempo : nullptr, graph_.generation());
         }
@@ -5760,7 +5843,7 @@ void Session::clearMidiPreviewDevice() noexcept {
 }
 
 bool Session::startMidiInputCapture(std::span<const std::int64_t> tracks, std::string& error, bool overdub) {
-    if (!loaded_ || !spec_.performanceState || spec_.exporting || tracks.empty() || tracks.size() > 256) {
+    if (!loaded_ || !live_ || !spec_.performanceState || spec_.exporting || tracks.empty() || tracks.size() > 256) {
         error = "MIDI capture needs a live project and between 1 and 256 armed tracks";
         return false;
     }

@@ -273,6 +273,10 @@ class AppCommands final : public juce::ApplicationCommandTarget {
     // they differ from what it holds (false with why when the write fails).
     settings::Value userKeys() const;
     bool storeUserKeys(std::string &why);
+    static bool arrangementEditKey(int id) noexcept {
+        return id == Split || id == CreateFade || id == DeleteFades || id == ConsolidateMidi ||
+               id == CropClip || id == ReverseAudio || id == RenameTrack;
+    }
     bool key(const juce::KeyPress &, AdiRootComponent &, bool allowComputerMidi = true);
     static bool clipboardOrTimeCommand(int id) noexcept {
         return (id >= Cut && id <= Duplicate) || (id >= CutTime && id <= InsertSilence);
@@ -591,12 +595,23 @@ class BrowserShowButton final : public juce::Button {
     AdiRootComponent &root_;
 };
 
+// File chooser filter for Create > Import MIDI File (matches Browser's MIDI extensions).
+inline constexpr const char *kMidiImportFilePatterns = "*.mid;*.smf;*.midi";
 // JUCE asks the child first. Leave a single project for the window, even over a sample slot.
 inline bool isProjectFileDrag(const juce::StringArray &files) {
     return files.size() == 1 && files[0].endsWithIgnoreCase(".adi");
 }
 inline bool isMediaFileDrag(const juce::StringArray &files) {
     return !files.isEmpty() && !isProjectFileDrag(files);
+}
+// Clip destinations can load a single library clip. Other sample targets
+// continue to decline files ending in .adi so the window can open a song.
+inline bool isLibraryClipDrag(const juce::StringArray &files) {
+    return files.size() == 1 && files[0].endsWithIgnoreCase(".clip.adi");
+}
+inline bool isMidiFileDrop(const juce::String &path) {
+    return path.endsWithIgnoreCase(".mid") || path.endsWithIgnoreCase(".smf") ||
+           path.endsWithIgnoreCase(".midi");
 }
 
 // The window is JUCE's drag container, so a browser row can be dragged onto the lanes (D1).
@@ -911,6 +926,8 @@ class AdiRootComponent final : public juce::Component,
     // the new clip and its track are selected. A refusal goes to the Status Bar.
     bool dropAudio(const std::string &utf8Path, std::int64_t track, std::int64_t pos, const std::string &name);
     // `lane`: dropped on an Arrangement lane, where an empty MIDI track becomes an audio track (SC-567).
+    bool dropMediaPaths(const juce::StringArray &, std::int64_t track, std::int64_t pos, bool separate = false,
+                        bool lane = false);
     bool dropAudioPaths(const juce::StringArray &, std::int64_t track, std::int64_t pos, bool separate = false,
                         bool lane = false, const AppendMidi &appendMidi = {});
     bool dropMidiFiles(const std::vector<std::pair<std::string, std::string>> &files,
@@ -1108,6 +1125,8 @@ class AdiRootComponent final : public juce::Component,
     // Several ops as one undo step (a batch lands whole or not at all); a refusal goes to the
     // Status Bar.
     bool submitEdits(std::vector<OpRequest> ops, const RackAutoSelect::Switches *copiedRacks = nullptr);
+    bool submitRoutingEdits(std::vector<OpRequest> ops);
+    bool checkSendPaths(const std::vector<std::int64_t> &ids);
     bool commitNoteDiff(notes::PreparedDiff);
     // An engine edit prepared against the store (`clip_edit::prepareSplit`, `prepareDeleteRange`;
     // N17, #393) committed as one batch, with at most one op of the window's on its end: one undo

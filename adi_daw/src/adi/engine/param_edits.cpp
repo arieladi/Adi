@@ -244,6 +244,10 @@ std::size_t ParamEditCapture::drainImpl(std::int64_t nowMs, std::vector<ParamEdi
             }
             break;
         }
+        case ParamEventKind::Cancel:
+            discardGesture(event.deviceId, event.paramIndex);
+            observed.kind = ParamActivityKind::Ignored;
+            break;
         case ParamEventKind::End:
             observed.kind=p.open?ParamActivityKind::End:ParamActivityKind::Ignored;
             observed.before=p.hasValue?p.before:observed.before;

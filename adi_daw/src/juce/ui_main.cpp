@@ -549,12 +549,15 @@ class AdiApplication final : public juce::JUCEApplication,
             }
         }
     }
-    void startAfterFirstOpen() {
+    bool startAfterFirstOpen() {
+        // Recovery can leave no document while Settings still owns a MIDI table.
+        if (std::exchange(startedAfterFirstOpen_, true))
+            return false;
         auto &launch = *projectPlugins_.guard;
         if (headlessProbe()) {
             launch.started();
             showStartupNotice();
-            return;
+            return true;
         }
         startLibrary();
         // The catalogue the first project read is listed at once; an Incremental discovery then finds
@@ -641,6 +644,7 @@ class AdiApplication final : public juce::JUCEApplication,
         } else {
             launch.started();
         }
+        return true;
     }
     void startupProblem(const std::string &message) {
         if (diagnosticLog_) diagnosticLog_->write("Startup", message);
@@ -1497,8 +1501,7 @@ class AdiApplication final : public juce::JUCEApplication,
         }
         for (auto &job : jobs) {
             job.playingDevices = playing;
-            job.session.precision = session.graph().precision();
-            job.session.delayCompensation = session.graph().delayCompensation();
+            session.copyRenderSettingsTo(job.session);
         }
         audioExport_->rendering = true;
         auto stateWarning = document_->pluginStateWarning();
@@ -1861,7 +1864,7 @@ class AdiApplication final : public juce::JUCEApplication,
         const auto now = backup::Schedule::Clock::now();
         // A backup is known by its stamp, not by its folder's name: a song kept in a folder named "Backup"
         // (an external drive's, say) is backed up like any other.
-        const bool enabled = !testLaunch() && document_ && !document_->store().readOnly() && root_ &&
+        const bool enabled = (!testLaunch() || probeBackups_) && document_ && !document_->store().readOnly() && root_ &&
             !root_->needsFirstSave && !backup::isBackup(document_->store());
         backupSchedule_.arm(now, enabled);
         backupScheduleSource_ = enabled ? appliedSource(document_->store()) : AppliedSource{};
@@ -2491,6 +2494,19 @@ class AdiApplication final : public juce::JUCEApplication,
             libraryThread_.join();
     }
     void shutdown() override {
+        closeWarning_.close();
+        if (!closing_) {
+            const auto warning = finishShutdown();
+            if (!warning.empty()) {
+                if (diagnosticLog_) diagnosticLog_->write("Alert", warning);
+                std::fprintf(stderr, "ADI: %s\n", warning.c_str());
+            }
+        }
+        commands_.reset();
+        settings_.reset();
+    }
+    std::string finishShutdown() {
+        closing_ = true;
         installingDocument_ = true;
         ++installGeneration_; // invalidate outstanding document callbacks before any window can pump
         // A cancelled open or a normal Quit during discovery is not an interrupted launch.
@@ -2541,13 +2557,38 @@ class AdiApplication final : public juce::JUCEApplication,
         if (window_)
             window_->place.flush(); // a move still settling is kept (WIN-02)
         releaseWindow(window_, root_); // root_ is null before the window's teardown can pump (A27)
-        closeProject(takeSettled);
-        commands_.reset();
-        settings_.reset();
+        return closeProject(takeSettled, false);
+    }
+    void completeQuit() {
+        if (closing_) return;
+        // Let the command or prompt that requested Quit unwind first.
+        if (quitPosted_) return;
+        quitPosted_ = true;
+        juce::MessageManager::callAsync([this] {
+            if (juce::JUCEApplicationBase::getInstance() != this || closing_) return;
+            const auto warning = finishShutdown();
+            if (warning.empty() || testLaunch() || headlessProbe()) {
+                if (!warning.empty()) std::fprintf(stderr, "ADI: %s\n", warning.c_str());
+                quit();
+                return;
+            }
+            if (diagnosticLog_) diagnosticLog_->write("Alert", warning);
+            const auto options = juce::MessageBoxOptions()
+                                     .withIconType(juce::MessageBoxIconType::WarningIcon)
+                                     .withTitle("ADI")
+                                     .withMessage(juce::String::fromUTF8(warning.c_str()))
+                                     .withButton(juce::MessageBoxButtonOptions("OK", 0)
+                                                     .withRole(juce::MessageBoxButtonRole::cancel)
+                                                     .withPreferredAction());
+            closeWarning_ = juce::AlertWindow::showScopedAsync(options, [](int) {
+                juce::JUCEApplicationBase::quit();
+            });
+        });
     }
     // Every edit is already in the file (ADR-0203 d13). Keep the window
     // responsive while an archive finishes before quitting.
     void systemRequestedQuit() override {
+        if (closing_ || quitPosted_) return;
         if (projectSave_) {
             quitAfterProjectSave_ = true;
             return;
@@ -2578,7 +2619,7 @@ class AdiApplication final : public juce::JUCEApplication,
                 return document_->pluginStateWarning();
             report(document_->error());
             return std::nullopt;
-        }, [] { juce::JUCEApplicationBase::quit(); });
+        }, [this] { completeQuit(); });
         if (!warning)
             return;
         const auto options = juce::MessageBoxOptions()
@@ -2593,12 +2634,12 @@ class AdiApplication final : public juce::JUCEApplication,
                                  .withAssociatedComponent(window_.get());
         pluginStateQuitPrompt_ = juce::AlertWindow::showScopedAsync(options, [this](int answer) {
             if (juce::JUCEApplicationBase::getInstance() == this && pluginStateQuit_.answer(answer == 1))
-                quit();
+                completeQuit();
         });
     }
     void anotherInstanceStarted(const juce::String &commandLine) override {
         // A test launch runs on its own (WTS-01); should one reach here, it opens nothing.
-        if (isTestLaunch(commandLine))
+        if (closing_ || quitPosted_ || isTestLaunch(commandLine))
             return;
         for (const auto &argument : launchArguments(commandLine))
             if (!argument.startsWithChar('-')) {
@@ -2697,19 +2738,20 @@ class AdiApplication final : public juce::JUCEApplication,
             root_->say(previewError_);
         }
     }
-    void closeProject(bool takeSettled) {
+    std::string closeProject(bool takeSettled, bool alert = true) {
         if (!document_)
-            return;
+            return {};
         const auto path = document_->store().path();
         const bool mayDiscard = takeSettled && document_->pendingParameterGestures().empty();
-        document_->flushDailyHistory();
-        document_.reset();
+        const auto warning = ProjectDocument::close(std::move(document_));
         if (untitledIdentity_) {
-            finishClosingUntitledProject(path, *untitledIdentity_, untitledFolder_, mayDiscard,
+            finishClosingUntitledProject(path, *untitledIdentity_, untitledFolder_, mayDiscard && warning.empty(),
                                          testLaunch() ? nullptr : commands_.get());
             untitledIdentity_.reset();
             untitledFolder_.clear();
         }
+        if (alert && !warning.empty()) report(warning);
+        return warning;
     }
     // `failure`, when given, receives the plain words of a failure instead of an alert (SC-173).
     bool installNew(const juce::File &file, const std::filesystem::path &templatePath = {},
@@ -2816,8 +2858,11 @@ class AdiApplication final : public juce::JUCEApplication,
         }
         // The timer and posted callbacks read root_; the window's teardown can run them (walk-A A27).
         releaseWindow(window_, root_);
-        if (!afterHistoryReload)
-            closeProject(takeSettled);
+        if (!afterHistoryReload) {
+            yieldProjectBackup();
+            const bool reopening = document_ && next && document_->reopeningSameFile(*next);
+            closeProject(takeSettled, !reopening);
+        }
         document_ = std::move(next);
         startupTakeOpeningNotice_.clear();
         startupScanNotice_.reset();
@@ -5468,6 +5513,63 @@ class AdiApplication final : public juce::JUCEApplication,
                 check(openedFallback && trackName(firstTrack) != "Default Lead" && !History(document_->store()).canUndo(),
                       "SC-161: removing Default Set falls back cleanly to the built-in blank song");
             }
+            check(!startAfterFirstOpen(), "reopening after recovery keeps the original startup services");
+            // Restore a kept line, then advance the backup clock on its new connection.
+            const auto reloadFile = exportDoorsProbe_.getSiblingFile("History.adi");
+            std::string reloadError;
+            auto reloadSong = ProjectDocument::open(pathFromUtf8(reloadFile.getFullPathName().toStdString()),
+                                                    true, {}, reloadError);
+            const bool openedHistory = reloadSong && install(reloadFile, false, std::move(reloadSong), projectPlugins_);
+            check(openedHistory, "open a named song for the history backup check");
+            if (openedHistory) {
+                const juce::ScopedValueSetter<bool> backups(probeBackups_, true);
+                requestProjectBackup();
+                const auto beforeReload = appliedSource(document_->store());
+                const auto editName = [this](const char *name) {
+                    OpRequest change;
+                    change.opType = "project.setName";
+                    change.payload = {{"name", name}};
+                    return document_->ops().submit(change).ok && document_->synchronise();
+                };
+                const bool branched = editName("Kept") && document_->ops().undo().ok &&
+                                      document_->synchronise() && editName("Current");
+                const auto lines = History(document_->store()).branches();
+                const auto kept = std::ranges::find_if(lines, [](const auto &line) { return line.keptRedoStateHash.has_value(); });
+                check(branched && kept != lines.end(), "create a kept version on the named song");
+                if (branched && kept != lines.end()) {
+                    pendingHistoryReload_ = {installGeneration_, HistoryKeptRedoTarget{kept->id}};
+                    reloadStoredHistory();
+                    pendingProjectBackups_.clear();
+                    const auto later = backup::Schedule::Clock::now() + backup::Schedule::interval;
+                    queueProjectBackup(later);
+                    check(document_ && !beforeReload.sameConnection(appliedSource(document_->store())) &&
+                              pendingProjectBackups_.size() == 1 &&
+                              pendingProjectBackups_.front().source.sameConnection(appliedSource(document_->store())) &&
+                              backupSchedule_.due(later + backup::Schedule::interval),
+                          "automatic backups follow the restored song and remain scheduled");
+                    // Pin the old connection until install waits for the backup.
+                    backup::Job pinned;
+                    const bool prepared = document_ && !backupJob_.valid() &&
+                        backup::prepare(document_->store(), juce::Time::currentTimeMillis() * 1000, pinned).ok;
+                    check(prepared, "a timed backup can pin the restored song");
+                    if (prepared) {
+                        const auto nextFile = exportDoorsProbe_.getSiblingFile("AfterHistory.adi");
+                        auto nextSong = ProjectDocument::open(pathFromUtf8(nextFile.getFullPathName().toStdString()),
+                                                              true, {}, reloadError);
+                        BackupRequest request{document_->store().path(), appliedSource(document_->store()), {}};
+                        backupJob_ = std::async(std::launch::deferred, [job = std::move(pinned), request]() mutable {
+                            job.file = StoreFileSave{};
+                            return BackupJobResult{std::move(request), {false, "cancelled", {}}, {}, true};
+                        });
+                        const bool switched = nextSong && install(nextFile, false, std::move(nextSong), projectPlugins_);
+                        check(switched && backupJob_.valid() &&
+                                  backupJob_.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready,
+                              "switching songs releases the backup reader before closing the old song");
+                        yieldProjectBackup();
+                        if (backupJob_.valid()) (void)backupJob_.get();
+                    }
+                }
+            }
         }
         setApplicationReturnValue(failed == 0 ? 0 : 1);
         stopTimer();
@@ -5642,7 +5744,7 @@ class AdiApplication final : public juce::JUCEApplication,
         const auto position = selection.insert;
         const juce::Component::SafePointer<AdiRootComponent> root(root_);
         chooser_ = std::make_unique<juce::FileChooser>(exporting ? "Export MIDI Clip" : "Import MIDI File",
-                                                      suggested, exporting ? "*.mid" : "*.mid;*.smf");
+                                                      suggested, exporting ? "*.mid" : kMidiImportFilePatterns);
         if (!showDialog)
             return true;
         const auto mode = exporting ? juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting
@@ -6240,6 +6342,7 @@ class AdiApplication final : public juce::JUCEApplication,
         window_->setEnabled(false);
         if (history)
             history->setEnabled(false);
+        yieldProjectBackup();
         detachAudio();
         const bool showingSnapshots = root_->undoHistory.snapshotsTab.getToggleState();
         ProjectDocument::HistoryReload result;
@@ -6250,6 +6353,7 @@ class AdiApplication final : public juce::JUCEApplication,
         if (result.document) {
             install(file, false, std::move(result.document), projectPlugins_, true);
             root_->needsFirstSave = needsFirstSave;
+            requestProjectBackup();
             root_->undoHistory.openingHead = openingHead;
             root_->undoHistory.openedUtc = openedUtc;
             root_->undoHistory.rootLabel = openingLabel;
@@ -6269,15 +6373,29 @@ class AdiApplication final : public juce::JUCEApplication,
             root_->undoHistory.refresh();
             root_->say(result.error.empty() ? "Restored project version." : result.error);
         } else {
+            ++installGeneration_;
+            hotSwap_.reset();
+            replaceProjectPrompt_.reset();
+            importStop_.request_stop();
+            stopRender();
+            closeExport();
+            samplePreview_.stop();
             if (appControl_) appControl_->attach(nullptr);
             mainMeterSource_.reset();
             floating_.reset();
             historyWindow_.reset();
             releaseWindow(window_, root_);
-            document_.reset();
+            result.closeAfterFailure(std::move(document_));
             untitledIdentity_.reset();
             untitledFolder_.clear();
-            report(result.error);
+            requestProjectBackup();
+            if (testLaunch()) {
+                report(result.error);
+                quitAfterFailedOpen();
+            } else {
+                chooser_.reset();
+                offerStartupChoices(result.error);
+            }
         }
     }
     void timerCallback() override {
@@ -6521,6 +6639,7 @@ class AdiApplication final : public juce::JUCEApplication,
     juce::Component::SafePointer<juce::AlertWindow> startupPrompt_;
     std::string startupChoices_;
     std::vector<BackupRequest> pendingProjectBackups_;
+    bool probeBackups_ = false;
     backup::Schedule backupSchedule_;
     AppliedSource backupScheduleSource_;
     std::unique_ptr<ProjectDocument> document_;
@@ -6599,7 +6718,8 @@ class AdiApplication final : public juce::JUCEApplication,
     juce::ScopedMessageBox exportInterruptionPrompt_;
     std::function<void()> afterAudioExport_;
     PluginStateQuit pluginStateQuit_;
-    juce::ScopedMessageBox pluginStateQuitPrompt_;
+    juce::ScopedMessageBox pluginStateQuitPrompt_, closeWarning_;
+    bool closing_ = false, quitPosted_ = false, startedAfterFirstOpen_ = false;
     std::thread render_;
     std::shared_ptr<render::HostDispatch> renderHost_;
     std::future<ExportCompletion> renderDone_;

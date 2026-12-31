@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "temp_directory.hpp"
 #include "adi/material_commands.hpp"
+#include "decode_test_cache.hpp"
+#include "decode_test_trace.hpp"
+#include "adi/audio/decode.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/digest.hpp"
@@ -12,12 +15,16 @@
 #include "adi/store.hpp"
 #include "adi/textproj.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
+#include <sqlite3.h>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <new>
+#include <stop_token>
+#include <utility>
 namespace {std::atomic<unsigned> callbackAllocations{0};}
 #include "replace_operator_new.hpp"
 void adi::test::countReplacedNew() noexcept {
@@ -142,5 +149,56 @@ void ownedFileReuseAndCancellation() {
           digestProject(*p.store).text==root,"a conflicting existing file is preserved and rejects the entire import");
 }
 
+void decodeCancellation() {
+    Project p(48000);
+    const auto encoded = p.temporary.path() / "beats-8bit.wav";
+    test::writeDecodeFixture(encoded, 48000);
+    const auto hash = media::blake3File(encoded).hex;
+    auto initial = p.options();
+    initial.source = encoded;
+    initial.copyIn = false;
+    initial.warp = false;
+    auto preparedInitial = clip_edit::prepareImportAudio(*p.store, initial, 48000);
+    check(preparedInitial.edit.ok && clip_edit::commitMaterial(*p.store, preparedInitial).ok,
+          "seed existing media row for Auto-Warp decode cancellation check");
+    const auto cached = [&] {
+        for (const auto& entry : audio::defaultDecodeCache().entries())
+            if (entry.hash == hash)
+                return true;
+        return false;
+    };
+    std::stop_source midStop;
+    bool evicted = false;
+    int warpCheckpoints = 0;
+    auto options = p.options();
+    options.source = encoded;
+    options.copyIn = false;
+    options.warp = true;
+    options.clipId = 17;
+    options.mediaId = 18;
+    options.warpAnalysis.tempoHint = 120;
+    options.stop = midStop.get_token();
+    test::EvictOnMediaRow traceState{&audio::defaultDecodeCache(), &evicted};
+    clip_edit::MaterialEdit cancelled;
+    {
+        struct ClearTrace {
+            sqlite3* handle;
+            ~ClearTrace() { sqlite3_trace_v2(handle, 0, nullptr, nullptr); }
+        } clearTrace{p.store->db().getHandle()};
+        test::ScopedCheckpoint guard([&] {
+            if (evicted) {
+                ++warpCheckpoints;
+                midStop.request_stop();
+            }
+        });
+        sqlite3_trace_v2(p.store->db().getHandle(), SQLITE_TRACE_STMT, test::evictCacheOnMediaRow, &traceState);
+        cancelled = clip_edit::prepareImportAudio(*p.store, options, 48000);
+    }
+    check(!cancelled.edit.ok && evicted && warpCheckpoints == 1 && !cached(),
+          "prepareImportAudio Auto-Warp interrupts playableFile mid-decode when stop_token fires");
 }
-int main(){try{importedAudioAndHistory();choicesAndGuards();ownedFileReuseAndCancellation();}catch(const std::exception& error){check(false,error.what());}check(callbackAllocations.load()==0 && audio::callbackFileIo.load()==0,"Warp import playback keeps allocation and I/O off the callback");std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+}
+int main(){
+    test::TempDirectory home{"warp_import", "home"};
+    test::useDecodeTestHome(home.path());
+    try{importedAudioAndHistory();choicesAndGuards();ownedFileReuseAndCancellation();decodeCancellation();}catch(const std::exception& error){check(false,error.what());}check(callbackAllocations.load()==0 && audio::callbackFileIo.load()==0,"Warp import playback keeps allocation and I/O off the callback");std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

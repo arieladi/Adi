@@ -170,6 +170,8 @@ struct FloatingHost::Entry final : juce::AsyncUpdater {
             if ((e.ownedKind || e.key == kAnalysersKey) &&
                 (id == AppCommands::DeleteTrack || AppCommands::clipboardOrTimeCommand(id)))
                 return true;
+            if ((e.ownedKind || e.key == kAnalysersKey) && AppCommands::arrangementEditKey(id))
+                return true;
             if (e.ownedKind && !e.scaled) {
                 // SC-323: a preset field may receive a key before its text is committed.
                 auto *focused = juce::Component::getCurrentlyFocusedComponent();

@@ -20,6 +20,7 @@
 #include "adi/automation_lanes.hpp"
 #include "adi/clip_commands.hpp"
 #include "adi/engine/project_view.hpp"
+#include "adi/engine/realize.hpp"
 #include "adi/history.hpp"
 #include "adi/ops.hpp"
 #include "adi/store.hpp"
@@ -31,6 +32,7 @@
 #include "adi/media/media_ops.hpp"
 #include "adi/textproj.hpp"
 #include "adi/ui/meters.hpp"
+#include "adi/ui/shared_analysis.hpp"
 #include "adi/ui/midi_tracks.hpp"
 #include "adi/ui/range_edits.hpp"
 #include "adi/ui/meter_edits.hpp"
@@ -46,6 +48,8 @@
 #include "adi/ui/automation_override.hpp"
 #include "adi/ui/snapshot_reader.hpp"
 #include "adi/ui/track_edits.hpp"
+#include "adi/ui/routing_commit.hpp"
+#include "adi/ui/return_hearing.hpp"
 #include "adi/ui/track_order.hpp"
 #include "adi/ui/track_tree.hpp"
 
@@ -845,6 +849,186 @@ void metersCountBars() {
     ui::forEachBar(10 * q, 16 * q, meters, [&bars](std::int64_t tick, std::int64_t bar) { bars.emplace_back(tick, bar); });
     check((bars == std::vector<std::pair<std::int64_t, std::int64_t>>{{11 * q, 4}, {14 * q, 5}, {15 * q, 6}}),
           "only the bars in the range, still numbered from the start");
+    bars.clear();
+    ui::forEachBar(-6 * q, 4 * q, meters, [&bars](std::int64_t tick, std::int64_t bar) { bars.emplace_back(tick, bar); });
+    check((bars == std::vector<std::pair<std::int64_t, std::int64_t>>{{0, 1}, {4 * q, 2}}),
+          "forEachBar keeps clamping negative ticks at zero by default");
+    bars.clear();
+    ui::forEachBar(-6 * q, 4 * q, meters, [&bars](std::int64_t tick, std::int64_t bar) { bars.emplace_back(tick, bar); }, -6 * q);
+    check((bars == std::vector<std::pair<std::int64_t, std::int64_t>>{{-4 * q, 0}, {0, 1}, {4 * q, 2}}),
+          "forEachBar visits negative bars when minTick allows pre-origin clip coordinates");
+    ui::ArrangementGeometry negativeGeo;
+    negativeGeo.clipEditor = true;
+    negativeGeo.left = -2.;
+    negativeGeo.minLeft = -2.;
+    negativeGeo.scale = 120.;
+    negativeGeo.grid.fixed = true;
+    negativeGeo.grid.fixedQuarters = 0.5;
+    std::vector<std::pair<std::int64_t, ui::BarPosition>> subs;
+    negativeGeo.forEachRulerSubdivision(-2 * q, 0, meters, [&](std::int64_t tick, const std::optional<ui::BarPosition> &at) {
+        if (at)
+            subs.emplace_back(tick, *at);
+    });
+    check(!subs.empty() && subs.front().first == -2 * q + q / 2 && subs.front().second == ui::BarPosition{0, 3, 3},
+          "forEachRulerSubdivision labels sub-beat ticks before song tick zero when minLeft is negative");
+    const std::vector<Meter> threeFour{{0, 3, 4}, {12 * q, 4, 4}};
+    check(ui::meterAt(-q, threeFour).numerator == 3 && ui::meterAt(-q, threeFour).denominator == 4 &&
+              ui::barPosition(-q, threeFour) == ui::BarPosition{0, 3, 1} &&
+              ui::barPosition(-3 * q, threeFour) == ui::BarPosition{0, 1, 1} &&
+              ui::barPosition(-4 * q, threeFour) == ui::BarPosition{-1, 3, 1},
+          "negative ticks inherit the opening non-4/4 meter in meterAt and barPosition");
+    bars.clear();
+    ui::forEachBar(-6 * q, 3 * q, threeFour, [&bars](std::int64_t tick, std::int64_t bar) { bars.emplace_back(tick, bar); }, -6 * q);
+    check((bars == std::vector<std::pair<std::int64_t, std::int64_t>>{{-6 * q, -1}, {-3 * q, 0}, {0, 1}, {3 * q, 2}}),
+          "forEachBar steps pre-origin bars in 3/4 using the opening meter");
+    ui::ArrangementGeometry threeFourGeo;
+    threeFourGeo.clipEditor = true;
+    threeFourGeo.meters = &threeFour;
+    threeFourGeo.left = -6.;
+    threeFourGeo.minLeft = -6.;
+    threeFourGeo.scale = 120.;
+    threeFourGeo.grid.fixed = true;
+    threeFourGeo.grid.fixedQuarters = 4.0;
+    check(threeFourGeo.snap(-q, false) == -3 * q && threeFourGeo.snap(-q, true) == 0 &&
+              threeFourGeo.snap(-4 * q, false) == -6 * q && threeFourGeo.snap(-4 * q, true) == -3 * q,
+          "1-bar grid snaps pre-origin ticks to 3/4 bar lines");
+    threeFourGeo.grid.triplet = true;
+    check(threeFourGeo.snap(-q, false) == -2 * q && threeFourGeo.snap(-q, true) == 0,
+          "triplet 1-bar grid snaps pre-origin ticks by two-thirds of a 3/4 bar");
+    threeFourGeo.grid.triplet = false;
+    threeFourGeo.grid.fixedQuarters = 2.0;
+    check(threeFourGeo.snap(-q / 2, false) == -q && threeFourGeo.snap(-q / 2, true) == 0 &&
+              threeFourGeo.snap(-2 * q, false) == -3 * q && threeFourGeo.snap(-2 * q, true) == -q,
+          "sub-bar grid aligns to pre-origin 3/4 bar starts and caps at bar 1");
+    threeFourGeo.grid.fixedQuarters = 0.5;
+    subs.clear();
+    threeFourGeo.forEachRulerSubdivision(-3 * q, 0, threeFour, [&](std::int64_t tick, const std::optional<ui::BarPosition> &at) {
+        if (at)
+            subs.emplace_back(tick, *at);
+    });
+    check(!subs.empty() && subs.front().first == -3 * q + q / 2 && subs.front().second == ui::BarPosition{0, 1, 3} &&
+              subs.back().first == -q / 2 && subs.back().second == ui::BarPosition{0, 3, 3},
+          "forEachRulerSubdivision labels pre-origin 3/4 subdivisions from bar 0 beat 1");
+}
+
+void soloReturnAudibility() {
+    section("SC-806: Return activators follow planned sends and cue mode");
+    engine::Snapshot snapshot;
+    for (int id=1; id<=5; ++id) {
+        auto track = std::make_shared<engine::TrackNode>();
+        track->id = id;
+        track->kind = id==1 ? "master" : id<4 ? "audio" : "return";
+        track->soloed = id==2;
+        snapshot.tracks.push_back(track);
+    }
+    const auto send = [&](int source,int destination,double db) {
+        auto route = std::make_shared<engine::SendRoute>();
+        route->sourceKind = route->destinationKind = "track";
+        route->id = static_cast<std::int64_t>(snapshot.sends.size())+1;
+        route->sourceId = source;
+        route->destinationId = destination;
+        route->gainDb = db;
+        snapshot.sends.push_back(route);
+    };
+    const auto heard = [&](int id){return ui::returnHeard(snapshot,*snapshot.findTrack(id));};
+    snapshot.cue.soloInPlace = true;
+    send(2,4,-12);
+    check(heard(4) && !heard(5),"an unreachable Return stays grey");
+    send(2,3,ui::kSendSilenceDb);
+    send(3,5,0);
+    check(!heard(5),"a silent send to a non-Return does not open the next Return");
+    auto lane = std::make_shared<engine::AutomationLaneNode>();
+    lane->ownerId = 2;
+    lane->ownerKind = "routing";
+    lane->paramRef = "gain_db";
+    lane->valueDomain = "real";
+    lane->defaultValue = -3;
+    lane->enabled = true;
+    snapshot.automationLanes.push_back(lane);
+    check(heard(5),"send automation opens a path above silence");
+    lane->overridden = true;
+    check(!heard(5),"the overridden lane no longer opens the path");
+    lane->overridden = false;
+    auto loop = std::make_shared<engine::TrackNode>(*snapshot.findTrack(5));
+    loop->audioOutput = 3;
+    snapshot.tracks.back() = loop;
+    check(!heard(5),"a dropped cyclic send cannot open its destination");
+    loop->audioOutput.reset();
+    snapshot.sends.resize(1);
+    send(5,4,ui::kSendSilenceDb);
+    send(4,5,0);
+    check(heard(5),"legal Return feedback remains audible");
+    snapshot.cue.soloInPlace = false;
+    check(!heard(5),"Solo in Place off silences the unselected Return");
+    snapshot.cue.cueMode = true;
+    check(heard(5),"Cue Switches bypass the hidden solo");
+}
+
+void checkTrackMoveRouting() {
+    section("SC-800: moving tracks checks the final graph, including default outputs");
+    test::TempDirectory temp("ui_seams","move_routes");
+    for (const auto nested : {false,true}) {
+        const auto path = temp.path()/(nested ? "nested.adi" : "drag.adi");
+        auto song = freshProject(path);
+        check(song != nullptr,"create track layout project");
+        if (!song) return;
+        auto& db = song->db();
+        db.exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES"
+                "(1,'master','Main',3),(2,'group','Outer',0),(3,'audio','Target',1);"
+                "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,origin) VALUES"
+                "(1,'track',2,'track',3,'main','user')");
+        if (nested)
+            db.exec("INSERT INTO tracks(id,kind,name,index_in_parent,parent_id) VALUES(4,'group','Inner',0,2);"
+                    "UPDATE tracks SET parent_id=4 WHERE id=3;"
+                    "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,origin) VALUES"
+                    "(2,'track',4,'track',1,'main','user')");
+        engine::ProjectView view;
+        view.refresh(*song);
+        ui::OpSubmitter submitter(*song,view);
+        const auto prior = view.current();
+        const auto before = OpJournal(*song).headSeq();
+        const auto cycle = [&] { return engine::planGraph(rows::readModel(*song)).cycle; };
+        auto edit = nested ? ui::ungroupTrack(prior->tracks,4) : ui::moveTracks(prior->tracks,{3},{2,0});
+        check(edit.refusal.empty() && !edit.ops.empty() && !cycle(),"legal baseline and concrete reparent batch");
+        const auto refused = ui::submitRoutingBatch(submitter,std::move(edit.ops));
+        check(!refused.ok && refused.error.find("loop")!=std::string::npos && !cycle() &&
+              prior==view.current() && OpJournal(*song).headSeq()==before,
+              nested ? "Ungroup rolls back when the new parent feeds its child"
+                     : "dragging a destination into its source cannot commit a main loop");
+        if (refused.ok) continue;
+        // A previous version could already have saved this loop. Refuse
+        // to realise it, allow a repair, and leave the user's output intact.
+        db.exec("UPDATE tracks SET parent_id=2 WHERE id=3");
+        song.reset();
+        StoreError error{};
+        song = Store::open(path,error);
+        check(song != nullptr,"reopen the legacy project store");
+        if (!song) return;
+        engine::ProjectView reopened;
+        reopened.refresh(*song);
+        ui::OpSubmitter repairer(*song,reopened);
+        const auto graph = [&] { return engine::realize(engine::planGraph(rows::readModel(*song))); };
+        check(cycle() && !graph()->ok(),"a saved main loop cannot be realised");
+        auto repair = ui::moveTracks(reopened.current()->tracks,{3},{0,0});
+        const auto fixed = ui::submitRoutingBatch(repairer,std::move(repair.ops));
+        check(fixed.ok && !cycle() && graph()->ok() &&
+              song->db().execAndGet("SELECT dst_id FROM routing WHERE id=1").getInt()==3,
+              "moving out opens the loop and keeps the explicit Audio To choice");
+    }
+}
+
+
+void filterListenWeighting() {
+    section("SC-807: Filter Listen follows the actual Main meter weighting");
+    using Weight = dsp::StereoEnvelopeMeter::Weighting;
+    for (const auto mode : {Weight::Standard, Weight::A, Weight::C, Weight::K}) {
+        ui::SharedAnalysis::StereoMeterProfile profile;
+        profile.weighting = mode;
+        profile.kScale = true;
+        check(profile.effectiveWeighting() == Weight::Standard, "K-scale always auditions Flat");
+        profile.kScale = false;
+        check(profile.effectiveWeighting() == mode, "dBFS restores the selected weighting");
+    }
 }
 
 void groupAndUngroupAsBatches() {
@@ -1068,6 +1252,77 @@ void groupAndUngroupAsBatches() {
               "a parent loop ends the walks: nothing hangs");
     }
     check(sub.undo().ok, "undo");
+}
+
+void cyclicSendBatches() {
+    section("SC-804: validate send batches before committing");
+    test::TempDirectory temp("ui_seams","cyclic_send");
+    for (int action=0; action<4; ++action) {
+        auto song = freshProject(temp.path()/("send"+std::to_string(action)+".adi"));
+        check(song != nullptr,"create send project");
+        if (!song) return;
+        song->db().exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES"
+                        "(1,'master','Main',3),(2,'return','A',1),(3,'audio','Target',0),(4,'return','B',2);"
+                        "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind) VALUES"
+                        "(1,'track',2,'track',3,'main')");
+        if (action >= 2)
+            song->db().exec("INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,gain_db,enabled) VALUES"
+                            "(2,'track',3,'track',2,'send',-150,0)");
+        engine::ProjectView view;
+        view.refresh(*song);
+        ui::OpSubmitter sub(*song,view);
+        const auto initial = view.current();
+        const auto head = OpJournal(*song).headSeq();
+        auto edit = action == 0 ? ui::setSend(*initial,3,2,-6) :
+                    action == 1 ? ui::prepareSendAutomation(*initial,3,2) :
+                    action == 2 ? ui::enableSend(*initial,3,2,true) :
+                                  ui::enableAllSends(*initial,3,{2,4},true);
+        check(edit.refusal.empty() && !edit.ops.empty(),"send action produced a concrete batch");
+        const auto result = ui::submitRoutingBatch(sub,std::move(edit.ops));
+        check(!result.ok && !result.error.empty() && initial == view.current() &&
+              head == OpJournal(*song).headSeq(),"refuse cyclic send action "+std::to_string(action));
+        if (!result.ok && action == 0) {
+            for (const auto source : {2,4}) {
+                auto feedback = ui::enableSend(*view.current(),source,6-source,true);
+                check(ui::submitRoutingBatch(sub,std::move(feedback.ops)).ok,
+                      "Return to Return feedback remains legal");
+            }
+            const auto plan = engine::planGraph(rows::readModel(*song));
+            check(!plan.cycle && std::ranges::any_of(plan.edges,[](const auto& edge){return edge.feedback;}),
+                  "the planner keeps the return feedback edge");
+        }
+    }
+}
+
+void selectedSendTargets() {
+    section("SC-805: selection follows the same Return, not its knob position");
+    auto snapshot = engine::Snapshot{};
+    for (int id = 1; id <= 8; ++id) {
+        auto track = std::make_shared<engine::TrackNode>();
+        track->id = id;
+        track->kind = id == 1 ? "group" : id == 2 || id == 8 ? "return" : id == 5 ? "midi" : "audio";
+        track->parent = id == 1 || id == 6 || id == 8 ? 0 : 1;
+        snapshot.tracks.push_back(track);
+        if (id < 3) continue;
+        for (const auto destination : {2,8}) {
+            auto route = std::make_shared<engine::SendRoute>();
+            route->id = 10*id+destination;
+            route->sourceKind = route->destinationKind = "track";
+            route->sourceId = id;
+            route->destinationId = destination;
+            route->enabled = id != 7;
+            snapshot.sends.push_back(route);
+        }
+    }
+    const auto targets = [&](std::int64_t driver, const std::vector<std::int64_t>& picked) {
+        return ui::selectedSendRows(snapshot,driver,picked,[](const auto& track){return !ui::isMidiTrack(track);});
+    };
+    const std::vector<std::int64_t> selection{3,4,5,6,7};
+    check(targets(32,selection)==std::vector<std::int64_t>{32,42},
+          "only enabled audio peers inside the group can follow its Return");
+    check(targets(38,selection)==std::vector<std::int64_t>{38,48,68},
+          "a top-level Return also follows the outside track");
+    check(targets(38,{4,6}).empty(),"an unselected send acts alone");
 }
 
 void sendsAsBatches() {
@@ -3179,10 +3434,15 @@ int main() {
     projectViewTree();
     projectViewRowsFromTheSnapshot();
     metersCountBars();
+    soloReturnAudibility();
+    checkTrackMoveRouting();
+    filterListenWeighting();
     groupAndUngroupAsBatches();
     insertTrackMovesTheReturnsAndMainDown();
     deleteTrackAndUngroupComeBackWhole();
     returnsStandBeforeMain();
+    cyclicSendBatches();
+    selectedSendTargets();
     sendsAsBatches();
     audioDropAsOneStep();
     rangeEditsAsBatches();

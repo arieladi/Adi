@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 #include "adi/ui/midi_tools.hpp"
+#include "ui_controls.hpp"
 #include <juce_gui_basics/juce_gui_basics.h>
 
 namespace adi::ui {
@@ -32,8 +33,8 @@ class MidiToolPanel final : public juce::Component {
     };
     DiagramButton randomize, up, down;
     juce::ComboBox division;
-    struct Parameter final : juce::Slider {
-        int resetValue = 0;
+    struct Parameter final : ValueSlider {
+        int resetSetting = 0;
         bool keyPressed(const juce::KeyPress&) override;
     };
     Parameter low, high, amount, offset;
