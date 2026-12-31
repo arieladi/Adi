@@ -1716,6 +1716,10 @@ add_executable(adi_textproj_store_tests tests/test_textproj_store.cpp)
 target_link_libraries(adi_textproj_store_tests PRIVATE adi_core adi_warnings)
 add_test(NAME adi_textproj_store_tests COMMAND adi_textproj_store_tests)
 
+# Large generated documents are only made on explicit request.
+add_executable(adi_large_song EXCLUDE_FROM_ALL tools/large_song.cpp)
+target_link_libraries(adi_large_song PRIVATE adi_core adi_warnings Threads::Threads)
+
 # ADR-0102: headless synthetic callback timings; opt in for Release measurements.
 # The proposal and measurement limits are recorded in collab/linux.md.
 option(ADI_BUILD_BENCHMARKS "Build headless diagnostic benchmarks" OFF)

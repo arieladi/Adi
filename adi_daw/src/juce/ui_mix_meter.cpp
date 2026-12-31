@@ -69,7 +69,7 @@ MixOutputMeter::MixOutputMeter() {
             listenBox.setSelectedId(current, juce::dontSendNotification);
             return;
         }
-        chooseAudition(item == filterListenItem ? filterAudition(profile_.weighting) : static_cast<Audition>(item - 1));
+        chooseAudition(item == filterListenItem ? filterAudition(profile_.effectiveWeighting()) : static_cast<Audition>(item - 1));
     };
     addChildComponent(listenBox);
     scaleBox.setTitle("Meter scale");
@@ -81,6 +81,7 @@ MixOutputMeter::MixOutputMeter() {
         if (kScale != profile_.kScale) {
             profile_.kScale = kScale;
             resetProfile();
+            if (engine::isFilterListen(listening_)) chooseAudition(filterAudition(profile_.effectiveWeighting()));
         } else {
             repaint(plot_);
         }
@@ -94,7 +95,7 @@ MixOutputMeter::MixOutputMeter() {
         if (const auto next = index < weights.size() ? weights[index] : Weighting::Standard; next != profile_.weighting) {
             profile_.weighting = next;
             if (!profile_.kScale) resetProfile();
-            if (engine::isFilterListen(listening_)) chooseAudition(filterAudition(next));
+            if (engine::isFilterListen(listening_)) chooseAudition(filterAudition(profile_.effectiveWeighting()));
         }
     };
     channelBox.setTitle("Meter mode");

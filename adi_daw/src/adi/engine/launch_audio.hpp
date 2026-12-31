@@ -15,6 +15,7 @@
 namespace adi::engine {
 class LaunchPagedAudio;
 class LaunchWarpSource;
+class LaunchGroove;
 class WarpArrangementClock;
 class ClipModulation;
 
@@ -81,11 +82,13 @@ public:
     [[nodiscard]] bool usesPages() const noexcept { return pages_ || pagedWarp_; }
     [[nodiscard]] bool followsTempo() const noexcept { return warp_ || pagedWarp_; }
     [[nodiscard]] bool allWarpPhasesPrimed() const noexcept;
+    [[nodiscard]] bool hasGroove() const noexcept { return groove_ != nullptr; }
+    void setGroove(std::shared_ptr<const LaunchGroove> groove) { groove_ = std::move(groove); }
     void prefetchWarp(std::int64_t launchTick, std::int64_t sourceTick) const noexcept;
     // Returns false for a regular PCM backend and lets the fixed render proceed.
     bool renderWarp(const AudioIo&, std::int32_t offset, std::int32_t frames,
                     LaunchWarpPosition, double gain, std::int64_t fadeElapsed,
-                    bool tail = false) const noexcept;
+                    bool tail = false, std::int64_t firstFrame = 0) const noexcept;
     [[nodiscard]] bool hasDirectPcm() const noexcept { return directPcm_; }
     [[nodiscard]] bool sameResidentSourceShape(const LaunchAudioClip& other) const noexcept {
         return !usesPages() && !other.usesPages() && !followsTempo() && !other.followsTempo() && clip_ == other.clip_ && firstTick_ == other.firstTick_ &&
@@ -106,6 +109,7 @@ private:
     std::shared_ptr<LaunchPagedAudio> pages_;
     std::shared_ptr<const Warp> warp_;
     std::shared_ptr<LaunchWarpSource> pagedWarp_;
+    std::shared_ptr<const LaunchGroove> groove_;
     std::uint64_t renderedFrames_ = 0;
 };
 

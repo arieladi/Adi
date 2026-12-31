@@ -113,7 +113,10 @@ struct ArrangementGeometry {
     static constexpr double kMinScale = 1.;
     // Live 12.4 reading R3 ends near 20.8 million pixels per four-quarter bar.
     static constexpr double kMaxScale = 5.2e6;
-    double left = 0, scale = 48; // quarter notes at the left edge; pixels per quarter
+    double left = 0, minLeft = 0, scale = 48; // quarter notes at the left edge; pixels per quarter
+    std::int64_t minLeftTick() const noexcept {
+        return minLeft < 0. ? static_cast<std::int64_t>(std::floor(minLeft * textproj::kPPQ)) : 0;
+    }
     int height = 88, scrollY = 0;
     // The lanes' height as the view shows them, which the foot stands at the bottom of. Zero for a
     // geometry used without its view: the foot then follows the tracks.
@@ -383,7 +386,7 @@ struct ArrangementGeometry {
     // the meter's bars from bar 1, a triplet two thirds of them. In 4/4 throughout both are plain
     // multiples of the step from the start, as without meters.
     std::int64_t snap(std::int64_t tick, bool up) const noexcept {
-        if (!metered() || tick < 0) {
+        if (!metered()) {
             const double step = gridQuarters() * textproj::kPPQ;
             return pickLine(tick, static_cast<double>(tick) / step, up,
                             [step](std::int64_t k) { return std::llround(static_cast<double>(k) * step); });
@@ -420,7 +423,7 @@ struct ArrangementGeometry {
     // Every grid line from `from` to `to`, in order.
     template <class Visit>
     void forEachGridLine(std::int64_t from, std::int64_t to, Visit &&visit) const {
-        for (auto line = snap(std::max<std::int64_t>(0, from), true); line <= to;) {
+        for (auto line = snap(std::max<std::int64_t>(minLeftTick(), from), true); line <= to;) {
             visit(line);
             const auto next = snap(line + 1, true);
             if (next <= line)
@@ -440,6 +443,8 @@ struct ArrangementGeometry {
         constexpr auto sixteenth = textproj::kWhole / 16;
         const double spacing = clipEditor ? kClipRulerLabelSpacing : 80.;
         const auto labelStep = scale / 4 >= spacing ? sixteenth : scale / 2 >= spacing ? 2 * sixteenth : 0;
+        const auto minTick = minLeftTick();
+        const auto minBar = minTick < 0 ? minTick - meterAt(minTick, songMeters).barTicks() : std::int64_t{0};
         forEachBar(from - meterAt(from, songMeters).barTicks(), to, songMeters,
                    [&](std::int64_t start, std::int64_t bar) {
             const auto &meter = meterAt(start, songMeters);
@@ -459,12 +464,12 @@ struct ArrangementGeometry {
                     label = BarPosition{bar, intoBar / beat + 1, intoBeat / sixteenth + 1};
                 visit(line, label);
             });
-        });
+        }, minBar);
     }
     // The grid line after `tick`, or the one before it: where an arrow key takes the insert
     // marker, a clip or a selection's edge (online §41.4.1.3). Never before the start.
     std::int64_t nextGridLine(std::int64_t tick, bool forward) const noexcept {
-        return forward ? snap(tick + 1, true) : std::max<std::int64_t>(0, snap(tick - 1, false));
+        return forward ? snap(tick + 1, true) : std::max<std::int64_t>(minLeftTick(), snap(tick - 1, false));
     }
     // The bar holding `tick` (from 0): its number from 0, its start and its end, cut short by a
     // change that falls inside it.
@@ -474,8 +479,9 @@ struct ArrangementGeometry {
     BarSpan barHolding(std::int64_t tick) const noexcept {
         const auto &m = *meters;
         std::int64_t start = 0, before = 0;
-        const textproj::Meter *meter = &m.front();
-        std::size_t next = 1;
+        const bool startsAtZero = m.front().start_ticks <= 0;
+        const textproj::Meter *meter = startsAtZero ? &m.front() : &meters_detail::defaultMeter();
+        std::size_t next = startsAtZero ? 1 : 0;
         for (; next < m.size() && m[next].start_ticks <= tick; ++next) {
             const auto bt = std::max<std::int64_t>(1, meter->barTicks());
             const auto span = m[next].start_ticks - start;
@@ -484,7 +490,10 @@ struct ArrangementGeometry {
             meter = &m[next];
         }
         const auto bt = std::max<std::int64_t>(1, meter->barTicks());
-        const auto k = (tick - start) / bt;
+        const auto diff = tick - start;
+        auto k = diff / bt;
+        if (diff % bt < 0)
+            --k;
         auto end = start + (k + 1) * bt;
         if (next < m.size())
             end = std::min(end, m[next].start_ticks);
@@ -493,11 +502,12 @@ struct ArrangementGeometry {
     // Where a count of bars from the start falls: whole bars at their lines, a part of one through it.
     std::int64_t tickOfBars(double bars) const noexcept {
         const auto whole = static_cast<std::int64_t>(std::floor(bars + 1e-9));
-        const auto start = tickOf({whole + 1, 1, 1}, *meters).value_or(0);
+        const auto openBar = std::max<std::int64_t>(1, meterAt(0, *meters).barTicks());
+        const auto start = whole < 0 ? whole * openBar : tickOf({whole + 1, 1, 1}, *meters).value_or(0);
         const double part = bars - static_cast<double>(whole);
         if (part < 1e-9)
             return start;
-        const auto end = tickOf({whole + 2, 1, 1}, *meters).value_or(start);
+        const auto end = whole + 1 <= 0 ? (whole + 1) * openBar : tickOf({whole + 2, 1, 1}, *meters).value_or(start);
         return start + std::llround(part * static_cast<double>(end - start));
     }
     // This window's presented copy of the session's selection (ADR-0021): read at the
@@ -524,7 +534,7 @@ struct ArrangementGeometry {
         return {bound(std::floor(left)), bound(std::ceil(right))};
     }
     std::int64_t tick(double pixel) const noexcept {
-        return static_cast<std::int64_t>(std::clamp(left + pixel / scale, 0., 1e9) *
+        return static_cast<std::int64_t>(std::clamp(left + pixel / scale, minLeft, 1e9) *
                                          textproj::kPPQ);
     }
     // What + and - zoom around (Live 12 manual 6.2, ADR-0129 deviation 2): the
@@ -534,11 +544,11 @@ struct ArrangementGeometry {
             return (selection.start + selection.end) / 2;
         return selection.marked ? selection.insert : playhead;
     }
-    void pan(double pixels) noexcept { left = std::clamp(left + pixels / scale, 0., 1e9); }
+    void pan(double pixels) noexcept { left = std::clamp(left + pixels / scale, minLeft, 1e9); }
     void zoom(double factor, double pixel) noexcept {
         const double at = left + pixel / scale;
         scale = std::clamp(scale * factor, kMinScale, kMaxScale);
-        left = std::max(0., at - pixel / scale);
+        left = std::max(minLeft, at - pixel / scale);
     }
     void zoomAround(double factor, std::int64_t at) noexcept { zoom(factor, x(at)); }
     void fit(std::int64_t start, std::int64_t end, int width, bool remember = true, double minimumQuarters = 1.) noexcept {

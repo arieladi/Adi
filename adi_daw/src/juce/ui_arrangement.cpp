@@ -654,6 +654,17 @@ void ScrubArea::mouseDown(const juce::MouseEvent &e) {
     // View's launch settings (ADR-0203 d10), so nothing is quantized yet.
     view.root.playFrom(view.geometry.tick(e.position.x));
 }
+bool ScrubArea::cancelDrag() {
+    if (brace_ == BracePart::None && locatorDragged_ == 0 && dragged_ < 0)
+        return false;
+    brace_ = BracePart::None;
+    locatorDragged_ = 0;
+    locatorTo_ = -1;
+    locatorMoved_ = false;
+    dragged_ = movingTo_ = -1;
+    repaint();
+    return true;
+}
 void ScrubArea::mouseDrag(const juce::MouseEvent &e) {
     lastDragX_ = e.position.x;
     updateDrag(e, true);
@@ -2732,6 +2743,22 @@ FadeEditorPanel::FadeEditorPanel(AdiRootComponent &root, std::vector<std::int64_
     // stretch's bend, any other by raising or lowering every point between its fixed ends alike. Each move
     // bends the curve the slider's gesture started from, so the slider back at its start gives that curve back
     // exactly, and a curve given back is not chosen by it.
+    bendSlider.enableDragEscape();
+    bendSlider.onDragStart = [this] {
+        shapeAtPress_ = held();
+        if (crossfade_) otherAtPress_ = outInHand_ ? crossIn_ : crossOut_;
+        chosenAtPress_ = shapeChosen_;
+        touchedAtPress_ = crossTouched_;
+    };
+    bendSlider.onDragEnd = [this] {
+        if (!bendSlider.isCancellingDrag()) return;
+        held() = shapeAtPress_;
+        if (crossfade_) (outInHand_ ? crossIn_ : crossOut_) = otherAtPress_;
+        shapeChosen_ = chosenAtPress_;
+        crossTouched_ = touchedAtPress_;
+        bend_ = bendSlider.getValue();
+        repaint();
+    };
     bendSlider.onValueChange = [this] {
         auto &curve = held();
         const double wanted = bendSlider.getValue();
@@ -3474,6 +3501,7 @@ void FadeEditorPanel::mouseUp(const juce::MouseEvent &e) {
     pastSlop_ = false;
 }
 bool FadeEditorPanel::keyPressed(const juce::KeyPress &key) {
+    if (key == juce::KeyPress::escapeKey && bendSlider.cancelValueDrag()) return true;
     // Escape puts back what a drag in hand changed; the drag goes on doing nothing until the button is up.
     if (key != juce::KeyPress(juce::KeyPress::escapeKey) || (!dragging_ && !slidingFrom_))
         return false;
@@ -4114,7 +4142,7 @@ bool ArrangementView::deleteTakeHeader() {
 namespace {
 juce::String automationChooserLabel(const AutomationTarget &target, bool device);
 }
-juce::PopupMenu ArrangementView::headerMenu(std::int64_t contextTrack) {
+juce::PopupMenu ArrangementView::headerMenu(std::int64_t contextTrack, bool fromMixer) {
     auto &commands = root.commands();
     commands.activate(root);
     juce::PopupMenu menu;
@@ -4142,8 +4170,45 @@ juce::PopupMenu ArrangementView::headerMenu(std::int64_t contextTrack) {
     }
     menu.addCommandItem(&commands.manager, AppCommands::InsertAudioTrack);
     menu.addCommandItem(&commands.manager, AppCommands::InsertMidiTrack);
+    // Live's lane chooser (DF-W37; manual 25.2): the track's mixer, then each device's parameters; the
+    // one chosen shows on the track's lane in Automation Mode.
+    const auto addAutomationMenu = [&] {
+        const auto shown = root.automationTarget(track);
+        juce::PopupMenu show;
+        std::map<std::string, juce::PopupMenu> byDevice;
+        std::vector<std::string> order;
+        const auto publication = root.devices.publication ? root.devices.publication() : nullptr;
+        for (const auto &t : root.automationChoices(track)) {
+            const auto key = t.ownerKind == "device" ? t.device + "#" + std::to_string(t.ownerId) : std::string("Mixer");
+            if (!byDevice.count(key))
+                order.push_back(key);
+            auto label = automationChooserLabel(t, false);
+            if (t.lastTouched) label += " (last touched)";
+            byDevice[key].addItem(label, true, t == shown,
+                                  [safe = SafePointer<ArrangementView>(this), track, t,
+                                   touchSource = t.lastTouched ? publication : nullptr] {
+                                      if (!safe) return;
+                                      if (touchSource) {
+                                          const auto *captured = publishedDevice(*touchSource, t.ownerId);
+                                          if (!captured || !safe->root.devices.addLastTouchedParameter(*captured))
+                                              return;
+                                      }
+                                      if (safe) safe->root.showAutomation(track, t);
+                                  });
+        }
+        if (mainTrack && !root.grooves.available)
+            byDevice["Mixer"].addItem("Global Groove Amount (requires Groove Pool)", false, false, [] {});
+        for (const auto &key : order)
+            show.addSubMenu(juce::String::fromUTF8(key.substr(0, key.rfind('#') == std::string::npos ? key.size() : key.rfind('#')).c_str()),
+                            byDevice[key]);
+        menu.addSeparator();
+        menu.addSubMenu("Show Automation", show, show.getNumItems() > 0);
+    };
     if (mainTrack) {
         menu.addCommandItem(&commands.manager, AppCommands::InsertReturnTrack);
+        // Main's mixer title keeps its short menu even while Arrangement shows automation.
+        if (!fromMixer && root.automationMode())
+            addAutomationMenu();
         menu.addSeparator();
         addColours();
         return menu;
@@ -4226,40 +4291,7 @@ juce::PopupMenu ArrangementView::headerMenu(std::int64_t contextTrack) {
         menu.addItem("Auto Fades on This Track...", [safe = SafePointer<ArrangementView>(this), track] {
             if (safe) safe->showAutoFades(track);
         });
-    // Live's lane chooser (DF-W37; manual 25.2): the track's mixer, then each device's parameters; the
-    // one chosen shows on the track's lane in Automation Mode.
-    {
-        const auto shown = root.automationTarget(track);
-        juce::PopupMenu show;
-        std::map<std::string, juce::PopupMenu> byDevice;
-        std::vector<std::string> order;
-        const auto publication = root.devices.publication ? root.devices.publication() : nullptr;
-        for (const auto &t : root.automationChoices(track)) {
-            const auto key = t.ownerKind == "device" ? t.device + "#" + std::to_string(t.ownerId) : std::string("Mixer");
-            if (!byDevice.count(key))
-                order.push_back(key);
-            auto label = automationChooserLabel(t, false);
-            if (t.lastTouched) label += " (last touched)";
-            byDevice[key].addItem(label, true, t == shown,
-                                  [safe = SafePointer<ArrangementView>(this), track, t,
-                                   touchSource = t.lastTouched ? publication : nullptr] {
-                                      if (!safe) return;
-                                      if (touchSource) {
-                                          const auto *captured = publishedDevice(*touchSource, t.ownerId);
-                                          if (!captured || !safe->root.devices.addLastTouchedParameter(*captured))
-                                              return;
-                                      }
-                                      if (safe) safe->root.showAutomation(track, t);
-                                  });
-        }
-        if (mainTrack)
-            byDevice["Mixer"].addItem("Global Groove Amount (requires Groove Pool)", false, false, [] {});
-        for (const auto &key : order)
-            show.addSubMenu(juce::String::fromUTF8(key.substr(0, key.rfind('#') == std::string::npos ? key.size() : key.rfind('#')).c_str()),
-                            byDevice[key]);
-        menu.addSeparator();
-        menu.addSubMenu("Show Automation", show, show.getNumItems() > 0);
-    }
+    addAutomationMenu();
     if (root.automationMode()) {
         const juce::Component::SafePointer<ArrangementView> safe(this);
         const auto laneTarget = root.automationTarget(track);
@@ -5649,7 +5681,8 @@ juce::PopupMenu TrackHeaderList::automationChooserMenu(std::int64_t track, bool 
         menu.addItem(std::move(item));
     }
     if (!device && !showAutomatedOnly_ && shown.ownerKind != "device" &&
-        std::any_of(choices.begin(), choices.end(), isSongTempo))
+        std::any_of(choices.begin(), choices.end(), isSongTempo) &&
+        std::none_of(choices.begin(), choices.end(), [](const auto &choice) { return choice.paramRef == "grooveAmount"; }))
         menu.addItem("Global Groove Amount (requires Groove Pool)", false, false, [] {});
     if (device)
         menu.addItem("Show Automated Parameters Only", true, showAutomatedOnly_, [safe] {
@@ -6168,6 +6201,12 @@ void TrackHeaderList::focusLost(FocusChangeType) {
     repaint();
 }
 bool TrackHeaderList::keyPressed(const juce::KeyPress &key) {
+    if (key == juce::KeyPress::escapeKey && moveId_ != 0) {
+        moveId_ = selectOnUp_ = 0;
+        moving_ = false;
+        repaint();
+        return true;
+    }
     if (key == juce::KeyPress(juce::KeyPress::F10Key, juce::ModifierKeys::shiftModifier, 0))
         return view.selectionMenu(true);
     if (key == juce::KeyPress::deleteKey || key == juce::KeyPress::backspaceKey)
@@ -6232,18 +6271,19 @@ void TrackHeaderList::itemDropped(const SourceDetails &details) {
     filesDropped(BrowserPanel::droppedFiles(details.description), details.localPosition.x, details.localPosition.y);
 }
 bool TrackHeaderList::isInterestedInFileDrag(const juce::StringArray &files) {
-    return isMediaFileDrag(files);
+    return isMediaFileDrag(files) || isLibraryClipDrag(files);
 }
 void TrackHeaderList::fileDragMove(const juce::StringArray &files, int, int y) {
-    view.canvas.previewSampleDrop(y, view.geometry.selection.insert, files.size(), true);
+    const auto midiFiles = static_cast<int>(std::count_if(files.begin(), files.end(), isMidiFileDrop));
+    view.canvas.previewSampleDrop(y, view.geometry.selection.insert, files.size(), true, midiFiles);
 }
 void TrackHeaderList::fileDragExit(const juce::StringArray &) { view.canvas.clearDropPreview(); }
 void TrackHeaderList::filesDropped(const juce::StringArray &files, int, int y) {
     view.canvas.clearDropPreview();
     if (const auto *target = view.geometry.trackAt(view.reader(), y)) {
         focusIfShowing(view.canvas); // as a drop on the lanes
-        if (!view.root.browser.dropLibraryFile(files, target->id, view.geometry.selection.insert))
-            view.root.dropAudioPaths(files, target->id, view.geometry.selection.insert);
+        view.root.dropMediaPaths(files, target->id, view.geometry.selection.insert,
+                                 juce::ModifierKeys::currentModifiers.isCommandDown(), false);
     }
 }
 void ArrangementCanvas::paint(juce::Graphics &g) {
@@ -6285,7 +6325,8 @@ void ArrangementCanvas::paint(juce::Graphics &g) {
         // strip and body alike, inside a thin bright outline (the director's answer of 3 December,
         // as the fades sheet draws selected clips).
         const auto ownColour = c->color ? look::paletteColour(*c->color) : trackColour;
-        const auto baseColour = c->muted || track.muted ? look::mutedClip : ownColour;
+        const bool muted = c->muted || track.muted;
+        const auto baseColour = muted ? look::mutedClip : ownColour;
         const auto clipColour = picked ? baseColour.brighter(0.25f) : baseColour;
         g.setColour(clipColour);
         g.fillRect(left, static_cast<float>(clipY + 1), std::max(1.f, right - left), static_cast<float>(clipHeight - 4));
@@ -6309,10 +6350,10 @@ void ArrangementCanvas::paint(juce::Graphics &g) {
         const bool unavailable = offline ||
             (view.root.clipPlaybackUnavailable && view.root.clipPlaybackUnavailable(c->id));
         if (!offline)
-            paintWaveform(g, *c, contentPos, left, right, static_cast<float>(clipY + 1 + kClipBarHeight),
+            paintWaveform(g, *c, muted, contentPos, left, right, static_cast<float>(clipY + 1 + kClipBarHeight),
                           static_cast<float>(clipY + clipHeight - 3));
         if (!c->audio)
-            paintNotes(g, *c, contentPos, pos + length, left, right, static_cast<float>(clipY + 1 + kClipBarHeight),
+            paintNotes(g, *c, muted, contentPos, pos + length, left, right, static_cast<float>(clipY + 1 + kClipBarHeight),
                        static_cast<float>(clipY + clipHeight - 3));
         // Its name in its title strip, cut at the clip's end, as Live's (the manual's demo
         // arrangement).
@@ -10228,7 +10269,7 @@ void ArrangementCanvas::paintCurveShaping(juce::Graphics &g, const engine::ClipN
     }
 }
 
-void ArrangementCanvas::paintWaveform(juce::Graphics &g, const engine::ClipNode &clip, std::int64_t pos, float left,
+void ArrangementCanvas::paintWaveform(juce::Graphics &g, const engine::ClipNode &clip, bool muted, std::int64_t pos, float left,
                                       float right, float top, float bottom, std::optional<juce::Colour> selectorInk) const {
     // Live's audio clip (manual 6.1, chapter 9): its waveform across the body, each channel in a
     // band of its own, inside the clip's source window only. The colour is ADI's until measured.
@@ -10254,7 +10295,7 @@ void ArrangementCanvas::paintWaveform(juce::Graphics &g, const engine::ClipNode 
     const ClipSourceMap source(moved, snapshot != nullptr ? snapshot->tempo.get() : nullptr, rate);
     const float zoom = selectorInk ? 1.f : view.waveformZoomScale();
     const auto gain = std::abs(clip.gainDb) <= 120.f ? std::pow(10.f, clip.gainDb / 20.f) * zoom : 0.f;
-    const auto waveColour = selectorInk.value_or(look::ink.withAlpha(clip.muted ? 0.4f : 0.85f));
+    const auto waveColour = selectorInk.value_or(look::ink.withAlpha(muted ? 0.4f : 0.85f));
     g.setColour(waveColour);
     const int limit = selectorInk ? static_cast<int>(right) : getWidth();
     const auto [from, to] = ArrangementGeometry::visibleColumns(left, right, 0, limit);
@@ -10290,7 +10331,7 @@ void ArrangementCanvas::paintWaveform(juce::Graphics &g, const engine::ClipNode 
         }
         // At overview scales several short repeats can share one pixel and one boundary mark.
         if (!selectorInk && column.repeats && x + 1 < to) {
-            paintLoopTurn(g, x + 1, top, bottom, clip.muted);
+            paintLoopTurn(g, x + 1, top, bottom, muted);
             g.setColour(waveColour);
         }
     }
@@ -10341,7 +10382,7 @@ void ArrangementCanvas::paintLiveMidiTake(juce::Graphics &g, const LiveMidiTake 
     g.setColour(look::record.darker(0.5f));
     g.drawRect(left, top, width, static_cast<float>(height - 4), 1.f);
 }
-void ArrangementCanvas::paintNotes(juce::Graphics &g, const engine::ClipNode &clip, std::int64_t pos,
+void ArrangementCanvas::paintNotes(juce::Graphics &g, const engine::ClipNode &clip, bool muted, std::int64_t pos,
                                    std::int64_t clipEnd, float left, float right, float top, float bottom) const {
     if (bottom <= top || right <= left || !clip.midiPreview)
         return;
@@ -10370,7 +10411,7 @@ void ArrangementCanvas::paintNotes(juce::Graphics &g, const engine::ClipNode &cl
         for (auto turn = firstTurn + firstVisiblePass(firstTurn) * period; turn < visibleEnd; turn += period * stride) {
             const int x = juce::roundToInt(geo.drawableX(turn));
             if (static_cast<float>(x) > left && static_cast<float>(x) < right)
-                paintLoopTurn(g, x, top, bottom, clip.muted);
+                paintLoopTurn(g, x, top, bottom, muted);
         }
     }
     if (bottom - top < 4.f || held.bars.empty())
@@ -10390,7 +10431,7 @@ void ArrangementCanvas::paintNotes(juce::Graphics &g, const engine::ClipNode &cl
         if (x1 <= x0)
             return;
         const float y = top + 1.f + inner - (static_cast<float>(n.key - lowest) + 1.f) * pitch + (pitch - thick) * .5f;
-        g.setColour(look::ink.withAlpha(clip.muted || !n.active ? 0.35f : 0.9f));
+        g.setColour(look::ink.withAlpha(muted || !n.active ? 0.35f : 0.9f));
         g.fillRect(x0, y, std::min(std::max(1.f, x1 - x0), right - x0), thick);
     };
     for (const auto &n : held.bars) {
@@ -12263,6 +12304,8 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
         repaint();
         return true;
     }
+    if (takeKey == juce::KeyPress::escapeKey && view.scrub.cancelDrag())
+        return true;
     // The chooser beside the pointer (sheet fades-1, 2): with the button held, its number key picks a relation.
     if (fadeDrag_ && !fadeDragCancelled_ && !fadeDrag_->curve && fadeDragAudioClips_ >= 2 &&
         !takeMods.isCommandDown() && !takeMods.isAltDown() && !takeMods.isCtrlDown() && takeKey >= '1' &&
@@ -12785,14 +12828,9 @@ std::int64_t ArrangementCanvas::clipEdge(std::int64_t tick, bool forward) const 
             consider(l.pos);
     return best;
 }
-namespace {
-bool isMidiFileDrop(const juce::String &path) {
-    return path.endsWithIgnoreCase(".mid") || path.endsWithIgnoreCase(".smf");
-}
-} // namespace
 bool ArrangementCanvas::isInterestedInFileDrag(const juce::StringArray &files) {
     // One file or several, as Live takes them; what each holds is read on the drop.
-    return isMediaFileDrag(files);
+    return isMediaFileDrag(files) || isLibraryClipDrag(files);
 }
 bool ArrangementCanvas::isInterestedInDragSource(const SourceDetails &details) {
     if (BrowserPanel::projectDrag(details.description))
@@ -12852,21 +12890,21 @@ std::int64_t ArrangementCanvas::audioDropTick(int x) const {
 }
 void ArrangementCanvas::fileDragEnter(const juce::StringArray &files, int x, int y) { fileDragMove(files, x, y); }
 void ArrangementCanvas::fileDragMove(const juce::StringArray &files, int x, int y) {
-    const auto tick = audioDropTick(x);
     const auto midiFiles = static_cast<int>(std::count_if(files.begin(), files.end(), isMidiFileDrop));
-    if (midiFiles > 0 && view.reader().get()) {
-        const auto [track, lane] = dropLane(y);
-        if (!track || view.root.takesContent(track->id, true)) {
-            const int left = static_cast<int>(view.geometry.drawableX(tick));
-            setDropPreview({lane.withX(left).withWidth(2).getIntersection(getLocalBounds()), false, files.size(), tick});
-            return;
-        }
-    }
-    previewSampleDrop(y, tick, files.size(), false, midiFiles);
+    previewSampleDrop(y, audioDropTick(x), files.size(), false, midiFiles);
 }
 void ArrangementCanvas::previewSampleDrop(int y, std::int64_t tick, int files, bool existingTrackOnly, int midiFiles) {
     const auto [track, lane] = dropLane(y);
-    if (files <= midiFiles || !view.reader().get() || (existingTrackOnly && !track)) {
+    if (!view.reader().get() || (existingTrackOnly && !track)) {
+        clearDropPreview();
+        return;
+    }
+    if (midiFiles > 0 && (!track || view.root.takesContent(track->id, true))) {
+        const int left = static_cast<int>(view.geometry.drawableX(tick));
+        setDropPreview({lane.withX(left).withWidth(2).getIntersection(getLocalBounds()), false, files, tick});
+        return;
+    }
+    if (files <= midiFiles) {
         clearDropPreview();
         return;
     }
@@ -12946,35 +12984,7 @@ void ArrangementCanvas::filesDropped(const juce::StringArray &files, int x, int 
         return;
     // SC-681: the drag left the keyboard with the Browser. The new clip is selected here, so its keys come here.
     focusIfShowing(*this);
-    if (view.root.browser.dropLibraryFile(files, track ? track->id : 0, audioDropTick(x)))
-        return;
-    // Several files go one after another on that track, or each on a track of its own with Ctrl/Cmd
-    // held, as Live places them; one undo step for them all.
-    juce::StringArray audio;
-    std::vector<std::pair<std::string, std::string>> midi;
-    for (const auto &path : files) {
-        // The name through std::filesystem, as for audio: a path written with forward slashes would
-        // otherwise name the clip with the whole path on Windows.
-        if (isMidiFileDrop(path))
-            midi.emplace_back(path.toStdString(), media::pathUtf8(media::pathFromUtf8(path.toStdString()).stem()));
-        else
-            audio.add(path);
-    }
-    const auto on = track != nullptr ? track->id : 0;
-    const bool onMidi = track != nullptr && isMidiTrack(*track);
-    const auto at = audioDropTick(x);
-    const bool separate = juce::ModifierKeys::currentModifiers.isCommandDown();
-    if (audio.isEmpty()) {
-        view.root.dropMidiFiles(midi, on, at, separate);
-        return;
-    }
-    // Let the audio prompt and worker finish before publishing either half.
-    AdiRootComponent::AppendMidi appendMidi;
-    if (!midi.empty())
-        appendMidi = [owner = juce::Component::SafePointer<AdiRootComponent>(&view.root),
-                      filesToAdd = std::move(midi), target = onMidi ? on : 0, at, separate](auto &batch) {
-            return owner && owner->dropMidiFiles(filesToAdd, target, at, separate, batch.empty() ? nullptr : &batch);
-        };
-    view.root.dropAudioPaths(audio, appendMidi && onMidi ? 0 : on, at, separate, true, appendMidi);
+    view.root.dropMediaPaths(files, track ? track->id : 0, audioDropTick(x),
+                             juce::ModifierKeys::currentModifiers.isCommandDown(), true);
 }
 } // namespace adi::ui

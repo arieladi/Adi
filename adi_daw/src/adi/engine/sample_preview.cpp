@@ -94,9 +94,13 @@ void streamPcm(const fs::path &path, std::stop_token stop, Info &&info, Read &&r
         if (next.status == audio::PcmReadStatus::End)
             return;
         checkCancelled(stop);
-        if (next.status != audio::PcmReadStatus::Frames)
-            throw std::runtime_error(opened.stream->error().empty() ? "The preview could not read audio."
-                                                                   : opened.stream->error());
+        if (next.status != audio::PcmReadStatus::Frames) {
+            const auto &error = opened.stream->error();
+            // SC-391: a cut-short download plays as far as it goes once valid frames decoded.
+            if (next.usablePrefix)
+                return;
+            throw std::runtime_error(error.empty() ? "The preview could not read audio." : error);
+        }
         read(std::span<const float>(buffer).first(static_cast<std::size_t>(next.frames) * source.channels));
     }
 }
@@ -335,7 +339,7 @@ struct SamplePreview::Impl {
         streamPcm(request.path, request.stop, [&](const audio::PcmStreamInfo &info) {
             channels = info.channels;
             rate = info.sampleRate;
-            const auto length = info.frames ? info.frames : request.knownFrames;
+            const auto length = request.knownFrames && *request.knownFrames > 0 ? request.knownFrames : info.frames;
             if (request.fraction > 0. && !length)
                 throw std::runtime_error("Wait for the waveform before seeking this sample.");
             if (length && *length > 0) {

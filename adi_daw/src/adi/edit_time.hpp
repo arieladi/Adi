@@ -20,6 +20,7 @@ public:
     [[nodiscard]] std::optional<double> automationBeat(int timeBase, std::int64_t sample, double rate) const noexcept;
     [[nodiscard]] double automationPhase(int timeBase, std::int64_t first, std::int64_t last,
                                          std::int64_t sample, double rate) const noexcept;
+    [[nodiscard]] double bpmAt(std::int64_t ticks)const;
     [[nodiscard]] double bpmBefore(std::int64_t ticks)const;
 private:
     engine::TempoMap tempo_;
