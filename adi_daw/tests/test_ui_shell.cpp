@@ -18512,11 +18512,43 @@ void midiLearnModes(const std::filesystem::path &dir) {
         check(std::abs(low - (2. / 127. * 2. - 1.)) < .01 && std::abs(pan() - (100. / 127. * 2. - 1.)) < .01,
               label("a sweep of the knob drives pan to where it points").c_str());
     }
+    const auto beforeRelLearn = History(store).head();
     check(root.armMidiMap(panTarget(40)), "SC-59: arm pan for an encoder");
     input(30, 1);
     input(30, 1);
     check(mode(30) == static_cast<int>(ControllerMode::Relative),
           "SC-59: two moves of an encoder in the same Learn step store a relative control");
+    check(document->ops().undo().ok && History(store).head() == beforeRelLearn && mode(30) == -1 &&
+              document->ops().redo().ok && mode(30) == static_cast<int>(ControllerMode::Relative),
+          "learning a relative encoder is one Undo step rather than leaving a broken Absolute binding");
+    const auto beforeRevertLearn = History(store).head();
+    check(root.armMidiMap(panTarget(40)), "SC-1022: arm pan for an absolute knob starting near center");
+    input(33, 65);
+    input(33, 63);
+    check(mode(33) == static_cast<int>(ControllerMode::Relative),
+          "SC-1022: two center-cluster messages provisionally switch Learn to Relative");
+    input(33, 70);
+    check(mode(33) == static_cast<int>(ControllerMode::Absolute),
+          "SC-1022: a third non-relative value reverts Learn back to Absolute");
+    check(document->ops().undo().ok && History(store).head() == beforeRevertLearn && mode(33) == -1 &&
+              document->ops().redo().ok && mode(33) == static_cast<int>(ControllerMode::Absolute),
+          "SC-1022: reverting Learn back to Absolute stays one Undo step");
+    {
+        ControllerMove fresh;
+        const auto up = fresh.update(66, ControllerMode::Relative, ControllerTakeover::Jump, 0., 1., .5, 0, false, false);
+        const auto down = fresh.update(62, ControllerMode::Relative, ControllerTakeover::Jump, 0., 1., .5, 0, false, false);
+        ControllerMove neutral;
+        const auto still = neutral.update(64, ControllerMode::Relative, ControllerTakeover::Jump, 0., 1., .5, 0, false, false);
+        check(up && std::abs(*up - (.5 + 2. / 127.)) < 1e-6 &&
+                  down && std::abs(*down - (.5 - 2. / 127.)) < 1e-6 && !still,
+              "Binary Offset accelerated turns (+2/-2) and neutral 64 decode cleanly right after reopen");
+        const auto faster = fresh.update(4, ControllerMode::Relative, ControllerTakeover::Jump, 0., 1., .5, 0, false, false);
+        const auto slower = fresh.update(124, ControllerMode::Relative, ControllerTakeover::Jump, 0., 1., .5, 0, false, false);
+        check(faster && slower && std::abs(*faster - (.5 + 4. / 127.)) < 1e-6 &&
+                  std::abs(*slower - (.5 - 4. / 127.)) < 1e-6 &&
+                  !fresh.update(0, ControllerMode::Relative, ControllerTakeover::Jump, 0., 1., .5, 0, false, false),
+              "SC-1022: accelerated two's complement pulses switch clusters and a neutral zero has no effect");
+    }
     check(root.armMidiMap(panTarget(40)), "SC-59: arm pan for a knob turned up from 0");
     input(31, 1);
     input(31, 2);

@@ -125,6 +125,7 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
         ControllerCc source;
         AutomationTarget target;
         std::vector<int> values;
+        std::int64_t bindTxn = 0;
     };
     static constexpr std::size_t learnMessages = 8;
     AdiRootComponent &root;
@@ -239,8 +240,10 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
             const auto bound = std::ranges::find(bindings, id, &ControllerBinding::id);
             if (bound != bindings.end())
                 rows.selectRow(static_cast<int>(bound - bindings.begin()));
-            if (!source.note && target.stepCount != 2)
-                learning = Learning{id, source, target, {raw}};
+            if (!source.note && target.stepCount != 2) {
+                const auto step = root.submitter_.nextUndo();
+                learning = Learning{id, source, target, {raw}, step ? step->txnId : 0};
+            }
         }
         repaint();
     }
@@ -248,6 +251,7 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
     // The same Learn step: the mode is judged again from every message heard so far.
     void relearn(int raw, const ControllerPolicy &policy) {
         learning->values.push_back(raw);
+        const auto bindTxn = learning->bindTxn;
         const auto stored = std::ranges::find(bindings, learning->binding, &ControllerBinding::id);
         std::string error;
         auto op = stored == bindings.end()
@@ -259,9 +263,27 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
         if (!op || op->payload["binding"]["mode"] == stored->binding.at("mode"))
             return;
         const auto id = stored->id;
+        auto keep = learning;
+        // Replace the initial provisional Absolute Learn step so one Undo removes the Learn.
+        const auto step = root.submitter_.nextUndo();
+        if (!step || !bindTxn || step->txnId != bindTxn || root.editHeld() || !root.takeBackOwnStep())
+            return;
+        loaded.reset();
+        refresh();
+        const auto provisional = root.submitter_.nextRedo();
+        if (!provisional || provisional->txnId != bindTxn)
+            return;
         if (commit(std::move(*op), head)) {
             moves.erase(id);
             triggerHigh.erase(id);
+            if (keep) {
+                const auto replaced = root.submitter_.nextUndo();
+                keep->bindTxn = replaced ? replaced->txnId : 0;
+                learning = std::move(keep);
+            }
+        } else if (const auto redo = root.submitter_.nextRedo(); redo && redo->txnId == bindTxn) {
+            // Keep the original assignment if the replacement could not be saved.
+            (void)root.command(AppCommands::Redo);
         }
         repaint();
     }
