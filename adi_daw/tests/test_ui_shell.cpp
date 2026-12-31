@@ -45257,6 +45257,64 @@ void unfreezeSelectedTrackArms(AppCommands &commands, const std::filesystem::pat
     check(flattened && !frozen(4) && shown(4) && stored(4) == 0,
           ("29 December: Flatten unfreezes the selected 3 Audio, and Auto-arm arms it " + root.error()).c_str());
 
+    // The selection at the moment of the unfreeze counts, not the selection at the last view change. Each
+    // time 4 Audio (id 5) is selected and the view changes while it is, then the frozen 3 Audio is chosen
+    // and unfrozen. Choosing a track is no view change.
+    const auto renameOther = [&](const char *name) {
+        const bool ok = root.submitEdit("track.rename", {{"id", 5}, {"name", name}}, "Rename Track");
+        document->synchronise();
+        frame();
+        return ok;
+    };
+    const auto step = [&](int id) {
+        const bool ok = root.command(id);
+        document->synchronise();
+        frame();
+        return ok;
+    };
+    // The Unfreeze command.
+    check(freeze(4), "29 December: 3 Audio frozen, to unfreeze after an edit on 4 Audio");
+    select(5);
+    check(renameOther("Other A") && shown(5), "29 December: 4 Audio selected and renamed, a view change");
+    select(4);
+    check(!shown(4) && !shown(5), "29 December: the frozen 3 Audio chosen after the edit shows no arm");
+    check(unfreeze(4) && shown(4) && stored(4) == 0,
+          "29 December: after an edit on another track, Unfreeze arms the selected 3 Audio");
+    // Flatten.
+    check(freeze(4), "29 December: 3 Audio frozen, to flatten after an edit on 4 Audio");
+    select(5);
+    check(renameOther("Other B"), "29 December: 4 Audio renamed again while selected");
+    select(4);
+    check(!shown(4) && !shown(5), "29 December: the frozen 3 Audio chosen after the edit shows no arm");
+    const bool flattenedLater = choose(4, "Bounce Track in Place");
+    document->synchronise();
+    frame();
+    check(flattenedLater && !frozen(4) && shown(4) && stored(4) == 0,
+          ("29 December: after an edit on another track, Flatten arms the selected 3 Audio " + root.error()).c_str());
+    // Undo of Freeze. Redo of the freeze is the view change while 4 Audio is selected.
+    check(freeze(4), "29 December: 3 Audio frozen, to undo the freeze");
+    check(step(AppCommands::Undo) && !frozen(4), "29 December: Undo takes the freeze back");
+    select(5);
+    check(step(AppCommands::Redo) && frozen(4), "29 December: Redo freezes 3 Audio again while 4 Audio is selected");
+    select(4);
+    check(!shown(4) && !shown(5), "29 December: the frozen 3 Audio chosen after the Redo shows no arm");
+    check(step(AppCommands::Undo) && !frozen(4) && shown(4) && stored(4) == 0,
+          "29 December: after a view change on another track, Undo of Freeze arms the selected 3 Audio");
+    // Redo of Unfreeze. Redo of the rename is the view change while 4 Audio is selected.
+    check(freeze(4), "29 December: 3 Audio frozen, to redo its unfreeze");
+    select(5);
+    check(renameOther("Other C"), "29 December: 4 Audio renamed before the unfreeze");
+    select(4);
+    check(unfreeze(4) && shown(4), "29 December: 3 Audio unfrozen, to undo and redo");
+    check(step(AppCommands::Undo) && frozen(4) && !shown(4), "29 December: Undo freezes 3 Audio again");
+    check(step(AppCommands::Undo) && shown(5) && !shown(4),
+          "29 December: Undo of the rename puts the selection back on 4 Audio");
+    check(step(AppCommands::Redo) && shown(5), "29 December: Redo renames 4 Audio again while it is selected");
+    select(4);
+    check(frozen(4) && !shown(4) && !shown(5), "29 December: the frozen 3 Audio chosen after the Redo shows no arm");
+    check(step(AppCommands::Redo) && !frozen(4) && shown(4) && stored(4) == 0,
+          "29 December: after a view change on another track, Redo of Unfreeze arms the selected 3 Audio");
+
     prefs.set("record.autoArmOnSelect", saved, {}, error);
     commands.reload();
     document->release();

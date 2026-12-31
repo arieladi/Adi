@@ -2772,7 +2772,8 @@ void AdiRootComponent::frame() noexcept {
             undoHistory.refresh();
         // The selected track was frozen or unfrozen, by any command: Undo, Redo, Flatten, a restored step.
         // Unfrozen, it is like any selected track, and Auto-arm may arm it again (the lead's answer of
-        // 29 December). Frozen, it shows no arm.
+        // 29 December). Frozen, it shows no arm. The watch holds the selection as it was just before this
+        // change: every selection change updates it, not only a view change.
         {
             const auto selected = session_.selection().track;
             const auto current = view_.current();
@@ -2815,6 +2816,7 @@ void AdiRootComponent::frame() noexcept {
     if (selectionGeneration_ != session_.generation()) {
         selectionGeneration_ = session_.generation();
         arrangement.geometry.selection = session_.selection();
+        watchSelectedFreeze();
         dirty_.mark(DirtySet::Layout);
     }
     const bool envelopesLocked = commands_.envelopesLocked();
@@ -3966,6 +3968,14 @@ void AdiRootComponent::refreshSelectionArming() {
                           ((mode == AppCommands::SelectionArm::All && armable(*track)) ||
                            (mode == AppCommands::SelectionArm::Midi && isMidiTrack(*track)));
     changeSelectionArming(eligible ? track->id : 0);
+    watchSelectedFreeze();
+}
+void AdiRootComponent::watchSelectedFreeze() {
+    const auto selected = session_.selection().track;
+    const auto current = view_.current();
+    const auto *track = current ? current->findTrack(selected) : nullptr;
+    frozenWatchTrack_ = selected;
+    frozenWatch_ = track != nullptr && track->frozen;
 }
 bool AdiRootComponent::submitEdit(const std::string &op, Payload payload, const char *label) {
     OpRequest request;
