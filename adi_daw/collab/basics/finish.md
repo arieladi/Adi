@@ -3987,6 +3987,23 @@ CLAIMED SC-1588, core-2, 31 December 2026. codex/control-day-review Protect mark
 CLAIMED SC-1589, core-2, 31 December 2026. codex/control-day-review Cache proposals and resolutions consistently. control_mcp, planned +10/-1 plus register.
 CLAIMED SC-1590, core-2, 31 December 2026. codex/control-day-review Honor agent tool deadlines. app_control, planned +31/-3 plus register.
 CLAIMED SC-1591, core-2, 31 December 2026. codex/control-day-review Match the local listener address family. app_control, planned +13/-7 plus register.
+SC-1580 5830ff595 adi_live_compressor_tests, planned +5/-0 plus register, final +6/-0 including register. Peak pair 657,344 bytes. Regular and 3 constrained passes, then normal settings passed twice.
+SC-1581 0a86878c3 adi_builtin_devices_tests, planned +32/-2 plus register, final +37/-2 including register. 3/3 built-in device, OneShot and Sampler suites. Built-in repeat 956/956.
+SC-1582 b38b8ce54 adi_builtin_devices_tests and adi_sampler_tests, planned +58/-2 plus register, final +83/-1 including register. 4/4 including MIDI capture. Isolated built-in 964/964 and Sampler 139/139, including unrelated Data Entry.
+SC-1583 9efaf768b adi_builtin_devices_tests, planned +10/-0 plus register, final +20/-0 including register. 17/17 instrument branch suites on Linux and 969/969 built-in checks on repeat. Unchanged format preserves bend.
+SC-1584 833ff5e6c adi_ui_document_tests, planned +2/-2 plus register, final +3/-2 including register. Compiled with the same scoped diagnostic enabled. Removed the temporary diagnostic for the suite run.
+SC-1585 d05db286c adi_warp_actions_tests, planned +78/-10 plus register, final +86/-20 including register. 9/9 suites on Linux. Repeat 171/171 with playback, export eligibility and exact Undo and Redo.
+SC-1586 33a83d258 adi_app_control_tests, planned +100/-4 plus register, final +131/-18 including register. 7/7 suites and app control repeat. A new compressor and sidechain are accepted together. A cycle fails in preview and apply with unchanged history and request count.
+SC-1587 957921046 adi_consent_tests, planned +62/-13 plus register, final +74/-13 including register. 7/7 suites and consent 84/84 on repeat, including a third connection and standing choices.
+SC-1588 bf8041cfd adi_changeset_tests, planned +38/-0 plus register, final +42/-0 including register. 7/7 suites and changeset 143/143 on repeat with the prohibited operation refused.
+SC-1589 9d74ce469 adi_control_mcp_tests, planned +10/-1 plus register, final +15/-2 including register. 7/7 suites and MCP 294/294 on repeat. Valid retry returns the original queued request.
+SC-1590 454f3c3b4 adi_app_control_tests, planned +31/-3 plus register, final +32/-8 including register. 7/7 suites and app control repeat. The request applies once within 15 seconds. The 500 ms abandonment check still passes.
+SC-1591 889f24085 adi_app_control_tests, planned +13/-7 plus register, final +15/-7 including register. The focused Linux suite and two isolated repetitions passed.
+Joined on main ab05b07d4. The whole runs on feb358c00 preceded the Windows test correction. Linux Debug, GCC 15.2 and warnings as errors passed 446 of 447 in 3,122.96 s. The optional external loudness comparison skipped. No failures. Mac Debug with warnings as errors passed 473 of 474 in 1,683.25 s, including all 38 UI cases. The optional external loudness comparison skipped. No failures. Windows feb358c00 failed on the drag guard connection, repeated three times in isolation. On b9d6ad83a the app control rerun passed on Linux in 30.00 s and Mac in 32.32 s. Full Windows passed with warnings as errors, six validators, 443 core passes and one optional loudness comparison skipped, 18 window, four export and four plug-in passes. No failures. Physical hardware and interactive checks remain manual. SC-1065 remains open.
+For win: codex/instruments-day-review at c415758f4 is ready as part of codex/landing-41-core at b9d6ad83a.
+For win: codex/first-to-last at 93c1e6214 is ready as part of codex/landing-41-core at b9d6ad83a.
+For win: codex/control-day-review at 889f24085 is ready as part of codex/landing-41-core at b9d6ad83a.
+For win: codex/landing-41-core at b9d6ad83a is ready.
 
 ## Browser categories · l-builder-d · 31 December 2026
 
