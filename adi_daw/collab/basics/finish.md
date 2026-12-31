@@ -4014,3 +4014,24 @@ SC-1735 · recoverAfterProcessExit · planned +25 / -2, final +25 / -0. Reject n
 SC-1736 · keptRedoReload · planned +40 / -4, final +22 / -2. Keep separate reader locks and transfer creation rights only from the same original file after history reload.
 Full Windows runs fb00bb937 and 2158a706a (merged main ab05b07d4) each passed with warnings as errors, six validators, 444 core entries (optional FFmpeg skipped), 18 window, four export, four plug-in tests, all 27 GUI targets and SC-506 native Save. No changes to the song format, artwork or audio callback.
 For win: codex/take-recovery at 2158a706a is ready. Resolved landing 40 with the close warning guard, live and quantized loops, all recovery cases and recordingBoundaries. keptRedoReload runs on separate projects for the deliberate reload refusal and the successful first Save. Check the named copy, retained offline source, document takes and large groups.
+
+## Sample Editor and mixer review · Codex Pro inspector · 2026-12-31
+
+Plan 110 source and 210 test lines. Final changes above the two reviewed branches +59/−34 source, +195/−4 tests and 15 register lines. No format or audio callback change.
+
+- SC-1720 3f6a3b25f · clipWarpSwitchWithOnsets checks W and H notes before sample zoom and Shift+W width fit.
+- SC-1721 35fb794af · clipViewDeleteKeepsClip presses both Arrangement fit buttons while the sample retains focus.
+- SC-1722 c3dbb094c · reversedWarpCommands checks transient promotion, quantizing, Warp From Here and Warp Selection as Loop with Undo. Changed the proposed example from literal 960-based ticks to fractions of the actual beat.
+- SC-1723 8597b0ea1 · mixerMonitorControls freezes a third selected track. The other two change in one step.
+- SC-1724 12235fff8 · clipWarpSwitchWithOnsets waits for idle and checks both peaks and transients.
+- SC-1725 21dd6b190 · clipViewDeleteKeepsClip reads Delete availability after range and keyboard selection. Added command status notifications for the native menu.
+- SC-1726 542bd95ed · clipWarpSwitchWithOnsets rebinds Insert Silence and Quantize and checks the captured markers.
+- SC-1727 4c515ed75 · mixerMonitorControls checks the disabled but still ticked latency controls on a frozen strip. A stale menu action is guarded too.
+- SC-1728 8ec6eea1b · clipWarpSwitchWithOnsets compares the marker colours inside and outside the deletion range.
+- SC-1729 ddfecdda2 · controlBarFeedback checks separation between Average and Current at close readings.
+
+On the original pair the tests alone at f0c3f3e7d failed four Warp checks and four window checks. With the additional cases at 62ae2bf04 nine window checks failed in total. SC-1724 and SC-1725 were checked separately by inspecting the wait and notification paths before and after. Direct menu queries already gave correct results before repair. No native cached menu or slow worker failure was induced.
+
+Windows on 8ec6eea1b passed the focused tests, all 24 additional GUI targets and the full run except adi_recording_commands_tests at 130.96 s, recording did not finish. It passed three times alone in 38.60, 49.10 and 32.97 s. Mac passed all 43. After merging main ab05b07d4, Windows with warnings as errors passed six validators, core (444 listed, optional FFmpeg skipped), 18 window tests, four export, four plug-in and all 24 other GUI targets. All 1,906 focused checks passed. Inspected ten pictures and checked the three updated mixer pictures after merging. Harness probe and two 32-byte debug allocations. Mac with warnings as errors again passed all 43 tests including Warp actions. GCC not run.
+
+For win: codex/sc770-sample-keys at e3c5f8b19 is ready against ab05b07d4. This includes codex/selected-latency-reverse-cpu at ac233cb95. Take the combined head once. Both reviewed branches now include landing 40. At landing check a reversed selection with a moved beat origin, the menu after keyboard selection and a frozen strip beside editable strips.
