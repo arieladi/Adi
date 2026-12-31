@@ -70,6 +70,8 @@ SampleDefaultsCapture captureSampleDefaults(Store& store,std::int64_t clipId,dou
         const auto& children=image.at("children");
         if(children.contains("clip_modulation") && !children.at("clip_modulation").empty())
             throw std::runtime_error("Sample defaults cannot keep clip envelopes. Nothing was saved.");
+        if(child(image,"clip_ram"))
+            throw std::runtime_error("Sample defaults cannot keep RAM mode. Nothing was saved.");
         if(child(image,"clip_warp_settings"))throw std::runtime_error("Sample defaults cannot keep this clip's own Warp settings, such as Grain Size or Formants. Nothing was saved.");
         if(child(image,"clip_beat_origins"))throw std::runtime_error("Sample defaults cannot keep this clip's own 1.1.1 position. Nothing was saved.");
         SQLite::Statement media(store.db(),"SELECT hash_blake3,sample_rate,channels,frames FROM media_files WHERE id=?");media.bind(1,integer(source->at("media_id")));
