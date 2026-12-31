@@ -48331,6 +48331,132 @@ void midiTakePreview(AppCommands &commands, const std::filesystem::path &dir) {
     takes.clear();
     root.frame();
     check(snapshot().getPixelAt(firstNote, top) != look::record, "the preview disappears when the take ends");
+    {
+        root.liveMidiTakes = {};
+        const auto submitOp = [&](const char *type, Payload payload) {
+            OpRequest request;
+            request.opType = type;
+            request.payload = std::move(payload);
+            return document->ops().submit(std::move(request)).ok;
+        };
+        check(submitOp("clip.create", {{"id", 50}, {"track", 2}, {"kind", "midi"}, {"name", "Loop"},
+                                       {"pos", 0}, {"length", 4 * beat}}) &&
+                  submitOp("clip.setLoop", {{"id", 50}, {"on", true}, {"start", 0}, {"length", beat}}) &&
+                  submitOp("track.setArm", {{"id", 2}, {"armed", true}}) &&
+                  submitOp("track.setRecordQuantize", {{"id", 2}, {"on", false}}) &&
+                  document->synchronise(),
+              "prepare a looped main-lane MIDI clip so overdub recording falls back to a Take Lane");
+        root.frame();
+        root.arrangement.toggleFold(2);
+        check(geo.foldedTracks.contains(2) && !geo.shownTakeLanes.contains(2),
+              "start with the MIDI track folded and its take lanes closed");
+        constexpr int block = 64;
+        document->prepare(48000, block);
+        const bool started = document->startRecording(0, 0, false, 0, {}, audio::WavFormat::Float32, true, false);
+        check(started, "start MIDI overdub recording over the looped main-lane clip");
+        if (!started) {
+            document->release();
+        } else {
+            std::array<float, block> outLeft{}, outRight{};
+            float *outputs[]{outLeft.data(), outRight.data()};
+            engine::AudioIo io{outputs, nullptr, 2, 0, block, 0};
+            document->process(io);
+            io.streamTimeSamples += block;
+            check(document->session().enqueueMidiInput(block + 8, {0, engine::EventType::NoteOn, 0, 60, 1, 0, .75},
+                                                       block + 8) &&
+                      document->session().enqueueMidiInput(block + 24, {0, engine::EventType::NoteOff, 0, 60, 1, 0, 0.},
+                                                           block + 24),
+                  "queue a MIDI note during overdub recording");
+            document->process(io);
+            document->tick(2 * block);
+            document->release();
+            const bool settled = document->settleRecording();
+            const auto landed = document->takeLanded();
+            check(settled && landed && landed->ok && landed->clips.size() == 1 &&
+                      landed->message.find("Take Lane") != std::string::npos,
+                  "MIDI overdub over a looped clip lands in a Take Lane");
+            if (settled && landed && landed->ok && !landed->clips.empty()) {
+                const auto landedClip = landed->clips.front();
+                root.selectClip(landedClip);
+                root.frame();
+                const auto *midiTrack = root.reader().findTrack(2);
+                const engine::ClipNode *takeClip =
+                    midiTrack && midiTrack->takeClips.size() == 1 ? midiTrack->takeClips.front().get() : nullptr;
+                check(midiTrack && takeClip && takeClip->id == landedClip && geo.takeLanesOpen(*midiTrack) &&
+                          !geo.foldedTracks.contains(2) && geo.selection.track == 2 && geo.selection.clip == 0 &&
+                          geo.selection.start == takeClip->posTicks &&
+                          geo.selection.end == takeClip->posTicks + takeClip->lengthTicks &&
+                          root.arrangement.takeSelection && root.arrangement.takeSelection->track == 2 &&
+                          root.arrangement.takeSelection->lane == takeClip->laneId &&
+                          root.arrangement.takeSelection->start == takeClip->posTicks &&
+                          root.arrangement.takeSelection->end == takeClip->posTicks + takeClip->lengthTicks,
+                      "selectClip unfolds the track, opens take lanes and selects the landed MIDI overdub take");
+                root.selectClip(50);
+                root.frame();
+                check(geo.selection.clip == 50 && !root.arrangement.takeSelection,
+                      "selecting a main-lane clip via selectClip clears the take selection");
+                geo.shownTakeLanes.erase(2);
+                check(root.setMixView(true, false), "enter docked Mix View before selecting a take clip");
+                root.selectClip(landedClip);
+                root.frame();
+                check(geo.shownTakeLanes.contains(2) && !root.arrangement.takeSelection,
+                      "selecting a take clip while docked Mix View is active remembers shownTakeLanes without a hidden take selection");
+                check(root.setMixView(false, false) && geo.takeLanesOpen(*root.reader().findTrack(2)),
+                      "returning to Arrangement reveals the take lanes opened during docked Mix View");
+
+                // Multi-track overdub: Track 2 merges onto its main lane (clips[0]) while folded Track 3
+                // falls back to a Take Lane (clips[1]). selectLandedClips must still reveal and unfold Track 3.
+                const auto secondLoop = document->store().db().execAndGet("SELECT MAX(id)+1 FROM clips").getInt64();
+                check(submitOp("clip.setLoop", {{"id", 50}, {"on", false}}) &&
+                          submitOp("clip.create", {{"id", secondLoop}, {"track", 3}, {"kind", "midi"}, {"name", "Loop 3"},
+                                                   {"pos", 0}, {"length", 4 * beat}}) &&
+                          submitOp("clip.setLoop", {{"id", secondLoop}, {"on", true}, {"start", 0}, {"length", beat}}) &&
+                          submitOp("track.setArm", {{"id", 3}, {"armed", true}}) &&
+                          submitOp("track.setRecordQuantize", {{"id", 3}, {"on", false}}) &&
+                          document->synchronise(),
+                      "prepare a second armed MIDI track whose overdub falls back to a Take Lane while Track 2 merges");
+                root.frame();
+                root.arrangement.toggleFold(3);
+                check(geo.foldedTracks.contains(3) && !geo.shownTakeLanes.contains(3),
+                      "fold the second MIDI track with its take lanes closed before multi-track overdub");
+                document->prepare(48000, block);
+                const bool multiStarted = document->startRecording(0, 0, false, 0, {}, audio::WavFormat::Float32, true, false);
+                check(multiStarted, "start multi-track MIDI overdub recording");
+                if (!multiStarted) {
+                    document->release();
+                } else {
+                    engine::AudioIo multiIo{outputs, nullptr, 2, 0, block, 0};
+                    document->process(multiIo);
+                    multiIo.streamTimeSamples += block;
+                    check(document->session().enqueueMidiInput(block + 8, {0, engine::EventType::NoteOn, 0, 64, 2, 0, .75},
+                                                               block + 8) &&
+                              document->session().enqueueMidiInput(block + 24, {0, engine::EventType::NoteOff, 0, 64, 2, 0, 0.},
+                                                                   block + 24),
+                          "queue a MIDI note during multi-track overdub recording");
+                    document->process(multiIo);
+                    document->tick(4 * block);
+                    document->release();
+                    const bool multiSettled = document->settleRecording();
+                    const auto multiLanded = document->takeLanded();
+                    check(multiSettled && multiLanded && multiLanded->ok && multiLanded->clips.size() == 2 &&
+                              multiLanded->clips.front() == 50 &&
+                              multiLanded->message.find("Take Lane") != std::string::npos,
+                          "multi-track overdub merges on Track 2 and places Track 3's fallback take second in landed clips");
+                    if (multiSettled && multiLanded && multiLanded->ok && multiLanded->clips.size() == 2) {
+                        root.selectLandedClips(multiLanded->clips);
+                        root.frame();
+                        const auto *midiTrack3 = root.reader().findTrack(3);
+                        const engine::ClipNode *takeClip3 =
+                            midiTrack3 && midiTrack3->takeClips.size() == 1 ? midiTrack3->takeClips.front().get() : nullptr;
+                        check(geo.selection.track == 2 && geo.selection.clip == 50 && !root.arrangement.takeSelection &&
+                                  midiTrack3 && takeClip3 && takeClip3->id == multiLanded->clips[1] &&
+                                  geo.takeLanesOpen(*midiTrack3) && !geo.foldedTracks.contains(3),
+                              "selectLandedClips unfolds and opens secondary fallback Take Lanes while selecting the first landed clip");
+                    }
+                }
+            }
+        }
+    }
 }
 void computerMidiKeyboard(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
