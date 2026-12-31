@@ -395,10 +395,21 @@ void restoredMtimeKeepsDistinctWarpResults() {
     check(audio::requestWarp(plan) == originalTask,"unchanged source requests share the retained task");
     const auto originalPcm = read(*original->prepared);
 
-    std::this_thread::sleep_for(2ms);
-    write(-0.375f);
-    fs::last_write_time(source,modified);
-    const auto after = media::readFileRevision(source,error);
+    // Model a coarse file clock that reports the old revision on its first read.
+    int reads = 0;
+    const auto rewrite = [&] {
+        write(-0.375f);
+        fs::last_write_time(source,modified);
+        if (++reads == 1) return before;
+        return media::readFileRevision(source,error);
+    };
+    const auto revisionDeadline = std::chrono::steady_clock::now() + 2s;
+    auto after = rewrite();
+    while (before && after && before->changed == after->changed &&
+           std::chrono::steady_clock::now() < revisionDeadline) {
+        std::this_thread::sleep_for(1ms);
+        after = rewrite();
+    }
     check(before && after && before->identity == after->identity && before->size == after->size &&
         before->modified == after->modified && before->changed != after->changed,
         "in-place WAV rewrite preserves file identity, length and mtime while advancing its revision");
