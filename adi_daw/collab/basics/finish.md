@@ -4127,6 +4127,7 @@ CLAIMED SC-1619, core-2, 31 December 2026. codex/session-day-review Keep copied 
 CLAIMED SC-1620, core-2, 31 December 2026. codex/session-day-review Refresh latency when recording clears audition. ui_document, planned +94/-0 plus register.
 CLAIMED SC-1621, core-2, 31 December 2026. codex/session-day-review Keep held notes during a late graph change. gesture_playback, planned +82/-5 plus register.
 CLAIMED SC-1622, core-2, 31 December 2026. codex/session-day-review Wait for launch audio readiness. launch_audio_runtime, planned +9/-12 plus register.
+CLAIMED SC-1623, core-2, 31 December 2026. codex/session-day-review Clear hidden auditions without allocating in a changed frame. ui_shell, planned +12/-10 plus register.
 
 ## Settings, keys and MIDI controllers · repairs · 2026-12-31
 
