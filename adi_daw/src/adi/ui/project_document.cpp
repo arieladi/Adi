@@ -44,6 +44,7 @@
 #include "adi/ui/automation_mode.hpp"
 #include "adi/library/index.hpp"
 #include "adi/sample_defaults.hpp"
+#include "juce/builtin_host.hpp"
 #include "juce/builtin_samples.hpp"
 #include "juce/builtin_values.hpp"
 #include "juce/mix_function_host.hpp"
@@ -4103,6 +4104,62 @@ std::int64_t ProjectDocument::hotSwapPreset(const DevicePanelData &target, prese
     return finishDevicePreset(std::move(prepared), std::move(presetValue), inPlace ? PresetLoad::InPlace : PresetLoad::Insert);
 }
 
+// The parameter list is applied after the state. Convert its copies of old
+// positions with the same device code as playback, keeping explicit overrides.
+static void migratePresetPositions(SQLite::Database &db, const PreparedBuiltinInsert &prepared,
+                                   preset::Preset &values) {
+    const auto &uid = values.device.uid;
+    const auto state = values.state.find("state");
+    if (values.device.format != "internal" || values.parameters.empty() || state == values.state.end())
+        return;
+    const bool mapping = uid == "org.adidaw.builtin.echo" || uid == "org.adidaw.builtin.shifter" ||
+                         uid == "org.adidaw.builtin.redux";
+    if (!mapping && uid != "org.adidaw.builtin.reverb" && uid != "org.adidaw.builtin.auto-filter") return;
+    const auto *info = findBuiltin(uid);
+    if (!info || !info->available) return;
+    const auto saved = json_reader::fromCbor(state->second);
+    if (saved.value(mapping ? "mappingVersion" : "parameterVersion", 1) >= 2) return;
+    const auto &positions = saved.at("params");
+
+    rows::PluginRef target;
+    target.format = "internal";
+    target.uid = uid;
+    target.name = info->name;
+    target.version = info->parameterVersion;
+    if (!mapping) {
+        // In-place loads retain the song's version. A new registration in
+        // this transaction (possibly a rack child) is not yet in the table.
+        SQLite::Statement ref(db, "SELECT version FROM plugin_refs WHERE format='internal' "
+                                  "AND uid=? AND shell_id IS NULL");
+        ref.bind(1, uid);
+        if (ref.executeStep()) target.version = ref.getColumn(0).getString();
+        for (const auto &op : prepared.requests) {
+            if (op.opType != "pluginRef.register") continue;
+            const auto &row = op.payload.at("row");
+            if (row.at("format").get<std::string>() == target.format && row.at("uid").get<std::string>() == uid)
+                target.version = row.value("version", std::string{});
+        }
+    }
+    engine::DeviceRequest request;
+    request.ref = &target;
+    std::string error;
+    auto instance = device::makeBuiltinDevice(request, error);
+    std::vector<std::uint8_t> bytes(state->second.size());
+    std::transform(state->second.begin(), state->second.end(), bytes.begin(),
+                   [](std::byte v) { return std::to_integer<std::uint8_t>(v); });
+    if (!instance || !instance->loadState("state", bytes))
+        throw std::runtime_error("The built-in preset state could not be migrated.");
+    // A float in the device state can be half an ulp away from its stored double.
+    for (auto &[id, position] : values.parameters) {
+        // Type has its own ten-choice conversion below, including parameter-only presets.
+        if (uid == "org.adidaw.builtin.auto-filter" && id != "2") continue;
+        const auto old = positions.find(id);
+        if (position >= 0 && position <= 1 && old != positions.end() && old->is_number() && instance->findParam(id) &&
+            std::abs(position - old->get<double>()) <= 6.e-8)
+            position = instance->getParam(id).normalized;
+    }
+}
+
 void ProjectDocument::appendDevicePreset(PreparedBuiltinInsert &prepared, preset::Preset &presetValue,
                                          bool inPlace, OpTransactionInputs &inputs) {
     const auto device = prepared.deviceId;
@@ -4200,6 +4257,7 @@ void ProjectDocument::appendDevicePreset(PreparedBuiltinInsert &prepared, preset
                 addState(role, std::move(old->second));
         }
     }
+    migratePresetPositions(store_->db(), prepared, presetValue);
     // device.setParam follows loadState. Convert the preset's explicit Channel as well,
     // before moving the state bytes. A first registration is still pending in this batch.
     if (presetValue.device.format == "internal" && presetValue.device.uid == "org.adidaw.builtin.utility") {

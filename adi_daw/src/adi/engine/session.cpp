@@ -2255,6 +2255,21 @@ void Session::prepareMidiInput(TimingView& timing, const rows::Model& model, Mid
         const auto chain = chainFor(track);
         return !chain.empty() && chain.front()->eventFlow() == EventFlow::Through ? chain.front() : output;
     };
+    // A retained route still has the raw keys and note IDs. Send the final
+    // releases through the same note processors even after monitoring ends.
+    const auto inputFor = [&](std::int64_t deviceId, Node* fallback, const Target* target) -> Node* {
+        if (target) return target->effect ? target->effect : fallback;
+        const auto track = layout.trackOf(deviceId).value_or(0);
+        if (track <= 0) return fallback;
+        for (const auto* row : trackDevices(track, layout)) {
+            auto* stage = deviceStage(*row, layout);
+            if (!stage) continue;
+            if (stage->eventFlow() == EventFlow::Consume) break;
+            const auto* deviceNode = dynamic_cast<const device::DeviceNode*>(stage);
+            if (deviceNode && deviceNode->instance().producesNotes()) return stage;
+        }
+        return fallback;
+    };
     decltype(midiHistories_) histories;
     const bool validPlayRate = std::isfinite(timing.sampleRate) && timing.sampleRate >= 1 &&
                                timing.sampleRate <= std::numeric_limits<std::uint32_t>::max();
@@ -2340,7 +2355,7 @@ void Session::prepareMidiInput(TimingView& timing, const rows::Model& model, Mid
         if (voices == midiInputVoices_.end())
             voices = midiInputVoices_.emplace(entry.hostIndex, std::make_shared<LiveMidiInput::Voices>()).first;
         LiveMidiInput::Route route;
-        route.node = target != monitored.end() && target->second.effect ? target->second.effect : &node;
+        route.node = inputFor(entry.deviceId, &node, target == monitored.end() ? nullptr : &target->second);
         route.voices = voices->second;
         route.processes = node.eventFlow() == EventFlow::Consume;
         if (target != monitored.end()) setTarget(route, target->second);
@@ -2351,7 +2366,7 @@ void Session::prepareMidiInput(TimingView& timing, const rows::Model& model, Mid
         if (target == monitored.end() && !rack->liveVoices) continue;
         if (!rack->liveVoices) rack->liveVoices = std::make_shared<LiveMidiInput::Voices>();
         LiveMidiInput::Route route;
-        route.node = target != monitored.end() && target->second.effect ? target->second.effect : &rack->notes;
+        route.node = inputFor(id, &rack->notes, target == monitored.end() ? nullptr : &target->second);
         route.voices = rack->liveVoices;
         route.processes = true;
         if (target != monitored.end()) setTarget(route, target->second);

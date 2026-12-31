@@ -74,6 +74,17 @@ const MpeZone* MpeParser::masterZone(std::uint8_t chan1) const noexcept {
     return nullptr;
 }
 
+namespace {
+[[nodiscard]] std::uint16_t mpeZoneMemberMask(const MpeZone& z) noexcept {
+    if (!z.active) return 0;
+    std::uint16_t mask = 0;
+    for (unsigned ch = 1; ch <= 16; ++ch)
+        if (ch >= z.firstMember && ch <= z.lastMember && ch != z.masterChan)
+            mask = static_cast<std::uint16_t>(mask | (1u << (ch - 1)));
+    return mask;
+}
+}  // namespace
+
 void MpeParser::setZones(const MpeZone& lower, const MpeZone& upper) noexcept {
     const auto topologyChanged = [](const MpeZone& a, const MpeZone& b) noexcept {
         return a.active != b.active || a.masterChan != b.masterChan ||
@@ -161,10 +172,11 @@ bool MpeParser::emit(Sink sink, void* ctx, const Event& e) noexcept {
 }
 
 bool MpeParser::emitExpression(std::uint8_t channel,std::uint64_t noteId,ExpressionDim dim,
-                               double value,Sink sink,void* context) noexcept {
+                               double value,Sink sink,void* context,std::uint32_t paramId) noexcept {
     Event event;
     event.type=EventType::NoteExpression;event.frame=frame_;event.channel=channel;
-    event.noteId=noteId;event.dim=static_cast<std::uint16_t>(dim);event.value=value;
+    event.noteId=noteId;event.dim=static_cast<std::uint16_t>(dim);event.paramId=paramId;
+    event.value=value;
     return emit(sink,context,event);
 }
 
@@ -310,7 +322,10 @@ int MpeParser::feed(const std::uint8_t* bytes, std::int32_t n,
                                             : (activeMasterZone ? activeMasterZone->masterBendSemitones
                                                                 : zone_.masterBendSemitones);
             const auto value=bendToSemitones(word,bendRange);
-            if(emitExpression(chan1,member?cs.held[at].id:0,ExpressionDim::Pitch,value,sink,ctx)) {
+            const std::uint32_t masterTag = (!member && activeMasterZone)
+                ? (static_cast<std::uint32_t>(mpeZoneMemberMask(*activeMasterZone)) << 16)
+                : 0u;
+            if(emitExpression(chan1,member?cs.held[at].id:0,ExpressionDim::Pitch,value,sink,ctx,masterTag)) {
                 if(member)cs.held[at].initial.bend=kNoExpression;
                 ++emitted;
             }
@@ -351,7 +366,11 @@ int MpeParser::feed(const std::uint8_t* bytes, std::int32_t n,
             // their address rather than disappearing or becoming expression.
             if(!member || (cc!=kTimbreCcMsb && cc!=kTimbreCcMsb+32)) {
                 Event e;e.type=EventType::Controller;e.frame=frame_;
-                e.channel=static_cast<std::uint8_t>(chan1-1);e.paramId=cc;e.value=cc7ToUnit(val);
+                e.channel=static_cast<std::uint8_t>(chan1-1);
+                // Only controls with zone-wide meaning need a member mask.
+                if (cc == 1 || cc == 64 || cc == 120 || cc == 123)
+                    if (const auto* mz = masterZone(chan1)) e.dim = mpeZoneMemberMask(*mz);
+                e.paramId=cc;e.value=cc7ToUnit(val);
                 if(emit(sink,ctx,e))++emitted;
                 return emitted;
             }

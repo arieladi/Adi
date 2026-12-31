@@ -16,6 +16,7 @@
 #include "../src/juce/ui_controls.hpp"
 #include "../src/juce/ui_builtin_cards.hpp"
 #include "../src/juce/builtin_cards/vocoder.hpp"
+#include "../src/juce/builtin_cards/eq.hpp"
 #include "adi/dsp/multiband_dynamics.hpp"
 #include "adi/digest.hpp"
 #include "adi/track_image.hpp"
@@ -6236,18 +6237,29 @@ void echoReadouts(AppCommands &commands, const std::filesystem::path &dir) {
                document->parameterGesture(deviceId, id, engine::ParamEventKind::Value, value) &&
                document->parameterGesture(deviceId, id, engine::ParamEventKind::End, value);
     };
+    const auto control = [&](std::string_view id) -> ParameterControl * {
+        if (root.devices.panels.size() != 1) return nullptr;
+        const auto &panel = *root.devices.panels.front();
+        const auto at = std::find_if(panel.controls.begin(), panel.controls.end(),
+                                     [id](const auto &item) { return item->parameter == id; });
+        return at == panel.controls.end() ? nullptr : at->get();
+    };
+    const auto *linkedTimeR = control("3");
+    const auto *linkedSyncR = control("5");
+    const auto *linkedModeR = control("9");
+    const auto *linkedOffsetR = control("12");
+    check(linkedTimeR && !linkedTimeR->isEnabled() && linkedSyncR && !linkedSyncR->isEnabled() &&
+              linkedModeR && !linkedModeR->isEnabled() && linkedOffsetR && linkedOffsetR->isEnabled(),
+          "Echo Stereo Link disables Time R, Sync R, and SyncMode R while keeping Offset R active");
     auto *instance = document->session().instanceFor(deviceId);
     if (!instance) return;
     const auto note = instance->paramValueFromText("6", "1/60");
     const bool edited = note.normalized && edit("10", 0.) && edit("4", 1.) && edit("6", *note.normalized);
     check(edited, "SC-505: set one side of Echo to sync and enter a 1/60 note division");
     refresh();
-    auto &panel = *root.devices.panels.front();
-    const auto control = [&](std::string_view id) -> ParameterControl * {
-        const auto at = std::find_if(panel.controls.begin(), panel.controls.end(),
-                                     [id](const auto &item) { return item->parameter == id; });
-        return at == panel.controls.end() ? nullptr : at->get();
-    };
+    check(control("3") && control("3")->isEnabled() && control("5") && control("5")->isEnabled() &&
+              control("9") && control("9")->isEnabled(),
+          "turning Echo Stereo Link off re-enables Time R, Sync R, and SyncMode R");
     const auto visible = [&](std::string_view id) {
         const auto *item = control(id);
         return item && item->isVisible();
@@ -43928,6 +43940,41 @@ void builtinPanelWithoutConfigure(AppCommands &commands, const std::filesystem::
             const builtin_card::Selection s{{page,0,0}};
             check(cardLayout(*filterCard, data, s, 43) > 20 && filterCard->resolve("43", data, s) == "43",
                   "SC-480: two frequency controls fit on either modulation page");
+        }
+        // SC-1011: Auto Filter and EQ Eight response cards honour 768 kHz instead of clamping/falling back at 384 kHz.
+        {
+            DevicePanelData af768;
+            af768.records = {{.id="1", .name="Type", .playing=0., .text={}},
+                             {.id="3", .name="Frequency", .playing=.9, .text={}},
+                             {.id="4", .name="Resonance", .playing=0., .text={}}};
+            std::array<float,161> r48{}, r768{};
+            filterCard->curveSamples(af768, {}, 48000., r48);
+            filterCard->curveSamples(af768, {}, 768000., r768);
+            check(r768.back() > r48.back() + 0.15f && r768.back() > 0.4f,
+                  "SC-1011: Auto Filter card plots 768 kHz response instead of falling back to 48 kHz");
+        }
+        {
+            const auto *eqCard = builtin_card::profileFor("org.adidaw.builtin.eq-eight");
+            DevicePanelData eq768;
+            eq768.records = {{.id="1", .name="Band1On", .playing=1., .text={}},
+                             {.id="2", .name="Band1Type", .playing=3. / 7., .text={}},
+                             {.id="3", .name="Band1Freq", .playing=std::log(4000. / 10.) / std::log(22000. / 10.), .text={}},
+                             {.id="4", .name="Band1Gain", .playing=.5 + 12. / 30., .text={}},
+                             {.id="5", .name="Band1Q", .playing=.5, .text={}},
+                             {.id="84", .name="Scale", .playing=.75, .text={}},
+                             {.id="87", .name="HiQuality", .playing=0., .text={}}};
+            const auto plainResp = builtin_card::eq_card::response(eq768, 0, 768000.);
+            eq768.records.back().playing = 1.;
+            const auto oversampledResp = builtin_card::eq_card::response(eq768, 0, 768000.);
+            std::array<float,161> eqCurve{};
+            if (eqCard && eqCard->curveSamples)
+                eqCard->curveSamples(eq768, {}, 768000., eqCurve);
+            const std::size_t at4k = static_cast<std::size_t>(std::llround(
+                builtin_card::eq_card::axisPositionOf(4000.) * static_cast<double>(eqCurve.size() - 1)));
+            check(eqCard && eqCard->curveSamples && plainResp.rate == 768000. && oversampledResp.rate == 1536000. &&
+                      std::all_of(eqCurve.begin(), eqCurve.end(), [](float v) { return std::isfinite(v) && v >= 0.f && v <= 1.f; }) &&
+                      eqCurve[at4k] > 0.75f && std::abs(eqCurve[0] - 0.5f) < 0.05f,
+                  "SC-1011: EQ Eight card honours 768 kHz (and 1536 kHz oversampled) without clamping to 384 kHz");
         }
     }
     check(filterCard && filterCard->enabled, "Auto Filter has mode-sensitive controls");

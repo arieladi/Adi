@@ -18,7 +18,7 @@
 // core makes no parity claim.
 //
 // Allocation-free: the lookahead lines are fixed arrays sized for 10 ms at
-// 384 kHz.
+// 768 kHz.
 
 #pragma once
 
@@ -44,7 +44,7 @@ public:
         {-70, 6, -20}, {1, 100, 4}, {0.01, 1000, 2}, {1, 3000, 50}, {0, 18, 6}, {0, 2, 0},
         {0, 2, Peak},  {0, 1, Log}, {0, 1, 0},       {-36, 36, 0},  {0, 100, 100}, {0, 1, 0},
         {-24, 24, 0}, {0, 100, 100}, {0, 1, 0}};
-    static constexpr int kMaxLookahead = 4096;  // 10 ms at 384 kHz is 3,840
+    static constexpr int kMaxLookahead = 8192;  // 10 ms at 768 kHz is 7,680
 
     LiveCompressor() noexcept;
     void prepare(double sampleRate) noexcept;
