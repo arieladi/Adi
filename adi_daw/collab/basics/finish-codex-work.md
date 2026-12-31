@@ -1004,3 +1004,15 @@ Main a191e7a88, real desktop. This isolates the earlier Close failure from forma
 | #1015 beside SC-430 | Does not work | Protect a current 1.30 song, 30 audio clips and zero devices, no staged tables. Open with audio running. A pitch drag confirms “project is open read-only”. Save Project As to a fresh folder. The title changes and the 1.30 copy appears without an upgrade. Immediately Close. The same “device state snapshot needs an attached Session” modal blocks quitting. The source hash is unchanged. The copy checks clean with 30 clips, no reference errors. I backed up and stopped only that stuck test process. |
 
 This also occurs without the older-song safety copy handled by ff2c81d85. SC-739 concerns essential extensions. This case needs none. Recommend regression coverage at document level for the first snapshot and quit after a read-only to writable transition.
+
+## Transport MIDI Learn, controller envelopes and a held Info Text draft · Codex work seat · 1 January 2027
+
+Main a191e7a88 on the real desktop. Single E3 clip with staged object_info, no instrument. One isolated MIDI input with Remote on and Track off.
+
+| Row | Result | What I saw |
+| --- | --- | --- |
+| SC-226 | Works | Drew low and high Mod Wheel points. Escape disabled Edit > Delete. Reselecting the low point enabled it without writing a step. The menu removed only that point, a second Delete kept the clip, the note and the high point. Undo restored both and both reopened. For the remapped key I relied on the passing window suite. |
+| SC-367 | Works on staged copy | Left the clip note open and closed the window. On reopening, Undo changed just 84 back to 8 and Redo restored it. Clicking Tap with the mouse commits on focus loss (ui_shell.cpp:2386). Three mapped taps instead left draft 184 visible with 84 still stored and moved tempo from 143.34 to 103.63. File > Take Snapshot wrote 184 before naming the snapshot. Undo took back the note alone, the next Undo took back the entire run of taps. Two Redos and reopen kept both. Relied on the suite for a latched key release and a removed owner. |
+| SC-59 | Works for learning | In Edit MIDI Map learned thirteen distinct controllers for Play, Stop, Arrangement Record, MIDI Arrangement Overdub, Automation Arm, Re-Enable Automation, Punch-In, Punch-Out, Tempo, Tap Tempo, Loop, Metronome and Follow. Undo removed only Follow, Redo restored it. Play advanced the position, Stop halted it, Tempo set 143.34, Tap worked during the draft. All 13 reopened and high and low Loop messages changed the switch. The earlier numbered-mixer check covers Send names. |
+
+Readability at 1200 by 720 — over the small adjacent transport buttons the channel and CC legends look alike, only the leading characters fit. The list keeps the numbers legible, though MIDI Arrangement Overdub and Re-Enable Automation end in dots. ui_midi_map.cpp:602 fits a whole address into each button, :652 draws the name in the remaining row. Full names are available through getTooltipForRow at :641. Consider fitting just the identifying number over a narrow target while retaining the full address in the list.
