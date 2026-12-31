@@ -1416,7 +1416,7 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         info.setActive(active_ != nullptr && active_->arrangement.selectedLocator != 0);
         break;
     case EditInfoText:
-        info.setActive(active_ && (active_->arrangement.selectedLocator != 0 ||
+        info.setActive(active_ && !active_->editStore().readOnly() && (active_->arrangement.selectedLocator != 0 ||
             (active_->hasObjectInfo() && (active_->devices.focusedDevice() ||
              active_->arrangement.geometry.selection.clip != 0 || active_->arrangement.geometry.selection.track != 0))));
         break;
@@ -2978,6 +2978,8 @@ bool AdiRootComponent::hasObjectInfo() const {
 bool AdiRootComponent::editObjectInfo(const std::string &kind, std::int64_t id) {
     if (!hasObjectInfo() || !id)
         return false;
+    if (submitter_.store().readOnly())
+        return fail("This project is read-only. Use Save As to keep your changes.");
     if (infoEditor_.isVisible() && !finishObjectInfo(true))
         return false;
     if (infoArea_.isEmpty() && !command(AppCommands::ToggleInfoView))
@@ -9726,6 +9728,8 @@ bool AdiRootComponent::command(int id) {
     case AppCommands::DeleteLocator:
         return deleteLocator(arrangement.selectedLocator);
     case AppCommands::EditInfoText:
+        if (submitter_.store().readOnly())
+            return fail("This project is read-only. Use Save As to keep your changes.");
         if (arrangement.selectedLocator != 0)
             return arrangement.scrub.beginLocatorEdit(arrangement.selectedLocator, true);
         if (const auto device = devices.focusedDevice())

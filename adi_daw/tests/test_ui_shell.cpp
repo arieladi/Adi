@@ -32352,6 +32352,56 @@ void objectInfoText(AppCommands &commands, const std::filesystem::path &dir) {
     draft->onEscapeKey();
     check(song.command(AppCommands::Undo) && lastStep() == beforeTaps && clipText() == prior,
           "SC-367: the run of taps is still a single Undo step");
+
+    // Read-only songs keep Info Text readable on hover but refuse editing so Close, Quit, Save As, New, and Open stay unlocked.
+    {
+        check(song.command(AppCommands::AddLocator) && song.arrangement.selectedLocator != 0,
+              "add a locator for the read-only Info Text check");
+        const auto locatorId = song.arrangement.selectedLocator;
+        StoreError roErr{};
+        auto roStore = Store::open(document->store().path(), roErr, true);
+        check(roStore != nullptr && roStore->readOnly(), "open the Info Text fixture read-only");
+        if (roStore) {
+            engine::ProjectView roView;
+            roView.refresh(*roStore);
+            OpSubmitter roOps(*roStore, roView);
+            TransportMailbox roMailbox;
+            ViewStateStore roViews(*roStore);
+            SessionState roSession(*roStore);
+            settings::AppSettings roPrefs(appdata::App::Daw, dir / "info-readonly.json");
+            AppCommands roCommands(roPrefs);
+            AdiWindow roWindow(std::make_unique<AdiRootComponent>(roView, roOps, roMailbox, roCommands,
+                                                                  roViews, roSession, "info-readonly"),
+                               roCommands, false);
+            roWindow.setSize(1440, 900);
+            auto &roSong = roWindow.root();
+            roSong.frame();
+            roSong.arrangement.geometry.selection.clip = 8;
+            auto *roDraft = dynamic_cast<juce::TextEditor *>(roSong.findChildWithID("objectInfo"));
+            int roCalls = 0;
+            roWindow.onClose = [&] { ++roCalls; };
+            roSong.applicationCommand = [&](int) { ++roCalls; return true; };
+            juce::ApplicationCommandInfo editInfo(AppCommands::EditInfoText);
+            roCommands.getCommandInfo(AppCommands::EditInfoText, editInfo);
+            check(roSong.hasObjectInfo() && (editInfo.flags & juce::ApplicationCommandInfo::isDisabled) != 0,
+                  "read-only project keeps Info Text readable while disabling Edit Info Text");
+            const bool opened = roSong.editObjectInfo("clip", 8);
+            if (opened && roDraft)
+                roDraft->setText("Blocked draft");
+            check(!opened && (!roDraft || !roDraft->isVisible()),
+                  "read-only project refuses to open the Info Text editor");
+            roWindow.closeButtonPressed();
+            for (const int cmd : {AppCommands::Quit, AppCommands::SaveAs, AppCommands::NewProject, AppCommands::OpenProject})
+                (void)roSong.command(cmd);
+            check(roCalls == 5, "read-only project does not trap Close, Quit, Save As, New, or Open behind Info Text");
+            roSong.arrangement.selectedLocator = locatorId;
+            juce::ApplicationCommandInfo locatorInfo(AppCommands::EditInfoText);
+            roCommands.getCommandInfo(AppCommands::EditInfoText, locatorInfo);
+            check((locatorInfo.flags & juce::ApplicationCommandInfo::isDisabled) != 0 &&
+                      !roSong.command(AppCommands::EditInfoText) && !roSong.arrangement.scrub.editor.isVisible(),
+                  "read-only project also refuses locator Edit Info Text");
+        }
+    }
 }
 
 // Live's locators (C3, N25; Live 12 manual 6.4, 6.9; MR 3.3): Set, which reads Del on a selected
