@@ -57779,6 +57779,48 @@ void independentAnalysers(AppCommands &commands, const std::filesystem::path &di
         host.close("Mix View");
         root.setMixView(false, false);
         root.frame();
+        {
+            // Detaching a never-placed window whose requested content rect lies near or above the top
+            // edge must clamp its title bar onto a reachable monitor area.
+            juce::Component detachedDummy;
+            detachedDummy.setSize(400, 300);
+            const auto places = desktopMonitors();
+            if (!places.empty()) {
+                int offScreenY = places.front().area.y;
+                for (const auto &place : places) offScreenY = std::min(offScreenY, place.area.y);
+                const bool attached = host.detach("OffTopDetach", 0, detachedDummy, root, {},
+                                                  {0, offScreenY - 50, 400, 300});
+                check(attached && host.window("OffTopDetach") != nullptr &&
+                          window_place::reachable(toPlace(host.window("OffTopDetach")->getBounds()), places),
+                      "first-time detach clamps title bar into a reachable monitor area");
+                host.close("OffTopDetach");
+                root.removeChildComponent(&detachedDummy);
+            }
+            // Very small / 300%-scaled windows must keep a visible Arrangement strip and never overlap Browser and Mixer.
+            const auto savedSize = root.getBounds();
+            const auto savedPanels = root.state().panels;
+            const bool hadClip = root.state().clipView, hadDock = root.state().docked;
+            (void)root.state().panels.setCollapsed(Panel::Browser, false, 1440);
+            (void)root.state().panels.setCollapsed(Panel::Mixer, false, 1440);
+            root.state().clipView = true;
+            root.state().docked = true;
+            root.setSize(640, 300);
+            check(root.arrangement.getHeight() >= 64,
+                  "300%-scaled short window keeps a visible Arrangement strip with Clip View and Device View open");
+            root.setSize(220, 300);
+            check(!root.browserArea().isEmpty() && !root.mixerArea().isEmpty() &&
+                      !root.browserArea().intersects(root.mixerArea()),
+                  "very narrow window scales uncollapsed side panels so Browser and Mixer never overlap");
+            check(!root.state().panels.swapSides(1440).refused, "swap Browser and Mixer to test swapped narrow layout");
+            root.resized();
+            check(!root.browserArea().isEmpty() && !root.browserArea().intersects(root.mixerArea()),
+                  "very narrow swapped window never overlaps Mixer and Browser");
+            root.state().panels = savedPanels;
+            root.state().clipView = hadClip;
+            root.state().docked = hadDock;
+            root.setBounds(savedSize);
+            root.frame();
+        }
         using Mode = SharedSpectrumView::Mode;
         for (const auto mode : {Mode::Spectrum, Mode::FilledSpectrum, Mode::ClassicScope}) {
             preview.setMode(mode);
@@ -58388,6 +58430,11 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
                 return toggleMixViewWindow(host, root);
             return false;
         };
+        // Start below the desktop menu bar, with room above the dock for a title.
+        // independentAnalysers covers a first detach with an unreachable title.
+        const auto mixScreens = desktopMonitors();
+        if (!mixScreens.empty())
+            root.setTopLeftPosition(mixScreens.front().usable.x, mixScreens.front().usable.y + 64);
         check(root.command(AppCommands::ToggleMixView) && panel.isVisible() && panel.getParentComponent() == &root,
               "F4: docked first");
         panel.floating.onClick();
@@ -58399,6 +58446,7 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
         const auto dock = root.localAreaToGlobal(root.mixViewDock());
         const auto *window = host.window("Mix View");
         check(window != nullptr && !dock.isEmpty() &&
+                  (mixScreens.empty() || window_place::reachable(toPlace(window->getBounds()), mixScreens)) &&
                   panel.getBounds().translated(window->getX(), window->getY()) == dock && window->getY() < dock.getY(),
               "its first window opens over the place it stood docked, at its size, its title bar above");
         host.frame("Mix View");

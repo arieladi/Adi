@@ -3230,14 +3230,29 @@ void AdiRootComponent::resized() {
     // (ADR-0203 d7), leaving the ruler and a row when there is room.
     // Live 12's Clip View stacks above the Device View (manual 8); the Device View leaves it its
     // floor, and it takes what it asks for while the arrangement keeps its ruler and a row.
-    const int clipFloor = state_.clipView ? kClipViewFloor + gap : 0;
-    const int dock = state_.docked ? std::min(body, std::max(state_.deviceFloor,
-                                                             std::min(state_.deviceHeight, body - 100 - clipFloor)))
-                                   : 0;
-    const int clipRoom = std::max(0, body - dock - (dock > 0 ? gap : 0));
-    const int clip = state_.clipView
-                         ? std::min(clipRoom, std::max(kClipViewFloor, std::min(state_.clipViewHeight, clipRoom - 100)))
-                         : 0;
+    // On short / 300%-scaled windows, keep at least a minimal Arrangement strip above the detail row.
+    // A single Device View keeps its usual floor when the ruler fits above it.
+    const int arrangementFloor = state_.docked && !state_.clipView
+                                     ? std::clamp(body - gap - state_.deviceFloor, 20, 64)
+                                     : std::min(body, 64);
+    const int detailBudget = std::max(0, body - arrangementFloor - (arrangementFloor > 0 && (state_.docked || state_.clipView) ? gap : 0));
+    int dock = 0, clip = 0;
+    if (state_.docked && state_.clipView && state_.deviceFloor + kClipViewFloor + gap > detailBudget) {
+        const int usable = std::max(0, detailBudget - gap);
+        const int floorSum = state_.deviceFloor + kClipViewFloor;
+        dock = floorSum > 0 ? usable * state_.deviceFloor / floorSum : 0;
+        clip = usable - dock;
+    } else {
+        const int clipFloor = state_.clipView ? kClipViewFloor + gap : 0;
+        dock = state_.docked ? std::min(detailBudget, std::max(state_.deviceFloor,
+                                                               std::min(state_.deviceHeight, body - 100 - clipFloor)))
+                             : 0;
+        const int clipMax = std::max(0, detailBudget - dock - (dock > 0 ? gap : 0));
+        const int clipRoom = std::max(0, body - dock - (dock > 0 ? gap : 0));
+        clip = state_.clipView
+                   ? std::min(clipMax, std::max(kClipViewFloor, std::min(state_.clipViewHeight, clipRoom - 100)))
+                   : 0;
+    }
     const int detail = dock + clip + (dock > 0 && clip > 0 ? gap : 0);
     const int rowY = bottom - detail;
     // Each panel has Live's dark 4 pt edge, which the root draws; the strip sits inside.
@@ -3255,13 +3270,20 @@ void AdiRootComponent::resized() {
     const int rightMin = sideMinimum(slots[1]);
     const int available = std::max(0, w - state_.panels.arrangementMinWidth());
     if (left + right > available) {
-        const int extra = std::max(0, available - leftMin - rightMin);
-        const int wanted = left + right - leftMin - rightMin;
-        const int leftExtra =
-            wanted > 0 ? static_cast<int>(static_cast<double>(extra) * (left - leftMin) / wanted)
-                       : 0;
-        left = leftMin + leftExtra;
-        right = rightMin + extra - leftExtra;
+        const int sideBudget = std::max(0, w - 2 * gap);
+        if (leftMin + rightMin > sideBudget) {
+            const int minSum = leftMin + rightMin;
+            left = minSum > 0 ? static_cast<int>(static_cast<double>(sideBudget) * leftMin / minSum) : 0;
+            right = sideBudget - left;
+        } else {
+            const int extra = std::max(0, available - leftMin - rightMin);
+            const int wanted = left + right - leftMin - rightMin;
+            const int leftExtra =
+                wanted > 0 ? static_cast<int>(static_cast<double>(extra) * (left - leftMin) / wanted)
+                           : 0;
+            left = leftMin + leftExtra;
+            right = rightMin + extra - leftExtra;
+        }
     }
     const int mid = std::max(0, rowY - gap - top);
     const int bw = browserLeft ? left : right;
@@ -3304,12 +3326,16 @@ void AdiRootComponent::resized() {
     // then the track controls, then the clips, as Bitwig and Cubase have them (the
     // director's ruling of 28 October 2026 on ADR-0080): the controls sit in a gap the
     // arrangement leaves between its names and its lanes.
-    const int mw = browserLeft ? right : left;
+    const int rawMw = browserLeft ? right : left;
     // The track controls take the panel's whole width: the strip that ran down its outer edge, empty
     // but for Auto-zoom, is gone, and Auto-zoom stands beside H and W on the bar over the track
     // names (the director's Mac test of 4 December).
     const int namesW =
-        browserLeft ? 0 : ArrangementView::headerWidth(std::max(0, w - right - gap - gap - mw));
+        browserLeft ? 0 : ArrangementView::headerWidth(std::max(0, w - right - gap - gap - rawMw));
+    const int maxSwappedMw =
+        browserLeft ? rawMw
+                    : std::max(0, (browserArea_.isEmpty() ? w - gap : browserArea_.getX() - gap) - (gap + namesW));
+    const int mw = std::min(rawMw, maxSwappedMw);
     mixerArea_ = mw > 0 ? juce::Rectangle<int>(browserLeft ? w - right - gap : gap + namesW, top, mw, mid)
                         : juce::Rectangle<int>();
     mixer.setVisible(!mixerArea_.isEmpty());
