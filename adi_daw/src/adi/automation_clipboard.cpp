@@ -729,12 +729,42 @@ automation::PreparedEnvelopeSplice prepareAutomationTransform(Store& store,std::
             }
         }
 
-        const auto begin=std::min(sourceBegin,destinationBegin);
+        auto begin=std::min(sourceBegin,destinationBegin);
         auto end=std::max(sourceEnd,destinationEnd);
         std::optional<std::int64_t> endsAt;
         // SC-552: with pushLater the envelope after the source span follows
         // its end, its curves kept, and nothing after it is cut.
-        const auto lastTime=decode(copy.at("row"),0).points.back().time;
+        const auto original=decode(copy.at("row"),0);
+        const auto lastTime=original.points.back().time;
+        // SC-772: Shift on the left handle translates the preceding envelope.
+        // A range that reaches past song zero is cut at zero on its original curve.
+        if(pushLater && destinationBegin!=sourceBegin && original.points.front().time<sourceBegin) {
+            const auto shift=destinationBegin-sourceBegin;
+            const auto first=std::max(original.points.front().time,-shift);
+            begin=std::min(original.points.front().time,first+shift);
+            if(first<sourceBegin) {
+                const auto prefix=copyLane(db,*lane,time,first,sourceBegin,rate,false);
+                auto before=decode({{"data",prefix.at("data")}},0);
+                for(const auto& range:prefix.at("ranges"))addRange(before,range);
+                std::vector<automation::NativeSpliceKnot> earlier;
+                earlier.reserve(before.points.size());
+                for(std::size_t i=0;i<before.points.size();++i) {
+                    auto point=before.points[i];
+                    point.time+=first+shift;
+                    point.point_id=0;
+                    if(typeMenu)point.value=filter_scale::current(point.value);
+                    if(i+1==before.points.size() && point.value==incoming.front().point.value)break;
+                    auto slice=before.ranges.contains(i)
+                        ? std::optional<engine::CurveSlice>(sliceAt(before,i)) : std::nullopt;
+                    if(typeMenu && slice) {
+                        slice->sourceFirst=filter_scale::current(slice->sourceFirst);
+                        slice->sourceLast=filter_scale::current(slice->sourceLast);
+                    }
+                    earlier.push_back({point,slice});
+                }
+                incoming.insert(incoming.begin(),earlier.begin(),earlier.end());
+            }
+        }
         if(pushLater && destinationEnd!=sourceEnd && lastTime>sourceEnd) {
             const auto tail=copyLane(db,*lane,time,sourceEnd,lastTime+1,rate,false);
             auto after=decode({{"data",tail.at("data")}},0);
@@ -763,7 +793,7 @@ automation::PreparedEnvelopeSplice prepareAutomationTransform(Store& store,std::
             // Pulled in, the envelope ends at its moved last knot: nothing stays where it used to end.
             endsAt=lastTime+(destinationEnd-sourceEnd);
         }
-        if(begin<destinationBegin) {
+        if(begin<incoming.front().point.time) {
             AutomationPoint hold{};
             hold.time=begin;
             hold.value=incoming.front().point.value;

@@ -674,7 +674,8 @@ class ArrangementCanvas final : public juce::Component,
         std::map<std::int64_t, double> values;
         float top = 0, bottom = 0, lastY = 0, valueY = 0;
         double lastValue = 0;
-        bool stepped = false, cancelled = false;
+        std::set<std::int64_t> held;
+        bool cancelled = false;
     };
     std::optional<AutomationStroke> automationStroke_;
     bool automationSelectionDown(const juce::MouseEvent &);
@@ -761,8 +762,8 @@ class ArrangementCanvas final : public juce::Component,
     std::optional<AutomationLaneKey> automationKeyboardLane() const;
     void focusAutomationKeyboardLane(const AutomationLaneKey &, std::int64_t tick,
                                      std::optional<AutomationPick> focused = {});
-    // After a double-click adds a breakpoint: its lane takes the keys and the newest point at `tick` is
-    // the chosen one, as Live selects the breakpoint it adds.
+    bool addAutomationKnotAt(std::int64_t track, const AutomationTarget &, std::int64_t tick);
+    // The new breakpoint takes keyboard focus.
     void chooseAddedAutomationPoint(std::int64_t track, const AutomationTarget &, std::int64_t tick);
     bool navigateAutomationWithAlt(const juce::KeyPress &, const AutomationLaneKey &);
     bool automationKeyPressed(const juce::KeyPress &);
@@ -780,7 +781,7 @@ class ArrangementCanvas final : public juce::Component,
         double value;
         std::uint64_t generation;
         bool cancelled = false;
-        std::optional<AutomationSegmentPick> segment;
+        bool segment = false;
     };
     struct AutomationDragPoint {
         std::uint64_t id;
@@ -805,7 +806,8 @@ class ArrangementCanvas final : public juce::Component,
         Axis shiftAxis = Axis::Undecided;
         float height = 1;
         std::uint64_t generation = 0;
-        bool verticalOnly = false, movesSelection = false, cancelled = false;
+        std::optional<AutomationSegmentPick> segment;
+        bool movesSelection = false, cancelled = false;
         std::optional<std::pair<std::int64_t, std::int64_t>> spliceBounds;
     };
     bool beginSingleAutomationDrag(const AutomationPick &, const juce::MouseEvent &);

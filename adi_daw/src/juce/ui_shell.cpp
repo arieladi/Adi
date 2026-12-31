@@ -1451,6 +1451,7 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         break;
     case DeleteAutomation:
         info.addDefaultKeypress(juce::KeyPress::backspaceKey, cmd);
+        info.addDefaultKeypress(juce::KeyPress::deleteKey, cmd);
         info.setActive(active_ != nullptr && active_->canDeleteShownAutomation());
         break;
     case ComputerMidiKeyboard:
@@ -7829,7 +7830,7 @@ bool AdiRootComponent::transformAutomationRange(std::int64_t lane, const edit::A
 bool AdiRootComponent::drawAutomationStroke(std::int64_t track, const AutomationTarget &target,
                                            std::int64_t begin, std::int64_t end,
                                            const std::map<std::int64_t, double> &points, bool stepped,
-                                           std::uint64_t generation) {
+                                           std::uint64_t generation, const std::set<std::int64_t> &held) {
     const auto current = view_.committed();
     if (!automationMode_ || !current || !current->tempo || !current->findTrack(track) ||
         generation != view_.committedGeneration() || !automationTargetShown(track, target))
@@ -7847,7 +7848,7 @@ bool AdiRootComponent::drawAutomationStroke(std::int64_t track, const Automation
     std::vector<automation::NativeSpliceKnot> drawn;
     // SC-550: keep one bend wherever it stays within 4% of the drawn lane height. On a fader
     // that height follows the same meter scale as playback (SC-513).
-    if (curve == 1 && points.size() > 2) {
+    if (curve == 1 && held.empty() && points.size() > 2) {
         const auto range = automationRange(target);
         struct Sample { std::int64_t tick; double value, height; };
         std::vector<Sample> samples;
@@ -7893,8 +7894,10 @@ bool AdiRootComponent::drawAutomationStroke(std::int64_t track, const Automation
         }
         drawn.push_back({{samples.back().tick, samples.back().value, 0.f, curve, 0, 0, 0}, {}});
     } else {
-        for (const auto &[tick, value] : points)
-            drawn.push_back({{tick, valueAt(value), 0.f, curve, 0, 0, 0}, {}});
+        for (const auto &[tick, value] : points) {
+            const auto kind = held.contains(tick) ? std::uint8_t{0} : curve;
+            drawn.push_back({{tick, valueAt(value), 0.f, kind, 0, 0, 0}, {}});
+        }
     }
     if (env.lane) {
         // A mouse click at a close zoom can span less than one rendered
@@ -7923,7 +7926,7 @@ bool AdiRootComponent::drawAutomationStroke(std::int64_t track, const Automation
         addPoint(0, base, 0);
     for (const auto &knot : drawn)
         addPoint(knot.point.time, knot.point.value, knot.point.curve, knot.point.tension);
-    if (curve != 0 && points.rbegin()->first < end - 1)
+    if (drawn.back().point.curve != 0 && points.rbegin()->first < end - 1)
         addPoint(end - 1, valueAt(points.rbegin()->second), 0);
     addPoint(end, base, 0);
     auto create = automation::createLane(automationLaneSpec(target, base, lane));

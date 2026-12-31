@@ -46,6 +46,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <type_traits>
 #include <variant>
@@ -1284,7 +1285,7 @@ class AdiRootComponent final : public juce::Component,
     bool drawAutomationStroke(std::int64_t track, const AutomationTarget &target,
                               std::int64_t begin, std::int64_t end,
                               const std::map<std::int64_t, double> &points, bool stepped,
-                              std::uint64_t generation);
+                              std::uint64_t generation, const std::set<std::int64_t> &held = {});
     bool canDeleteShownAutomation() const;
     // Live's Solo in Place (manual 18.6): soloing leaves the returns audible. The project's one
     // field, which the Solo button's menu and the Options menu's entry share (`mixer.setSoloInPlace`,

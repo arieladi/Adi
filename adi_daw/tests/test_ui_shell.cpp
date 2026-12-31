@@ -50195,6 +50195,14 @@ void automationFollowsControl(AppCommands &commands, const std::filesystem::path
     check(root.undoTitle(false) == "Undo Change \"A-Touch Return\"" && current->automationLanes.empty(),
           "SC-458: selecting the send's lane is just the ordinary level edit: one undo step, no lane written");
 }
+void automationPicture(ArrangementCanvas &canvas, const char *name) {
+    if (const auto folder = juce::SystemStats::getEnvironmentVariable("ADI_UI_PARITY", {}); folder.isNotEmpty()) {
+        const auto image = canvas.createComponentSnapshot(canvas.getLocalBounds(), true, 1.f, juce::SoftwareImageType{});
+        auto output = juce::File(folder).getChildFile(name).createOutputStream();
+        check(output && juce::PNGImageFormat{}.writeImageToStream(image, *output), "SC-772: automation picture");
+    }
+}
+
 void automationMode(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "automation-mode.adi", true, {}, error);
@@ -50526,6 +50534,12 @@ void automationMode(AppCommands &commands, const std::filesystem::path &dir) {
               laneOf().lane != nullptr && root.command(AppCommands::Redo),
           "SC-87: one Undo removes the stroke and retains Volume, and Redo restores it");
     root.arrangement.geometry.selection.track = 4;
+    const juce::KeyPress forwardDelete(juce::KeyPress::deleteKey, juce::ModifierKeys::commandModifier, 0);
+    const bool forwardHandled = root.keyPressed(forwardDelete);
+    check(forwardHandled && activatorEnvelope().lane == nullptr && laneOf().lane != nullptr &&
+              root.undoTitle(false) == "Undo Delete Automation", "SC-772: Ctrl+Delete removes only the displayed envelope");
+    if (!activatorEnvelope().lane)
+        check(root.command(AppCommands::Undo) && activatorEnvelope().lane, "SC-772: Undo forward Delete");
     const juce::KeyPress clear(juce::KeyPress::backspaceKey, juce::ModifierKeys::commandModifier, 0);
     check(root.keyPressed(clear) && activatorEnvelope().lane == nullptr && laneOf().lane != nullptr &&
               root.undoTitle(false) == "Undo Delete Automation" && root.command(AppCommands::Undo) &&
@@ -50556,6 +50570,11 @@ void automationMode(AppCommands &commands, const std::filesystem::path &dir) {
     check(rawBegin != textproj::kWhole && rawEnd != 2 * textproj::kWhole && startValue && endValue &&
               *endValue > *startValue && *endValue - *startValue < 5.0,
           "SC-87: Alt writes off-grid linear points and Shift reduces the vertical change");
+    const auto drawingRange = automationRange(volumeTarget(4));
+    const auto expectedTravel = static_cast<double>((freeBegin.y - freeEnd.y) / (audio->scaleBottom - audio->top));
+    check(startValue && endValue && std::abs(automationLevel(drawingRange, *endValue) -
+              automationLevel(drawingRange, *startValue) - expectedTravel / 25.) < .0001,
+          "SC-772: Shift in Draw Mode uses one twenty-fifth of the pointer travel");
     check(root.command(AppCommands::Undo) && laneOf().data && laneOf().data->points == beforeFreehand,
           "SC-87: one Undo restores an existing envelope after a freehand stroke");
     // SC-347: a stroke takes the grid key of every other Arrangement gesture, Alt (Cmd on the Mac,
@@ -50567,6 +50586,20 @@ void automationMode(AppCommands &commands, const std::filesystem::path &dir) {
 #endif
     auto &strokeGrid = root.arrangement.geometry.grid;
     const bool strokeGridWasOn = strokeGrid.snap;
+    strokeGrid.snap = true;
+    canvas.mouseDown(pressAt(canvas, freeBegin, juce::ModifierKeys::leftButtonModifier));
+    canvas.mouseDrag(dragAt(canvas, freeBegin, freeEnd, strokeGridKey));
+    // Let the grid key go before releasing the mouse without moving it.
+    canvas.mouseUp(dragAt(canvas, freeBegin, freeEnd, {}));
+    const auto *mixedStroke = laneOf().data;
+    automationPicture(canvas, "adi-auto-draw.png");
+    const auto firstCell = root.arrangement.geometry.snap(rawBegin, false);
+    check(mixedStroke && freehandValue(rawEnd) &&
+              std::ranges::any_of(mixedStroke->points, [&](const auto &p) {
+                  return p.time == firstCell && p.curve == 0;
+              }), "SC-772: switching to freehand mid-stroke keeps the earlier step and the last off-grid point");
+    check(root.command(AppCommands::Undo) && laneOf().data && laneOf().data->points == beforeFreehand,
+          "SC-772: the entire mixed drawing is one undo step");
     strokeGrid.snap = false;
     canvas.mouseDown(pressAt(canvas, freeBegin, strokeGridKey));
     canvas.mouseDrag(dragAt(canvas, freeBegin, freeEnd, strokeGridKey));
@@ -51762,6 +51795,11 @@ void automationBreakpointModifiers(AppCommands &commands, const std::filesystem:
     if (!undo("one Undo restores the fine vertical Shift-drag"))
         return;
 
+    const auto closeToNext = move({x(2 * bar) - 2.f, origin.y}, left);
+    check(closeToNext.size() == 2 && closeToNext[0].id == 7 && closeToNext[0].time == 2 * bar &&
+              closeToNext[1] == original[2], "SC-772: a nearby breakpoint attracts a drag with the grid off");
+    if (!undo("SC-772: Undo restores the neighbor and moved point"))
+        return;
     const auto beyondNeighbor = 5 * bar / 2;
     const auto shortOfNeighbor = bar + bar / 2;
     const juce::Point<float> overshoot{x(beyondNeighbor), origin.y}, retreat{x(shortOfNeighbor), origin.y};
@@ -51922,6 +51960,32 @@ void automationBreakpointDrags(AppCommands &commands, const std::filesystem::pat
     if (!selected)
         return;
 
+    std::function<void()> editSelected;
+    root.arrangement.onContextMenu = [&](juce::Point<int>, bool, const engine::AutomationLaneNode *, const juce::PopupMenu &menu) {
+        for (juce::PopupMenu::MenuItemIterator it(menu); it.next();)
+            if (it.getItem().text == juce::String::fromUTF8("Edit Value…"))
+                editSelected = it.getItem().action;
+    };
+    canvas.mouseDown(pressAt(canvas, first, juce::ModifierKeys::rightButtonModifier));
+    canvas.mouseUp(pressAt(canvas, first, juce::ModifierKeys::rightButtonModifier));
+    root.arrangement.onContextMenu = {};
+    if (editSelected)
+        editSelected();
+    auto &typedValue = canvas.automationValueEditor();
+    check(editSelected && typedValue.isVisible(), "SC-772: Edit Value opens on a selected breakpoint");
+    if (typedValue.isVisible()) {
+        typedValue.setText("-0.125", false);
+        typedValue.keyPressed(juce::KeyPress(juce::KeyPress::returnKey));
+        root.frame();
+        const auto edited = readPoints();
+        automationPicture(canvas, "adi-auto-value.png");
+        check(edited.size() == 2 && std::abs(edited[0].value + .125) < 1.e-6 && std::abs(edited[1].value - .5) < 1.e-6 &&
+                  edited[0].time == original[0].time && edited[1].time == original[1].time,
+              "SC-772: Edit Value moves the selected Pan points by the same amount");
+        if (!undoGesture("SC-772: Undo restores both exact values"))
+            return;
+    }
+    select();
     const juce::Point<float> movedFirst{x(original[0].time + bar / 2), first.y};
     press(first);
     drag(first, movedFirst);
@@ -51964,6 +52028,18 @@ void automationBreakpointDrags(AppCommands &commands, const std::filesystem::pat
     if (!undoGesture("one Undo restores both segment endpoints"))
         return;
 
+    const auto diagonalEnd = segmentEnd.translated(24.f, 0.f);
+    press(segmentStart);
+    drag(segmentStart, diagonalEnd);
+    automationPicture(canvas, "adi-auto-drag.png");
+    release(segmentStart, diagonalEnd);
+    const auto shiftedPair = readPoints();
+    automationPicture(canvas, "adi-auto-move.png");
+    check(shiftedPair.size() == 2 && shiftedPair[0].time == original[0].time + bar / 8 &&
+              shiftedPair[1].time == original[1].time + bar / 8 && shiftedPair[0].value > original[0].value &&
+              shiftedPair[1].value > original[1].value, "SC-772: a segment can move along both axes in one gesture");
+    if (!undoGesture("SC-772: one Undo restores segment values and times"))
+        return;
     constexpr auto begin = 5 * bar / 4, end = 7 * bar / 4;
     const juce::Point<float> sliceStart{x(begin), background}, sliceEnd{x(end), background};
     press(sliceStart);
@@ -53276,26 +53352,28 @@ void automationCurveGestures(AppCommands &commands, const std::filesystem::path 
     const auto line = canvas.automationLineAt(curved);
     check(line && line->target == pan && curved.getDistanceFrom(start) > 8.f,
           "the visible line hits at the engine's curved midpoint, away from the straight chord");
-    canvas.mouseDown(pressAt(canvas, curved));
-    canvas.mouseUp(pressAt(canvas, curved));
+    const juce::ModifierKeys selectSegment(juce::ModifierKeys::leftButtonModifier | juce::ModifierKeys::shiftModifier);
+    canvas.mouseDown(pressAt(canvas, curved, selectSegment));
+    canvas.mouseUp(pressAt(canvas, curved, selectSegment));
     root.frame();
     const auto selectionPixel = (curved * 2.f).roundToInt();
     const auto selectionImage = canvas.createComponentSnapshot(canvas.getLocalBounds(), true, 2.f, juce::SoftwareImageType{});
+    automationPicture(canvas, "adi-auto-select.png");
     check(points() == stored && undoStep() == beforeInsert &&
               selectionImage.getPixelAt(selectionPixel.x, selectionPixel.y) == look::handleChosen,
-          "clicking a curved segment colours it blue without adding a point or an Undo step");
+          "SC-772: Shift-clicking a curved segment colours it blue without adding a point or an Undo step");
     if (!resetTo(beforeInsert))
         return;
 
     // SC-518: a click with a hand's tremor is still a click. The press slips 2 px, short of the shared
     // 4 px drag threshold, and the segment is selected with nothing written.
     const auto slipped = curved.translated(2.f, 0.f);
-    canvas.mouseDown(pressAt(canvas, curved));
-    canvas.mouseDrag(dragAt(canvas, curved, slipped));
+    canvas.mouseDown(pressAt(canvas, curved, selectSegment));
+    canvas.mouseDrag(dragAt(canvas, curved, slipped, selectSegment));
     const auto pressedImage = canvas.createComponentSnapshot(canvas.getLocalBounds(), true, 2.f, juce::SoftwareImageType{});
     check(pressedImage.getPixelAt(selectionPixel.x, selectionPixel.y) != look::handleChosen,
           "while held, a press that slips 2 px shows neither a draft breakpoint nor the earlier selection");
-    canvas.mouseUp(dragAt(canvas, curved, slipped));
+    canvas.mouseUp(dragAt(canvas, curved, slipped, selectSegment));
     root.frame();
     const auto slipImage = canvas.createComponentSnapshot(canvas.getLocalBounds(), true, 2.f, juce::SoftwareImageType{});
     check(points() == stored && undoStep() == beforeInsert &&
@@ -53320,13 +53398,17 @@ void automationCurveGestures(AppCommands &commands, const std::filesystem::path 
     if (!resetTo(beforeInsert))
         return;
 
-    // SC-518: the click selects, so a double-click inserts. One breakpoint goes in at the curve's value under
+    // SC-772: a single click inserts and the second click keeps the one breakpoint under
     // the pointer, in one Undo step, and the curve plays as it did on both sides of it.
     const auto unsplit = *load().data;
     const juce::ModifierKeys button(juce::ModifierKeys::leftButtonModifier);
     canvas.mouseDown(pressAt(canvas, curved, button));
     canvas.mouseUp(pressAt(canvas, curved, button));
-    check(points() == stored && undoStep() == beforeInsert, "the first click of a double-click writes nothing");
+    const auto onFirstClick = points();
+    automationPicture(canvas, "adi-auto-knot.png");
+    const auto firstClickStep = undoStep();
+    check(onFirstClick.size() == 3 && firstClickStep != beforeInsert && onFirstClick[1].time == middle &&
+              std::abs(onFirstClick[1].value - value) < 1.e-9, "SC-772: the first click alone inserts at the curve value");
     const auto pressedTwice = juce::Time::getCurrentTime();
     const juce::MouseEvent doubled{juce::Desktop::getInstance().getMainMouseSource(), curved, button, 1.f, 0.f,
         0.f, 0.f, 0.f, &canvas, &canvas, pressedTwice, curved, pressedTwice, 2, false};
@@ -53335,6 +53417,7 @@ void automationCurveGestures(AppCommands &commands, const std::filesystem::path 
     canvas.mouseDoubleClick(doubled);
     root.frame();
     const auto split = points();
+    check(split == onFirstClick && undoStep() == firstClickStep, "SC-772: a second click keeps that knot and its Undo step");
     const auto splitData = load().data;
     const auto at = geometry.tick(curved.x);
     const auto expectedValue = envelopeValue(unsplit, at);
@@ -54155,6 +54238,23 @@ void automationShiftStretch(AppCommands &commands, const std::filesystem::path &
         return restored;
     };
     check(original.size() == 3, "three Pan breakpoints before the stretch");
+    const juce::Point<float> laterStart{x(2 * bar), body->bottom - 6.f}, laterEnd{x(3 * bar), body->bottom - 6.f};
+    canvas.mouseDown(pressAt(canvas, laterStart, plain));
+    canvas.mouseUp(dragAt(canvas, laterStart, laterEnd, plain));
+    root.frame();
+    const juce::Point<float> earlierHandle{x(2 * bar), (body->top + body->bottom) / 2.f};
+    const auto earlierEdge = earlierHandle.withX(x(3 * bar / 2));
+    canvas.mouseDown(pressAt(canvas, earlierHandle, shifted));
+    canvas.mouseDrag(dragAt(canvas, earlierHandle, earlierEdge, shifted));
+    canvas.mouseUp(dragAt(canvas, earlierHandle, earlierEdge, shifted));
+    root.frame();
+    const auto earlierPoints = readPoints();
+    automationPicture(canvas, "adi-auto-stretch.png");
+    check(knotAt(earlierPoints, bar / 2, -.5) && knotAt(earlierPoints, 3 * bar / 2, .5) &&
+              knotAt(earlierPoints, 3 * bar, .25) && !knotAt(earlierPoints, bar, -.5),
+          "SC-772: Shift with the left handle pushes the earlier breakpoint by the same time");
+    if (undoStep() != baseline)
+        check(undone(), "SC-772: Undo restores the span and its earlier points");
 
     check(select(), "a time selection over bars 1 to 2");
     stretchTo(5 * bar / 2, shifted);
@@ -54177,6 +54277,19 @@ void automationShiftStretch(AppCommands &commands, const std::filesystem::path &
               std::ranges::none_of(cut, [&](const auto &p) { return p.time == 3 * bar; }),
           "without Shift the stretch to bar 3.5 is cut at its new edge and the bar 3 breakpoint goes");
     check(undone(), "one Undo restores the Pan envelope after the plain stretch");
+    check(select(), "SC-772: select the span to flatten");
+    const juce::Point<float> topCentre{x(3 * bar / 2), body->top};
+    const auto bottomCentre = topCentre.withY(body->bottom + 2.f);
+    canvas.mouseDown(pressAt(canvas, topCentre, plain));
+    canvas.mouseDrag(dragAt(canvas, topCentre, bottomCentre, plain));
+    canvas.mouseUp(dragAt(canvas, topCentre, bottomCentre, plain));
+    root.frame();
+    const auto flattened = readPoints();
+    automationPicture(canvas, "adi-auto-flat.png");
+    check(knotAt(flattened, bar, pan.minimum) && knotAt(flattened, 2 * bar, pan.minimum),
+          "SC-772: a vertical stretch can reach the opposite edge without a residual one-percent range");
+    if (undoStep() != baseline)
+        check(undone(), "SC-772: Undo the collapsed value range");
 }
 
 // SC-550: with the grid off, keep one bend wherever it follows the stroke. ADI's Bezier (ADR-0159 d4)
@@ -60141,6 +60254,15 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--browser-search-speed-only") {
         browserSearchSpeed(commands, temp.path());
         std::printf("%d checks, %d failures (Browser search)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--automation-edit-only") {
+        automationMode(commands, temp.path());
+        automationBreakpointModifiers(commands, temp.path());
+        automationBreakpointDrags(commands, temp.path());
+        automationCurveGestures(commands, temp.path());
+        automationShiftStretch(commands, temp.path());
+        std::printf("%d checks, %d failures (automation editing)\n", checks, failures);
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--automation-demand-only") {
