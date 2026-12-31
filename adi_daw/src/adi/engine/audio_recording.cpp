@@ -455,10 +455,16 @@ struct Job {
         if(!direct) {
             const auto stage=directory/"prefix";
             if(!fs::create_directory(stage))return;
-            for(std::size_t i=0;i<tracks.size();++i) {
-                const auto& track=tracks[i];
-                recording_recovery::copyRepaired(track.file,identities[i],format(track),
-                                                stage/track.file.filename(),frames,cancelRepair.get_token());
+            try {
+                for(std::size_t i=0;i<tracks.size();++i) {
+                    const auto& track=tracks[i];
+                    recording_recovery::copyRepaired(track.file,identities[i],format(track),
+                                                    stage/track.file.filename(),frames,cancelRepair.get_token());
+                }
+            } catch(...) {
+                std::error_code ignored;
+                fs::remove_all(stage,ignored);
+                throw;
             }
             repaired=stage;
         }

@@ -122,8 +122,14 @@ void shape(const fs::path& directory, std::size_t targets, bool prepared) {
     for (const auto& entry : fs::directory_iterator(directory)) {
         if (++count > targets + 12)
             refuse("too many files in the take directory");
-        ordinary(entry.path(), false);
         const auto name = entry.path().filename();
+        // keepWrittenPrefix stages repaired WAVs under prefix/ without
+        // touching take-i.wav; ignore that child dir while refusing links/others.
+        if (prepared && name == fs::path("prefix") && fs::is_directory(fs::symlink_status(entry.path()))) {
+            ordinary(entry.path(), true);
+            continue;
+        }
+        ordinary(entry.path(), false);
         if (expected.erase(name) != 0)
             continue;
         if (prepared && (name == fs::path("start.json") || name == fs::path("gaps.json") || name == fs::path("midi.jsonl")))
@@ -795,9 +801,30 @@ OwnedPlan openInactive(const fs::path& directory) {
     ordinary(owned / "owner.lock", false);
     auto plan = decode(parse(readText(owned / "take.json")));
     shape(owned, plan.targets.size(), true);
+#if !defined(_WIN32)
+    const auto planIdentity = takeIdentity(owned / "take.json");
+    const bool sameRecordedVolume = plan.identities.empty() || std::all_of(
+        plan.identities.begin(), plan.identities.end(), [&](const auto& item) {
+            return item.scheme == media::FileIdentityScheme::Posix &&
+                   item.fileHigh == 0 && item.volume == plan.identities.front().volume;
+        });
+#endif
     for (std::size_t i = 0; i < plan.targets.size(); ++i) {
-        if (takeIdentity(owned / takeName(i)) != plan.identities[i])
-            refuse("owned take identity changed");
+        const auto current = takeIdentity(owned / takeName(i));
+        if (current == plan.identities[i])
+            continue;
+#if !defined(_WIN32)
+        // POSIX st_dev can change across a reboot or remount (Btrfs, USB, FUSE)
+        // while st_ino stays unchanged on the same mounted volume as take.json.
+        if (sameRecordedVolume && planIdentity.scheme == media::FileIdentityScheme::Posix &&
+            current.scheme == media::FileIdentityScheme::Posix &&
+            current.volume == planIdentity.volume &&
+            current.file == plan.identities[i].file && current.fileHigh == 0) {
+            plan.identities[i].volume = current.volume;
+            continue;
+        }
+#endif
+        refuse("owned take identity changed");
     }
     if (!absent(owned / "start.json"))
         (void)readStart(owned, plan.recordingId);
