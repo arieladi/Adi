@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/store.hpp"
+#include "adi/check.hpp"
 #include "adi/json_reader.hpp"
 #include "adi/library_transfer.hpp"
 #include "adi/project_backup.hpp"
@@ -15,6 +16,7 @@
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
 #include "adi/media/published_rollback.hpp"
+#include "adi/media/owned_sample.hpp"
 #include "adi/media/collect_export.hpp"
 #include "adi/media/blake3.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -36,6 +38,7 @@
 #include <thread>
 #include <tuple>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace adi {
@@ -135,9 +138,13 @@ struct UntitledMedia {
     };
     fs::path staged, canonicalSource, targetFolder;
     bool privateFolder;
+    bool networkOnly = false;
     StoreFileCollision collision;
     const std::map<fs::path,media::FileIdentity>* previousFiles;
-    std::map<fs::path,Move> sources;
+    // Only private relative paths can be retired. Transfers off a share are
+    // indexed by digest and must never enter first-save cleanup.
+    using SourceKey = std::variant<fs::path, std::string>;
+    std::map<SourceKey,Move> sources;
     std::set<std::string> destinations;
     std::vector<fs::path> createdDirectories;
     std::vector<Publication> published;
@@ -176,8 +183,8 @@ struct UntitledMedia {
            media::readFileRevision(target,error)!=targetRevision)return {};
         return Reuse{*sourceRevision,*targetRevision,sourceHash.hex};
     }
-    Move& reserveDestination(const fs::path& relative,const fs::path& source) {
-        if(const auto found=sources.find(relative);found!=sources.end())return found->second;
+    Move& reserveDestination(const fs::path& relative,const fs::path& source,const SourceKey& sourceKey) {
+        if(const auto found=sources.find(sourceKey);found!=sources.end())return found->second;
         auto candidate=relative;
         std::optional<Reuse> reused;
         if(collision!=StoreFileCollision::Fail){
@@ -197,7 +204,7 @@ struct UntitledMedia {
                 candidate=relative.parent_path()/name;
             }
         }
-        return sources.emplace(relative,Move{std::nullopt,std::move(candidate),std::move(reused),{}}).first->second;
+        return sources.emplace(sourceKey,Move{std::nullopt,std::move(candidate),std::move(reused),{}}).first->second;
     }
     void stage(const fs::path& source,Move& move) {
         if(move.identity)return;
@@ -232,7 +239,7 @@ struct UntitledMedia {
         const auto status=fs::symlink_status(primary);
         if(!fs::is_regular_file(status) && status.type()!=fs::file_type::not_found)
             throw std::runtime_error("project media is not an ordinary file: "+media::pathUtf8(primary));
-        auto& move=reserveDestination(relative,primary);
+        auto& move=reserveDestination(relative,primary,relative);
         if(fs::is_regular_file(status))stage(primary,move);
         paths["rel_path"]=media::pathUtf8(move.destination);
         paths["abs_path_hint"]=nullptr;
@@ -374,7 +381,29 @@ bool rebasePaths(Payload& paths,const fs::path& oldFolder,const fs::path& newFol
     if(!primary.empty()) {
         const auto primaryRaw = media::pathUtf8(primary);
         if(!media::isAbsolutePathText(primaryRaw, primary))throw std::runtime_error("media path hint is not absolute");
-        if(untitled && untitled->relocate(paths,oldFolder,primary))return paths!=before;
+        // The destination must not gain access to a share merely by opening
+        // the copy. Capture the bytes while the source still authorizes them.
+        std::string pathError;
+        if(untitled && oldIsNetwork && !media::pathAllowedFromProject(newFolder,primary,primaryRaw,pathError) &&
+           fs::is_regular_file(primary, ec) && !ec && matchesHash(primary)) {
+            const auto physicalSource = fs::canonical(primary);
+            const auto action = media::networkMediaAction(oldFolder, untitled->canonicalSource, physicalSource, newFolder);
+            if (action == media::NetworkMediaAction::Refuse)
+                throw std::runtime_error("network media path is outside the project share");
+            if (action == media::NetworkMediaAction::Copy) {
+                if(!fs::is_regular_file(fs::symlink_status(physicalSource)))
+                    throw std::runtime_error("project media is not a regular file");
+                const auto leaf = media::detail::portableFilename(original, "Sample-" + expectedHash.substr(0,8) + ".bin");
+                auto& move = untitled->reserveDestination(fs::path("audio") / media::pathFromUtf8(leaf),
+                                                           physicalSource, expectedHash);
+                untitled->stage(physicalSource,move);
+                if(move.hash != expectedHash) throw std::runtime_error("project media changed while saving: " + original);
+                paths["rel_path"] = media::pathUtf8(move.destination);
+                paths["abs_path_hint"] = nullptr;
+                return paths != before;
+            }
+        }
+        if(untitled && !untitled->networkOnly && untitled->relocate(paths,oldFolder,primary))return paths!=before;
 #ifdef _WIN32
         // On Windows one folder has several spellings: a short (8.3) name, another case. primary is built
         // from the old folder as it was given and newFolder comes from the staged copy, and the two may
@@ -406,7 +435,7 @@ using PathTransform=std::function<bool(Payload&,const std::string&,const std::st
 // Callers own the SQL transaction when writing; a read-only pass gathers files.
 // With skipUnreadable, a captured entry that cannot be read is passed over.
 void visitPaths(SQLite::Database& db,const PathTransform& transform,bool write,std::stop_token stop = {},
-                bool skipUnreadable = false) {
+                bool skipUnreadable = false, bool includeHistory = true) {
     const auto attempt=[skipUnreadable](const auto& step) {
         try { step(); }
         catch(const std::exception&) { if(!skipUnreadable)throw; }
@@ -427,6 +456,7 @@ void visitPaths(SQLite::Database& db,const PathTransform& transform,bool write,s
             update.bind(4,rows.getColumn(0).getInt64());update.exec();
         }
     }
+    if (!includeHistory) return;
     attempt([&]{history_detail::visitCheckpointState(db,[&](Payload& state){
         checkSaveCancellation(stop);
         bool changed=false;
@@ -472,9 +502,48 @@ void visitPaths(SQLite::Database& db,const PathTransform& transform,bool write,s
         });
     }
 }
+// With two recorded locations, use playback's checked search order. A
+// missing or stale relative file can leave the song using the outside hint.
+void noteInPlace(std::set<std::string>& files, const fs::path& folder, const Payload& paths,
+                 const std::string& original, const std::string& hash) {
+    const auto& relative = paths.at("rel_path");
+    const auto& hint = paths.at("abs_path_hint");
+    const bool hasRelative = relative.is_string() && !relative.get_ref<const std::string&>().empty();
+    const bool hasHint = hint.is_string() && !hint.get_ref<const std::string&>().empty();
+    if (!hasRelative && !hasHint) return;
+    const auto& raw = (hasRelative ? relative : hint).get_ref<const std::string&>();
+    const auto path = media::pathFromUtf8(raw);
+    if (media::isAbsolutePathText(raw, path) || media::hasParentComponent(raw) || media::isDevicePath(raw) ||
+        media::isDriveRelativePath(raw) || media::isUncPath(raw)) {
+        files.insert(raw);
+        return;
+    }
+    std::error_code folderEc;
+    const auto base = fs::weakly_canonical(folder, folderEc);
+    const auto& canonicalFolder = folderEc ? folder : base;
+    std::string error;
+    if (hasRelative && hasHint) {
+        const auto fallback = media::pathFromUtf8(hint.get_ref<const std::string&>());
+        const auto resolved = media::resolveMedia(folder, path, fallback, original, hash, error, {});
+        std::error_code resolvedEc;
+        const auto physicalResolved = resolved.empty() ? fs::path{} : fs::weakly_canonical(resolved, resolvedEc);
+        const auto& checkedResolved = (resolved.empty() || resolvedEc) ? resolved : physicalResolved;
+        if (checkedResolved.empty() || !localPath(checkedResolved.lexically_relative(canonicalFolder))) {
+            files.insert(media::pathUtf8(fallback));
+            return;
+        }
+    }
+    if (!media::pathAllowedFromProject(folder, folder / path, raw, error)) {
+        files.insert(raw);
+        return;
+    }
+    std::error_code ec;
+    const auto physical = fs::weakly_canonical(folder / path, ec);
+    if (!ec && !localPath(physical.lexically_relative(canonicalFolder))) files.insert(raw);
+}
 // The changed files it kept, by path.
 std::set<std::string> rebaseHistory(SQLite::Database& db,const fs::path& oldFolder,const fs::path& newFolder,
-                                    UntitledMedia* untitled, std::stop_token stop) {
+                                    UntitledMedia* untitled, std::stop_token stop, std::set<std::string>& outside) {
     std::set<std::string> changed;
     // One folder can have two spellings (another case, a short name). It is still the song's own.
     std::error_code ignored;
@@ -482,9 +551,16 @@ std::set<std::string> rebaseHistory(SQLite::Database& db,const fs::path& oldFold
     std::optional<SQLite::Transaction> transaction;
     if (write) transaction.emplace(db);
     visitPaths(db,[&](Payload& paths,const std::string& original,const std::string& hash){
-        if(write)return rebasePaths(paths,oldFolder,newFolder,original,hash,untitled,&changed);
+        if (write) {
+            const bool rebased = rebasePaths(paths,oldFolder,newFolder,original,hash,untitled,&changed);
+            noteInPlace(outside, newFolder, paths, original, hash);
+            return rebased;
+        }
         // Nothing moves here, so a row that cannot be looked at must not stop the save.
-        try { (void)rebasePaths(paths,oldFolder,oldFolder,original,hash,nullptr,&changed); }
+        try {
+            noteInPlace(outside, oldFolder, paths, original, hash);
+            (void)rebasePaths(paths,oldFolder,oldFolder,original,hash,nullptr,&changed);
+        }
         catch(const std::exception&) {}
         return false;
     },write,stop,!write);
@@ -691,6 +767,15 @@ fs::path publishCollectedMedia(const fs::path& directory, const fs::path& stage,
     throw std::runtime_error("too many filename collisions for " + original);
 }
 }
+std::vector<std::string> mediaUsedInPlace(const Store& store, bool includeHistory) {
+    const auto folder = media::projectFolder(store);
+    std::set<std::string> names;
+    visitPaths(const_cast<SQLite::Database&>(store.db()), [&](Payload& paths, const std::string& original, const std::string& hash) {
+        noteInPlace(names, folder, paths, original, hash);
+        return false;
+    }, false, {}, false, includeHistory);
+    return {names.begin(), names.end()};
+}
 struct Store::CopyState : StoreFileResult {
     struct OriginalMedia {
         media::FileIdentity identity;
@@ -844,7 +929,8 @@ StoreFileResult Store::prepareFileSave(const fs::path& output, StoreSaveKind kin
         }
         auto state = std::make_unique<StoreFileSave::Data>();
         state->kind = kind;
-        state->upgradeCopy = kind == StoreSaveKind::saveAs && !upgradeRefusal_.empty();
+        state->upgradeCopy = kind == StoreSaveKind::saveAs && major_ == kSchemaMajor &&
+                             minor_ < kSchemaMinor && essentialExtensionProblem(kUserVersion).empty();
         state->collision = collision;
         state->copyPolicy = kind == StoreSaveKind::copy ? copyPolicy : StoreCopyPolicy::preserve;
         state->openEditors = std::move(openEditors);
@@ -892,8 +978,7 @@ StoreFileResult Store::prepareFileSave(const fs::path& output, StoreSaveKind kin
 
         // Use a private, serialized handle. Only this new handle crosses to
         // the worker; the Store's writer and owner statements stay here.
-        state->reader = std::make_unique<SQLite::Database>(media::pathUtf8(state->sourcePath),
-            SQLite::OPEN_READONLY | SQLITE_OPEN_FULLMUTEX);
+        state->reader = openSaveReader(state->sourcePath);
         detail::hardenProjectDatabase(*state->reader);
         state->reader->exec("BEGIN DEFERRED");
         {
@@ -1271,13 +1356,15 @@ bool mediaLinkReaches(const fs::path& folder, const MediaLink& link, bool byHash
 // Check that a backup or recovery still reaches every file its source could reach.
 void verifyBackupMedia(SQLite::Database& copy, const fs::path& sourceFolder, const fs::path& copyFolder,
                        const std::map<std::int64_t, MediaLink>& atSnapshot, const std::string& what,
-                       std::stop_token stop) {
+                       std::stop_token stop, const UntitledMedia* stagedMedia) {
     const auto copied = mediaLinks(copy);
     for (const auto& [id, link] : atSnapshot) {
         checkSaveCancellation(stop);
         if (!mediaLinkReaches(sourceFolder, link)) continue;
         const auto found = copied.find(id);
         if (found != copied.end() && mediaLinkReaches(copyFolder, found->second)) continue;
+        if (stagedMedia && found != copied.end() && localPath(found->second.relative) &&
+            mediaLinkReaches(stagedMedia->staged, found->second, true)) continue;
         // A sample another program changed is reached by the song only by its place; the copy
         // finds files by their hash, so it cannot. That is not the copy's fault (SC-678).
         if (found != copied.end() && !mediaLinkReaches(sourceFolder, link, true)) continue;
@@ -1557,6 +1644,7 @@ StoreFileResult prepare(Store& store, std::int64_t utcMicros, Job& job) {
         if (!admission) return {false, kExportFileSaveRefusal, {}};
         if (isBackup(store)) return {false, "this file is already a backup", {}};
         if (store.synchronizedLocation()) return {false, "synced projects use the incremental file backup", {}};
+        if (store.projectFileMoved()) return {false, kProjectMoved, {}};
         const auto source = fs::canonical(store.path());
         if (!fs::is_regular_file(source)) return {false, "backups need a saved project file", {}};
         const auto directory = directoryFor(source);
@@ -1668,21 +1756,28 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
         checkSaveCancellation(stop);
         const auto target = saveDestination(output, sourceLease, collision);
         const bool firstSave = pending && pending->data_->kind == StoreSaveKind::firstSave;
+        // First Save can retire the entire temporary folder. A template must
+        // own its local recordings and freeze files before that happens.
+        const bool templateMedia = major == kSchemaMajor && copyPolicy == StoreCopyPolicy::projectTemplate;
         const bool privateFolder = firstSave && sourceFolder.filename() == pending->data_->sourcePath.stem();
         const auto targetFolder=fs::canonical(target.parent_path());
-        const auto canonicalSource=firstSave?fs::weakly_canonical(sourceFolder):fs::path{};
+        const bool networkMedia = major == kSchemaMajor && media::isProjectNetworkLocation(sourceFolder);
+        const bool stageMedia = firstSave || templateMedia || networkMedia;
+        const auto canonicalSource=stageMedia?fs::weakly_canonical(sourceFolder):fs::path{};
         const auto* previous=pending && pending->data_->previousCopy ? &*pending->data_->previousCopy : nullptr;
         if(privateFolder && localPath(targetFolder.lexically_relative(canonicalSource)))
             return {false,"choose a location outside the temporary project folder",{}};
         Stage stage(target.parent_path());const auto staged=stage.path/"project.adi";
         std::optional<UntitledMedia> mediaToMove;
-        if(firstSave && canonicalSource!=targetFolder)
-            mediaToMove.emplace(stage.path/"media",canonicalSource,targetFolder,privateFolder,
-                                collision,
+        if(stageMedia && canonicalSource!=targetFolder) {
+            mediaToMove.emplace(stage.path/"media",canonicalSource,targetFolder,privateFolder || templateMedia,
+                                templateMedia || networkMedia ? StoreFileCollision::ShareLibraryMedia : collision,
                                 previous ? &previous->publishedMedia : nullptr);
+            mediaToMove->networkOnly = !firstSave && !templateMedia;
+        }
         const bool recovering = major == kSchemaMajor && pending && pending->data_->recoveringBackup;
         bool backupImage = false;
-        std::set<std::string> changedMedia;
+        std::set<std::string> changedMedia, outsideMedia;
         {
             auto database = std::make_unique<SQLite::Database>(media::pathUtf8(staged),
                 SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
@@ -1739,7 +1834,7 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
             // relative to fs::absolute()'s spelling climbs the wrong distance.
             if (major == kSchemaMajor) {
                 changedMedia = rebaseHistory(destination, sourceFolder, media::projectFolder(destination).parent_path(),
-                                             mediaToMove ? &*mediaToMove : nullptr, stop);
+                                             mediaToMove ? &*mediaToMove : nullptr, stop, outsideMedia);
                 // Save As, a sharing copy and a session fork yield ordinary projects.
                 if (pending && pending->data_->backup)
                     stampBackupImage(destination, *pending->data_->backup);
@@ -1770,7 +1865,8 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
                 // On the file as it will be published: after the rebase, the checkpoint and the journal change.
                 if (backupImage || recovering)
                     verifyBackupMedia(destination, sourceFolder, media::projectFolder(destination).parent_path(),
-                                      linksAtSnapshot, recovering ? "the recovered project" : "the backup", stop);
+                                      linksAtSnapshot, recovering ? "the recovered project" : "the backup", stop,
+                                      mediaToMove ? &*mediaToMove : nullptr);
             }
         }
         if (verifyBackup || backupImage || recovering) {
@@ -1833,6 +1929,13 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
             warning=joinedWarning(std::move(warning),
                 "another program changed an audio file this song or its Undo history uses: "+files);
         }
+        if (!outsideMedia.empty() && !backupImage &&
+            (firstSave || kind == StoreSaveKind::saveAs || (kind == StoreSaveKind::copy && copyPolicy != StoreCopyPolicy::preserve))) {
+            std::string paths;
+            for (const auto& file : outsideMedia) paths += (paths.empty() ? "" : ", ") + file;
+            warning = joinedWarning(std::move(warning), "Used in place: " + paths +
+                                    ". Use Collect All and Save before moving the song.");
+        }
         CopyState copied{true,{},std::move(warning),result.identity};
         copied.digest=std::move(result.digest);
         copied.flushUnsupported=result.flushUnsupported;
@@ -1842,16 +1945,21 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
            media::syncPublishedDirectory(targetFolder.parent_path()))
             copied.durable=false;
         if(mediaToMove && privateFolder)
-            for(const auto& [relative,move]:mediaToMove->sources)
-                if(move.identity)copied.originalMedia.emplace(relative,CopyState::OriginalMedia{*move.identity,move.hash});
+            for(const auto& [key,move]:mediaToMove->sources)
+                if(const auto* relative=std::get_if<fs::path>(&key); relative && move.identity)
+                    copied.originalMedia.emplace(*relative,CopyState::OriginalMedia{*move.identity,move.hash});
         if(mediaToMove) {
             for(const auto& file:mediaToMove->published)
                 if(file.identity)copied.publishedMedia.emplace(file.path,*file.identity);
             for(const auto& [relative,move]:mediaToMove->sources){
                 (void)relative;
                 if(move.reused){
-                    copied.publishedMedia.emplace(targetFolder/move.destination,move.reused->target.identity);
-                    copied.durable=copied.durable && previous && previous->durable;
+                    const auto destination = targetFolder / move.destination;
+                    copied.publishedMedia.emplace(destination, move.reused->target.identity);
+                    if (previous && previous->publishedMedia.contains(destination))
+                        copied.durable = copied.durable && previous->durable;
+                    else if (mediaToMove->collision != StoreFileCollision::ShareLibraryMedia)
+                        copied.durable = false;
                 }
             }
         }
@@ -2057,6 +2165,23 @@ namespace adi {
 // with the usual collision and rollback rules.
 StoreFileResult library::save(const Item &item, const std::filesystem::path &destination) {
     try {
+        // The open song reports its folder with links resolved, the chosen
+        // destination may not (/var is a link to /private/var on a Mac).
+        const auto physical = [](const fs::path &folder) {
+            std::error_code ec;
+            auto resolved = fs::weakly_canonical(folder, ec);
+            return ec ? folder.lexically_normal() : resolved;
+        };
+        const auto inSourceFolder = [&] {
+            return localPath(destination.lexically_relative(item.folder)) ||
+                   localPath((physical(destination.parent_path()) / destination.filename())
+                                 .lexically_relative(physical(item.folder)));
+        };
+        const auto moved = [&] {
+            return !item.sourceProject.empty() && inSourceFolder() &&
+                   (!item.sourceIdentity || !pathHasIdentity(item.sourceProject, *item.sourceIdentity));
+        };
+        if (moved()) return {false, kProjectMoved, {}};
         const Stage stage(destination.parent_path());
         StoreError error{};
         auto project = Store::create(stage.path / "library.adi", error);
@@ -2067,15 +2192,31 @@ StoreFileResult library::save(const Item &item, const std::filesystem::path &des
             title.bind(1, media::pathUtf8(destination.stem()));
             title.exec();
         }
-        const auto result = commit(*project, prepare(*project, item), Actor::User);
+        // Collect below owns the copy and its portable library filename.
+        const auto result = commit(*project, prepare(*project, item, 0, 0, 0, 48000., false), Actor::User);
         if (!result.ok)
             return {false, result.error, {}};
         const auto collected = project->collectAllAndSave();
         if (!collected.ok)
             return collected;
+        if (moved()) return {false, kProjectMoved, {}};
         return project->saveUntitledAs(destination, StoreFileCollision::ShareLibraryMedia);
     } catch (const std::exception &e) {
         return {false, e.what(), {}};
+    }
+}
+bool Store::projectFileMoved() const noexcept {
+    if (!db_ || closed_) return true;
+    int moved = 0;
+    if (sqlite3_file_control(db_->getHandle(), "main", SQLITE_FCNTL_HAS_MOVED, &moved) == SQLITE_OK && moved)
+        return true;
+    if (!fileLease_) return false;
+    try {
+        const auto* name = sqlite3_db_filename(db_->getHandle(), "main");
+        return !name || !*name || !pathHasIdentity(media::pathFromUtf8(name), fileLease_->identity()) ||
+               !pathHasIdentity(fileLease_->path(), fileLease_->identity());
+    } catch (...) {
+        return true;
     }
 }
 StoreFileResult Store::collectAllAndSave() {
@@ -2084,6 +2225,7 @@ StoreFileResult Store::collectAllAndSave() {
     try {
         if(closed_ || !db_)return {false,"project is closed",{}};
         if(readOnly_ || major_!=kSchemaMajor)return {false,"project is read-only or unsupported",{}};
+        if(projectFileMoved())return {false,kProjectMoved,{}};
         if(!sqlite3_get_autocommit(db_->getHandle()) || sqlite3_next_stmt(db_->getHandle(),nullptr))
             return {false,"finish database transactions and statements before collecting",{}};
         if(db_->execAndGet("SELECT count(*) FROM media_files WHERE embedded<>0").getInt64()!=0 ||
@@ -2110,6 +2252,7 @@ StoreFileResult Store::collectAllAndSave() {
             std::string original;
         };
         std::vector<Source> sources;
+        std::map<std::string,std::string> locations;
         // Resolve before publishing any new basename that a later source
         // might otherwise pick up through resolveMedia's audio/ fallback.
         for (const auto& [hash, rows] : candidates) {
@@ -2118,17 +2261,25 @@ StoreFileResult Store::collectAllAndSave() {
             std::string original;
             for (const auto& row : rows) {
                 if (original.empty()) original = row.at("orig_name").get<std::string>();
-                source = media::resolveMedia(folder, row, error);
-                if (!source.empty()) break;
+                const auto candidate = media::resolveMedia(folder, row, error);
+                if (candidate.empty()) continue;
+                if (source.empty()) source = candidate;
+                // A relink's inverse can point outside even though a later
+                // capture already owns this digest. Prefer the owned file.
+                if (const auto rel = media::ownedSampleRelative(folder, candidate, hash)) {
+                    locations[hash] = media::pathUtf8(*rel);
+                    break;
+                }
             }
+            if (locations.contains(hash)) continue;
             if (source.empty()) throw std::runtime_error(error);
             if (original.empty()) original = media::pathUtf8(source.filename());
             sources.push_back({hash, std::move(source), std::move(original)});
         }
-        std::map<std::string,std::string> locations;
         if(!sources.empty()) {
             if(fs::is_symlink(fs::symlink_status(audio)))throw std::runtime_error("audio/ must not be a symlink");
-            fs::create_directories(audio);
+            if(projectFileMoved())throw std::runtime_error(kProjectMoved);
+            fs::create_directory(audio);
             CollectionNames names;
             for (const auto& item : fs::directory_iterator(audio)) {
                 const auto [found, inserted] = names.try_emplace(collectionNameKey(item.path().filename()), item.path());
@@ -2147,6 +2298,7 @@ StoreFileResult Store::collectAllAndSave() {
             if(paths.contains("embedded"))paths["embedded"]=0;
             return paths!=before;
         },true);
+        if(projectFileMoved())throw std::runtime_error(kProjectMoved);
         db_->exec("COMMIT");transaction.committed=true;files.committed=true;
         const auto status=sqlite3_wal_checkpoint_v2(db_->getHandle(),nullptr,SQLITE_CHECKPOINT_PASSIVE,nullptr,nullptr);
         return {true,{},status==SQLITE_OK?std::string{}:std::string("collection saved; WAL checkpoint is pending")};

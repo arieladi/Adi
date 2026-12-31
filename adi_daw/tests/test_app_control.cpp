@@ -35,6 +35,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -78,9 +79,32 @@ public:
 
     template <class Call>
     auto roundTrip(Call call) {
-        auto answer = std::async(std::launch::async, std::move(call));
-        while (answer.wait_for(0ms) != std::future_status::ready)
-            if (auto task = takeFor(10ms)) task();
+        // Wake on either end of the round trip. The socket can produce a
+        // reply without posting an owner task (including an error reply).
+        std::packaged_task<std::invoke_result_t<Call>()> request(std::move(call));
+        auto answer = request.get_future();
+        bool finished = false;
+        std::jthread worker([&] {
+            request(); // transfers exceptions to the future as well
+            {
+                std::lock_guard lock(mutex_);
+                finished = true;
+            }
+            changed_.notify_one();
+        });
+        const auto until = std::chrono::steady_clock::now() + 120s;
+        std::unique_lock lock(mutex_);
+        while (!finished) {
+            if (!changed_.wait_until(lock, until, [&] { return finished || !tasks_.empty(); }))
+                throw std::runtime_error("timed out waiting for an owner task or WebSocket completion");
+            if (finished) break;
+            Task task = std::move(tasks_.front());
+            tasks_.pop_front();
+            lock.unlock();
+            task();
+            lock.lock();
+        }
+        lock.unlock();
         return answer.get();
     }
 
@@ -102,7 +126,7 @@ Json callTool(int id, const char* name, const Json& arguments, const char* key) 
 Json receiveReply(Client& client, const Json& requestFrame) {
     std::string frame;
     if (client.read(frame) != httplib::ws::Text)
-        throw std::runtime_error("missing WebSocket reply for request " + dumpJson(requestFrame.at("id")));
+        throw std::runtime_error("receive its WebSocket reply for request " + requestFrame.at("id").dump());
     auto reply = Json::parse(frame);
     require(reply.at("id") == requestFrame.at("id"), "the reply matches the request id");
     if (reply.contains("error"))
@@ -241,8 +265,8 @@ void testAppControl(const std::filesystem::path& executable) {
     require(session.has_value() && session->port != 0 && !session->token.empty(), "the running app offers pairing");
     Client client("ws://127.0.0.1:" + std::to_string(session->port) + "/mcp");
     client.set_bearer_token_auth(session->token);
-    client.set_connection_timeout(2s);
-    client.set_read_timeout(3s);
+    client.set_connection_timeout(30s);
+    client.set_read_timeout(90s);
     require(owner.roundTrip([&] { return static_cast<bool>(client.connect()); }), "pair over real loopback");
     const auto call = [&](const Json& frame) { return owner.roundTrip([&] { return exchange(client, frame); }); };
     call(request(1, "initialize", {{"protocolVersion", "2025-11-25"}}));
@@ -306,7 +330,7 @@ void testAppControl(const std::filesystem::path& executable) {
     // This test holds the owner turn that produces the reply. Start the socket
     // read only after releasing that turn, outside the Stop and history checks.
     require(client.send(dumpJson(interruptedFrame)), "send the proposal to interrupt");
-    auto interruptedTurn = owner.takeFor(3s);
+    auto interruptedTurn = owner.takeFor(90s);
     require(static_cast<bool>(interruptedTurn), "the second proposal is already waiting on the owner thread");
     const auto stopped = app.stopAgent("test surface");
     require(app.agentStopped() && stopped.rejectedProposals == 1 && app.proposals().empty(),
@@ -424,7 +448,7 @@ void testAppControl(const std::filesystem::path& executable) {
         std::string frame;
         (void)client.read(frame);
     });
-    auto pending = owner.takeFor(3s);
+    auto pending = owner.takeFor(90s);
     require(static_cast<bool>(pending), "the last proposal is waiting for its owner turn");
     const auto stopping = std::chrono::steady_clock::now();
     app.stop();

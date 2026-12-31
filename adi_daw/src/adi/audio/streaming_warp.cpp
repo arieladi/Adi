@@ -361,7 +361,9 @@ void StreamingWarp::sincFrame(WarpStreamInput input, double source, double cutof
     const auto weightAt = [&](std::int64_t frameAt) {
         const double distance = std::abs(source - static_cast<double>(frameAt));
         const double phase = distance * cutoff * sincPhases;
-        const auto index = static_cast<std::size_t>(phase);
+        // The table spans at most 144 * 256 phases. Keep both conversions
+        // in signed range, even on targets without unsigned FP conversions.
+        const auto index = static_cast<int>(phase);
         const double a = sinc_[index];
         const double b = sinc_[index + 1];
         double weight = a + (b - a) * (phase - static_cast<double>(index));
@@ -384,11 +386,29 @@ void StreamingWarp::sincFrame(WarpStreamInput input, double source, double cutof
         if (run.frames != 0) {
             const auto count = std::min(static_cast<std::int64_t>(run.frames), last - inputFrame + 1);
             if (const auto* pcm = run.data) {
-                for (std::int64_t i = 0; i < count; ++i, pcm += channels_) {
-                    const auto weight = weightAt(inputFrame + i);
-                    if (capped) weightSum += weight;
-                    for (std::uint16_t channel = 0; channel < output.size(); ++channel)
-                        mix[channel] += finiteSample(pcm[channel]) * weight;
+                // Hold the usual mono/stereo sums in registers for a whole
+                // page run. Preserve the tap order even across page boundaries.
+                if (!capped && channels_ == 1 && output.size() == 1) {
+                    double mono = mix[0];
+                    for (std::int64_t i = 0; i < count; ++i)
+                        mono += finiteSample(pcm[i]) * weightAt(inputFrame + i);
+                    mix[0] = mono;
+                } else if (!capped && channels_ == 2 && output.size() == 2) {
+                    double left = mix[0], right = mix[1];
+                    for (std::int64_t i = 0; i < count; ++i, pcm += 2) {
+                        const auto weight = weightAt(inputFrame + i);
+                        left += finiteSample(pcm[0]) * weight;
+                        right += finiteSample(pcm[1]) * weight;
+                    }
+                    mix[0] = left;
+                    mix[1] = right;
+                } else {
+                    for (std::int64_t i = 0; i < count; ++i, pcm += channels_) {
+                        const auto weight = weightAt(inputFrame + i);
+                        if (capped) weightSum += weight;
+                        for (std::uint16_t channel = 0; channel < output.size(); ++channel)
+                            mix[channel] += finiteSample(pcm[channel]) * weight;
+                    }
                 }
             } else if (capped) {
                 for (std::int64_t i = 0; i < count; ++i)

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // ADR-0102: synthetic callback timing, without an audio device or platform API.
 // Build Release with ADI_BUILD_BENCHMARKS=ON; run --self-test before measuring.
+#include "benchmark_blocks.hpp"
 #include "adi/dsp/loudness.hpp"
 #include "adi/engine/graph.hpp"
 #include "adi/audio/io_audit.hpp"
@@ -29,23 +30,7 @@ using namespace adi::engine;
 constexpr double kRate = 48000.0;
 constexpr std::size_t kWarmup = 32;
 
-struct Summary {
-    double p50, p99, maximum;
-    std::size_t deadlineMisses;
-};
-
-Summary summarize(std::vector<double> times, double deadline) {
-    if (times.empty()) throw std::runtime_error("no measured callbacks");
-    std::sort(times.begin(), times.end());
-    const auto percentile = [&](std::size_t percent) {
-        // Nearest rank; even a single observation has a well-defined rank.
-        const std::size_t rank = (times.size() * percent + 99) / 100;
-        return times[rank - 1];
-    };
-    return {percentile(50), percentile(99), times.back(),
-            static_cast<std::size_t>(std::count_if(times.begin(), times.end(),
-                [deadline](double value) { return value > deadline; }))};
-}
+using adi::bench::summarize;
 
 // Only valid for the unsegmented, event-free breakdown fixtures. Node bodies
 // are measurable here; suspended Graph::runNode time is NOT exposed by Node.
@@ -385,10 +370,16 @@ bool measureLoudness(std::size_t channels, std::int32_t frames, std::size_t iter
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 1 && (std::string_view(argv[1]) == "--playback" ||
+                     std::string_view(argv[1]) == "--render-songs"))
+        return adi::bench::playback(argc, argv);
     std::size_t iterations = 1000;
     if (argc == 2 && std::string_view(argv[1]) == "--self-test") return selfTest() ? 0 : 1;
     if (argc == 2 && std::string_view(argv[1]) == "--help") {
         std::puts("adi_block_benchmark [--iterations N] [--breakdown] [--precision 32|64] [--workers 0..16] [--parallel-min-frames 1..4096] [--parallel-min-nodes 2..65536] | --self-test\n"
+                  "adi_block_benchmark --playback [--case NAME] [--tracks 10|50|200] [--rate 44100|48000|96000] [--frames 32|128|512] [--iterations N]\n"
+                  "  Cases: plain, beats, tones, texture, re-pitch, complex, complexPro, short, midi, automation.\n"
+                  "adi_block_benchmark --render-songs NEW_FILE (200 seeded stereo renders for byte comparison)\n"
                   "adi_block_benchmark --empty-project [--iterations N]\n"
                   "--empty-project measures factory New in 32-bit stereo at 64 and 128 frames, with Pd enabled.\n"
                   "N: 1..1000000, default 1000; 32 warmup callbacks per row.\n"
