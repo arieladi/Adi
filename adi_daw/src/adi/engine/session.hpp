@@ -141,8 +141,9 @@ struct SessionSpec {
     /// Owner-prepared fixed-tempo Session audio. Each Session owns its driver
     /// state. Isolated renders bypass this optional performance input.
     std::shared_ptr<const LaunchAudioProject> launchAudio = {};
-    /// Manual overrides captured when the user starts an offline render.
-    std::set<std::int64_t> overriddenAutomationLanes{};
+    /// Immutable snapshot taken when a render starts. A by-value set can allocate
+    /// even when empty on Windows, before load can reject a callback thread.
+    std::shared_ptr<const std::set<std::int64_t>> overriddenAutomationLanes{};
 };
 
 /// What a loader is asked for: the row, the identity it names, and the format
@@ -556,7 +557,8 @@ public:
     void copyRenderSettingsTo(SessionSpec& target) const {
         target.precision = graph_.precision();
         target.delayCompensation = graph_.delayCompensation();
-        target.overriddenAutomationLanes = overridden_;
+        target.overriddenAutomationLanes = overridden_.empty() ? nullptr
+            : std::make_shared<const std::set<std::int64_t>>(overridden_);
     }
     [[nodiscard]] const Stats& stats() const noexcept { return stats_; }
     [[nodiscard]] const std::string& error() const noexcept { return error_; }
