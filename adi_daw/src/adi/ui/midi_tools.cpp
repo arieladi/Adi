@@ -63,7 +63,8 @@ NoteEdit shape(const ClipDetails& clip, const Shaper& settings, const std::vecto
     }
     auto span = range(clip, selection);
     auto notes = note_edits_detail::pick(clip, selected);
-    if (!selection && !selected.empty()) {
+    // An explicit note selection defines both the targets and the envelope span.
+    if (!selected.empty()) {
         if (notes.empty()) return edit;
         span = {notes.front()->startTicks, notes.front()->startTicks};
         for (const auto* note : notes) {

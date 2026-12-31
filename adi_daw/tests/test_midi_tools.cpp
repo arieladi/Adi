@@ -100,6 +100,10 @@ void tools() {
     const auto limited = transform({clip.notes[2].id});
     check(limited.image && limited.image->notes[2].velocity == 77 && limited.image->notes[0].velocity == 88,
           "select just one note and repreview from the original");
+    const auto both = transform({clip.notes[0].id}, std::pair{beat, 2 * beat});
+    check(both.image && both.image->notes[0].velocity == 77 && both.image->notes[1].velocity == 88 &&
+          both.image->notes[2].velocity == 88,
+          "SC-774: an explicit note selection limits Velocity Shaper inside a wider time selection");
     const auto timed = transform({}, std::pair{beat, 2 * beat});
     check(timed.image && timed.image->notes[0].velocity == 77 && timed.image->notes[2].velocity == 88,
           "time selection uses clip source time and an exclusive end");

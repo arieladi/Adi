@@ -23059,7 +23059,11 @@ void clipViewNoteGrid(AppCommands &commands, const std::filesystem::path &dir) {
                 check(entry->keyPressed(juce::KeyPress(juce::KeyPress::returnKey)) && amount->getValue() == 50.,
                       "Enter commits Quantize Amount in percent");
             }
+            panel.quantizeSwing = 50;
             ok->onClick();
+            check(note(20).durationTicks == beat - 3 * step / 8 && panel.quantizeSwing == 50,
+                  "SC-774: Quantize Settings uses a straight grid and preserves Swing in Functions");
+            panel.quantizeSwing = 0;
             check(note(20).startTicks == original.startTicks && note(20).durationTicks == beat - 3 * step / 8 &&
                       note(drawn).startTicks == other.startTicks && note(drawn).durationTicks == other.durationTicks &&
                       root.undoTitle(false) == "Undo Quantize Notes",
@@ -23073,13 +23077,30 @@ void clipViewNoteGrid(AppCommands &commands, const std::filesystem::path &dir) {
     panel.quantizeEnds = false;
     panel.quantizeAmount = 100;
     panel.chooseQuantize(1);
-    bool arrangementSettings = false;
-    panel.onQuantizeSettings = [&](std::unique_ptr<juce::Component>) { arrangementSettings = true; };
-    check(!root.noteEditorHasContext() && commands.key(quantizeSettingsKey, root) && arrangementSettings,
-          "SC-229: the Settings shortcut is active with an Arrangement MIDI clip selected");
-    panel.onQuantizeSettings = {};
     root.arrangement.geometry.grid.fixed = true;
     root.arrangement.geometry.grid.fixedQuarters = .25;
+    quantizeDialog.reset();
+    panel.quantizeSwing = 50;
+    panel.onQuantizeSettings = [&](std::unique_ptr<juce::Component> content) { quantizeDialog = std::move(content); };
+    check(!root.noteEditorHasContext() && commands.key(quantizeSettingsKey, root) && quantizeDialog,
+          "SC-229: the Settings shortcut is active with an Arrangement MIDI clip selected");
+    panel.onQuantizeSettings = {};
+    if (quantizeDialog) {
+        juce::TextButton *acceptSettings = nullptr;
+        for (auto *child : quantizeDialog->getChildren())
+            if (auto *button = dynamic_cast<juce::TextButton *>(child); button && button->getButtonText() == "OK")
+                acceptSettings = button;
+        if (acceptSettings)
+            acceptSettings->onClick();
+        root.frame();
+        check(acceptSettings && note(20).startTicks == window.toSource(2 * beat + step) && panel.quantizeSwing == 50,
+              "SC-774: the Arrangement dialog also ignores hidden Swing without resetting it");
+        if (root.undoTitle(false) == "Undo Quantize Notes") {
+            check(root.command(C::Undo), "SC-774: undo the Arrangement dialog");
+            root.frame();
+        }
+    }
+    panel.quantizeSwing = 0;
     const bool quantizedInArrangement = root.canQuantizeArrangement() && commands.key(key('u'), root);
     root.frame();
     check(quantizedInArrangement && note(20).startTicks == window.toSource(2 * beat + step),
@@ -24269,14 +24290,38 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
         };
         check(divisionsAre({"1/16", "1/8", "Grid"}), "SC-243: Shaper divisions");
         if (!tools) return;
+        const auto toolPicture = [&](const char *name) {
+            const auto folder = juce::SystemStats::getEnvironmentVariable("ADI_UI_PARITY", {});
+            if (folder.isEmpty()) return;
+            const auto shot = tools->createComponentSnapshot(tools->getLocalBounds(), true, 2.f, juce::SoftwareImageType{});
+            auto stream = juce::File(folder).getChildFile(name).createOutputStream();
+            check(stream && juce::PNGImageFormat{}.writeImageToStream(shot, *stream), "SC-774: MIDI tool picture");
+        };
         ed.select({1});
         {
             const auto plot = tools->graph();
             const auto left = plot.getTopLeft().toFloat();
             const auto bottom = plot.getBottomLeft().toFloat();
-            const auto mid = plot.getCentre().toFloat();
+            const auto mid = plot.getCentre().toFloat().withY(bottom.y);
             const auto &shape = commands.velocityShaper;
             const auto original = shape;
+            const auto above = mid.withY(left.y);
+            tools->mouseDown(pressAt(*tools, above, juce::ModifierKeys::rightButtonModifier));
+            check(shape == original && !tools->image(),
+                  "SC-774: right-clicking above a Shaper point does not delete it");
+            tools->cancel();
+            tools->reset.onClick();
+            const auto nearX = above.translated(2.f, 0.f);
+            tools->mouseDown(pressAt(*tools, nearX));
+            tools->mouseUp(pressAt(*tools, nearX));
+            toolPicture("adi-shaper-near.png");
+            check(shape.points.size() == original.points.size() + 1 && shape.points[3] == original.points[3] &&
+                      shape.points[4].value == 1. && shape.points[4].time > shape.points[3].time,
+                  "SC-774: a click close in time but far in velocity adds a distinct Shaper point");
+            tools->mouseDown(pressAt(*tools, nearX, juce::ModifierKeys::rightButtonModifier));
+            check(shape == original, "SC-774: a right-click removes only the point under the cursor");
+            tools->cancel();
+            tools->reset.onClick();
             tools->mouseDown(pressAt(*tools, left));
             tools->mouseUp(dragAt(*tools, left, bottom));
             check(shape.points.front().time == 0. && shape.points.front().value == 0. &&
@@ -24301,9 +24346,13 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
             tools->mouseUp(pressAt(*tools, bottom));
             check(shape == released, "SC-243: a second release cannot move a finished Shaper point");
             for (const bool undo : {false, true}) {
+                // The preceding drag left the endpoint at the bottom. Start each case on the visible handle.
+                tools->cancel();
+                tools->reset.onClick();
                 tools->mouseDown(pressAt(*tools, left));
                 tools->mouseDrag(dragAt(*tools, left, bottom));
-                const bool shown = tools->image() != nullptr;
+                const bool shown = tools->image() && shape.points.size() == original.points.size() &&
+                                   shape.points.front().value == 0. && note(1).velocity == shape.low;
                 check(shown && (undo ? root.command(AppCommands::Undo)
                                      : tools->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey))) &&
                           !tools->image(),
@@ -24311,10 +24360,10 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
                 tools->mouseUp(dragAt(*tools, left, bottom));
                 check(!tools->image() && note(1).velocity == 100 && head() == before,
                       "SC-243: letting go after Escape or Undo leaves the old velocities");
-                tools->mouseDown(pressAt(*tools, left));
+                tools->mouseDown(pressAt(*tools, bottom));
                 tools->cancel();
-                tools->mouseDrag(dragAt(*tools, left, mid));
-                tools->mouseUp(dragAt(*tools, left, mid));
+                tools->mouseDrag(dragAt(*tools, bottom, mid));
+                tools->mouseUp(dragAt(*tools, bottom, mid));
                 check(!tools->image() && head() == before, "SC-243: a cancelled Shaper drag has ended");
             }
             tools->cancel();
@@ -24328,6 +24377,21 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
         });
         check(!tools->image() && note(1).velocity == 100 && head() == before,
               "a released Shaper field cannot recreate a cancelled note preview");
+        tools->high.setValue(61, juce::sendNotificationSync);
+        toolPicture("adi-shaper-preview.png");
+        check(tools->image() && note(1).velocity == 61, "SC-774: a Shaper preview is live before Reset");
+        tools->reset.onClick();
+        toolPicture("adi-shaper-reset.png");
+        check(!tools->image() && note(1).velocity == 100 && !tools->reset.isEnabled(),
+              "SC-774: Reset discards the preview as well as restoring the controls");
+        tools->finish();
+        root.frame();
+        check(head() == before && note(1).velocity == 100, "SC-774: leaving after Reset never applies the defaults");
+        if (head() != before) {
+            root.command(AppCommands::Undo);
+            root.frame();
+        }
+        ed.select({1});
         check(root.submitEdit("track.rename", {{"id", 1}, {"name", "MyLead"}}, "Rename Track"), "edit before Auto Apply");
         root.frame();
         const auto renamed = head();
@@ -24340,6 +24404,15 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
         root.frame();
         ed.select({1});
         const auto storedVelocity = [&] { return engine::readClipDetails(*store, 11).clip->notes.front().velocity; };
+        tools->high.setValue(54, juce::sendNotificationSync);
+        check(tools->image() && root.command(AppCommands::Undo) && !tools->image() &&
+                  head() == before && storedVelocity() == 100 && root.command(AppCommands::Redo) &&
+                  head() == renamed && undoIs("Rename Track", 1),
+              "SC-774: Undo cancels the uncommitted preview and Redo still restores the rename");
+        if (head() == renamed)
+            root.command(AppCommands::Undo);
+        root.frame();
+        ed.select({1});
         tools->high.setValue(56, juce::sendNotificationSync);
         check(root.command(AppCommands::PlayStop) && mailbox.desiredPlaying() && !tools->image() &&
               storedVelocity() == 56 && undoIs("Velocity Shaper", 1), "Play uses the Auto Apply notes");
@@ -24470,7 +24543,13 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
                 check(head() == before && !tools->image(), "SC-243: one edit on mouse return");
             }
         }
+        tools->offset.setValue(4, juce::sendNotificationSync);
+        check(tools->image(), "SC-774: a Euclidean pattern is pending before Reset");
         tools->reset.onClick();
+        toolPicture("adi-rhythm-reset.png");
+        check(!tools->image() && head() == before && panel.details()->notes.size() == 3,
+              "SC-774: generator Reset also leaves the original clip untouched");
+        tools->cancel();
         tools->voices.onClick();
         for (std::size_t i = 0; i < tools->pitch.size(); ++i) {
             test::escapeSliders(*store, nullptr, check, {

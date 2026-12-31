@@ -663,11 +663,12 @@ void NoteEditor::zoomBack() {
     panel.repaint(panel.gridBox());
     repaint();
 }
-bool NoteEditor::quantize() {
+bool NoteEditor::quantize() { return quantize(panel.quantizeSettings()); }
+bool NoteEditor::quantize(QuantizeSettings settings) {
     const auto grid = panel.quantizeGrid();
     return commit(across([&](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
         // The grid's lines stand in the song; in the clip's own time one of them is the song's start.
-        return quantizeNotes(of, ids, grid, ClipWindow::of(of).toSource(0), panel.quantizeSettings());
+        return quantizeNotes(of, ids, grid, ClipWindow::of(of).toSource(0), settings);
     }));
 }
 bool NoteEditor::splitOrChop() {
@@ -5925,7 +5926,7 @@ class QuantizeDialogContent final : public juce::Component {
     juce::TextButton cancel_{"Cancel"}, ok_{"OK"};
 };
 } // namespace
-bool ClipViewPanel::showQuantizeSettings(std::function<bool()> apply) {
+bool ClipViewPanel::showQuantizeSettings(std::function<bool(QuantizeSettings)> apply) {
     if (!onQuantizeSettings && !root.getPeer())
         return false;
     if (auto *existing = quantizeDialog_.getComponent()) {
@@ -5943,10 +5944,13 @@ bool ClipViewPanel::showQuantizeSettings(std::function<bool()> apply) {
         safe->quantizeEnds = ends;
         safe->quantizeAmount = amount;
         safe->chooseQuantize(grid);
+        // Swing belongs to Functions. The dialog has no Swing control.
+        auto settings = safe->quantizeSettings();
+        settings.swing = 0;
         if (apply)
-            apply();
+            apply(settings);
         else
-            safe->notes.quantize();
+            safe->notes.quantize(settings);
     });
     if (onQuantizeSettings) {
         onQuantizeSettings(std::move(content));
