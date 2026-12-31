@@ -611,6 +611,19 @@ bool transientRename(const std::error_code& error) noexcept {
     (void)error;return false;
 #endif
 }
+bool transientLease(const std::error_code& error) noexcept {
+    if (error == std::errc::resource_unavailable_try_again ||
+        error == std::errc::operation_would_block ||
+        error == std::errc::device_or_resource_busy ||
+        error == std::errc::state_not_recoverable)
+        return true;
+#if defined(_WIN32)
+    return error.category() == std::system_category() &&
+           (error.value() == ERROR_LOCK_VIOLATION || error.value() == ERROR_SHARING_VIOLATION);
+#else
+    return false;
+#endif
+}
 bool unsupportedRename(const std::error_code& error) noexcept {
     if (error == std::errc::operation_not_supported || error == std::errc::invalid_argument ||
         error == std::errc::function_not_supported) return true;
@@ -1030,7 +1043,11 @@ PublishResult replaceFile(const fs::path& selectedSource,const fs::path& selecte
             if(!absent){
                 if(!fs::is_regular_file(status))return {PublishStatus::failed,false,"destination is not a regular file"};
                 lease=ProjectFileLease::openExclusive(target,error);
-                if(!lease)return {PublishStatus::failed,false,"destination is in use or inaccessible: "+error.message()};
+                if(!lease){
+                    PublishResult failed{PublishStatus::failed,false,"destination is in use or inaccessible: "+error.message()};
+                    failed.busy=transientLease(error);
+                    return failed;
+                }
                 if(hooks.expectedTarget && lease->identity()!=*hooks.expectedTarget)
                     return {PublishStatus::failed,false,"destination identity changed since preflight"};
                 if(lease->identity()==*sourceId)return {PublishStatus::failed,false,"source and destination identify the same file"};
@@ -1061,7 +1078,11 @@ PublishResult replaceFile(const fs::path& selectedSource,const fs::path& selecte
                         }
                     }
                     const auto current=identityAt(target,error);
-                    if(!current || *current!=lease->identity())return {PublishStatus::failed,false,"destination changed during replacement"};
+                    if(!current || *current!=lease->identity()){
+                        PublishResult failed{PublishStatus::failed,false,"destination changed during replacement"};
+                        failed.busy=current.has_value() || error==std::errc::no_such_file_or_directory || transientLease(error);
+                        return failed;
+                    }
                     if(hooks.stop.stop_requested())return {PublishStatus::cancelled,false,{}};
                     error=hooks.rename?hooks.rename(source,target):renameReplacing(source,target);
                     const bool retry=error && (hooks.retryable?hooks.retryable(error):transientRename(error));
