@@ -558,7 +558,9 @@ void OneShot::event(const engine::Event &e, const Sample *s,
         const bool controller = e.type == engine::EventType::Controller && e.channel < 16 && std::isfinite(e.value);
         const bool allOff = controller && (e.paramId == 120 || e.paramId == 123);
         const auto members = allOff && mpeAllowed_
-            ? static_cast<std::uint16_t>(effectiveAnyMasterMembers(e.channel) | e.dim)
+            ? effectiveMasterMask(e.channel,
+                                  static_cast<std::uint16_t>(effectiveAnyMasterMembers(e.channel) |
+                                                             (e.dim & ~(1u << e.channel))))
             : std::uint16_t{0};
         const bool resize = controller && e.paramId == 6 && (e.channel == 0 || e.channel == 15) &&
                             midiChannels_[e.channel].rpnMsb == 0 && midiChannels_[e.channel].rpnLsb == 6;

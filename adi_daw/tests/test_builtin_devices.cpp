@@ -2408,6 +2408,38 @@ void instrumentMpeMasterControls(DeviceInstance& source,const std::filesystem::p
         dual->process(io);
         io.events={};dual->process(io);
         check(peak(0,64)>.05,"Dual Zone MCM: Upper master ch 15 sustains Upper member ch 14");
+        // A stale Lower Zone tag on CC120/CC123 must honour MCM boundaries and never cut Upper Zone members.
+        for(const std::uint32_t cc:{123u,120u}) {
+            auto dualPanic=load("org.adidaw.builtin.oneshot");
+            check(configureShot(*dualPanic),"configure Dual Zone MCM panic isolation");
+            io.events={mcm.data(),static_cast<std::int32_t>(mcm.size())};
+            dualPanic->process(io);
+            const Event upperOn{0,EventType::NoteOn,14,60,65u + cc,0,1};
+            io.events={&upperOn,1};dualPanic->process(io);
+            const Event staleLowerPanic{0,EventType::Controller,0,0xFFFEu,0,cc,0};
+            io.events={&staleLowerPanic,1};dualPanic->process(io);
+            io.events={};dualPanic->process(io);
+            check(peak(0,64)>.05,
+                  cc==120u ? "Dual Zone MCM: stale-tagged Lower master CC120 spares Upper member ch 14"
+                           : "Dual Zone MCM: stale-tagged Lower master CC123 spares Upper member ch 14");
+        }
+        const Event memberPanic{0,EventType::Controller,1,0xFFFEu,0,120,0};
+        io.events={&memberPanic,1};dual->process(io);
+        io.events={};dual->process(io);
+        check(peak(0,64)>.05,"A tagged CC120 from a member channel has no master privileges");
+        // Explicitly disabling Lower Zone (MCM count 0) must also block a stale-tagged ch 0 panic.
+        auto disabledLower=load("org.adidaw.builtin.oneshot");
+        check(configureShot(*disabledLower),"configure disabled Lower Zone MCM panic isolation");
+        const std::array<Event,4> disableLower{{{0,EventType::Controller,0,0,0,101,0.0},
+                                                {0,EventType::Controller,0,0,0,100,6.0/127.0},
+                                                {0,EventType::Controller,0,0,0,6,0.0},
+                                                {0,EventType::NoteOn,1,60,66,0,1}}};
+        io.events={disableLower.data(),static_cast<std::int32_t>(disableLower.size())};
+        disabledLower->process(io);
+        const Event staleOff{0,EventType::Controller,0,0xFFFEu,0,120,0};
+        io.events={&staleOff,1};disabledLower->process(io);
+        io.events={};disabledLower->process(io);
+        check(peak(0,64)>.05,"Disabled Lower Zone MCM blocks stale-tagged ch 0 CC120 from cutting ch 1");
     }
     // 7. Plain route blocks tagged MPE master controls; mpeOutputZone() round-trips on typed-MIDI built-ins only.
     {

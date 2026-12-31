@@ -189,7 +189,7 @@ class OneShot final : public DeviceInstance {
     void noteOn(const engine::Event &, const Sample &, const std::array<double, Count> &) noexcept;
     void releaseVoice(Voice &, const std::array<double, Count> &) noexcept;
     [[nodiscard]] std::uint16_t effectiveMasterMask(std::size_t ch, std::uint16_t perControl) const noexcept {
-        if (!mpeAllowed_ || ch >= 16) return 0;
+        if (!mpeAllowed_ || (ch != 0 && ch != 15)) return 0;
         const auto &zone = midiChannels_[ch];
         if (zone.mcmDefined) return zone.mcmMembers;
         auto mask = perControl;
