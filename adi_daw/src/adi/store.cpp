@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "adi/store.hpp"
+#include "adi/freeze_fingerprint.hpp"
+#include "adi/freeze_groups.hpp"
+#include "adi/freeze_state.hpp"
 #include "adi/history_compaction.hpp"
+#include "adi/history_content.hpp"
+#include "adi/history_roots.hpp"
+#include "adi/ops.hpp"
 #include "adi/rack_auto_select.hpp"
 #include "adi/blob.hpp"
 #include "adi/builtin_catalog.hpp"
@@ -29,11 +35,15 @@
 #include <chrono>
 #include <cmath>
 #include <fstream>
+#include <functional>
 #include <map>
+#include <optional>
 #include <random>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 #if !defined(_WIN32)
 #include <unistd.h>
@@ -325,12 +335,20 @@ std::vector<std::byte> toBytes(const void* p, std::size_t n) {
     return v;
 }
 
+void shadowBuiltinTables(SQLite::Database& db);
+
 // v1 stores normalized positions. Convert all scopes and trimmed curve sources
-// together with the reference version so a second open is a no-op.
-void upgradeBuiltinRanges(SQLite::Database& db, bool readOnly) {
-    if (!db.tableExists("plugin_refs")) return;
-    SQLite::Transaction tx(db);
-    bool shadowed = false;
+// together with the reference version so a second open is a no-op. Keep frozen
+// fingerprints aligned with the equivalent v2 values and rebase incompatible
+// pre-upgrade history onto clean v2 stored baselines.
+bool upgradeLiveV1Tables(Store& store, bool readOnly) {
+    auto& db = store.db();
+    if (!db.tableExists("plugin_refs")) return false;
+    struct PendingBuiltin {
+        const BuiltinInfo* info = nullptr;
+        std::vector<std::int64_t> refs;
+    };
+    std::vector<PendingBuiltin> pending;
     for (const auto& info : builtinCatalog()) {
         if (info.oldRanges.empty()) continue;
         const std::string uid(info.uid);
@@ -338,18 +356,42 @@ void upgradeBuiltinRanges(SQLite::Database& db, bool readOnly) {
         legacy.bind(1,uid);
         std::vector<std::int64_t> refs;
         while (legacy.executeStep()) refs.push_back(legacy.getColumn(0).getInt64());
-        if (refs.empty()) continue;
-        if (readOnly && !shadowed) {
-            for (const std::string table : {"plugin_refs","plugin_params","automation_lanes","automation_data","automation_segment_ranges","macro_mappings"})
-                if (db.tableExists(table)) db.exec("CREATE TEMP TABLE " + table + " AS SELECT * FROM main." + table);
-            shadowed = true;
+        if (!refs.empty()) pending.push_back({&info, std::move(refs)});
+    }
+    if (pending.empty()) return false;
+
+    struct FrozenBefore {
+        std::int64_t trackId = 0;
+        bool subtree = false;
+        freeze::CacheMatch match = freeze::CacheMatch::SourceChanged;
+        Payload devices;
+    };
+    std::vector<FrozenBefore> frozenBefore;
+    if (db.tableExists("frozen_renders")) {
+        const auto scopes = freeze::groups(db);
+        for (const auto& row : freeze::renders(db)) {
+            FrozenBefore entry;
+            entry.trackId = row.at("track_id").get<std::int64_t>();
+            entry.subtree = scopes.contains(entry.trackId);
+            freeze::FingerprintSpec spec;
+            spec.root = entry.trackId;
+            spec.subtree = entry.subtree;
+            entry.match = freeze::cacheMatch(row, freeze::fingerprint(store, spec));
+            if (entry.match != freeze::CacheMatch::SourceChanged) {
+                entry.devices = freeze::cachedDeviceIdentities(row);
+                frozenBefore.push_back(std::move(entry));
+            }
         }
-        for (const auto ref : refs) {
+    }
+
+    if (readOnly) shadowBuiltinTables(db);
+    for (const auto& item : pending) {
+        for (const auto ref : item.refs) {
             SQLite::Statement mark(db,"UPDATE plugin_refs SET version='2' WHERE id=?");
             mark.bind(1,ref);
             mark.exec();
         }
-        for (const auto ref : refs) for (const auto& r : info.oldRanges) {
+        for (const auto ref : item.refs) for (const auto& r : item.info->oldRanges) {
             const std::string devices = " IN (SELECT id FROM devices WHERE plugin_ref_id=?1)";
             const std::string lanes = "SELECT id FROM automation_lanes WHERE owner_kind='device' AND owner_id" + devices +
                 " AND value_domain='normalized' AND param_ref NOT GLOB '*[^0-9]*' AND CAST(param_ref AS INTEGER) BETWEEN ?2 AND ?3";
@@ -399,6 +441,197 @@ void upgradeBuiltinRanges(SQLite::Database& db, bool readOnly) {
             }
         }
     }
+
+    for (const auto& entry : frozenBefore) {
+        freeze::FingerprintSpec spec;
+        spec.root = entry.trackId;
+        spec.subtree = entry.subtree;
+        const auto updated = freeze::fingerprint(store, spec);
+        if (entry.match == freeze::CacheMatch::Current) {
+            const auto blob = encodePayload(freeze::cacheIdentities(entry.devices, updated));
+            SQLite::Statement upd(db, "UPDATE frozen_renders SET fingerprint=?,identities=? WHERE track_id=?");
+            upd.bind(1, updated.hash);
+            upd.bind(2, blob.data(), static_cast<int>(blob.size()));
+            upd.bind(3, entry.trackId);
+            upd.exec();
+        } else {
+            const auto blob = encodePayload(Payload{{"version", 1},
+                                                    {"devices", entry.devices},
+                                                    {"without_clip_volume", updated.withoutVolumeHash}});
+            SQLite::Statement upd(db, "UPDATE frozen_renders SET identities=? WHERE track_id=?");
+            upd.bind(1, blob.data(), static_cast<int>(blob.size()));
+            upd.bind(2, entry.trackId);
+            upd.exec();
+        }
+    }
+    return true;
+}
+
+bool hasLegacyBuiltinRef(SQLite::Database& db) {
+    if (!db.tableExists("plugin_refs")) return false;
+    for (const auto& info : builtinCatalog()) {
+        if (info.oldRanges.empty()) continue;
+        SQLite::Statement legacy(db, "SELECT 1 FROM plugin_refs WHERE format='internal' AND uid=? AND version IN ('','1') LIMIT 1");
+        legacy.bind(1, std::string(info.uid));
+        if (legacy.executeStep()) return true;
+    }
+    return false;
+}
+
+// Every saved point is read against the original log. Keep only the content
+// hashes between points, even when many snapshots name different large states.
+std::string upgradedContent(Store& store, Payload state) {
+    auto& db = store.db();
+    const bool deferred = db.execAndGet("PRAGMA defer_foreign_keys").getInt() != 0;
+    const auto restore = [&] {
+        db.exec("ROLLBACK TO adi_v1_upgrade_anchor");
+        db.exec("RELEASE adi_v1_upgrade_anchor");
+        if (!deferred) db.exec("PRAGMA defer_foreign_keys=OFF");
+    };
+    db.exec("SAVEPOINT adi_v1_upgrade_anchor");
+    try {
+        history_detail::installCheckpoint(store, state, true);
+        if (upgradeLiveV1Tables(store, false)) {
+            const bool hasRange = state.contains("loop_range");
+            state = history_detail::checkpointState(store);
+            if (!hasRange) state.erase("loop_range");
+        }
+    } catch (...) {
+        restore();
+        throw;
+    }
+    restore();
+    return history_detail::storeCheckpointContent(db, state);
+}
+
+void rebaseBuiltinHistory(Store& store) {
+    auto& db = store.db();
+    using Point = std::optional<std::int64_t>;
+    const Point current = OpJournal(store).headSeq();
+    // Undo may have left an as yet unnamed Redo line. Retain its recorded
+    // before-image as a branch before the incompatible deltas go away.
+    std::vector<std::int64_t> pending;
+    {
+        SQLite::Statement q(db, "SELECT o.seq FROM ops o JOIN adi_meta m "
+                                "ON m.key='history.pending_redo.' || o.seq");
+        while (q.executeStep()) pending.push_back(q.getColumn(0).getInt64());
+    }
+    for (const auto tip : pending)
+        (void)history_detail::keepRedoState(store, tip, "before built-in range upgrade", nowUtcMicros());
+
+    // Use one new root per distinct point. Daily snapshot identities and
+    // editor state belong to the snapshot, so only its op_seq changes.
+    std::map<Point, std::string> states;
+    Point origin = history_detail::originRoot(db);
+    // Compaction can discard the initial point entirely. Do not try to
+    // rewind through a missing origin or past an older checkpoint.
+    if (!origin && !history_detail::hasStoredRoots(db)) {
+        SQLite::Statement baseline(db, "SELECT base_seq FROM history_checkpoint WHERE id=1");
+        if (baseline.executeStep()) origin = baseline.getColumn(0).getInt64();
+        states.try_emplace(origin);
+    } else if (origin) {
+        states.try_emplace(origin);
+    }
+    states.try_emplace(current);
+    {
+        SQLite::Statement q(db, "SELECT head_seq FROM op_branches b WHERE NOT EXISTS("
+                                "SELECT 1 FROM adi_meta WHERE key='history.dropped_branch.' || b.id) "
+                                "UNION SELECT op_seq FROM history_snapshots");
+        while (q.executeStep()) {
+            Point seq;
+            if (!q.getColumn(0).isNull()) seq = q.getColumn(0).getInt64();
+            states.try_emplace(seq);
+        }
+    }
+    for (auto& [seq, hash] : states) {
+        if (seq == current) continue;
+        const auto root = seq ? history_detail::storedRootHash(db, *seq) : std::nullopt;
+        hash = upgradedContent(store, root ? history_detail::readCheckpointContent(db, *root)
+                                           : history_detail::checkpointAt(store, seq));
+    }
+    std::vector<std::pair<std::string, std::string>> kept;
+    {
+        SQLite::Statement q(db, "SELECT m.key,m.value FROM op_branches b JOIN adi_meta m "
+                                "ON m.key='history.kept_redo.' || b.id WHERE NOT EXISTS("
+                                "SELECT 1 FROM adi_meta d WHERE d.key='history.dropped_branch.' || b.id)");
+        while (q.executeStep()) kept.emplace_back(q.getColumn(0).getString(), q.getColumn(1).getString());
+    }
+    for (const auto& [key, hash] : kept) {
+        const auto updated = upgradedContent(store, history_detail::readCheckpointContent(db, hash));
+        if (updated != hash) {
+            SQLite::Statement write(db, "UPDATE adi_meta SET value=? WHERE key=?");
+            write.bind(1, updated);
+            write.bind(2, key);
+            write.exec();
+        }
+    }
+
+    (void)upgradeLiveV1Tables(store, false);
+    states.at(current) = history_detail::storeCheckpointContent(db, history_detail::checkpointState(store));
+    const auto oldMax = db.execAndGet("SELECT coalesce(max(seq),0) FROM ops").getInt64();
+    db.exec("UPDATE op_branches SET head_seq=NULL WHERE is_current=0 AND EXISTS("
+            "SELECT 1 FROM adi_meta WHERE key='history.dropped_branch.' || op_branches.id)");
+    for (const auto& [seq, hash] : states) {
+        const auto root = history_detail::materializeRoot(store, std::nullopt, hash);
+        if (seq == origin) {
+            SQLite::Statement set(db, "INSERT INTO history_origin_root(id,root_seq) VALUES(1,?) "
+                                      "ON CONFLICT(id) DO UPDATE SET root_seq=excluded.root_seq");
+            set.bind(1, root);
+            set.exec();
+        }
+        for (const char* sql : {
+                 "UPDATE op_branches SET head_seq=? WHERE head_seq IS ? AND NOT EXISTS("
+                 "SELECT 1 FROM adi_meta WHERE key='history.dropped_branch.' || op_branches.id)",
+                 "UPDATE history_snapshots SET op_seq=? WHERE op_seq IS ?"}) {
+            SQLite::Statement update(db, sql);
+            update.bind(1, root);
+            if (seq) update.bind(2, *seq);
+            else update.bind(2);
+            update.exec();
+        }
+    }
+    history_detail::syncCurrentRoot(store);
+    // Newly materialized roots have fresh monotonic sequence numbers. Preserve
+    // performance records, which are outside the Undo tree.
+    for (const char* sql : {"UPDATE ops SET parent_seq=NULL WHERE seq<=?",
+                            "DELETE FROM history_roots WHERE seq<=?",
+                            "DELETE FROM ops WHERE seq<=? AND tags<>'ephemeral'"}) {
+        SQLite::Statement prune(db, sql);
+        prune.bind(1, oldMax);
+        prune.exec();
+    }
+    db.exec("DELETE FROM agent_requests WHERE NOT EXISTS(SELECT 1 FROM ops WHERE ops.txn_id=agent_requests.txn_id)");
+    db.exec("DELETE FROM adi_meta WHERE key GLOB 'history.pending_redo.*'");
+    history_detail::pruneCheckpointContent(db, [] {});
+}
+
+void upgradeBuiltinRanges(Store& store, const std::function<void()>& beforeRebase) {
+    auto& db = store.db();
+    if (!hasLegacyBuiltinRef(db)) return;
+    if (store.readOnly()) {
+        // The TEMP tables reference parents in main. Suspend foreign keys
+        // only for the shadow copy. Failure discards this private connection.
+        const bool enabled = db.execAndGet("PRAGMA foreign_keys").getInt() != 0;
+        if (enabled) db.exec("PRAGMA foreign_keys=OFF");
+        {
+            SQLite::Transaction tx(db);
+            (void)upgradeLiveV1Tables(store, true);
+            tx.commit();
+        }
+        if (enabled) db.exec("PRAGMA foreign_keys=ON");
+        return;
+    }
+    SQLite::Transaction tx(db, SQLite::TransactionBehavior::IMMEDIATE);
+    if (db.execAndGet("SELECT EXISTS(SELECT 1 FROM ops WHERE tags<>'ephemeral')").getInt() != 0) {
+        const auto policy = history_detail::undoPolicy(db);
+        if (policy.collaboration &&
+            db.execAndGet("SELECT max(seq) FROM ops").getInt64() > policy.uploadedThroughSeq.value_or(0))
+            throw std::runtime_error("cannot retire unacknowledged project edits");
+        beforeRebase();
+        rebaseBuiltinHistory(store);
+    } else {
+        (void)upgradeLiveV1Tables(store, false);
+    }
     tx.commit();
 }
 
@@ -424,6 +657,24 @@ const std::map<std::string, SchemaObject>& currentSchemaObjects() {
         return out;
     }();
     return objects;
+}
+
+// Build the read-only shadows from ADI's embedded schema. A plain CREATE
+// TABLE AS SELECT loses primary keys needed by the freeze fingerprint.
+void shadowBuiltinTables(SQLite::Database& db) {
+    const auto& objects = currentSchemaObjects();
+    for (const std::string table : {"plugin_refs", "plugin_params", "automation_lanes", "automation_data",
+                                    "automation_segment_ranges", "macro_mappings", "frozen_renders"}) {
+        // An older minor can already have an empty stand-in for a missing table.
+        SQLite::Statement temp(db, "SELECT 1 FROM sqlite_temp_master WHERE type='table' AND name=?");
+        temp.bind(1, table);
+        if (temp.executeStep()) continue;
+        const auto& sql = objects.at(table).sql;
+        constexpr std::string_view prefix = "CREATE TABLE ";
+        if (!sql.starts_with(prefix)) throw std::runtime_error("unexpected DDL for " + table);
+        db.exec("CREATE TEMP TABLE " + sql.substr(prefix.size()));
+        db.exec("INSERT INTO temp." + table + " SELECT * FROM main." + table);
+    }
 }
 
 bool validTimeSignatureDenominator(std::int64_t d) noexcept {
@@ -1447,9 +1698,17 @@ std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, S
         return nullptr;
     }
     if (major == kSchemaMajor && openedMinor <= kSchemaMinor) {
+        SafetyCopy rangeBackup;
         try {
-            upgradeBuiltinRanges(store->db(),effectiveReadOnly);
+            upgradeBuiltinRanges(*store, [&] {
+                // Even the current schema can contain old normalized values.
+                // Save the full journal before replacing incompatible steps.
+                if (!store->upgradeBackup_.empty()) return;
+                copyBeforeMigration(store->db(), minor, nowUtcMicros(), lease, rangeBackup);
+            });
+            if (!rangeBackup.path.empty()) store->upgradeBackup_ = std::move(rangeBackup.path);
         } catch (const std::exception&) {
+            if (!rangeBackup.path.empty()) rangeBackup.remove();
             err = StoreError::MigrationFailed;
             return nullptr;
         }
@@ -1699,5 +1958,27 @@ Store::getAutomationData(std::int64_t laneId, std::optional<std::int64_t> clipId
         return std::nullopt;
     }
 }
+
+namespace history_detail {
+bool upgradeBuiltinRangesForCheckpoint(Store& store, bool navigating) {
+    if (!hasLegacyBuiltinRef(store.db())) return false;
+    (void)upgradeLiveV1Tables(store, false);
+    if (!navigating) return true;
+
+    // Only the restored line may contain old deltas. Give its upgraded
+    // state a fresh baseline without discarding edits on any other line.
+    auto& db = store.db();
+    if (!hasStoredRoots(db))
+        throw std::runtime_error("legacy checkpoint has no stored history baseline");
+    const auto hash = storeCheckpointContent(db, checkpointState(store));
+    const auto root = materializeRoot(store, std::nullopt, hash);
+    SQLite::Statement move(db, "UPDATE op_branches SET head_seq=? WHERE is_current=1");
+    move.bind(1, root);
+    if (move.exec() != 1)
+        throw std::runtime_error("could not install the upgraded checkpoint");
+    syncCurrentRoot(store);
+    return true;
+}
+}  // namespace history_detail
 
 }  // namespace adi

@@ -16,6 +16,10 @@ std::optional<PendingRedoTip> capturePendingRedoTip(Store&, std::optional<std::i
 void recordPendingRedoTip(SQLite::Database&, const std::optional<PendingRedoTip>&);
 bool hasPendingRedoTip(SQLite::Database&, std::int64_t tip);
 void finishPendingRedoTip(SQLite::Database&, std::int64_t tip);
+std::optional<std::int64_t> activeRedoTip(SQLite::Database&);
+bool isAncestorOf(SQLite::Database&, std::optional<std::int64_t> ancestor, std::optional<std::int64_t> descendant);
+std::optional<std::int64_t> redoChildOf(SQLite::Database&, std::optional<std::int64_t> head);
+std::optional<std::int64_t> redoTipOf(SQLite::Database&, std::optional<std::int64_t> from);
 // Promote the recorded tip when an edit diverts Redo. Older projects can
 // still keep the branch pointer when no trustworthy state can be captured.
 std::int64_t keepRedoState(Store&, std::int64_t tip, std::string_view name, std::int64_t nowUtc);

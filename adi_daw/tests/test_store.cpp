@@ -10,7 +10,13 @@
 #include "adi/media/media_ops.hpp"
 
 #include "adi/blob.hpp"
+#include "adi/check.hpp"
 #include "adi/digest.hpp"
+#include "adi/freeze_commands.hpp"
+#include "adi/freeze_fingerprint.hpp"
+#include "adi/freeze_state.hpp"
+#include "adi/history_compaction.hpp"
+#include "adi/history_content.hpp"
 #include "adi/store.hpp"
 #include "adi/track_colours.hpp"
 #include "adi/engine/snapshot.hpp"
@@ -20,10 +26,13 @@
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
 
+#include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -1230,6 +1239,244 @@ void testOpenSafetyHardening() {
 
 }  // namespace
 
+void testBuiltinUpgradeAfterCompaction() {
+    Scratch s("builtin-range-compact");
+    const auto path = s / "compacted.adi";
+    StoreError err = StoreError::Ok;
+    {
+        auto store = Store::createNewProject(path, err);
+        check(store != nullptr, "create legacy project with a compacted baseline");
+        if (!store) return;
+        store->db().exec("INSERT INTO plugin_refs(id,format,uid,vendor,name,version,subtype) "
+                         "VALUES(10,'internal','org.adidaw.builtin.echo','ADI','Echo','1','effect')");
+        for (const char* name : {"First", "Second", "Last"}) {
+            OpRequest change;
+            change.opType = "project.setName";
+            change.payload = {{"name", name}};
+            check(OpJournal(*store).commit(change).ok, "record an edit before compaction");
+        }
+        UndoRetentionPolicy limit;
+        limit.maxTransactions = 1;
+        History history(*store);
+        const auto cut = history.setUndoRetentionPolicy(limit);
+        check(cut.ok && cut.removedOps > 0 && cut.baseSeq > 0 && !history.readTimeline().originSeq,
+              "a real compaction can leave a stored baseline without the initial point");
+        check(history.undo().ok && history.canRedo(), "leave a pending Redo past the stored baseline");
+    }
+    auto reopened = Store::open(path, err);
+    check(reopened != nullptr, "a v1 upgrade only needs the points retained by compaction");
+    if (!reopened) return;
+    History history(*reopened);
+    const auto name = [&] { return reopened->db().execAndGet("SELECT name FROM project").getString(); };
+    check(name() == "Second" && checkProject(*reopened).clean(), "the compacted live state survives migration");
+    std::int64_t kept = 0;
+    for (const auto& branch : history.branches())
+        if (!branch.isCurrent && branch.keptRedoStateHash) kept = branch.id;
+    check(kept != 0 && history.restoreKeptRedo(kept, History::StoredRestore::SessionReloadPrepared).ok &&
+              name() == "Last" && reopened->db().execAndGet("SELECT version FROM plugin_refs WHERE id=10").getString() == "2",
+          "the pending v1 Redo survives as a restorable upgraded branch");
+}
+
+// SC-1260
+void testBuiltinRangeUpgradePreservesFreezeAndHistory() {
+    section("v1 built-in range upgrade preserves frozen tracks, snapshots and kept Redo");
+    Scratch s("builtin-range-freeze-history");
+    const auto path = s / "v1-frozen-echo.adi";
+    std::int64_t preEditSnapId = 0;
+    std::int64_t keptBranch = 0;
+    Payload genuineV1State;
+    constexpr double kV2FromQuarter = 0.25 * (48.0 / 139.0) + (76.0 / 139.0);
+    constexpr double kV2FromHalf = 0.5 * (48.0 / 139.0) + (76.0 / 139.0);
+    constexpr double kV2FromThreeQuarters = 0.75 * (48.0 / 139.0) + (76.0 / 139.0);
+    {
+        StoreError err = StoreError::Ok;
+        auto store = Store::createNewProject(path, err);
+        check(store != nullptr, "create project for v1 Echo range upgrade");
+        if (!store) return;
+        auto& db = store->db();
+        db.exec("INSERT INTO plugin_refs(id,format,uid,vendor,name,version,subtype) "
+                "VALUES(10,'internal','org.adidaw.builtin.echo','ADI','Echo','1','effect');"
+                "INSERT INTO device_chains(id,track_id,ord,name) "
+                "VALUES(10,2,0,'Devices'),(11,3,0,'Devices'),(12,4,0,'Devices');"
+                "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name,enabled) "
+                "VALUES(10,10,0,10,'Echo A',1),(11,11,0,10,'Echo B',1),(12,12,0,10,'Echo C',1);"
+                "INSERT INTO plugin_params(device_id,param_id,normalized_value) "
+                "VALUES(10,'13',0.5),(11,'13',0.5),(12,'13',0.5);"
+                "INSERT INTO media_files(id,hash_blake3,rel_path,frames,sample_rate,channels) "
+                "VALUES(20,'h20','freeze/t2-pre.wav',48000,48000,2),(21,'h21','freeze/t2-post.wav',48000,48000,2),"
+                "(22,'h22','freeze/t3-pre.wav',48000,48000,2),(23,'h23','freeze/t3-post.wav',48000,48000,2);");
+        // Freeze tracks 2 and 3 before taking the pre-edit snapshot so both the snapshot and the live state
+        // are freeze-consistent when Store::open() captures and upgrades each anchor.
+        struct FrozenTrackSpec {
+            std::int64_t trackId;
+            std::int64_t preId;
+            std::int64_t postId;
+        };
+        const std::array<FrozenTrackSpec, 2> specs{{{2, 20, 21}, {3, 22, 23}}};
+        for (const auto& entry : specs) {
+            freeze::FingerprintSpec spec;
+            spec.root = entry.trackId;
+            const auto fp = freeze::fingerprint(*store, spec);
+            const auto idBlob = encodePayload(freeze::cacheIdentities(Payload::array(), fp));
+            SQLite::Statement ins(db,
+                "INSERT INTO frozen_renders(track_id,pre_media_id,post_media_id,frames,sample_rate,channels,"
+                "fingerprint,identities,original_armed) VALUES(?,?,?,48000,48000,2,?,?,0)");
+            ins.bind(1, entry.trackId);
+            ins.bind(2, entry.preId);
+            ins.bind(3, entry.postId);
+            ins.bind(4, fp.hash);
+            ins.bind(5, idBlob.data(), static_cast<int>(idBlob.size()));
+            ins.exec();
+            SQLite::Statement trk(db, "UPDATE tracks SET frozen=1,freeze_media_id=?,record_armed=0 WHERE id=?");
+            trk.bind(1, entry.postId);
+            trk.bind(2, entry.trackId);
+            trk.exec();
+        }
+        const auto snap = History(*store).takeSnapshot("Before v1 Edit", 1000, 0);
+        check(snap.ok, "capture manual snapshot before v1 Echo parameter edit");
+        preEditSnapId = snap.id;
+        OpJournal journal(*store);
+        OpRequest edit;
+        edit.opType = "device.setParam";
+        edit.payload = {{"dev", 12}, {"param", "13"}, {"norm", 0.75}};
+        edit.label = "Change Echo Input";
+        edit.payload["norm"] = 0.25;
+        check(journal.commit(edit).ok, "edit a second v1 branch");
+        check(History(*store).takeSnapshot("Auto v1", 1500, 0, true).ok, "capture automatic v1 snapshot");
+        check(History(*store).undo().ok, "undo the first v1 edit before forking");
+        edit.payload["norm"] = 0.75;
+        check(journal.commit(edit).ok, "commit pre-upgrade v1 Echo parameter edit on unfrozen track 4");
+        for (const auto& branch : History(*store).branches())
+            if (!branch.isCurrent && branch.keptRedoStateHash) keptBranch = branch.id;
+        check(keptBranch != 0, "the first v1 edit has a recorded Redo line");
+        // Capture a self-consistent v1 checkpoint (v1 plugin_refs, v1 params, matching v1 frozen_renders)
+        // to test history.restoreState upgrading an older recorded state later.
+        genuineV1State = history_detail::checkpointState(*store);
+        store->close();
+    }
+    StoreError err = StoreError::Ok;
+    // Opening the v1 frozen song read-only must keep the disk bytes untouched while
+    // presenting keyed v2 TEMP shadows whose frozen fingerprints validate for Session::load().
+    const auto readAll = [](const fs::path& p) {
+        std::ifstream f(p, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(f), {});
+    };
+    const auto v1DiskBytes = readAll(path);
+    {
+        auto ro = Store::open(path, err, true);
+        check(ro != nullptr && err == StoreError::Ok && ro->readOnly(),
+              "reopen v1 frozen Echo project read-only");
+        if (ro) {
+            check(ro->db().execAndGet("SELECT version FROM plugin_refs WHERE id=10").getString() == "2" &&
+                      std::fabs(ro->db().execAndGet(
+                                    "SELECT normalized_value FROM plugin_params WHERE device_id=12 AND param_id='13'").getDouble() -
+                                kV2FromThreeQuarters) < 1e-9,
+                  "read-only open shadows v1 built-in refs and params as v2 in TEMP");
+            check(ro->db().execAndGet("PRAGMA foreign_keys").getInt() == 1 &&
+                      ro->db().execAndGet("SELECT count(*) FROM pragma_table_xinfo('plugin_refs') WHERE pk>0").getInt() > 0,
+                  "read-only upgrade keeps keys and restores foreign key enforcement");
+            bool roFreezeOk = true;
+            std::vector<std::int64_t> roStale;
+            try {
+                roStale = freeze::staleVolumeTracks(*ro);
+            } catch (const std::exception&) {
+                roFreezeOk = false;
+            }
+            const auto roSnap = engine::SnapshotBuilder::fromStore(*ro, {}, false);
+            check(roFreezeOk && roStale.empty() && roSnap != nullptr &&
+                      roSnap->findTrack(2) != nullptr && roSnap->findTrack(2)->frozen,
+                  "read-only v1 frozen song validates frozen_renders and builds a snapshot without throwing");
+            ro->close();
+        }
+    }
+    check(readAll(path) == v1DiskBytes, "read-only v1 frozen open leaves project bytes untouched on disk");
+    auto reopened = Store::open(path, err);
+    check(reopened != nullptr && err == StoreError::Ok, "reopen v1 frozen Echo project writable");
+    if (!reopened) return;
+    const auto backup = reopened->upgradeBackupPath();
+    check(!backup.empty() && fs::is_regular_file(backup), "retiring incompatible deltas leaves a safety copy");
+    if (!backup.empty() && fs::is_regular_file(backup)) {
+        auto prior = Store::open(backup, err, true);
+        check(prior && prior->db().execAndGet("SELECT version FROM main.plugin_refs WHERE id=10").getString() == "1" &&
+                  prior->db().execAndGet("SELECT count(*) FROM ops WHERE op_type='device.setParam'").getInt() == 2,
+              "the safety copy retains both original v1 edits");
+    }
+    check(reopened->db().execAndGet("SELECT version FROM plugin_refs WHERE id=10").getString() == "2",
+          "v1 Echo plugin_ref upgraded to version 2");
+    const auto liveDev12 = reopened->db().execAndGet(
+        "SELECT normalized_value FROM plugin_params WHERE device_id=12 AND param_id='13'").getDouble();
+    check(std::fabs(liveDev12 - kV2FromThreeQuarters) < 1e-9,
+          "live v1 Echo parameter value is rescaled to v2 on open");
+    bool freezeValid = true;
+    try {
+        freeze::validate(*reopened);
+    } catch (const std::exception&) {
+        freezeValid = false;
+    }
+    check(freezeValid, "frozen_renders fingerprints stay valid after v1->v2 built-in range upgrade");
+    History history(*reopened);
+    const auto tlAfterOpen = history.readTimeline();
+    check(tlAfterOpen.error.empty() && tlAfterOpen.steps.empty() && tlAfterOpen.snapshots.size() == 2,
+          "incompatible v1 delta ops are pruned from readTimeline while manual and automatic snapshots survive as v2 roots");
+    const std::array<std::int64_t, 1> track2{2};
+    check(freeze::unfreeze(*reopened, track2).ok,
+          "unfreezing one of two upgraded frozen tracks succeeds without cross-track deadlock");
+    check(checkProject(*reopened).clean(), "rebased history after v1->v2 built-in upgrade passes checkProject()");
+    check(history.canUndo() && history.undo().ok && !history.canUndo(),
+          "unfreeze undoes cleanly back to the v2 baseline without replaying incompatible v1 ops");
+    // Reverting to the pre-upgrade manual snapshot lands on an upgraded v2 root where new edits undo/redo cleanly.
+    const auto reverted = history.revertToSnapshot(preEditSnapId, 2000, History::StoredRestore::SessionReloadPrepared);
+    const auto snapDev12 = reopened->db().execAndGet(
+        "SELECT normalized_value FROM plugin_params WHERE device_id=12 AND param_id='13'").getDouble();
+    check(reverted.ok && reopened->db().execAndGet("SELECT version FROM plugin_refs WHERE id=10").getString() == "2" &&
+              std::fabs(snapDev12 - kV2FromHalf) < 1e-9,
+          "reverting to pre-upgrade manual snapshot lands in v2 with upgraded pre-edit values and valid freeze state");
+    OpRequest afterRevert;
+    afterRevert.opType = "track.rename";
+    afterRevert.payload = {{"id", 2}, {"name", "Post-Snapshot v2"}};
+    afterRevert.label = "Rename After Snapshot";
+    check(OpJournal(*reopened).commit(afterRevert).ok && history.undo().ok && history.redo().ok,
+          "post-snapshot v2 edits commit, undo, and redo cleanly");
+    // Restoring or undoing/redoing across a history.restoreState op whose checkpoint holds genuine v1 Echo upgrades cleanly.
+    const auto v1Hash = history_detail::storeCheckpointContent(reopened->db(), genuineV1State);
+    OpRequest restoreV1;
+    restoreV1.opType = std::string(history_detail::kRestoreRedoOp);
+    restoreV1.payload = {{"state_hash", v1Hash}};
+    restoreV1.label = "Restore v1 State";
+    CommitOptions restoreOpts;
+    restoreOpts.storedHistoryReloadPrepared = true;
+    check(OpJournal(*reopened).commit({&restoreV1, 1}, restoreOpts).ok &&
+              reopened->db().execAndGet("SELECT version FROM plugin_refs WHERE id=10").getString() == "2" &&
+              std::fabs(reopened->db().execAndGet(
+                            "SELECT normalized_value FROM plugin_params WHERE device_id=12 AND param_id='13'").getDouble() -
+                        kV2FromThreeQuarters) < 1e-9,
+          "history.restoreState upgrades genuine v1 built-in rows and frozen fingerprints immediately on install");
+    check(history.undo(History::StoredRestore::SessionReloadPrepared).ok &&
+              history.redo(History::StoredRestore::SessionReloadPrepared).ok &&
+              reopened->db().execAndGet("SELECT version FROM plugin_refs WHERE id=10").getString() == "2",
+          "undo and redo across a v1 history.restoreState op leave plugin_refs in v2 with valid freeze state");
+    const auto hasQuarter = [&] {
+        return reopened->db().execAndGet("SELECT version FROM plugin_refs WHERE id=10").getString() == "2" &&
+               std::fabs(reopened->db().execAndGet(
+                   "SELECT normalized_value FROM plugin_params WHERE device_id=12 AND param_id='13'").getDouble() -
+                   kV2FromQuarter) < 1e-9;
+    };
+    check(history.restoreKeptRedo(keptBranch, History::StoredRestore::SessionReloadPrepared).ok && hasQuarter(),
+          "the kept v1 Redo state restores the upgraded quarter value");
+    check(history.undo(History::StoredRestore::SessionReloadPrepared).ok &&
+              history.switchToBranch(keptBranch, History::StoredRestore::SessionReloadPrepared).ok && hasQuarter(),
+          "the non-current branch retains its independent upgraded root");
+    check(checkProject(*reopened).clean(), "the upgraded branch and kept Redo pass the project check");
+    const auto migratedHead = history.head();
+    reopened->close();
+    auto again = Store::open(path, err);
+    check(again && again->upgradeBackupPath().empty() && History(*again).head() == migratedHead &&
+              std::fabs(again->db().execAndGet(
+                  "SELECT normalized_value FROM plugin_params WHERE device_id=12 AND param_id='13'").getDouble() -
+                  kV2FromQuarter) < 1e-9,
+          "reopening leaves the upgraded value and history untouched");
+}
+
 // SC-165: the probe of the row. A project with three of its pages zeroed (what a failing disk or a
 // broken copy leaves) used to open for writing and take an edit. It is refused, named as damaged, and
 // left exactly as it was.
@@ -1310,6 +1557,8 @@ int main() {
     testCloseChecksCheckpointAndJournalMode();
     testOpenSafetyHardening();
     testDamagedProjectIsRefused();
+    testBuiltinRangeUpgradePreservesFreezeAndHistory();
+    testBuiltinUpgradeAfterCompaction();
     std::printf("\n%s -- %d checks, %d failure(s)\n", g_failures ? "FAILED" : "PASS", g_checks,
                 g_failures);
     return g_failures ? 1 : 0;

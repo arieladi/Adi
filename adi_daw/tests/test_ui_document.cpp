@@ -3281,6 +3281,35 @@ void colorDeviceUndo(const std::filesystem::path &dir) {
         const auto both = head();
         check(cabBank(Compare::Copy) && cabBank(Compare::Switch) && sampleState() == otherSample && head() == both,
               "SC-298: copying B to A includes its sample and leaves the equal switch out of Undo");
+
+        // SC-1262. A still holds the colour just copied from B. Replace B's
+        // sample and retire the operations that kept A's stream in the pool.
+        auto &store = document->store();
+        const auto savedHash = store.db().execAndGet(
+            "SELECT state_hash FROM plugin_state WHERE stream_role='sample:1' AND device_id=" +
+            std::to_string(cabId)).getString();
+        check(store.getStateBlob(savedHash).has_value() && document->assignSample(cabId, 1, first, 11),
+              "SC-1262: replace the stored B sample after copying it to A");
+        const auto replacement = sampleState();
+        for (const char *name : {"First change", "Second change"}) {
+            OpRequest rename;
+            rename.opType = "project.setName";
+            rename.payload = {{"name", name}};
+            check(document->ops().submit(rename).ok && document->synchronise(),
+                  "SC-1262: advance beyond the sample replacement");
+        }
+        UndoRetentionPolicy small;
+        small.maxTransactions = 1;
+        const auto compact = History(store).setUndoRetentionPolicy(small);
+        check(compact.ok && compact.removedOps > 0 && !store.getStateBlob(savedHash),
+              "SC-1262: compaction removed A's sample from the project pool");
+        check(History(store).setUndoRetentionPolicy({}).ok, "SC-1262: allow new Undo steps");
+        const bool restored = cabBank(Compare::Switch);
+        check(restored && replacement != otherSample && sampleState() == otherSample && store.getStateBlob(savedHash),
+              "SC-1262: A restores its sample and stored bytes after compaction");
+        check(restored && navigate(true) && sampleState() == replacement &&
+                  navigate(false) && sampleState() == otherSample,
+              "SC-1262: Undo and Redo still switch both live samples");
     }
     document->release();
 #else
@@ -3923,6 +3952,61 @@ void pluginWindowStateUndo(const std::filesystem::path &dir) {
                   "HI-07: closing after undo and redo does not write the editor step again");
         } else {
             check(false, "HI-07: open a real document editor state scope before Undo");
+        }
+    }
+    if (auto doc = start("redo-jump-snap-open.adi")) {
+        const auto id = fixtureId(*doc);
+        const auto changePatch = [&](std::uint8_t value) {
+            auto *instance = live(*doc, id);
+            if (!instance) return false;
+            instance->patch = value;
+            return true;
+        };
+        // The document delivers pending live state on the next tick, as in the Undo helper above.
+        const auto navigate = [&](const History::Result &result) {
+            const bool ok = result.ok && doc->synchronise();
+            doc->tick(1);
+            if (!ok) std::printf("SC-1264 navigation failed: %s\n", result.error.c_str());
+            return ok;
+        };
+        const auto snapBefore = doc->takeSnapshot("Baseline Patch 1", 100, 0);
+        OpRequest rename1;
+        rename1.opType = "project.setName";
+        rename1.payload = {{"name", "Step One"}};
+        const auto step1 = doc->ops().submit(rename1);
+        check(live(*doc, id) && snapBefore.ok && step1.ok && doc->synchronise(),
+              "settle open editor: prepare snapshot and step 1");
+        if (live(*doc, id) && snapBefore.ok && step1.ok) {
+            const auto seq1 = History(doc->store()).head();
+            OpRequest rename2;
+            rename2.opType = "project.setName";
+            rename2.payload = {{"name", "Step Two"}};
+            check(doc->ops().submit(rename2).ok && doc->synchronise() && begin(*doc, id),
+                  "settle open editor: commit step 2 and open editor");
+            // 1. In-memory Undo History jump (restoreHistoryHead) settles open editor edit instead of leaking it.
+            check(changePatch(37), "SC-1264: edit the current live plug-in instance");
+            check(navigate(doc->ops().restoreHistoryHead(seq1, 200)) && patch(*doc, id) == 1,
+                  "settle open editor: restoreHistoryHead settles open editor and restores step 1 patch");
+            check(redo(*doc) && redo(*doc) && patch(*doc, id) == 37,
+                  "settle open editor: Redo after jump replays Step Two and recovers the settled open-editor edit");
+            // 2. In-memory Snapshot revert (revertSnapshot) settles open editor edit cleanly.
+            check(changePatch(48), "SC-1264: edit the current live plug-in instance");
+            check(navigate(doc->ops().revertSnapshot(snapBefore.id, 300)) && patch(*doc, id) == 1,
+                  "settle open editor: revertSnapshot settles open editor and restores snapshot patch 1");
+            // 3. OpSubmitter::restore(txnId) settles open editor edit and re-reads forked timeline cleanly.
+            check(navigate(doc->ops().restoreHistoryHead(seq1, 400)),
+                  "settle open editor: return to step 1 before testing Redo and restore(txnId)");
+            const auto redoBeforeEdit = doc->ops().nextRedo();
+            check(redoBeforeEdit.has_value(), "settle open editor: step 1 has an available Redo step");
+            check(changePatch(59), "SC-1264: edit the current live plug-in instance");
+            const auto redoBlocked = doc->ops().redo();
+            check(!redoBlocked.ok && patch(*doc, id) == 59 && doc->synchronise(),
+                  "settle open editor: Redo keeps the open editor change to patch 59");
+            if (redoBeforeEdit) {
+                check(changePatch(63), "SC-1264: edit the current live plug-in instance");
+                check(navigate(doc->ops().restore(redoBeforeEdit->txnId)) && patch(*doc, id) == 1,
+                      "settle open editor: OpSubmitter::restore settles open editor and switches cleanly to forked target");
+            }
         }
     }
     if (auto doc = start("copy-open.adi")) {
