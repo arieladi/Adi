@@ -4053,3 +4053,13 @@ After merging #1023 the full Windows run passed with warnings as errors. Six val
 On the earlier #1022 base the core recording takes suite stopped after 145.87 s without an assertion. It passed in the window run and three times alone in the same core build (58.55, 99.44 and 79.94 s). It passed on both systems at the new head.
 
 For win: codex/grooves-sidebar at 569a5de56a8d7df6b006c6c1ac8be0665fc8ef07 is ready
+
+## Warp loop review · l-builder-d · 31 December 2026
+
+CLAIMED SC-1740, l-builder-d, 2026-12-31 · codex/warp-loop-display. Match the display clock to the streaming limits for Tones, Complex and Complex Pro and reject unknown modes. Planned 40 source and 35 test lines.
+
+CLAIMED SC-1741, l-builder-d, 2026-12-31 · Carry the device rate through all looped display and curve edits and repaint on a rate change. Planned 25 source and 30 test lines.
+
+CLAIMED SC-1742, l-builder-d, 2026-12-31 · Use the prepared clock for matching stored pitch edits except in Re-Pitch. Planned 15 source and 35 test lines.
+
+CLAIMED SC-1743, l-builder-d, 2026-12-31 · Check Sample Editor seeking into a prepared loop. Planned 30 source and 30 test lines.
