@@ -4,6 +4,44 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-31 13:29 UTC · Job 11, step 1.31 takes in landings 39 and 40
+
+**Branch:** `claude-work/schema-1.31-track-routing` at `a4f721833`. On top of the ready tip `49bd1668c` (entry of 30 December):
+- `43f2be476`: merges main `1d85573d6`, landing 39.
+- `e2056232a`: one more refusal, below.
+- `9d763822e`: merges main `ab05b07d4`, landing 40, which is today's main.
+- `a4f721833`: register.
+
+**Landing 39 overlapped 1.31's own work on bounce and Flatten** (Codex's "Keep dry Audio From taps intact across bounce and flatten" and "Allow removed self-keys"). Conflicts and how they were joined:
+- `freeze_commands.cpp`: Flatten now uses main's shared `hasPreFxListener` in place of 1.31's own query, so Flatten and Bounce in Place follow one rule. Both say "Flatten would change a Pre FX send, sidechain or Audio From. Change its tap first." Main said "track input"; Live 12 calls the chooser Audio From. With the Audio From half of the helper switched off, 5 checks fail (seen).
+- `test_track_bounce.cpp`: main's Pre FX test loaded the staged 1.31 file by hand. It now sets the route through the real `routing.setTrackAudioInput` op, which also passes the loop guard.
+- `test_migrate.cpp`: main split the suite into parts. 1.31's six step tests are a new part, `routing`. `check_test_parts.py` reports 990 checks, equal to the full run.
+- `test_ui_shell.cpp`: main's fixture runner, plus 1.31's `audioRoutingWindowLoops`.
+- **Removed self-keys against the loop guard:** nothing to change. A key loop with no Audio From in it was never refused, and the commit check refuses only an added loop.
+- 1.31's Bounce in Place refusal (plug-in output on Monitor In) and Bounce to New Track's Audio To copy stand beside main's bounce changes; both are kept.
+
+**One more gap, found by the checker of this merge and fixed in `e2056232a`:**
+- Bounce in Place (Replace or parked) and Flatten silently cut another track's Audio From that heard one of the source's plug-in outputs. Removing the instrument cascades the route away. Both now refuse: "Bounce in Place would silence an Audio From that hears this track's plug-in output. Change that Audio From first.", and the same for Flatten.
+- Test: `inPlaceRefusesPluginOutputListener` (`adi_track_bounce_tests`).
+- OPS.md has one sentence on it.
+
+**Landing 40:** only `test_session.cpp` conflicted (both includes kept). Main's new test `trackAudioInputRecordingCompensatesSourceLatency` read the staged-schema define that 1.31 removes. It now checks that a new song holds `track_inputs`.
+
+**Ran** on `9d763822e`, all passing:
+- the 1.31 set: plan, realize, cue_monitor, session, textproj_store, vst3_key, session_ops, warp_actions, the four freeze suites, track_bounce, history_stored, store, ops, history, project_files, project_replace, changeset, track_delete and render_queue;
+- the five parts of migrate, the four of warp_playback, and every part of ui_shell, plus ui_document;
+- the six validators.
+
+A separate checker passed the result with nits only.
+
+**Not run:** the full ctest set, macOS, Windows, and builds with Pure Data off.
+
+QUESTION FOR WIN: Bounce in Place and Flatten now refuse while another track's Audio From hears one of the source's plug-in outputs, as they do for a Pre FX Audio From. Should they keep refusing, or clear that route in the same Undo step, as ADR-0292 d3 does for a device delete? DECIDED.md:538 and ADR-0292 do not settle it.
+
+QUESTION FOR WIN (on main, not 1.31): Freeze refuses any edge into the track, a key from the track's own device included, and its sentence says "from another track". So Flatten's self-key exemption (`freeze_commands.cpp`, from `79f704321`) can never be reached. Should Freeze leave same-track keys out, or only reword its sentence?
+
+For win: ready: claude-work/schema-1.31-track-routing at a4f721833 (main ab05b07d4 merged in).
+
 ## 2026-12-31 13:02 UTC · Save Default Clip carries a clip's own Warp settings and its 1.1.1 position (win, 29 December 17:18)
 
 **Branch:** `claude-work/default-clip-warp` at `eeb917612`, from main `8492db653`. It merges cleanly with today's main `1d85573d6` (landing 39) by `git merge-tree`. Commits: `fc883e7cf` (the change), `eeb917612` (repair of the checker's nits).
