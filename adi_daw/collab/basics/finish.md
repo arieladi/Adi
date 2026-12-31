@@ -4213,3 +4213,7 @@ CLAIMED SC-719, checker, 2026-12-31 · codex/sc719-clap-bypass. Check pending CL
 ## Scene clocks and Follow Actions · Codex Pro recorder · 31 December 2026
 CLAIMED SC-727, recorder, 2026-12-31 · Return to authored tempo and meter after a clock scene when resuming Arrangement playback or editing the map. Cover freeze and Undo. Plan +310 / -35.
 CLAIMED SC-733, recorder, 2026-12-31 · Prevent silent loss of a Follow Action aimed at a scene that needs its clock prepared. Check configured targets and scene changes. Plan +180 / -15.
+
+## Browser and Hot-Swap · Codex Pro inspector · 2026-12-31
+
+CLAIMED SC-780, inspector, 2026-12-31 · Check Q with no device focus, opening the current folder, closing from the bar and sidebar, folding device folders and switching the Drum Rack and pad target. Live 12 §§23.2.4, 24.6.1 and 41.4. Plan 255 source and 165 test lines using the existing swap paths.
