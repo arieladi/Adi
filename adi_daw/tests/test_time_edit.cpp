@@ -3,6 +3,7 @@
 #include "adi/blob.hpp"
 #include "adi/clip_commands.hpp"
 #include "adi/digest.hpp"
+#include "adi/edit_plan.hpp"
 #include "adi/edit_rows.hpp"
 #include "adi/engine/automation.hpp"
 #include "adi/history.hpp"
@@ -364,6 +365,50 @@ void timeClipboardEnvelopeEdges() {
         p.store.reset();StoreError error{};p.store=Store::open(p.temporary.path()/"song.adi",error);
         check(p.store && digestProject(*p.store).text==after && History(*p.store).undo().ok &&
               digestProject(*p.store).text==before,"reopened Time clipboard history preserves absent automation and exact native state");
+    }
+    {
+        Project p;auto& db=p.store->db();
+        db.exec("INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(7,21,'midi',0,46126080);"
+                "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,value_domain,default_value) "
+                "VALUES(91,'track',21,'pan','real',0.0)");
+        AutomationPoint a{},b{},c{};
+        a.time=0;a.value=-1.0;a.curve=1;a.point_id=1;
+        b.time=4*q;b.value=1.0;b.curve=1;b.point_id=2;
+        c.time=8*q;c.value=-0.5;c.curve=0;c.point_id=3;
+        check(p.store->putAutomationData(91,{},writeStream<AutomationPoint>(FourCC::Automation,
+              std::vector<AutomationPoint>{a,b,c})),"write range automation for Paste Time");
+        const auto before=digestProject(*p.store).text;
+        const auto copied=clip_edit::copyRange(*p.store,{{21},{0,0},{0,4*q}},48000);
+        check(copied.ok && !copied.envelopes.empty(),"Copy Range captures global track automation");
+        check(p.commit(clip_edit::preparePasteRange(*p.store,copied,{21},{0,4*q},48000,true)),
+              "Paste Time from a range clipboard commits");
+        engine::AutomationProgram after(rows::readModel(*p.store),48000);
+        check(after.problems().empty() && after.lane(91),
+              "pasted range automation produces a valid playback lane");
+        if(after.lane(91)) {
+            // At 120 BPM / 48 kHz: 4*q = 96000 samples. [96000, 192000) replays -1 -> +1 (0 at 144000),
+            // and the shifted tail [192000, 288000) replays +1 -> -0.5 (+0.25 at 240000).
+            check(std::abs(engine::valueAt(*after.lane(91),48000)-0.0)<1e-6 &&
+                  std::abs(engine::valueAt(*after.lane(91),120000)-(-0.5))<1e-6 &&
+                  std::abs(engine::valueAt(*after.lane(91),144000)-0.0)<1e-6 &&
+                  std::abs(engine::valueAt(*after.lane(91),240000)-0.25)<1e-6,
+                  "Paste Time replays the copied range automation and shifts the later tail intact");
+        }
+        const auto pastedDigest=digestProject(*p.store).text;
+        History history(*p.store);
+        check(history.undo().ok && digestProject(*p.store).text==before &&
+              history.redo().ok && digestProject(*p.store).text==pastedDigest &&
+              history.undo().ok && digestProject(*p.store).text==before,
+              "Undo and Redo round-trip range Paste Time with automation");
+        // When Lock Envelopes was enabled during Copy, envelopes are empty and insertion holds the cut value.
+        edit_plan::Options locked{48000,{}};locked.policy.automationFollowsClips=false;
+        const auto lockedCopy=clip_edit::copyRange(*p.store,{{21},{0,0},{0,4*q}},locked);
+        check(lockedCopy.ok && lockedCopy.envelopes.empty() &&
+              p.commit(clip_edit::preparePasteRange(*p.store,lockedCopy,{21},{0,4*q},48000,true)),
+              "locked-envelope Copy + Paste Time keeps the inserted hold");
+        engine::AutomationProgram held(rows::readModel(*p.store),48000);
+        check(held.lane(91) && std::abs(engine::valueAt(*held.lane(91),144000)-1.0)<1e-6,
+              "locked-envelope Copy + Paste Time holds +1 across the inserted span");
     }
 }
 void timeClipboardGuards() {

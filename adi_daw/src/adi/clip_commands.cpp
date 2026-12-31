@@ -1255,9 +1255,7 @@ void writeTimeEditLoop(SQLite::Database &db, edit::RowEdits &plan, CopyIds &ids,
     const auto id = loop.rowId ? *loop.rowId : ids.next("extensions");
     plan.set("extensions", id, arranger_loop::makeLoopRow(db, id, region));
 }
-// SC-537: each new edge's fade, measured again where its piece finally lies, on the tempo map the edit leaves.
-void appendPlannedFades(SQLite::Database& db,edit::RowEdits& plan,const std::vector<OpRequest>& fades,std::vector<OpRequest>& requests) {
-    if(fades.empty())return;
+edit::TimeMap plannedTimeMap(SQLite::Database& db,edit::RowEdits& plan) {
     engine::TempoMap tempo;std::set<std::int64_t> tempoIds;SQLite::Statement points(db,"SELECT id FROM tempo_map");
     while(points.executeStep())tempoIds.insert(points.getColumn(0).getInt64());
     for(const auto& change:plan.changes())if(change.at("table")=="tempo_map")tempoIds.insert(detail::signedInteger(change.at("id"))); // Paste Time adds points
@@ -1265,7 +1263,12 @@ void appendPlannedFades(SQLite::Database& db,edit::RowEdits& plan,const std::vec
         tempo.events.push_back({detail::signedInteger(point->at("pos_ticks")),point->at("bpm").get<double>(),
             static_cast<int>(detail::signedInteger(point->at("curve"))),point->at("tension").is_null()?0.0:point->at("tension").get<double>()});
     std::ranges::sort(tempo.events,{},&engine::TempoEvent::posTicks);
-    const edit::TimeMap time(std::move(tempo));
+    return edit::TimeMap(std::move(tempo));
+}
+// SC-537: each new edge's fade, measured again where its piece finally lies, on the tempo map the edit leaves.
+void appendPlannedFades(SQLite::Database& db,edit::RowEdits& plan,const std::vector<OpRequest>& fades,std::vector<OpRequest>& requests) {
+    if(fades.empty())return;
+    const auto time=plannedTimeMap(db,plan);
     for(const auto& fade:fades)if(const auto row=plan.current("clips",fade.targetId.value()))
         edit_plan::detail::appendEdgeFades(requests,*row,fade.payload.contains("in"),fade.payload.contains("out"),time,fade.label.c_str());
 }
@@ -1965,6 +1968,12 @@ PreparedEdit preparePasteRange(Store& store,const RangeCopy& copy,const std::vec
             core["track_id"]=tracks[index];core["lane_id"]=nullptr; // source comp lanes do not belong to a destination track
             createImage(plan,image);
             if(edgeFades)edit_plan::detail::appendEdgeFades(fades,core,original.value("cutIn",false),original.value("cutOut",false),time,"");
+        }
+        if(!copy.envelopes.empty()) {
+            const auto postTime=plannedTimeMap(store.db(),plan);
+            for(std::size_t index=0;index<tracks.size() && index<copy.envelopes.size();++index)
+                edit::placeAutomationMaterial(store,plan,ids,postTime,tracks[index],
+                                              destination.begin,destination.end,copy.envelopes[index],referenceRate);
         }
         packet(store,result,"arranger.splice",insertTime?"Paste Time":"Paste Material",0,plan);
         for(auto& fade:fades)fade.label="Paste Time";
