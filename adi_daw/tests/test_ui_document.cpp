@@ -5439,7 +5439,19 @@ void importWithChoices(const std::filesystem::path &dir) {
     gain.opType = "clip.setGain";
     gain.payload = {{"id", original}, {"gain", -7.0}};
     check(doc->ops().submit(std::move(gain)).ok, "set the sample's own gain before saving defaults");
+    // Format 1.30: the clip's own Warp controls go with the sample too.
+    OpRequest controls;
+    controls.opType = "audioClip.setWarpSettings";
+    controls.payload = {{"id", original}, {"settings", {{"texture_grain", 200.125}, {"formants", 40.3}}}};
+    check(doc->ops().submit(std::move(controls)).ok, "set the sample's own Warp controls before saving defaults");
     doc->synchronise();
+    const auto warpControls = [](ui::ProjectDocument &document, std::int64_t clip) {
+        SQLite::Statement row(document.store().db(),
+                              "SELECT count(*) FROM clip_warp_settings WHERE clip_id=? AND abs(texture_grain-200.125)<1e-9 AND "
+                              "abs(formants-40.3)<1e-9 AND preserve IS NULL AND tones_grain IS NULL AND seed IS NULL");
+        row.bind(1, clip);
+        return row.executeStep() && row.getColumn(0).getInt() == 1;
+    };
     const auto defaultsPath = dir / "import-sample-defaults.sqlite";
     const auto beforeSave = doc->ops().nextUndo();
     check(doc->saveSampleDefaults(original, defaultsPath) && beforeSave && doc->ops().nextUndo() &&
@@ -5455,6 +5467,7 @@ void importWithChoices(const std::filesystem::path &dir) {
               recalledTrack->clips.back()->id == recalled && std::abs(recalledTrack->clips.back()->gainDb + 7.0) < 1e-6 &&
               recalledTrack->clips.back()->posTicks == 8 * halfBeat,
           "a prompted drop recalls authored gain and Warp off before trying to find a beat");
+    check(recalled != 0 && warpControls(*doc, recalled), "a prompted drop recalls the sample's own Warp controls");
     doc->release();
 
     // A renamed copy of the same content recalls the defaults in a new project and a new media row.
@@ -5477,7 +5490,10 @@ void importWithChoices(const std::filesystem::path &dir) {
               std::abs(plainTrack->clips.front()->gainDb + 7.0) < 1e-6 && plainTrack->clips.front()->posTicks == halfBeat &&
               drop.endOnTarget == 5 * halfBeat,
           "the plain drop uses sample defaults by content and keeps the new clip's name and position");
-    check(fresh->ops().undo().ok && fresh->synchronise() && !fresh->view().current()->findTrack(drop.select),
+    check(plainTrack && warpControls(*fresh, plainTrack->clips.front()->id),
+          "the plain drop recalls the sample's own Warp controls");
+    check(fresh->ops().undo().ok && fresh->synchronise() && !fresh->view().current()->findTrack(drop.select) &&
+              fresh->store().db().execAndGet("SELECT count(*) FROM clip_warp_settings").getInt() == 0,
           "one undo takes the whole drop away");
     fresh->release();
 }

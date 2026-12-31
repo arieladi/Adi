@@ -211,9 +211,6 @@ std::optional<Outcome> screenProposal(const ControlContext& ctx, const RequestMe
             return refusal(errc::InvalidParams, at + ".op is an op name", "invalid", {{"index", index}});
         const auto& name = op->get_ref<const std::string&>();
         const auto* d = OpRegistry::instance().find(name);
-        if (d && agent::isSessionViewOp(name))
-            return refusal(errc::InvalidParams, agent::sessionViewRefusal(name), "op not allowed",
-                           {{"index", index}});
         if (!d || !agent::agentMayEmit(name))
             return refusal(errc::InvalidParams,
                            "'" + clipEcho(name) + "' is not an op a changeset may contain (ops.describe)",
@@ -222,8 +219,9 @@ std::optional<Outcome> screenProposal(const ControlContext& ctx, const RequestMe
         if (payload == o.end() || !payload->is_object())
             return refusal(errc::InvalidParams, at + ".payload is an object", "invalid",
                            {{"index", index}, {"op", std::string(d->name)}});
-        if (const auto refused = agent::agentPayloadRefusal(name, *payload); !refused.empty())
-            return refusal(errc::InvalidParams, refused, "op not allowed", {{"index", index}});
+        if (!agent::agentMayEmitPayload(name, *payload))
+            return refusal(errc::InvalidParams, "the agent may not write a marker prompt",
+                           "op not allowed", {{"index", index}});
         normalizeSubmission(*d, *payload);
         const auto issues = validateSubmission(*d, *payload, Bounds::Remote);
         if (!issues.empty()) {
@@ -267,7 +265,7 @@ std::vector<ConsentItem> projectReadDisclosure(const Json& result) {
             for (const char* key : {"id", "kind", "name", "parent", "index", "clips"})
                 add(track, key, ConsentData::TrackNames);
             add(track, "devices", ConsentData::Devices);
-            for (const char* key : {"muted", "soloed", "armed", "armShown", "volumeDb", "pan"})
+            for (const char* key : {"muted", "soloed", "armed", "volumeDb", "pan"})
                 add(track, key, ConsentData::Parameters);
         }
     }
@@ -523,7 +521,7 @@ void registerControlMethods(Service& service, ControlContext& ctx) {
                 return Outcome::fail(errc::Internal, call.meta.readDestination ? "cannot read the project"
                                                                                : "cannot read the project: " + err);
             auto result = projectLevel(snapshot.model, static_cast<int>(level.value_or(0)), scope,
-                                       snapshot.head, project->handle(), &snapshot.armShown);
+                                       snapshot.head, project->handle());
             if (auto denied = requireReadConsent(ctx, call, *project, result)) return std::move(*denied);
             if (result.contains("remarks") && !result.at("remarks").empty())
                 recordRemarkRead(ctx, call);
@@ -701,7 +699,7 @@ void registerControlMethods(Service& service, ControlContext& ctx) {
                  {"notAvailable", notAllowed},
                  {"hint", "call again with names for each op's closed JSON Schema; a changeset may "
                           "contain only these ops (transport, hardware and file-touching media ops are "
-                          "the user's; Session View ops wait for a Session View)"}});
+                          "the user's)"}});
         };
         service.add(std::move(m));
     }

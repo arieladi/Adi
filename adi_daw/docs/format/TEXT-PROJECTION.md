@@ -254,9 +254,7 @@ settings (SPEC §6.5). They stay in the saved song and out of this projection.
 document's designators change back when Session View returns (ADR-0037's
 table, run in reverse: the `/scene` space and the clip-slot reference). Step
 1.25 brings only the tables and keeps them out of the projection. Win decides
-whether the `/scene` space returns, and when.]* *[29 December 2026: answered by the
-lead that day. Scenes stay out of the projection until Session View comes. Test
-`testSessionViewStaysOut` (`adi_textproj_store_tests`).]*
+whether the `/scene` space returns, and when.]*
 Sends overwhelmingly target
 returns and the master, and those spaces are untouched by inserting an audio
 track — a cheap halving of insertion churn, taken from the path-addressed design.
@@ -478,7 +476,7 @@ of the source clip. A project with unreadable extraction provenance has
 | layer | treatment |
 |---|---|
 | 0 Container | header only: format version, `schema`, `ppq`, `defaults` generation |
-| 1 Core | Arrangement content is projected. Session View's scenes, slots, slotted clips and launch settings (schema 1.25) stay in the saved song only (SPEC §6.5), pending the answer in §6 *[29 December 2026: answered; they stay out until Session View comes]*. A clip's own Warp settings and its beat origin (schema 1.30) have no text syntax yet. |
+| 1 Core | Arrangement content is projected. Session View's scenes, slots, slotted clips and launch settings (schema 1.25) stay in the saved song only (SPEC §6.5), pending the answer in §6. A clip's own Warp settings and its beat origin (schema 1.30) have no text syntax yet. |
 | 2 Plugin state | identity and parameters projected; opaque bytes as digest only |
 | 3 Session | **excluded entirely** — this is what makes ADR-0021's test possible |
 | 4 Extensions | namespace, key, scope and a digest; `essential` flagged |

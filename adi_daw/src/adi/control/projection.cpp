@@ -252,8 +252,7 @@ Json nextIds(const rows::Model& m) {
 }
 
 Json projectLevel(const rows::Model& m, int level, const ReadScope& scope,
-                  std::optional<std::int64_t> head, std::string_view project,
-                  const std::map<std::int64_t, bool>* armShown) {
+                  std::optional<std::int64_t> head, std::string_view project) {
     const auto meters = metersOf(m);
     const auto at = [&](std::int64_t ticks) { return textproj::renderPosition(ticks, meters); };
 
@@ -290,11 +289,6 @@ Json projectLevel(const rows::Model& m, int level, const ReadScope& scope,
                     {"muted", t->muted},
                     {"soloed", t->soloed},
                     {"armed", t->recordArmed},
-                    {"armShown", [&] {
-                         if (armShown)
-                             if (const auto it = armShown->find(t->id); it != armShown->end()) return it->second;
-                         return t->recordArmed && !t->frozen;
-                     }()},
                     {"clips", clipCount.count(t->id) ? clipCount.at(t->id) : 0},
                     {"devices", devicesOfTrack(m, t->id)}};
         if (const auto it = strips.find(t->id); it != strips.end()) {
