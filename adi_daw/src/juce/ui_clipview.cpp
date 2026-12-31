@@ -4189,6 +4189,7 @@ bool SampleEditor::warpMarkerKey(bool right, bool select) {
         }
         selectedWarpFrame_ = marker->sourceFrame;
         sourceRange_.reset();
+        panel.root.commands().manager.commandStatusChanged();
         const auto x = time.x(reverse ? sourceEnd_ - marker->tick : marker->tick);
         if (x < 0. || x >= getWidth())
             time.pan(x - getWidth() * .5);
@@ -4409,6 +4410,7 @@ void SampleEditor::mouseDown(const juce::MouseEvent &e) {
         } else {
             selectedWarpFrame_.reset();
         }
+        panel.root.commands().manager.commandStatusChanged();
         repaint();
         return;
     }
@@ -4510,6 +4512,8 @@ void SampleEditor::mouseUp(const juce::MouseEvent &e) {
         return;
     }
     const auto drag = std::exchange(drag_, Drag::None);
+    if (drag == Drag::SourceRange)
+        panel.root.commands().manager.commandStatusChanged();
     if (wasMarker)
         panel.root.refreshHistoryControls();
     const auto *clip = panel.details();

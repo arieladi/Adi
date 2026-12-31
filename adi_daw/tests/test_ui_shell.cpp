@@ -13018,6 +13018,21 @@ void clipViewDeleteKeepsClip(AppCommands &commands, const std::filesystem::path 
     check(panel.node() && panel.node()->audio && panel.node()->audio->warpEnabled && added.size() == 3,
           "SC-682: a Warp marker is added");
     if (added.size() == 3) {
+        const auto waveAt = [&](std::int64_t tick) {
+            return juce::Point<float>{static_cast<float>(sample.time.x(tick)), sample.waveArea().getCentre().toFloat().y};
+        };
+        const auto start = waveAt(0);
+        sample.mouseDown(pressAt(sample, start, juce::ModifierKeys::leftButtonModifier));
+        sample.mouseUp(dragAt(sample, start, waveAt(added[1].tick / 2)));
+        check(!deleteMenuActive(), "SC-1725: a range without markers disables Delete");
+        sample.mouseDown(pressAt(sample, start, juce::ModifierKeys::leftButtonModifier));
+        sample.mouseUp(dragAt(sample, start, waveAt(added[1].tick * 3 / 2)));
+        check(deleteMenuActive(), "SC-1725: a range containing the marker enables Delete");
+        sample.mouseDown(pressAt(sample, start, juce::ModifierKeys::leftButtonModifier));
+        sample.mouseUp(pressAt(sample, start));
+        check(!deleteMenuActive() && sample.keyPressed(juce::KeyPress(juce::KeyPress::rightKey,
+                  juce::ModifierKeys::commandModifier, 0)) && deleteMenuActive(),
+              "SC-1725: keyboard selection enables Delete again");
         sample.mouseDown(eventAt(added[1].tick));
         sample.mouseUp(eventAt(added[1].tick));
         root.frame();
