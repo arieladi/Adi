@@ -1125,6 +1125,7 @@ Faults and small gaps found by checking ADI against the Live 12 public manual (c
 | SC-1613 | Recovering an interrupted loop keeps the expression of a note held into the next pass. | B | **Done on branch** | `midiCrashRecovery` and `MidiRecording::fromRecovered` | recording | 2 | beside SC-1403 |
 | SC-1614 | Copy and edits from a second window keep working immediately after changing audio format. | B | **Done on branch** | `pendingInputAcrossFormatChange` and `ParamOps::Runtime::refreshSameInstanceToken` | plugins | 2 | beside SC-1201 |
 | SC-1615 | The Warp cache test detects a rewrite even when the first read still reports the old file revision. | B | **Done on branch** | `restoredMtimeKeepsDistinctWarpResults` in `test_warp.cpp` | warp | 2 | beside SC-1405 |
+| SC-1616 | Undo from another window restores a knob left untouched by a plug-in state load after a partial refusal. | A | **Done on branch** | `outsideFirstUndo` in `test_ui_document.cpp` and `ParamOps::followOutsideEdits` | plugins | 1 | beside SC-1564 |
 
 ### MIDI clips and Note Editor, 30 December 2026
 

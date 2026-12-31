@@ -15954,15 +15954,18 @@ void outsideFirstUndo(const std::filesystem::path &dir) {
               "state loads before the subsequent parameter refusal");
         pair.instance(*pair.first)->refuseParam.clear();
         pair.turn(*pair.other, "cutoff", 0.7);
+        pair.turn(*pair.other, "gain", 0.8);
         pair.first->tick(200);
-        check(pair.instance(*pair.first)->patch == 9 && pair.follows("cutoff", 0.7) && pair.savesCleanly(),
+        check(pair.instance(*pair.first)->patch == 9 && pair.follows("cutoff", 0.7) &&
+                  pair.follows("gain", 0.8) && pair.savesCleanly(),
               "retry after state-then-knob refusal completes recall");
         check(pair.other->ops().restoreHistoryHead(start, 300).ok && pair.other->synchronise(),
               "undo state and knob after partial refusal");
         pair.first->tick(400);
-        // This device keeps cutoff out of its state bytes, so only the patch can come back with them.
-        check(pair.instance(*pair.first)->patch == 1 && pair.savesCleanly(),
-              "outside Undo restores the original opening state after partial refusal");
+        check(pair.instance(*pair.first)->patch == 1 && pair.follows("gain", 0.25) && pair.savesCleanly(),
+              "outside Undo restores the original state and its gain after partial refusal");
+        check(pair.follows("cutoff", 0.5),
+              "outside Undo restores a knob kept outside the state bytes after partial refusal");
     }
 }
 

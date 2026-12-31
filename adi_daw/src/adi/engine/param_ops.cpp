@@ -2788,7 +2788,12 @@ void ParamOps::followOutsideEdits(const Store& store, std::int64_t nowMs, const 
         if (!accepted) continue;
         for (const auto& [key, value] : knobs) {
             if (saved.parameters.contains(key)) continue;
-            if (!stateLoaded) {
+            // A plug-in can keep a knob outside its opaque state. If recall
+            // left that knob untouched, restore its witnessed opening too.
+            const auto prior = live.parameters.find(key);
+            const bool unchanged = stateLoaded && !internal && prior != live.parameters.end() &&
+                std::fabs(attached.inst->getParam(key).normalized - prior->second) <= owner.tolerance_;
+            if (!stateLoaded || unchanged) {
                 const auto refused = owner.stats_.appliedRefused, unknown = owner.stats_.unknownParam;
                 (void)owner.appliedImpl({{"dev", id}, {"param", key}, {"norm", value}}, nowMs, false, true);
                 if (owner.stats_.appliedRefused != refused || owner.stats_.unknownParam != unknown) {
