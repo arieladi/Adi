@@ -36263,12 +36263,12 @@ void sampleEditorMouse(AppCommands &commands, settings::AppSettings &settings, c
                           edit.time.left == leftBefore,
                       "one Zoom Back restores the view before fitting the selected repeat");
             };
-            // At 60 BPM, a quarter of an Arrangement beat is half a beat in the 120 BPM source loop.
-            fitRange(changeAt + beat / 8, changeAt + beat / 4, 4 * beat + beat / 4, 4 * beat + beat / 2,
+            // SC-728: Warp repeats the same musical interval as the tempo changes.
+            fitRange(changeAt + beat / 8, changeAt + beat / 4, 4 * beat + beat / 8, 4 * beat + beat / 4,
                      "selecting time in a later repeat fits its audible waveform interval");
-            fitRange(changeAt + 3 * beat / 8, changeAt + 5 * beat / 8, 4 * beat, 5 * beat,
+            fitRange(changeAt + 7 * beat / 8, changeAt + 9 * beat / 8, 4 * beat, 5 * beat,
                      "a selection across a later wrap fits both sides of the loop");
-            fitRange(changeAt + beat / 4, changeAt + beat / 2, 4 * beat + beat / 2, 5 * beat,
+            fitRange(changeAt + beat / 2, changeAt + beat, 4 * beat + beat / 2, 5 * beat,
                      "a selection ending at the wrap fits through the loop end");
             check(root.command(AppCommands::Undo), "restore the tempo before fitting looped ranges");
         }
@@ -36297,11 +36297,11 @@ void sampleEditorMouse(AppCommands &commands, settings::AppSettings &settings, c
             root.arrangement.followPaused = false;
             edit.time.left = 50.;
             root.frame();
-            const auto repeatedSource = 4 * beat + beat / 2;
+            const auto repeatedSource = 4 * beat + beat / 4;
             const auto pixel = edit.time.x(repeatedSource);
             check(edit.sourceTick(root.timelineTick()) > 8 * beat && edit.playhead.isVisible() &&
                       std::abs(pixel - edit.playhead.getX()) < 1.,
-                  "Follow pages to the audible repeat after a tempo change, beyond the unrolled source end");
+                  "SC-728: Follow pages to the audible repeat after a tempo change, beyond the unrolled source end");
             followDriver.play(false);
             document->mailbox().publish(followDriver);
             root.frame();
