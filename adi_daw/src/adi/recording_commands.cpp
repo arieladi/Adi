@@ -1821,16 +1821,19 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
         if(consumed!=recorded.frames || recorded.frames>static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
             throw std::runtime_error("loop pass log does not cover its complete source");
         clip_edit::CopyIds allocated(store.db());
-        std::set<std::int64_t> lanes,clips,tracks;
+        std::set<std::int64_t> lanes,clips;
         std::vector<ClipIds> sources;std::vector<std::int64_t> trackIds;
         std::vector<std::size_t> sourceIndices;
         std::vector<std::vector<std::int64_t>> laneOrders(ids.size());
         std::vector<std::vector<ReusableLane>> reusable(ids.size());
         std::vector<std::size_t> newLaneCounts(ids.size());
         std::vector<std::string> trackNames(ids.size());
+        std::map<std::int64_t,std::size_t> trackIndexById;
+        std::set<std::int64_t> archivedOriginals;
+        std::map<std::int64_t,std::int64_t> previousTakeLanes;
         for(std::size_t track=0;track<ids.size();++track) {
             const auto& wanted=ids[track];const auto trackId=recorded.tracks[track].trackId;
-            if(wanted.passes.size()!=passes.size() || !tracks.insert(trackId).second)
+            if(wanted.passes.size()!=passes.size() || !trackIndexById.emplace(trackId,track).second)
                 throw std::runtime_error("loop materialization needs distinct targets and one fallback lane/new clip per pass");
             for(const auto& pass:wanted.passes) {
                 if(pass.lane<=0 || pass.clip<=0 || !lanes.insert(pass.lane).second || !clips.insert(pass.clip).second ||
@@ -1863,7 +1866,7 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
         const auto& tempo=loop->tempo ? *loop->tempo : authoredTempo;
         const edit::TimeMap placementClock(tempo);
         for(const auto& pass:midi)for(const auto& take:pass.takes)
-            if(tracks.contains(take.track))throw std::runtime_error("a loop track cannot record audio and MIDI in the same take");
+            if(trackIndexById.contains(take.track))throw std::runtime_error("a loop track cannot record audio and MIDI in the same take");
         result.audioOutsidePunch=sourceIndices.size()!=ids.size();
         if(sourceIndices.empty()) {
             if(!midi.empty()) {
@@ -1962,6 +1965,8 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
             scope.domains=edit_plan::Domains::Clips;
             auto prepared=edit_plan::detail::prepareCaptured(store,scope,std::move(batch),placement,allocated,"Record",&placementClock);
             if(!prepared.ok)throw std::runtime_error(prepared.error);
+            const auto changes=edit_plan::describe(prepared);
+            if(!changes.ok)throw std::runtime_error(changes.error);
             Payload cumulative=Payload::array();
             for(const auto& request:prepared.requests) {
                 if(request.opType!="arranger.splice" || request.payload.contains("loop"))throw std::runtime_error("unexpected recording placement operation");
@@ -1971,6 +1976,41 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
             if(delta.empty())throw std::runtime_error("recorded pass has no audible placement");
             OpRequest splice;splice.opType="arranger.splice";splice.payload={{"id",0},{"changes",std::move(delta)}};
             result.requests.push_back(std::move(splice));previous=std::move(cumulative);
+            // Placement is cumulative. Archive each original in the first pass
+            // that displaces it, so undoing that pass also removes its copy.
+            OpContext archiveContext{store,store.db()};
+            edit::RowEdits archived(store.db());
+            bool archivedAny=false;
+            for(const auto& effect:changes.effects) {
+                if(!effect.before || effect.before->lane.lane)continue;
+                if(!archivedOriginals.insert(effect.before->id).second)continue;
+                const auto trackId=effect.before->lane.track;
+                auto original=clip_edit::captureImage(archiveContext,effect.before->id);
+                const auto& row=original.at("row");
+                const bool alias=!row.at("alias_of").is_null();
+                if(alias && (row.at("kind")!="audio" || original.at("children").at("audio_clips").empty()))
+                    continue;
+                auto [lane,inserted]=previousTakeLanes.try_emplace(trackId,0);
+                if(inserted) {
+                    lane->second=allocated.next("lanes");
+                    result.requests.push_back(createTakeLane(store,lane->second,trackId,"Previous Take"));
+                    const auto trackIndex=trackIndexById.at(trackId);
+                    auto& lanesInOrder=laneOrders[trackIndex];
+                    const auto created=newLaneCounts[trackIndex];
+                    lanesInOrder.insert(lanesInOrder.begin()+static_cast<std::ptrdiff_t>(created),lane->second);
+                    if(created!=0) {
+                        OpRequest order;order.opType="lane.reorder";
+                        order.payload={{"track",trackId},{"lanes",lanesInOrder}};
+                        result.requests.push_back(std::move(order));
+                    }
+                }
+                auto copy=clip_edit::cloneImage(original,allocated.next("clips"),allocated);
+                copy.at("row")["lane_id"]=lane->second;
+                if(alias)copy.at("row")["alias_of"]=nullptr;
+                clip_edit::createImage(archived,copy);
+                archivedAny=true;
+            }
+            if(archivedAny)result.requests.push_back(recordingRows(archived,0,"Record"));
             appendMidi(pass);
             for(auto index=groupStart;index<result.requests.size();++index)result.requests[index].label="Record";
             if(!selections.empty())result.requests[groupStart].selBefore=selections[pass];

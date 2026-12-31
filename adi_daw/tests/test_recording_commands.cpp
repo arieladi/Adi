@@ -1725,6 +1725,51 @@ void loopPartialEdgesAndPriorComp() {
         check(digestProject(*fixture.store).text==before && fixture.play(Precision::Float32)==heardBefore,"undo restores original comp identities, source windows and exact PCM");
     }
 }
+void loopArchivesPreviousTake() {
+    Fixture fixture;
+    auto previous=fixture.capture(false,Precision::Float32,false,256,{},448);
+    const std::array<recording::ClipIds,1> oldIds={{{7,8,"Original"}}};
+    auto old=recording::prepareCommit(*fixture.store,previous,oldIds);
+    check(old.ok && recording::commit(*fixture.store,old).ok,"establish a main-lane clip before loop recording");
+    const auto heardBefore=fixture.play(Precision::Float32);
+    const auto before=digestProject(*fixture.store).text;
+    auto recorded=fixture.capture(false,Precision::Float32,true,256,{},512);
+    const auto ids=loopIds(recorded);
+    auto prepared=recording::prepareLoopCommit(*fixture.store,recorded,ids);
+    const auto committed=recording::commit(*fixture.store,prepared);
+    auto& db=fixture.store->db();
+    check(prepared.ok && committed.ok && committed.groupTxnIds.size()==2,
+          "loop recording over an existing main-lane clip commits both passes");
+    if(!committed.ok)return;
+    const auto archivedCount=db.execAndGet(
+        "SELECT count(*) FROM clips c JOIN lanes l ON l.id=c.lane_id JOIN audio_clips a ON a.clip_id=c.id "
+        "WHERE c.track_id=21 AND l.name='Previous Take' AND c.name='Original' "
+        "AND a.media_id=8 AND a.src_start_frames=0 AND a.src_len_frames=256").getInt();
+    check(archivedCount==1 && db.execAndGet("SELECT count(*) FROM lanes WHERE track_id=21").getInt()==3,
+          "loop recording archives the displaced main-lane clip whole onto a Previous Take lane");
+    if(archivedCount!=1)return;
+    check(db.execAndGet("SELECT name FROM lanes WHERE track_id=21 ORDER BY ord,id LIMIT 1 OFFSET 2").getString()=="Previous Take",
+          "the original follows the two newly recorded passes");
+    const auto archivedClip=db.execAndGet(
+        "SELECT c.id FROM clips c JOIN lanes l ON l.id=c.lane_id "
+        "WHERE c.track_id=21 AND l.name='Previous Take' AND c.name='Original'").getInt64();
+    const auto after=digestProject(*fixture.store).text;
+    History history(*fixture.store);
+    const auto chose=clip_edit::prepareChooseTake(*fixture.store,archivedClip,48000);
+    check(chose.ok && clip_edit::commitPrepared(*fixture.store,chose).ok &&
+          fixture.play(Precision::Float32)==heardBefore,
+          "choosing the archived Previous Take restores the original main-lane audio");
+    check(history.undo().ok && digestProject(*fixture.store).text==after,
+          "undoing Choose Take returns to the loop passes and archived Previous Take");
+    check(history.undo().ok && db.execAndGet("SELECT count(*) FROM lanes WHERE track_id=21").getInt()==2 &&
+          db.execAndGet("SELECT count(*) FROM lanes WHERE name='Previous Take'").getInt()==1,
+          "undoing the second pass retains the first pass and the original clip");
+    check(history.undo().ok && digestProject(*fixture.store).text==before &&
+          fixture.play(Precision::Float32)==heardBefore,
+          "undoing every loop pass removes Previous Take and restores the exact pre-recording project");
+    check(history.redo().ok && history.redo().ok && digestProject(*fixture.store).text==after,
+          "redoing both passes restores the archive, comp and lane order");
+}
 void loopSinglePassBoundaries() {
     for(const auto frames:{32,128,448}) {
         const std::int64_t loopEnd=frames==448?960:640;
@@ -2699,7 +2744,7 @@ int main(int argc,char** argv){try{
     publicationStagingOwnership();forcedCrossDevicePublication();heardPlacementAndHistory();numberedRecordingFiles();linearTakeReplacesWhatItCovers();rollbackNeverDeletesLaterWriter();lateSqlAndOwnedReuse();existingMediaAndHistoryPaths();groupDedupAndGuards();loopPublicationRefusesFlattening();
     stagedPublicationAndRefresh();stagedPublicationRefusesChangedContent();
     unwarpedRecordingTempoChanges();
-    loopPassesAndHistory();loopPartialEdgesAndPriorComp();loopSinglePassBoundaries();loopEmptyCorrectedTrack();loopAtomicRefusalAndDedup();
+    loopPassesAndHistory();loopPartialEdgesAndPriorComp();loopArchivesPreviousTake();loopSinglePassBoundaries();loopEmptyCorrectedTrack();loopAtomicRefusalAndDedup();
     mixedAudioAndMidiLoopUndo();mixedAudioAndMidiLoopUndo(-128);mixedAudioAndMidiLoopUndo(128);mixedAudioAndMidiLoopUndo(256);
     loopReusesOrderedLanes();loopNamesAcrossRecordings();loopMixedReuseAndFallback();loopReuseRefusesUnprovedExtents();
     recoverInterruptedLoop();recoverSubTickLoopTail();recoverPcm24AndReportDeletedTrack();discardOwnedTake();unwritableRecoveryNoteKeepsTheTake();recoveredTakeKeepsItsGaps();recoverRf64();recoverSongDelay();refuseReboundRecoveryFile();
