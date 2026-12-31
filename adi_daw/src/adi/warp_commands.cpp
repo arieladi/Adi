@@ -365,10 +365,20 @@ PreparedEdit prepareStretchWarpedClip(Store& store,std::int64_t clipId,std::int6
     return prepareWarpChange(store,clipId,WarpOptions{},rate,WarpStretch{position,length});
 }
 namespace {
-std::vector<std::uint64_t> sourceTransientFrames(const Payload& source,std::span<const std::uint64_t> fileFrames) {
+// SC-1722: edit in playback order, then reflect back around the edited end.
+// Stored Warp markers and promoted file transients always use forward source frames.
+void reflectWarpMarkers(std::vector<WarpMarker>& markers) {
+    if(markers.size()<2)return;
+    const auto last=markers.back();
+    std::reverse(markers.begin(),markers.end());
+    for(auto& marker:markers)
+        marker={last.sourceFrame-marker.sourceFrame,last.tick-marker.tick};
+}
+std::vector<std::uint64_t> sourceTransientFrames(const Payload& source,std::span<const std::uint64_t> fileFrames,
+                                                 bool inPlaybackDirection=false) {
     const auto first=static_cast<std::uint64_t>(integer(source,"src_start_frames"));
     const auto length=static_cast<std::uint64_t>(integer(source,"src_len_frames"));
-    const bool reverse=integer(source,"reverse")!=0;
+    const bool reverse=inPlaybackDirection && integer(source,"reverse")!=0;
     std::vector<std::uint64_t> frames;
     for(const auto frame:fileFrames) {
         if(frame<first || frame-first>=length)continue;
@@ -661,6 +671,8 @@ PreparedEdit prepareQuantizeWarpMarkers(Store& store,std::int64_t clipId,std::in
         if(gridTicks<=0 || gridTicks>(std::int64_t{1}<<50))
             throw std::runtime_error("The audio quantize grid is out of range.");
         if(!fileFrames.empty())promoteTransients(markers,source,fileFrames);
+        const bool reverse=integer(source,"reverse")!=0;
+        if(reverse)reflectWarpMarkers(markers);
         const auto& children=image.at("children");
         const auto origin=children.contains("clip_beat_origins")?
             integer(children.at("clip_beat_origins").front(),"origin_ticks"):0;
@@ -671,6 +683,7 @@ PreparedEdit prepareQuantizeWarpMarkers(Store& store,std::int64_t clipId,std::in
             // Keep clips valid when close markers would otherwise land on the same grid point.
             markers[i].tick=std::clamp(snapped,markers[i-1].tick+1,markers[i+1].tick-1);
         }
+        if(reverse)reflectWarpMarkers(markers);
     });
 }
 PreparedEdit prepareWarpMarkersAtTransients(Store& store,std::int64_t clipId,std::span<const std::uint64_t> fileFrames,
@@ -688,6 +701,8 @@ PreparedEdit prepareWarpFromHere(Store& store,std::int64_t clipId,std::int64_t s
         [&](auto& markers,const Payload& source,Payload&,edit::RowEdits&) {
             if(startTick<0 || startTick>=markers.back().tick)
                 throw std::runtime_error("Choose a point before the end of the sample.");
+            const bool reverse=integer(source,"reverse")!=0;
+            if(reverse)reflectWarpMarkers(markers);
             const auto startFrame=mapPosition(markers,startTick,&WarpMarker::tick,&WarpMarker::sourceFrame);
             const auto sourceEnd=markers.back().sourceFrame;
             const auto right=std::ranges::lower_bound(markers,startTick,{},&WarpMarker::tick);
@@ -701,7 +716,7 @@ PreparedEdit prepareWarpFromHere(Store& store,std::int64_t clipId,std::int64_t s
                 throw std::runtime_error("The Warp source has no supported sample rate.");
             std::vector<std::uint64_t> suffixOnsets;
             if(!options.sourceBpm) {
-                suffixOnsets=sourceTransientFrames(source,fileFrames);
+                suffixOnsets=sourceTransientFrames(source,fileFrames,true);
                 const auto first=static_cast<std::uint64_t>(startFrame);
                 suffixOnsets.erase(suffixOnsets.begin(),std::ranges::lower_bound(suffixOnsets,first));
                 for(auto& frame:suffixOnsets)frame-=first;
@@ -719,15 +734,18 @@ PreparedEdit prepareWarpFromHere(Store& store,std::int64_t clipId,std::int64_t s
                 const auto& marker=suffix.markers[i];
                 markers.push_back({startFrame+marker.sourceFrame,startTick+marker.tick});
             }
+            if(reverse)reflectWarpMarkers(markers);
         });
 }
 PreparedEdit prepareWarpAsLoop(Store& store,std::int64_t clipId,std::optional<WarpLoopSelection> selection,
                               std::int64_t lengthTicks,double referenceRate) {
     return prepareWarpMapEdit(store,clipId,referenceRate,selection?"Warp Selection as Loop":"Warp Sample as Loop",
-        [&](auto& markers,const Payload&,Payload& image,edit::RowEdits& plan) {
+        [&](auto& markers,const Payload& source,Payload& image,edit::RowEdits& plan) {
             const auto range=selection.value_or(WarpLoopSelection{0,markers.back().tick});
             if(lengthTicks<=0 || range.from<0 || range.to<=range.from || range.to>markers.back().tick)
                 throw std::runtime_error("Choose a nonempty part of the warped source and a positive loop length.");
+            const bool reverse=integer(source,"reverse")!=0;
+            if(reverse)reflectWarpMarkers(markers);
             const auto fromFrame=mapPosition(markers,range.from,&WarpMarker::tick,&WarpMarker::sourceFrame);
             const auto toFrame=mapPosition(markers,range.to,&WarpMarker::tick,&WarpMarker::sourceFrame);
             if(toFrame<=fromFrame)throw std::runtime_error("The selection is shorter than one source frame.");
@@ -749,6 +767,7 @@ PreparedEdit prepareWarpAsLoop(Store& store,std::int64_t clipId,std::optional<Wa
                 return tick;
             };
             for(auto& marker:markers)marker.tick=moved(marker.tick);
+            if(reverse)reflectWarpMarkers(markers);
             moveBeatOrigin(store.db(),plan,clipId,moved);
 
             auto& root=image.at("row");

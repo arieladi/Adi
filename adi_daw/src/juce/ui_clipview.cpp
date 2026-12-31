@@ -4540,9 +4540,9 @@ std::int64_t SampleEditor::suggestedLoopBars(bool selection) const noexcept {
     if (const auto *node = panel.node(); node && node->audio && node->audio->mediaInfo) {
         const auto rate = node->audio->mediaInfo->sampleRate.value_or(0);
         if (rate > 0) {
-            const auto first = warpedWaveformFrame(markers_, static_cast<double>(from), false);
-            const auto last = warpedWaveformFrame(markers_, static_cast<double>(to), false);
-            const auto seconds = (last - first) / static_cast<double>(rate);
+            const auto first = warpedWaveformFrame(markers_, static_cast<double>(from), node->audio->reverse);
+            const auto last = warpedWaveformFrame(markers_, static_cast<double>(to), node->audio->reverse);
+            const auto seconds = std::abs(last - first) / static_cast<double>(rate);
             const auto bars = seconds * setTempo() / 60. * static_cast<double>(textproj::kPPQ) / static_cast<double>(bar);
             if (std::isfinite(bars) && bars < static_cast<double>(std::numeric_limits<std::int64_t>::max()))
                 return std::max<std::int64_t>(1, std::llround(bars));
