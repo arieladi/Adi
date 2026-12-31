@@ -25,6 +25,7 @@
 #include "adi/media/publish_file.hpp"
 #include "adi/project_backup.hpp"
 #include "adi/recording_commands.hpp"
+#include "adi/take_lane_ops.hpp"
 #include "adi/scan_process.hpp"
 #include "adi/render/heavy_job.hpp"
 #include "adi/render/queue.hpp"
@@ -7559,6 +7560,58 @@ void loopRecord(const std::filesystem::path &dir, bool retimeBeforeLanding = fal
     check(completed.startSample == 100 && completed.sourceStartFrame == 56 && completed.frames == 32 &&
               partial.startSample == 100 && partial.sourceStartFrame == 88 && partial.frames == 24,
           "SC-27: the live waveform uses wrapped pass bounds and cumulative file offsets");
+}
+void recordClearsTakeAudition(const std::filesystem::path &dir) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "record-audition.adi", true, {}, error);
+    check(doc != nullptr, "open a project to test recording while auditioning a take lane");
+    if (!doc)
+        return;
+    std::vector<OpRequest> setup(2);
+    setup[0].opType = "track.create";
+    setup[0].payload = {{"id", 20}, {"kind", "audio"}, {"name", "Unarmed"}};
+    setup[1].opType = "track.setArm";
+    setup[1].payload = {{"id", 4}, {"armed", true}};
+    if (!doc->ops().submit(setup).ok)
+        throw std::runtime_error("could not set up armed and unarmed audio tracks");
+    if (!doc->ops().submit({createTakeLane(doc->store(), 31, 4, "Lane"),
+                            createTakeLane(doc->store(), 32, 20, "Lane")}).ok ||
+        !doc->synchronise())
+        throw std::runtime_error("could not create take lanes before recording");
+    constexpr int blockFrames = 64;
+    doc->prepare(48000, blockFrames);
+    check(doc->session().auditionTakeLane(doc->store(), 4, 31) &&
+              doc->session().auditionTakeLane(doc->store(), 20, 32) &&
+              doc->session().auditionedTakeLane(4) == 31 && doc->session().auditionedTakeLane(20) == 32,
+          "audition take lanes on both the armed and unarmed audio tracks");
+    const bool started = doc->startRecording(0, 1, false, 0);
+    check(started && doc->recording() && !doc->session().auditionedTakeLane(4) &&
+              doc->session().auditionedTakeLane(20) == 32,
+          "starting recording clears take audition on the armed track while keeping unarmed audition");
+    if (!started) {
+        doc->release();
+        return;
+    }
+    std::array<float, blockFrames> input{}, left{}, right{};
+    const float *inputs[]{input.data()};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io;
+    io.in = inputs;
+    io.numIn = 1;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = blockFrames;
+    input.fill(0.25f);
+    for (int frame = 0; frame < 8 * blockFrames; frame += blockFrames) {
+        io.streamTimeSamples = frame;
+        doc->process(io);
+    }
+    doc->release();
+    const bool settled = doc->settleRecording();
+    const auto landed = doc->takeLanded();
+    check(settled && landed && landed->ok && !doc->session().auditionedTakeLane(4) &&
+              doc->session().auditionedTakeLane(20) == 32,
+          "after landing the new take, playback stays on the main lane for the recorded track");
 }
 // A loop recording is corrected for the device's round trip, as a linear take is (SC-22). What the
 // player heard at a moment of a pass reaches the input the round trip later, so each pass's take
@@ -16692,6 +16745,7 @@ int main(int argc, char **argv) {
     groups.run("large", "slowProjectOpen", [&] { slowProjectOpen(temp.path()); });
     groups.run("large", "backgroundWorkersOpenReadOnly", [&] { backgroundWorkersOpenReadOnly(temp.path()); });
     groups.run("large", "manyDeviceTickSpeed", [&] { manyDeviceTickSpeed(temp.path()); });
+    groups.run("takes", "recordClearsTakeAudition", [&] { recordClearsTakeAudition(temp.path()); });
     groups.run("takes", "midiCrashRecovery", [&] {
         midiCrashRecovery(temp.path(), media::pathFromUtf8(argv[0]));
     });

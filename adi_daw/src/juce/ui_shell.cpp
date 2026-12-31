@@ -6931,10 +6931,20 @@ bool AdiRootComponent::beginArrangementRecording(std::int64_t takeStart, bool ro
     if (!startRecording(insertTick, rolling, midiOverdub()))
         return false;
     setRecordPending(false);
-    // The armed audio tracks' lanes show the take as it grows.
-    if (!capturingAudioTake || capturingAudioTake())
-        if (const auto *current = reader().get())
-            arrangement.beginLiveTake(takeStart, armedTracks(current->tracks, freshRecordStates()).audio);
+    if (const auto *current = reader().get()) {
+        const auto armed = armedTracks(current->tracks, freshRecordStates());
+        const auto clearUiAudition = [this](const std::vector<std::int64_t> &tracks) {
+            for (const auto id : tracks)
+                if (const auto active = arrangement.auditionedTakes.find(id);
+                    active != arrangement.auditionedTakes.end())
+                    arrangement.toggleTakeAudition(id, active->second);
+        };
+        clearUiAudition(armed.audio);
+        clearUiAudition(armed.midi);
+        // The armed audio tracks' lanes show the take as it grows.
+        if (!capturingAudioTake || capturingAudioTake())
+            arrangement.beginLiveTake(takeStart, armed.audio);
+    }
     // A recording start plays the transport: the same op Play writes, so the history's transport state
     // agrees.
     if (!rolling) {

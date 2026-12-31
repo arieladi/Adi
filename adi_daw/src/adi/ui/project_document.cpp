@@ -6591,7 +6591,28 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
             spec.midi = std::move(mp);
         }
     }
+    std::vector<std::pair<std::int64_t, std::int64_t>> clearedAuditions;
+    clearedAuditions.reserve(armed.audio.size() + armed.midi.size());
+    const auto restoreAuditions = [&] {
+        for (const auto &[trackId, laneId] : clearedAuditions)
+            (void)session_.auditionTakeLane(*store_, trackId, laneId);
+    };
+    const auto clearAudition = [&](const std::vector<std::int64_t> &tracks) {
+        for (const auto id : tracks)
+            if (const auto lane = session_.auditionedTakeLane(id)) {
+                if (!session_.auditionTakeLane(*store_, id, 0))
+                    return false;
+                clearedAuditions.emplace_back(id, *lane);
+            }
+        return true;
+    };
+    if (!clearAudition(armed.audio) || !clearAudition(armed.midi)) {
+        error_ = "Recording did not start: " + session_.error();
+        restoreAuditions();
+        return false;
+    }
     if (!spec.targets.empty() && !session_.startRecording(spec, why)) {
+        restoreAuditions();
         error_ = "Recording did not start: " + why;
         return false;
     }
@@ -6611,6 +6632,7 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
                 midi->recoveryOwnership = std::move(owned.owned.ownership);
                 midi->ownsRecoveryDir = true;
             } catch (const std::exception &failure) {
+                restoreAuditions();
                 error_ = std::string("Recording recovery could not be prepared. ") + failure.what();
                 return false;
             }
@@ -6624,6 +6646,7 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
             landing_ = true;
             captureReady_.store(true, std::memory_order_release);
         }
+        restoreAuditions();
         error_ = "MIDI recording did not start: " + why;
         return false;
     }
@@ -6638,6 +6661,7 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
         }
         cancelTake_ = true;
         landing_ = true;
+        restoreAuditions();
         error_ = "Transport command queue is full";
         return false;
     }
