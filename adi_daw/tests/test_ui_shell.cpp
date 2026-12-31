@@ -3393,9 +3393,15 @@ void groupTracks(AppCommands &commands, const std::filesystem::path &dir) {
     root.frame();
     check(std::abs(root.bpm() - 100) < 1e-9 && submitter.nextUndo()->label == "Tap Tempo", "a second 0.6 s on: 100 BPM");
     const auto runStep = submitter.nextUndo()->txnId;
+    const int branchesBeforeTap = store->db().execAndGet("SELECT COUNT(*) FROM op_branches WHERE is_current=0").getInt();
+    const int keptBeforeTap = store->db().execAndGet("SELECT COUNT(*) FROM adi_meta WHERE key GLOB 'history.kept_redo.*'").getInt();
     root.tapTempo(2200);
     root.tapTempo(2700);
     root.frame();
+    const int branchesAfterTap = store->db().execAndGet("SELECT COUNT(*) FROM op_branches WHERE is_current=0").getInt();
+    const int keptAfterTap = store->db().execAndGet("SELECT COUNT(*) FROM adi_meta WHERE key GLOB 'history.kept_redo.*'").getInt();
+    check(branchesAfterTap == branchesBeforeTap && keptAfterTap == keptBeforeTap,
+          "Tap Tempo coalescing leaves no permanent forked branches or kept_redo checkpoints");
     render("adi-tap-tempo.png");
     check(std::abs(root.bpm() - 105.88) < 1e-9 && submitter.nextUndo()->label == "Tap Tempo",
           "two more: 1.7 s over three beats, 105.88, the run's step replaced");
@@ -5692,8 +5698,66 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
     check(root.latchKey(0, 's', false, static_cast<std::int64_t>(juce::Time::getMillisecondCounter()) + 600),
           "S let go after 600 ms");
     root.frame();
-    check(soloed().empty() && lastStep() == beforeLatch && !root.latch().held(),
-          "1 MIDI is unsoloed, the step gone");
+    check(soloed().empty() && lastStep() == beforeLatch && !root.latch().held() &&
+              (!submitter.nextRedo() || submitter.nextRedo()->label != "Solo Track"),
+          "1 MIDI is unsoloed, the step gone without leaving Solo Track on Redo");
+    {
+        auto &db = submitter.store().db();
+        check(root.submitEdit("project.setName", {{"name", "Fresh Tip"}}, "Fresh Tip"),
+              "establish a childless tip before testing momentary latch branch hygiene");
+        root.frame();
+        const int branchesBefore = db.execAndGet("SELECT COUNT(*) FROM op_branches WHERE is_current=0").getInt();
+        const int keptBefore = db.execAndGet("SELECT COUNT(*) FROM adi_meta WHERE key GLOB 'history.kept_redo.*'").getInt();
+        check(root.latchKey(AppCommands::SoloSelected, 's', true, 49000) &&
+                  root.latchKey(0, 's', false, 49600),
+              "momentary latch down and release on a fresh tip");
+        root.frame();
+        check(soloed().empty() && !submitter.canRedo(),
+              "momentary latch release leaves no phantom Redo on a fresh tip");
+        check(root.submitEdit("project.setName", {{"name", "After Latch"}}, "After Latch"),
+              "commit a follow-up edit after momentary latch release");
+        root.frame();
+        const int branchesAfter = db.execAndGet("SELECT COUNT(*) FROM op_branches WHERE is_current=0").getInt();
+        const int keptAfter = db.execAndGet("SELECT COUNT(*) FROM adi_meta WHERE key GLOB 'history.kept_redo.*'").getInt();
+        check(branchesAfter == branchesBefore && keptAfter == keptBefore,
+              "follow-up edit after momentary latch release spawns no forked branch or kept_redo");
+        // Settling an intervening plug-in edit during Undo must never let latch release undo that plug-in edit.
+        bool injectPluginEdit = false;
+        submitter.prepareProjectUndo([&](std::string &) {
+            if (!injectPluginEdit) return true;
+            injectPluginEdit = false;
+            OpRequest pluginEdit;
+            pluginEdit.opType = "project.setName";
+            pluginEdit.payload = {{"name", "Settled Plugin Edit"}};
+            pluginEdit.label = "Plugin Edit";
+            return submitter.submit(std::move(pluginEdit)).ok;
+        });
+        check(root.latchKey(AppCommands::SoloSelected, 's', true, 50000), "S down before intervening plug-in edit");
+        root.frame();
+        injectPluginEdit = true;
+        check(!root.latchKey(0, 's', false, 50600),
+              "latch release refuses to undo when a plug-in edit settles on top of it");
+        root.frame();
+        check(submitter.nextUndo() && submitter.nextUndo()->label == "Plugin Edit" &&
+                  soloed() == std::vector<std::int64_t>{1},
+              "the settled plug-in edit is preserved instead of being undone by latch release");
+        submitter.prepareProjectUndo({});
+        root.command(AppCommands::Undo);
+        root.command(AppCommands::Undo);
+        root.frame();
+        // Momentary latch release still succeeds while recording holds user Undo.
+        auto prevRecording = std::move(root.recording);
+        root.recording = [] { return true; };
+        check(root.latchKey(AppCommands::SoloSelected, 's', true, 60000) &&
+                  root.latchKey(0, 's', false, 60600),
+              "momentary latch takes back its own step cleanly during recording");
+        root.recording = std::move(prevRecording);
+        root.command(AppCommands::Undo);
+        root.command(AppCommands::Undo);
+        root.frame();
+        check(soloed().empty() && lastStep() == beforeLatch,
+              "recording momentary latch leaves track unsoloed and restores pre-check head");
+    }
     render("adi-latch-released.png");
     check(root.latchKey(AppCommands::SoloSelected, 's', true, 10000) &&
               root.latchKey(AppCommands::SoloSelected, 's', true, 10040) &&

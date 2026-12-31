@@ -733,6 +733,39 @@ void testUndoDoesNotGrowTheLog() {
           "would grow the file without bound, saw " + std::to_string(j.count()));
 }
 
+void testTransientLeafProtection() {
+    section("SC-1265: a transient edit can only take back its own unreferenced leaf");
+    Scratch sc("transient");
+    auto s = project(sc / "p.adi");
+    if (!s) return;
+    OpJournal journal(*s);
+    History history(*s);
+    check(journal.commit(mkTrack(1, "First")).ok, "make a persistent step");
+    const auto first = history.nextUndo();
+    const auto parent = history.head();
+    check(journal.commit(mkTrack(2, "Temporary")).ok, "make a temporary step");
+    const auto temporary = history.nextUndo();
+    const auto tip = history.head();
+    if (!first || !temporary || !tip) {
+        check(false, "both steps exist");
+        return;
+    }
+    check(!history.takeBackStep(first->txnId).ok && history.head() == tip,
+          "settling a newer edit blocks a stale request");
+    const auto pinned = history.takeSnapshot("Keep", 1, 0);
+    check(pinned.ok && !history.takeBackStep(temporary->txnId).ok && history.head() == tip,
+          "a named snapshot protects the temporary edit");
+    check(history.removeSnapshot(pinned.id).ok && history.undo().ok && history.head() == parent,
+          "unpin the edit and leave it on Redo");
+    check(!history.takeBackStep(first->txnId).ok && history.head() == parent && history.nextRedo(),
+          "a Redo child protects its parent");
+    check(history.redo().ok && history.takeBackStep(temporary->txnId).ok && history.head() == parent &&
+              !history.nextRedo(),
+          "take back the unpinned leaf without leaving a Redo step");
+    check(history.undo().ok && history.redo().ok && history.head() == parent && !history.nextRedo(),
+          "ordinary Undo and Redo still follow the surviving line");
+}
+
 void testEphemeralSkipped() {
     section("OPS.md 10: ephemeral ops stay outside the tree while undone");
     Scratch sc("ephemeral");
@@ -996,6 +1029,7 @@ int runAll() {
     testNavigationRefusesRedoCycle();
     testUndoRedoStack();
     testUndoDoesNotGrowTheLog();
+    testTransientLeafProtection();
     testEphemeralSkipped();
     testSelBeforeIsCarried();
     testUndoIsAtomic();

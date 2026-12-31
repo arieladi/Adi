@@ -9423,9 +9423,10 @@ bool ArrangementCanvas::beginCurveGesture(const juce::MouseEvent &e) {
                 lastCurveAdd_->txn == undoHeadTxn()) {
                 // The second click of a double-click on the line, on the point its first click added:
                 // the double-click leaves the line as it was, and no step of Undo.
+                const auto addedTxn = lastCurveAdd_->txn;
                 lastCurveAdd_.reset();
-                view.root.command(AppCommands::Undo);
-                return true;
+                if (view.root.settleHeldEdits() && view.root.takeBackOwnStep(addedTxn))
+                    return true;
             }
             if (e.getNumberOfClicks() >= 2) {
                 drag.points.erase(drag.points.begin() + static_cast<std::ptrdiff_t>(*hit));

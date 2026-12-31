@@ -190,6 +190,23 @@ public:
         return r;
     }
 
+    /// Reverts `expectedTxn` only if it is still the top undoable step after settling open
+    /// plug-in editors, without creating a Redo entry or spawning a protected fork branch.
+    History::Result takeBackStep(std::int64_t expectedTxn) {
+        if (store_.exportInProgress()) return exportRefusal<History::Result>();
+        History::Result refused;
+        if (prepareUndo_ && !prepareUndo_(refused.error)) return refused;
+        const auto step = nextUndo();
+        if (!step || step->txnId != expectedTxn) {
+            History::Result stale;
+            stale.error = "That step is no longer the latest edit.";
+            return stale;
+        }
+        auto r = History(store_).takeBackStep(expectedTxn);
+        if (r.ok) view_.refresh(store_, overrides());
+        return r;
+    }
+
     void prepareProjectUndo(std::function<bool(std::string&)> prepare) { prepareUndo_ = std::move(prepare); }
     void prepareProjectRedo(std::function<bool(std::string&)> prepare) { prepareRedo_ = std::move(prepare); }
     void prepareProjectHistoryJump(

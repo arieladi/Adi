@@ -3994,14 +3994,19 @@ bool AdiRootComponent::latchKey(int id, int keyCode, bool down, std::int64_t now
     const auto last = submitter_.nextUndo();
     if (back->step == 0 || !last || last->txnId != back->step)
         return false;
-    return takeBackOwnStep();
+    return takeBackOwnStep(back->step);
 }
-bool AdiRootComponent::takeBackOwnStep() {
-    const juce::ScopedValueSetter<bool> own(takingBackOwnStep_, true);
-    const bool paused = arrangement.followPaused;
-    const bool done = command(AppCommands::Undo);
-    arrangement.followPaused = paused;
-    return done;
+bool AdiRootComponent::takeBackOwnStep(std::int64_t expectedTxn) {
+    if (!isEnabled() || expectedTxn == 0)
+        return false;
+    const auto result = submitter_.takeBackStep(expectedTxn);
+    if (!result.ok)
+        return false;
+    if (afterEdit)
+        afterEdit();
+    commands_.manager.commandStatusChanged();
+    dirty_.mark(DirtySet::All);
+    return true;
 }
 std::int64_t AdiRootComponent::analysisTrack(bool selected) const noexcept {
     return analysisTrack(reader(), selected);
@@ -8821,7 +8826,7 @@ bool AdiRootComponent::tapTempo(std::int64_t nowMs) {
     // knob edit still held commits first (DF-W29), so the check sees the step that is latest.
     (void)settleHeldEdits();
     if (const auto last = submitter_.nextUndo(); tapStep_ != 0 && last && last->txnId == tapStep_)
-        (void)takeBackOwnStep();
+        (void)takeBackOwnStep(tapStep_);
     const auto before = submitter_.nextUndo();
     if (!setTempoAtPlay(juce::String(value, 2).toStdString(), "Tap Tempo")) {
         tapPlayAtMs_.reset();
@@ -9105,10 +9110,10 @@ bool AdiRootComponent::command(int id) {
     if (id == AppCommands::Undo || id == AppCommands::Redo) {
         if (recordingHoldsHistory())
             return fail(kRecordingHistoryMessage);
-        if (!takingBackOwnStep_ && !commitInfoText())
+        if (!commitInfoText())
             return false;
         // Undo the uncommitted preview without touching the preceding step or the redo chain.
-        if (!takingBackOwnStep_ && clipView.hasMarkerDrag()) {
+        if (clipView.hasMarkerDrag()) {
             if (id == AppCommands::Redo) return false;
             return clipView.cancelMarkerDrag();
         }
