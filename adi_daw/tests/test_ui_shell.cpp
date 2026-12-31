@@ -47592,6 +47592,12 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
               "Escape requests cancellation and leaves progress visible during cleanup");
         progressWindow.exitModalState(0);
         check(!root.isCurrentlyBlockedByAnotherModalComponent(), "cleanup returns input to the project window");
+        if (const auto monitors = desktopMonitors(); !monitors.empty()) {
+            progressWindow.setBounds(20000, 20000, progressWindow.getWidth(), progressWindow.getHeight());
+            static_cast<juce::Component &>(progressWindow).parentSizeChanged();
+            check(window_place::reachable(toPlace(progressWindow.getBounds()), monitors),
+                  "unplugging a monitor brings an off-screen export window back onto a reachable display");
+        }
     }
     document->release();
 }

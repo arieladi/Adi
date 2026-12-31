@@ -317,6 +317,10 @@ class ProjectProgressWindow final : public juce::DocumentWindow {
     bool cancelled() const noexcept { return body_->cancelled; }
     void disableCancel() { body_->cancel.setEnabled(false); }
     void closeButtonPressed() override { body_->requestCancel(); }
+    void parentSizeChanged() override {
+        DocumentWindow::parentSizeChanged();
+        keepReachable(*this, false);
+    }
 
   private:
     struct Body final : juce::Component {
