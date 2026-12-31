@@ -22,6 +22,7 @@ class ExportPreferences {
             auto restored = *last_;
             restored.startTicks = initial.startTicks;
             restored.lengthTicks = initial.lengthTicks;
+            restored.songEnd = initial.songEnd;
             initial = std::move(restored);
         }
         if (!configured_ || configured.fileType != configured_->fileType ||
@@ -35,9 +36,12 @@ class ExportPreferences {
         if (!configured_ || configured.dither != configured_->dither)
             initial.dither = configured.dither;
         if (!configured_ || configured.normalize != configured_->normalize ||
-            configured.normalization.mode != configured_->normalization.mode)
+            configured.normalization.mode != configured_->normalization.mode ||
+            configured.normalization.targetLufs != configured_->normalization.targetLufs ||
+            configured.normalization.truePeakCeilingDb != configured_->normalization.truePeakCeilingDb) {
             initial.normalize = configured.normalize;
-        initial.normalization = configured.normalization;
+            initial.normalization = configured.normalization;
+        }
         configured_ = configured;
         return initial;
     }

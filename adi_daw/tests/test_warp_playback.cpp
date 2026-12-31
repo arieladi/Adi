@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include "test_groups.hpp"
 #include "replace_operator_new.hpp"
 #include "temp_directory.hpp"
 #include "clip_modulation_fixture.hpp"
@@ -1005,12 +1006,28 @@ int main(int argc,char** argv) {
         else if(argc==2 && std::string_view(argv[1])=="--groove-only")grooveAudio();
         else if(argc==2 && std::string_view(argv[1])=="--clip-modulation-only"){audioClipModulation();audioClipEnvelopeHistory();}
         else {
-            clipWarpSettings();grooveAudio();audioClipModulation();audioClipEnvelopeHistory();modesAndLoops();longWarpResponse();sharedBeatsOnsets();sourceRatesAndTempoBoundary();
-            rampProjection();modelAndRefusals();workerFailure();
-            replacementSourceInvalidatesWarp();
-            unwarpedPitch();compressedPitchAndRecordingWarp();
-            trimmedMusicalOffset();trimAtWarpMarker();extendWarpWithStalePhysicalPin();warpedEditsKeepHeardFades();
-            warpFadeProjectionAndSharing();warpFadesAcrossTempoAndLinearSplit();
+            test::Groups groups(argc, argv, checks);
+            groups.run("clips", "clipWarpSettings", clipWarpSettings);
+            groups.run("modes", "grooveAudio", grooveAudio);
+            groups.run("long", "audioClipModulation", audioClipModulation);
+            groups.run("long", "audioClipEnvelopeHistory", audioClipEnvelopeHistory);
+            groups.run("modes", "modesAndLoops", modesAndLoops);
+            groups.run("long", "longWarpResponse", longWarpResponse);
+            groups.run("modes", "sharedBeatsOnsets", sharedBeatsOnsets);
+            groups.run("modes", "sourceRatesAndTempoBoundary", sourceRatesAndTempoBoundary);
+            groups.run("modes", "rampProjection", rampProjection);
+            groups.run("clips", "modelAndRefusals", modelAndRefusals);
+            groups.run("clips", "workerFailure", workerFailure);
+            groups.run("clips", "replacementSourceInvalidatesWarp", replacementSourceInvalidatesWarp);
+            groups.run("edits", "unwarpedPitch", unwarpedPitch);
+            groups.run("edits", "compressedPitchAndRecordingWarp", compressedPitchAndRecordingWarp);
+            groups.run("edits", "trimmedMusicalOffset", trimmedMusicalOffset);
+            groups.run("edits", "trimAtWarpMarker", trimAtWarpMarker);
+            groups.run("edits", "extendWarpWithStalePhysicalPin", extendWarpWithStalePhysicalPin);
+            groups.run("edits", "warpedEditsKeepHeardFades", warpedEditsKeepHeardFades);
+            groups.run("edits", "warpFadeProjectionAndSharing", warpFadeProjectionAndSharing);
+            groups.run("edits", "warpFadesAcrossTempoAndLinearSplit", warpFadesAcrossTempoAndLinearSplit);
+            if (!groups.complete()) return 2;
         }
     } catch(const std::exception& error){check(false,error.what());}
     check(callbackAllocations.load()==0 && audio::callbackFileIo.load()==0,

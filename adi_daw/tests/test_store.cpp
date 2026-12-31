@@ -549,6 +549,22 @@ void testWalProjectInFolderThatRefusesNewFiles() {
                   toString(error) + ")");
         check(opened && opened->db().execAndGet("SELECT name FROM project").getString() == "Saved before the copy",
               "the read-only project shows its last saved change");
+        if (opened) {
+            StoreFileSave pending;
+            const auto prepared = opened->prepareFileSave(s / "Copy.adi", StoreSaveKind::copy, pending);
+            const auto copy = prepared.ok ? pending.write() : prepared;
+            check(copy.ok, "Save a Copy rescues the protected WAL song: " + copy.error);
+            const auto saved = opened->saveAs(s / "Rescued.adi");
+            check(saved.ok && !opened->readOnly() &&
+                      opened->db().execAndGet("SELECT name FROM project").getString() == "Saved before the copy",
+                  "Save As switches to the writable song with its saved change: " + saved.error);
+            if (saved.ok) {
+                opened->db().exec("UPDATE project SET name='More music'");
+                check(opened->saveAs(s / "Again.adi").ok &&
+                          opened->db().execAndGet("SELECT name FROM project").getString() == "More music",
+                      "a later Save As includes new WAL edits");
+            }
+        }
         check(opened && opened->close(), "the read-only project closes");
     }
     check(siblings(project).size() == 1 && fs::file_size(project) == bytes,

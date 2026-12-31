@@ -41,6 +41,10 @@
 #endif
 namespace adi::media {
 namespace fs = std::filesystem;
+#if defined(__linux__)
+// The synchronous transfer tests simulate a mount without touching a real share.
+namespace detail { thread_local std::string testNetworkMount; }
+#endif
 namespace {
 constexpr bool isSlash(char c) noexcept { return c == '/' || c == '\\'; }
 constexpr char asciiLower(char c) noexcept {
@@ -140,6 +144,8 @@ MountMatch linuxMountForPath(const fs::path& path) {
     if (path.empty()) return {};
     const auto norm = pathUtf8(path.lexically_normal());
     if (norm.empty() || norm[0] != '/') return {};
+    if (isMountPrefix(detail::testNetworkMount, norm))
+        return {true, true, "fixture", detail::testNetworkMount};
     std::ifstream in("/proc/self/mountinfo");
     if (!in) return {};
     MountMatch best;
@@ -374,6 +380,18 @@ bool hasParentComponent(std::string_view raw) noexcept {
 bool isAbsolutePathText(std::string_view raw, const fs::path& parsed) noexcept {
     return parsed.is_absolute() || isUncPath(raw) || isDevicePath(raw) ||
            (hasDrivePrefix(raw) && raw.size() >= 3 && isSlash(raw[2]));
+}
+NetworkMediaAction networkMediaAction(const fs::path& sourceFolder, const fs::path& physicalFolder,
+                                      const fs::path& physicalFile, const fs::path& destination) {
+    // A mapped drive or a referral can resolve to a different share name.
+    // A link from an unrelated share must never authorize the source.
+    const auto raw = rawPathUtf8(physicalFile);
+    std::string error;
+    if (!pathAllowedFromProject(sourceFolder, physicalFile, raw, error) &&
+        !(isProjectNetworkLocation(physicalFolder) && pathAllowedFromProject(physicalFolder, physicalFile, raw, error)))
+        return NetworkMediaAction::Refuse;
+    return pathAllowedFromProject(destination, physicalFile, raw, error)
+        ? NetworkMediaAction::Link : NetworkMediaAction::Copy;
 }
 bool isProjectNetworkLocation(const fs::path& folder) noexcept {
     if (folder.empty()) return false;

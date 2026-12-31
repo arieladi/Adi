@@ -1203,7 +1203,7 @@ bool StackTab::keyPressed(const juce::KeyPress &key) {
             }
             if (unfoldDevice(target)) return true;
         }
-        if (key.getModifiers().isCommandDown()) {
+        if (key.getModifiers().isCommandDown() && !key.getModifiers().isShiftDown()) {
             std::optional<DeviceChainStrip::Clip> clip;
             if (code == 'x' || code == 'X') clip = DeviceChainStrip::Clip::Cut;
             if (code == 'c' || code == 'C') clip = DeviceChainStrip::Clip::Copy;
@@ -1221,7 +1221,8 @@ bool StackTab::keyPressed(const juce::KeyPress &key) {
                 return true;
             }
         }
-        if (code == juce::KeyPress::deleteKey || code == juce::KeyPress::backspaceKey) {
+        if (!key.getModifiers().isAnyModifierKeyDown() &&
+            (code == juce::KeyPress::deleteKey || code == juce::KeyPress::backspaceKey)) {
             if (validTarget(target)) root.devices.action("device.remove", {{"id", target.device}});
             return true;
         }

@@ -429,6 +429,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     std::function<std::optional<rows::PluginRef>(const preset::Identity &, bool midi)> resolvePresetPlugin;
     // The current User Library, read when a new device is loaded. An empty path has no defaults.
     std::function<std::filesystem::path()> devicePresetLibrary;
+    // Read the preference on the owner thread, including for a hot-swap.
+    std::function<bool()> copyImportedMedia = [] { return true; };
     // The audio device's dropout count (its driver's own under- and overruns only), read on this thread
     // when a take starts and when it lands; negative when the device cannot count them. A dropout while a
     // take records is input that never reached ADI, so the landed take says so (SC-447, ADR-0271
@@ -493,6 +495,7 @@ class ProjectDocument final : public engine::BlockProcessor {
         double rate = 48000.0;
         std::optional<std::int64_t> head;
         std::optional<dsp::ColorCabOptions> colorCabOptions;
+        bool copyIn = true;
     };
     [[nodiscard]] SampleEditJob sampleEditJob(std::int64_t device, std::int32_t slot,
                                              const std::filesystem::path &file, std::int64_t nowUtc) const;
@@ -754,11 +757,13 @@ class ProjectDocument final : public engine::BlockProcessor {
     struct MidiRecording;
     void pollRecording(bool deviceStopped);
     void landTake();
-    TakeLanded commitMidiTake(MidiRecording &, const std::string &audioProblem, const std::string &audioLocation);
+    TakeLanded commitMidiTake(MidiRecording &, const std::string &audioProblem, const std::string &audioLocation,
+                              std::string *midiRefusal = nullptr);
     // SC-679: the audio of a mixed take cannot be added; the MIDI still is, and the message says why and
     // where the audio stayed. A plain take with no notes adds an empty MIDI clip, as a take whose audio is
-    // added does. When the MIDI is refused too, or a loop take has no notes, the audio's refusal as before.
-    TakeLanded keepMidiWithoutAudio(MidiRecording &, const engine::AudioRecordingResult &, const std::string &reason);
+    // added does. Keep both reasons if MIDI also fails. An empty loop has only the audio refusal.
+    TakeLanded keepMidiWithoutAudio(MidiRecording &, const engine::AudioRecordingResult &, const std::string &reason,
+                                    bool outsideRange = false);
     void finishMidiTake(const MidiRecording &, const recording::RecordingEdit &, const SubmitResult &, TakeLanded &);
     void pollTakePublication();
     bool waitForTake(bool forceDetached);
