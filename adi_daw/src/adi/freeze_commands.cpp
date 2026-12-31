@@ -423,18 +423,10 @@ CommitResult flatten(Store &store, std::int64_t track, std::int64_t clip, Actor 
         if (duration >= static_cast<long double>(std::numeric_limits<std::int64_t>::max()))
             throw std::runtime_error("Frozen duration exceeds the supported timeline range");
         const auto mediaRow = media::mediaRow(store.db(), mediaId);
-        {
+        if (cache.at("pre_media_id") != mediaId) {
             const auto plan = engine::planGraph(rows::readModel(store));
-            // One rule with Bounce in Place: a Pre FX send, sidechain or Audio
-            // From hears the dry track. A key on a device that goes with the
-            // chain goes with it.
-            if (cache.at("pre_media_id") != mediaId && hasPreFxListener(plan, track, true))
-                throw std::runtime_error(
-                    "Flatten would change a Pre FX send, sidechain or Audio From. Change its tap first.");
-            // Flatten removes every device, the instrument too.
-            if (hasPluginOutputListener(plan, track))
-                throw std::runtime_error("Flatten would silence an Audio From that hears this track's plug-in "
-                                         "output. Change that Audio From first.");
+            if (hasPreFxListener(plan, track, true))
+                throw std::runtime_error("Flatten would change a Pre FX send, sidechain or track input. Change its tap first.");
         }
         if (edit::row(store.db(), "clips", clip))
             throw std::runtime_error("Flatten clip ID is already in use");

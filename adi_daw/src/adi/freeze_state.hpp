@@ -12,9 +12,6 @@ void validate(Store &, bool source = true);
 // Sorted cache owners whose current source differs only in clip volume.
 [[nodiscard]] std::vector<std::int64_t> staleVolumeTracks(Store &);
 bool liveControlBatch(std::span<const OpRequest>);
-// False when a live control in the batch moves a track that a frozen render depends on and
-// hashes the control of, as of the last full check: that batch takes the full check.
-bool liveControlsOutsideSources(Store &, std::span<const OpRequest>);
 bool apply(OpContext &, const Payload &, std::string &);
 bool inverse(OpContext &, const Payload &, Payload &, std::string &);
 } // namespace adi::freeze

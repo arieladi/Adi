@@ -4,17 +4,22 @@
 
 #include "adi/store.hpp"
 #include "adi/auto_filter_scale.hpp"
+#include "adi/engine/launch_ops.hpp"
+#include "adi/session_ops.hpp"
+#include "adi/session_performance_capture.hpp"
 #include "adi/store_rows.hpp"
 #include "adi/textproj_store.hpp"
-#include "adi/track_audio_input.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <exception>
 #include <optional>
+#include <span>
+#include <string>
 #include <utility>
 
 namespace adi::agent {
@@ -51,12 +56,16 @@ Refusal screen(const Changeset& cs, const Limits& limits, std::string& error) {
         return Refusal::TooManyOps;
     }
     for (const auto& q : cs.ops) {
+        if (isSessionViewOp(q.opType)) {
+            error = sessionViewRefusal(q.opType);
+            return Refusal::OpNotAllowed;
+        }
         if (!agentMayEmit(q.opType)) {
             error = "'" + q.opType + "' is not an op the agent may emit";
             return Refusal::OpNotAllowed;
         }
-        if (!agentMayEmitPayload(q.opType, q.payload)) {
-            error = "the agent may not write a marker prompt";
+        if (auto refused = agentPayloadRefusal(q.opType, q.payload); !refused.empty()) {
+            error = std::move(refused);
             return Refusal::OpNotAllowed;
         }
         const auto* d = OpRegistry::instance().find(q.opType);
@@ -358,9 +367,26 @@ const char* toString(Refusal r) {
     return "?";
 }
 
+bool isSessionViewOp(std::string_view opType) {
+    const auto named = [opType](std::span<const OpDescriptor> ops) {
+        return std::any_of(ops.begin(), ops.end(), [opType](const OpDescriptor& d) { return d.name == opType; });
+    };
+    return named(sessionEditOps()) || named(engine::launchOperationDescriptors()) ||
+           named(sessionPerformanceOps()) || opType == "session.setFollowActionsEnabled";
+}
+
+std::string sessionViewRefusal(std::string_view opType) {
+    return "'" + std::string(opType) + "' is a Session View op. ADI has no Session View yet, "
+           "so an agent may not use it.";
+}
+
 bool agentMayEmit(std::string_view opType) {
     const auto* d = OpRegistry::instance().find(opType);
     if (!d || !d->apply) return false;
+    // The lead's answer of 29 December: no Session View op while ADI has no Session View. A clip
+    // moved to a slot would leave the Arrangement for a place nobody can see. Undo, open, save and
+    // copy of a song that already holds such data do not pass through here.
+    if (isSessionViewOp(opType)) return false;
     // Project edits only: transport is performance and hardware is the user's
     // desk, and neither belongs in a changeset the user reviews as a diff.
     if (d->scope != Scope::Edit || d->ephemeral) return false;
@@ -382,11 +408,33 @@ bool agentMayEmit(std::string_view opType) {
     return true;
 }
 
-bool agentMayEmitPayload(std::string_view opType, const Payload& payload) {
-    if (opType == "marker.create") return !payload.contains("prompt");
-    if (opType != "arranger.splice") return true;
+namespace {
+bool namesSessionTable(const Payload& value) {
+    if (!value.is_string()) return false;
+    std::string name = value.get<std::string>();
+    std::transform(name.begin(), name.end(), name.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return name == "clip_slots" || name == "clip_launch" || name == "scenes";
+}
+
+// True when a captured image anywhere in the payload holds a row of a Session View table. A
+// track.create with captured contents restores every row it is given, a slot row included, so
+// the op name alone does not keep a clip out of a slot.
+bool holdsSessionRow(const Payload& value) {
+    if (value.is_object()) {
+        if (const auto table = value.find("table"); table != value.end() && namesSessionTable(*table)) return true;
+        return std::any_of(value.begin(), value.end(), [](const Payload& child) { return holdsSessionRow(child); });
+    }
+    if (value.is_array())
+        return std::any_of(value.begin(), value.end(), [](const Payload& child) { return holdsSessionRow(child); });
+    return false;
+}
+
+bool writesMarkerPrompt(std::string_view opType, const Payload& payload) {
+    if (opType == "marker.create") return payload.contains("prompt");
+    if (opType != "arranger.splice") return false;
     const auto changes = payload.find("changes");
-    if (changes == payload.end() || !changes->is_array()) return true;
+    if (changes == payload.end() || !changes->is_array()) return false;
     for (const auto& change : *changes) {
         const auto table = change.find("table");
         const auto after = change.find("after");
@@ -397,12 +445,25 @@ bool agentMayEmitPayload(std::string_view opType, const Payload& payload) {
         if (prompt == after->end()) continue;  // incomplete row fails op validation
         const auto before = change.find("before");
         if (before == change.end() || !before->is_object()) {
-            if (*prompt != "") return false;
+            if (*prompt != "") return true;
         } else if (!before->contains("prompt") || before->at("prompt") != *prompt) {
-            return false;
+            return true;
         }
     }
-    return true;
+    return false;
+}
+}  // namespace
+
+std::string agentPayloadRefusal(std::string_view opType, const Payload& payload) {
+    if (writesMarkerPrompt(opType, payload)) return "the agent may not write a marker prompt";
+    if (holdsSessionRow(payload))
+        return "'" + std::string(opType) + "' would write a Session View slot, scene or launch setting. "
+               "ADI has no Session View yet, so an agent may not do that.";
+    return {};
+}
+
+bool agentMayEmitPayload(std::string_view opType, const Payload& payload) {
+    return agentPayloadRefusal(opType, payload).empty();
 }
 
 Changeset begin(const Store& store, std::string request, std::string actorDetail,
@@ -441,15 +502,8 @@ Preview preview(Store& store, const Changeset& cs, const Limits& limits) {
             clipsBefore = db.execAndGet("SELECT COUNT(*) FROM main.clips").getInt64();
             trackClipWrites(db);
         }
-        std::vector<const OpDescriptor*> descs;
-        descs.reserve(cs.ops.size());
-        for (const auto& q : cs.ops) descs.push_back(OpRegistry::instance().find(q.opType));
-        // 1.31: the journal's last question about the whole commit, asked the
-        // same way, so the review refuses the feedback loop Apply refuses.
-        CommitLoopCheck loops(store, cs.ops, descs);
-        for (std::size_t i = 0; i < cs.ops.size(); ++i) {
-            const auto& q = cs.ops[i];
-            const auto* d = descs[i];
+        for (const auto& q : cs.ops) {
+            const auto* d = OpRegistry::instance().find(q.opType);
             std::optional<Payload> inverse;
             std::string err;
             if (d->buildInverse && !d->ephemeral) {
@@ -466,10 +520,8 @@ Preview preview(Store& store, const Changeset& cs, const Limits& limits) {
                 p.error = q.opType + ": " + err;
                 return p;
             }
-            loops.applied(q.opType, ctx);
             p.changes.push_back(describe(q, *d, inverse));
         }
-        loops.refuseAdded();
         rows::Model after = rows::readModel(store);
         dropReadTransactionNote(after);
         p.textAfter = textproj::project(textproj::buildTree(after)).text;

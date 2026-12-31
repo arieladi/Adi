@@ -6,7 +6,11 @@
 #include "adi/control/telemetry.hpp"
 
 #include <atomic>
+#include <cstdint>
 #include <filesystem>
+#include <map>
+#include <memory>
+#include <mutex>
 
 namespace adi::ui {
 class ProjectDocument;
@@ -27,7 +31,8 @@ public:
     [[nodiscard]] bool matches(ui::ProjectDocument&) const;
     /// Owner only, before the document is replaced or destroyed.
     void detach();
-    /// Owner only, at the view's tick. Network callers read the last frame.
+    /// Owner only, at the view's tick. Network callers read the last frame,
+    /// and the arms the window's Arm buttons showed then.
     void publishTelemetry(std::int64_t nowMs);
 
     [[nodiscard]] const std::string& handle() const override;
@@ -48,6 +53,7 @@ public:
 private:
     LiveProject(ui::ProjectDocument&, std::shared_ptr<HeadlessProject>);
     [[nodiscard]] ui::ProjectDocument* ownerDocument() const;
+    void publishArms(ui::ProjectDocument&);
 
     const std::filesystem::path path_;
     const std::shared_ptr<HeadlessProject> reader_;
@@ -56,6 +62,8 @@ private:
     std::atomic<bool> attached_{true};
     TelemetryBoard board_;
     std::uint64_t sequence_ = 0;
+    mutable std::mutex armMutex_;
+    std::shared_ptr<const std::map<std::int64_t, bool>> armShown_;
 };
 
 }  // namespace adi::control

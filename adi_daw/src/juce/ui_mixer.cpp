@@ -1783,15 +1783,11 @@ juce::PopupMenu MixerStrip::midiOutputMenu() {
         auto candidate = rows::readModel(panel_.root.editStore());
         const auto sender = std::ranges::find(candidate.tracks, track_, &rows::Track::id);
         if (sender == candidate.tracks.end()) return menu;
-        // A loop through Audio From that is already stored does not hide a
-        // destination; the op asks the same.
-        const auto looped = engine::planGraph(candidate).loopTracks;
         for (const auto& target : panel_.root.reader().tracks()) {
             if (!target || target->id == track_ || !isMidiTrack(*target)) continue;
             // Test the replacement, including dependencies through audio routes.
             sender->midiTrackOutput = rows::MidiTrackOutput{target->id, 1};
-            const auto plan = engine::planGraph(candidate);
-            if (plan.cycle || engine::addsLoopTrack(looped, plan)) continue;
+            if (engine::planGraph(candidate).cycle) continue;
             juce::PopupMenu channels;
             const bool selected = internal && internal->destination == target->id;
             for (int channel = 1; channel <= 16; ++channel) {

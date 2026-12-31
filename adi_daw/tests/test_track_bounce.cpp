@@ -18,6 +18,8 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
+#include <iterator>
 #include <set>
 #include <stdexcept>
 namespace {
@@ -711,67 +713,6 @@ void inPlace() {
     check(!incoming.ready() && incoming.error().find("incoming") != std::string::npos,
           "live incoming main audio refuses a double-summed in-place replacement");
 }
-// SC-628: Bounce to New Track plays where the source played. A plug-in
-// output heard on Monitor In would play twice after Bounce in Place.
-void audioRoutingCopies() {
-    const auto request = [](const char *type, Payload payload) {
-        OpRequest q;
-        q.opType = type;
-        q.payload = std::move(payload);
-        return q;
-    };
-    for (const bool extOut : {true, false}) {
-        Project p;
-        auto &store = *p.store;
-        auto &db = store.db();
-        Payload mode{{"id", 21}, {"mode", extOut ? "ext_out" : "sends_only"}};
-        if (extOut) mode["ref"] = "ext:stereo:3";
-        const auto routed = OpJournal(store).commit(request("routing.setTrackAudioOutputMode", mode));
-        check(routed.ok, "SC-628: set the source's Audio To mode");
-        auto options = p.options();
-        options.copyMixerSettings = true;
-        options.job.beginSample = 0;
-        options.job.endSample = 1200;
-        const auto state = digestProject(store).text;
-        auto prepared = clip_edit::prepareBounceToNewTrack(store, options, loader());
-        const auto applied = prepared.ready() ? clip_edit::commitTrackBounce(store, prepared, 7) : CommitResult{};
-        check(applied.ok, applied.error.empty() ? "SC-628: bounce a source with an Audio To mode" : applied.error.c_str());
-        if (!applied.ok) continue;
-        check(db.execAndGet(extOut ? "SELECT count(*) FROM track_outputs WHERE track_id=30 AND mode='ext_out' "
-                                     "AND output_ref='ext:stereo:3'"
-                                   : "SELECT count(*) FROM track_outputs WHERE track_id=30 AND mode='sends_only' "
-                                     "AND output_ref IS NULL").getInt() == 1,
-              extOut ? "SC-628: the bounced track keeps the source's Ext. Out channel"
-                     : "SC-628: the bounced track keeps the source's Sends Only");
-        check(History(store).undo().ok && digestProject(store).text == state &&
-                  db.execAndGet("SELECT count(*) FROM track_outputs").getInt() == 1,
-              "SC-628: one Undo removes the bounced track with its Audio To mode");
-    }
-    Project p;
-    auto &store = *p.store;
-    auto &db = store.db();
-    db.exec("INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(2,'clap','multi','Multi','instrument');"
-            "INSERT INTO device_chains(id,track_id) VALUES(2,22);"
-            "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(2,2,0,2,'Multi')");
-    const auto routed = OpJournal(store).commit(request("routing.setTrackAudioInput",
-        {{"id", 21}, {"source", 22}, {"tap", "plugin_output"}, {"device", 2}, {"output", 37}}));
-    check(routed.ok, "SC-331: route a plug-in output into the bounce source");
-    clip_edit::InPlaceBounceOptions options;
-    options.sourceTrack = 21;
-    options.clipId = 31;
-    options.mediaId = 32;
-    options.job = p.options().job;
-    options.job.beginSample = 0;
-    options.job.endSample = 1024;
-    db.exec("UPDATE tracks SET monitor_mode=1 WHERE id=21");
-    auto heard = clip_edit::prepareBounceInPlace(store, options, loader());
-    check(!heard.ready() && heard.error().find("incoming") != std::string::npos,
-          "SC-331: Bounce in Place refuses a plug-in output heard on Monitor In");
-    db.exec("UPDATE tracks SET monitor_mode=2 WHERE id=21");
-    auto unheard = clip_edit::prepareBounceInPlace(store, options, loader());
-    check(unheard.ready(), unheard.error().empty() ? "SC-331: Monitor Auto on an unarmed track bounces in place"
-                                                   : unheard.error().c_str());
-}
 void inPlaceManualArm() {
     Project p;
     auto &store = *p.store;
@@ -957,14 +898,14 @@ void inPlaceRefusesPreFxTap() {
         Project p;
         auto &store = *p.store;
         auto &db = store.db();
-        // Every 1.31 song holds the table; the route goes through the op.
-        check(db.tableExists("track_inputs"), "a new song holds track_inputs");
-        OpRequest route;
-        route.opType = "routing.setTrackAudioInput";
-        route.payload = {{"id", 22}, {"source", 21}, {"tap", "pre_fx"}};
-        const auto routed = OpJournal(store).commit(route);
-        check(routed.ok, routed.error.empty() ? "route a Pre FX Audio From from the bounce source"
-                                              : routed.error.c_str());
+        if (!db.tableExists("track_inputs")) {
+            std::ifstream schema(fs::path(__FILE__).parent_path().parent_path() /
+                                 "docs/format/pending/track-routing-1.31.sql");
+            if (!schema)
+                throw std::runtime_error("missing staged Audio From schema");
+            db.exec(std::string{std::istreambuf_iterator<char>(schema), std::istreambuf_iterator<char>()});
+        }
+        db.exec("INSERT INTO track_inputs(track_id,source_track_id,tap) VALUES(22,21,'pre_fx')");
         if (frozen)
             freezeSource(p, 21, 1200);
         const auto state = digestProject(store).text;
@@ -986,55 +927,6 @@ void inPlaceRefusesPreFxTap() {
                                                           : allowed.error().c_str());
         }
     }
-}
-// SC-331, ADR-0292: Bounce in Place removes or parks the instrument even when no insert is baked. A
-// track that hears one of its plug-in outputs would fall silent, so the bounce refuses.
-void inPlaceRefusesPluginOutputListener() {
-    Project p;
-    auto &store = *p.store;
-    auto &db = store.db();
-    db.exec("INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(2,'clap','multi','Multi','instrument');"
-            "UPDATE devices SET ord=1,enabled=0 WHERE id=1;"
-            "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(2,1,0,2,'Multi')");
-    OpRequest route;
-    route.opType = "routing.setTrackAudioInput";
-    route.payload = {{"id", 22}, {"source", 21}, {"tap", "plugin_output"}, {"device", 2}, {"output", 1}};
-    const auto routed = OpJournal(store).commit(route);
-    check(routed.ok, routed.error.empty() ? "SC-331: route the source's plug-in output to another track"
-                                          : routed.error.c_str());
-    const auto state = digestProject(store).text;
-    for (const bool replace : {false, true}) {
-        clip_edit::InPlaceBounceOptions options;
-        options.sourceTrack = 21;
-        options.clipId = 31;
-        options.mediaId = 32;
-        options.documentGeneration = 7;
-        options.replaceDevices = replace;
-        options.job = p.options().job;
-        options.job.beginSample = 0;
-        options.job.endSample = 1024;
-        const auto refused = clip_edit::prepareBounceInPlace(store, options, loader());
-        check(!refused.ready() && refused.error().find("plug-in output") != std::string::npos &&
-                  digestProject(store).text == state,
-              replace ? "SC-331: Bounce in Place with Replace refuses while another track hears a plug-in output"
-                      : "SC-331: parked Bounce in Place refuses while another track hears a plug-in output");
-    }
-    OpRequest clear;
-    clear.opType = "routing.setTrackAudioInput";
-    clear.payload = {{"id", 22}};
-    check(OpJournal(store).commit(clear).ok, "SC-331: the listener clears its Audio From");
-    clip_edit::InPlaceBounceOptions options;
-    options.sourceTrack = 21;
-    options.clipId = 31;
-    options.mediaId = 32;
-    options.documentGeneration = 7;
-    options.replaceDevices = true;
-    options.job = p.options().job;
-    options.job.beginSample = 0;
-    options.job.endSample = 1024;
-    const auto allowed = clip_edit::prepareBounceInPlace(store, options, loader());
-    check(allowed.ready(), allowed.error().empty() ? "SC-331: Bounce in Place goes on once nothing hears the output"
-                                                  : allowed.error().c_str());
 }
 void wholeSongRates() {
     engine::ClipNode clip;
@@ -1284,9 +1176,7 @@ int main() {
         nestedFrozenGroupBounce();
         inPlace();
         inPlaceManualArm();
-        audioRoutingCopies();
         inPlaceRefusesPreFxTap();
-        inPlaceRefusesPluginOutputListener();
         wholeSongRates();
         nestedDrumReturn();
         outsideSolo();

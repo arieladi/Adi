@@ -4,6 +4,7 @@
 #include "adi/media/blake3.hpp"
 #include "adi/ops.hpp"
 #include "adi/store.hpp"
+#include "adi/track_recording.hpp"
 
 #include <SQLiteCpp/Backup.h>
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -242,6 +243,24 @@ HeadlessProject::~HeadlessProject() {
 
 std::string HeadlessProject::label() const { return label_; }
 
+namespace {
+// The arm each track's Arm button shows when the song opens: the Arm switch kept in the song, or else
+// its stored arm, and never a frozen track's (Session::buttonArmed). An older file without the
+// switches gives the stored arm.
+std::map<std::int64_t, bool> armsShown(Store& reader, const rows::Model& model) {
+    ManualTrackArms switches;
+    try {
+        switches = readManualTrackArms(reader.db());
+    } catch (const std::exception&) {
+        switches.clear();
+    }
+    std::map<std::int64_t, bool> out;
+    for (const auto& track : model.tracks)
+        out[track.id] = !track.frozen && resolveTrackArm(switches, track.id, track.recordArmed);
+    return out;
+}
+} // namespace
+
 ReadSnapshot HeadlessProject::read(std::string& error) {
     std::lock_guard lock(mutex_);
     ReadSnapshot out;
@@ -253,7 +272,10 @@ ReadSnapshot HeadlessProject::read(std::string& error) {
         // a transaction of its own.
         SQLite::Transaction snapshot(reader->db(), SQLite::TransactionBehavior::DEFERRED);
         out.head = headOf(*reader, error);
-        if (error.empty()) out.model = rows::readModel(*reader);
+        if (error.empty()) {
+            out.model = rows::readModel(*reader);
+            out.armShown = armsShown(*reader, out.model);
+        }
     } catch (const std::exception& e) {
         error = std::string("cannot read the project: ") + e.what();
     }

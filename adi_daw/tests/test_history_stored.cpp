@@ -97,32 +97,24 @@ void dropLaterMarkers(Payload &state, int version) {
         table["rows"] = std::move(kept);
     }
 }
-// Installs `state` into the song as a stored state 1.`minor` saved: without
-// the tables and markers that came later. Every restore path ends here.
-void restoreAs(Store &store, Payload state, int minor) {
-    state["schema_minor"] = minor;
-    const auto later = tablesAddedAfter(minor);
+// Installs `state` into the song as a stored state 1.28 saved: without the
+// tables and markers that came later. Every restore path ends here.
+void restoreAs28(Store &store, Payload state) {
+    state["schema_minor"] = 28;
+    const auto later = tablesAddedAfter(28);
     Payload known = Payload::array();
     for (const auto &table : state.at("tables"))
         if (std::find(later.begin(), later.end(), table.at("name").get<std::string>()) == later.end())
             known.push_back(table);
     state["tables"] = std::move(known);
-    dropLaterMarkers(state, 1000 + minor);
+    dropLaterMarkers(state, 1028);
     SQLite::Transaction transaction(store.db());
     history_detail::installCheckpoint(store, state, true);
     transaction.commit();
 }
-void restoreAs28(Store &store, Payload state) { restoreAs(store, std::move(state), 28); }
 std::int64_t warpMarkers(Store &store) {
     return store.db().execAndGet("SELECT count(*) FROM extensions WHERE ns='org.adidaw.clip-warp' "
                                  "AND key='settings' AND criticality='essential' AND min_reader=1030")
-        .getInt64();
-}
-// 1.31's org.adidaw.track-routing/audio_io, under its id -1031.
-std::int64_t routingMarkers(Store &store) {
-    return store.db().execAndGet("SELECT count(*) FROM extensions WHERE ns='org.adidaw.track-routing' "
-                                 "AND key='audio_io' AND criticality='essential' AND min_reader=1031 "
-                                 "AND id=" + std::to_string(kTrackRoutingMarkerId))
         .getInt64();
 }
 void savedPoints() {
@@ -813,10 +805,8 @@ void legacyCheckpoint() {
           "legacy checkpoint prefix converts to independent roots during the next cap");
     check(h.revertToSnapshot(snapshot.id, 2, prepared).ok && p.name() == "2" && !h.canUndo(),
           "legacy named base remains restorable after compaction passes it");
-    check(warpMarkers(*p.store) == 1 && routingMarkers(*p.store) == 1 &&
-              !p.store->essentialExtensionProblem(1028).empty() && !p.store->essentialExtensionProblem(1030).empty(),
-          "a 1.31 song restored to a 1.20 state keeps the clip-warp and track-routing markers, so a 1.28 or "
-          "1.30 reader still refuses it");
+    check(warpMarkers(*p.store) == 1 && !p.store->essentialExtensionProblem(1028).empty(),
+          "a 1.30 song restored to a 1.20 state keeps the clip-warp marker, so a 1.28 reader still refuses it");
     const auto hash = h.listSnapshots().front().storedStateHash;
     require(hash.has_value(), "legacy point converted");
     const auto normalized = history_detail::readCheckpointContent(p.store->db(), *hash);
@@ -836,27 +826,12 @@ void olderStateKeepsWarpMarker() {
     check(p.name() == "before" && warpMarkers(*p.store) == 1 &&
               !p.store->essentialExtensionProblem(1028).empty() && checkProject(*p.store).clean(),
           "a 1.28 state restored into a 1.30 song leaves the clip-warp marker in place");
-    check(routingMarkers(*p.store) == 1, "and the 1.31 song keeps its track-routing marker under -1031");
-}
-
-// A state saved by 1.30 has no track-routing marker; the 1.31 song keeps it.
-void olderStateKeepsRoutingMarker() {
-    Project p;
-    p.name("before");
-    require(routingMarkers(*p.store) == 1, "a new 1.31 song carries the track-routing marker under -1031");
-    restoreAs(*p.store, history_detail::checkpointState(*p.store), 30);
-    check(p.name() == "before" && routingMarkers(*p.store) == 1 && warpMarkers(*p.store) == 1 &&
-              p.store->essentialExtensionProblem(1030).find("org.adidaw.track-routing/audio_io") != std::string::npos &&
-              p.store->essentialExtensionProblem().empty() && checkProject(*p.store).clean(),
-          "a 1.30 state restored into a 1.31 song leaves the track-routing marker in place, so a 1.30 reader "
-          "still refuses it");
 }
 
 // The marker a restored older state gets back is written outside the op
 // log. It must not take an id that the edits around that state put a row
 // back under: here the Undo of a delete after a stored root is installed.
-// A 1.28 state lacks both markers, a 1.30 state the track-routing marker.
-void olderStateKeepsUndoIds(int minor) {
+void olderStateKeepsUndoIds() {
     Project p;
     auto &db = p.store->db();
     db.exec("INSERT INTO tracks(id,kind,name) VALUES(11,'midi','Keys');"
@@ -872,54 +847,47 @@ void olderStateKeepsUndoIds(int minor) {
     check(freed == 2 && db.execAndGet("SELECT id FROM extensions WHERE scope_id=21").getInt64() == 1,
           "the two remembered scales get ids 1 and 2, as in a 1.28 song: the marker leaves max(id)+1 alone");
     p.commit("clip.delete", {{"id", 22}});
-    // The stored root of the song after the delete, as 1.`minor` saved it.
+    // The stored root of the song after the delete, as 1.28 saved it.
     auto state = history_detail::checkpointState(*p.store);
-    restoreAs(*p.store, state, minor);
-    const auto at = "1." + std::to_string(minor) + ": ";
-    check(warpMarkers(*p.store) == 1 && routingMarkers(*p.store) == 1 &&
+    restoreAs28(*p.store, state);
+    check(warpMarkers(*p.store) == 1 &&
               db.execAndGet("SELECT count(*) FROM extensions WHERE id=" + std::to_string(freed)).getInt() == 0,
-          at + "the restored state gets its markers back, and not under the id the delete freed");
+          "the restored 1.28 state gets its marker back, and not under the id the delete freed");
     History history(*p.store);
     const auto undone = history.undo();
     check(undone.ok && rows(*p.store, "clips") == 2 &&
               db.execAndGet("SELECT scope_id FROM extensions WHERE id=" + std::to_string(freed)).getInt64() == 22,
-          at + "Undo of the delete puts clip B and its remembered scale back under their ids: " + undone.error);
-    check(warpMarkers(*p.store) == 1 && routingMarkers(*p.store) == 1 && checkProject(*p.store).clean(),
-          at + "the markers stay and the song checks clean");
+          "Undo of the delete puts clip B and its remembered scale back under their ids: " + undone.error);
+    check(warpMarkers(*p.store) == 1 && checkProject(*p.store).clean(), "the marker stays and the song checks clean");
 }
 
 // Redo of an edit recorded before the restore names the extension id the
 // edit before it got from SQLite (max(id)+1). The marker the restore puts
 // back must not change that id. Here a 1.28 song with no extension row sets
 // the loop (id 1) and inserts silence (naming id 1); both are undone, the
-// 1.28 state is restored into the 1.31 song, and both are redone. A 1.30
-// song holds only its Warp marker at 0, so its loop row gets id 1 too.
-void olderStateKeepsRedoIds(int minor) {
+// 1.28 state is restored into the 1.30 song, and both are redone.
+void olderStateKeepsRedoIds() {
     Project p;
     auto &db = p.store->db();
-    // A 1.28 song holds no marker, a 1.30 song only the clip-warp marker.
-    db.exec(minor < 30 ? "DELETE FROM extensions" : "DELETE FROM extensions WHERE ns<>'org.adidaw.clip-warp'");
-    const auto at = "1." + std::to_string(minor) + ": ";
+    db.exec("DELETE FROM extensions"); // a 1.28 song holds no clip-warp marker
     p.commit("arranger.setLoopRange", {{"start", 0}, {"end", 7680}});
-    require(db.execAndGet("SELECT max(id) FROM extensions").getInt64() == 1, at + "the loop row gets id 1");
+    require(db.execAndGet("SELECT id FROM extensions").getInt64() == 1, "the loop row gets id 1, as in 1.28");
     const auto silence = clip_edit::prepareInsertSilence(*p.store, 0, 1920, 48000);
     require(silence.ok && clip_edit::commitPrepared(*p.store, silence).ok, "Insert Silence moves the loop");
     History history(*p.store);
-    require(history.undo().ok && history.undo().ok && rows(*p.store, "extensions") == (minor < 30 ? 0 : 1),
-            at + "both edits are undone, and the song has no extension row but its own marker");
-    restoreAs(*p.store, history_detail::checkpointState(*p.store), minor);
-    check(warpMarkers(*p.store) == 1 && routingMarkers(*p.store) == 1,
-          at + "the restored state gets its markers back");
+    require(history.undo().ok && history.undo().ok && rows(*p.store, "extensions") == 0,
+            "both edits are undone, and the song has no extension row");
+    restoreAs28(*p.store, history_detail::checkpointState(*p.store));
+    check(warpMarkers(*p.store) == 1, "the restored 1.28 state gets its marker back");
     const auto loop = history.redo();
     check(loop.ok && arranger_loop::loopRow(db) && arranger_loop::loopRow(db)->at("id") == 1,
-          at + "Redo sets the loop again under id 1: " + loop.error);
+          "Redo sets the loop again under id 1: " + loop.error);
     const auto again = history.redo();
     const auto moved = arranger_loop::loopRow(db);
     const auto region = moved ? arranger_loop::parseLoopData(*moved) : std::nullopt;
     check(again.ok && region && region->at("start") == 1920,
-          at + "Redo of the Insert Silence finds the loop row it names: " + again.error);
-    check(warpMarkers(*p.store) == 1 && routingMarkers(*p.store) == 1 && checkProject(*p.store).clean(),
-          at + "the markers stay and the song checks clean");
+          "Redo of the Insert Silence finds the loop row it names: " + again.error);
+    check(warpMarkers(*p.store) == 1 && checkProject(*p.store).clean(), "the marker stays and the song checks clean");
 }
 
 void corruptionRollback() {
@@ -1574,11 +1542,8 @@ int main(int argc, char **argv) {
         incompleteAnchor();
         legacyCheckpoint();
         olderStateKeepsWarpMarker();
-        olderStateKeepsRoutingMarker();
-        for (const int minor : {28, 30}) {
-            olderStateKeepsUndoIds(minor);
-            olderStateKeepsRedoIds(minor);
-        }
+        olderStateKeepsUndoIds();
+        olderStateKeepsRedoIds();
         corruptionRollback();
     } catch (const std::exception &error) {
         check(false, std::string("exception: ") + error.what());

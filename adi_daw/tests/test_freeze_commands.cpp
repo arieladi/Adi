@@ -8,7 +8,6 @@
 #include "adi/render/heavy_job.hpp"
 #include "adi/freeze_fingerprint.hpp"
 #include "adi/freeze_state.hpp"
-#include "adi/row_capture.hpp"
 #include "adi/history.hpp"
 #include "adi/textproj.hpp"
 #include "adi/ui/arrangement_geometry.hpp"
@@ -17,7 +16,6 @@
 #include "replace_operator_new.hpp"
 #include <cstdlib>
 #include <new>
-#include <tuple>
 namespace {
 std::atomic<std::uint32_t> callbackAllocations{0};
 }
@@ -407,223 +405,6 @@ void flattenFrozenTrack(int tailFrames) {
     check(history.redo().ok && digestProject(*p.store).text == after,
           "SC-86: one Redo reapplies the flatten without rendering");
 }
-// Flatten bakes the post-FX audio. A track that hears its Pre FX through
-// Audio From would hear something else afterwards, so Flatten refuses.
-void flattenRefusesPreFxAudioFrom() {
-    Project p;
-    auto &db = p.store->db();
-    Counts counts;
-    auto spec = p.spec();
-    spec.tracks = {1};
-    spec.endSample = 3000;
-    auto prepared = freeze::prepareFreeze(*p.store, render::captureFreezeAudio(*p.store, spec, p.loader(counts)), 0, 100);
-    const auto frozen = freeze::commitFreeze(*p.store, prepared, 0);
-    if (!frozen.ok)
-        throw std::runtime_error(frozen.error);
-    const auto render = freeze::state(db, 1).at("render");
-    check(render.at("pre_media_id") != render.at("post_media_id"),
-          "the frozen instrument has its own Pre FX audio");
-    const auto route = [&](const char *tap) {
-        return OpJournal(*p.store).commit(op("routing.setTrackAudioInput", {{"id", 2}, {"source", 1}, {"tap", tap}})).ok;
-    };
-    check(route("pre_fx"), "SC-277: a track hears the frozen track's Pre FX");
-    const auto head = OpJournal(*p.store).headSeq();
-    const auto refused = freeze::flatten(*p.store, 1, 40);
-    check(!refused.ok && refused.error.find("Audio From") != std::string::npos &&
-              OpJournal(*p.store).headSeq() == head,
-          "SC-277: Flatten refuses while an Audio From hears the Pre FX");
-    check(route("post_fx"), "SC-277: the listener changes its tap to Post FX");
-    const auto flattened = freeze::flatten(*p.store, 1, 40);
-    check(flattened.ok && db.execAndGet("SELECT count(*) FROM track_inputs WHERE track_id=2 AND source_track_id=1 "
-                                        "AND tap='post_fx'").getInt() == 1,
-          flattened.error.empty() ? "SC-277: Flatten keeps a Post FX Audio From" : flattened.error.c_str());
-}
-// SC-331, ADR-0292: Flatten removes every device, the instrument too. A track that hears one of the
-// instrument's plug-in outputs would fall silent, and the route would go with the device without a
-// word, so Flatten refuses.
-void flattenRefusesPluginOutputAudioFrom() {
-    Project p;
-    auto &db = p.store->db();
-    Counts counts;
-    auto spec = p.spec();
-    spec.tracks = {1};
-    spec.endSample = 3000;
-    auto prepared = freeze::prepareFreeze(*p.store, render::captureFreezeAudio(*p.store, spec, p.loader(counts)), 0, 100);
-    const auto frozen = freeze::commitFreeze(*p.store, prepared, 0);
-    if (!frozen.ok)
-        throw std::runtime_error(frozen.error);
-    const auto routed = OpJournal(*p.store).commit(op("routing.setTrackAudioInput",
-        {{"id", 2}, {"source", 1}, {"tap", "plugin_output"}, {"device", 2}, {"output", 1}}));
-    check(routed.ok, ("SC-331: a track hears the frozen track's plug-in output: " + routed.error).c_str());
-    const auto state = digestProject(*p.store).text;
-    const auto refused = freeze::flatten(*p.store, 1, 40);
-    check(!refused.ok && refused.error.find("plug-in output") != std::string::npos &&
-              digestProject(*p.store).text == state &&
-              db.execAndGet("SELECT count(*) FROM track_inputs WHERE track_id=2 AND source_device_id=2").getInt() == 1,
-          "SC-331: Flatten refuses while another track hears a plug-in output, and keeps the route");
-    const auto cleared = OpJournal(*p.store).commit(op("routing.setTrackAudioInput", {{"id", 2}}));
-    check(cleared.ok, ("SC-331: the listener clears its Audio From: " + cleared.error).c_str());
-    const auto flattened = freeze::flatten(*p.store, 1, 40);
-    check(flattened.ok, flattened.error.empty() ? "SC-331: Flatten goes on once nothing hears the plug-in output"
-                                                : flattened.error.c_str());
-}
-// SC-628, SC-277: where a frozen track's sound goes after its mixer is not in its render, and a
-// frozen track hears no Audio From but a plug-in output. Live 12 leaves this routing editable.
-void frozenRoutingStaysLive() {
-    Project p;
-    auto &db = p.store->db();
-    Counts counts;
-    auto prepared = freeze::prepareFreeze(*p.store, capture(p, counts), 0, 100);
-    const auto frozen = freeze::commitFreeze(*p.store, prepared, 0);
-    if (!frozen.ok)
-        throw std::runtime_error(frozen.error);
-    const auto current = [&] {
-        for (const std::int64_t track : {1, 2}) {
-            freeze::FingerprintSpec spec;
-            spec.root = track;
-            const auto row = detail::captureRow(db, "frozen_renders", "track_id", track);
-            if (!row || freeze::state(db, track).at("frozen") != 1 ||
-                freeze::cacheMatch(*row, freeze::fingerprint(*p.store, spec)) != freeze::CacheMatch::Current)
-                return false;
-        }
-        return freeze::staleVolumeTracks(*p.store).empty();
-    };
-    const auto mode = [&] {
-        return db.execAndGet("SELECT coalesce((SELECT mode||coalesce(':'||output_ref,'') FROM track_outputs "
-                             "WHERE track_id=1),'normal')").getString();
-    };
-    const auto input = [&] {
-        return db.execAndGet("SELECT coalesce((SELECT source_track_id||':'||tap FROM track_inputs "
-                             "WHERE track_id=2),'none')").getString();
-    };
-    check(current(), "both tracks start frozen and current");
-    History history(*p.store);
-    const auto edit = [&](const char *type, Payload payload, const std::string &after, bool output,
-                          const char *message) {
-        const auto before = output ? mode() : input();
-        const auto result = OpJournal(*p.store).commit(op(type, std::move(payload)));
-        const auto now = [&] { return output ? mode() : input(); };
-        check(result.ok && now() == after && current(), (std::string(message) + ": " + result.error).c_str());
-        check(history.undo().ok && now() == before && current(),
-              (std::string(message) + ", and Undo keeps the track frozen").c_str());
-        check(history.redo().ok && now() == after && current(),
-              (std::string(message) + ", and Redo keeps the track frozen").c_str());
-    };
-    edit("routing.setTrackAudioOutputMode", {{"id", 1}, {"mode", "sends_only"}}, "sends_only", true,
-         "Audio To Sends Only on a frozen track");
-    edit("routing.setTrackAudioOutputMode", {{"id", 1}, {"mode", "ext_out"}, {"ref", "ext:stereo:3"}},
-         "ext_out:ext:stereo:3", true, "Audio To Ext. Out on a frozen track");
-    edit("routing.setTrackAudioOutputMode", {{"id", 1}, {"mode", "ext_out"}, {"ref", "ext:stereo:2"}},
-         "ext_out:ext:stereo:2", true, "a frozen track's Ext. Out channel");
-    edit("routing.setTrackAudioOutputMode", {{"id", 1}, {"mode", "normal"}}, "normal", true,
-         "a frozen track's Audio To back to Normal");
-    edit("routing.setTrackAudioInput", {{"id", 2}, {"source", 1}, {"tap", "post_fx"}}, "1:post_fx", false,
-         "Audio From on a frozen audio track");
-    // A plug-in output feed is rendered into the freeze (ADR-0292), so it still changes the cache.
-    freeze::FingerprintSpec heard;
-    heard.root = 2;
-    const auto before = freeze::fingerprint(*p.store, heard).hash;
-    db.exec("SAVEPOINT plugin_feed;DELETE FROM track_inputs WHERE track_id=2;"
-            "INSERT INTO track_inputs VALUES(2,1,'plugin_output',2,1)");
-    check(freeze::fingerprint(*p.store, heard).hash != before,
-          "an Audio From plug-in output still changes what the freeze holds");
-    db.exec("ROLLBACK TO plugin_feed;RELEASE plugin_feed");
-}
-// ADR-0292, SC-331: a frozen track that hears another track's plug-in output holds that output, which
-// leaves the plug-in before the source's fader, pan and Audio To. Those stay live on the source, and a
-// fader move there leaves the song editable. The source's devices are still in the freeze.
-void pluginSourceStaysLive() {
-    Project p;
-    auto &db = p.store->db();
-    Counts counts;
-    // Track 3 plays into the source track after its own mixer, so its fader is in what the freeze holds.
-    db.exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(3,'audio','Into Source',3);"
-            "INSERT INTO mixer_strip(track_id) VALUES(3);"
-            "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind) VALUES(40,'track',3,'track',1,'main')");
-    if (!OpJournal(*p.store).commit(op("routing.setTrackAudioInput",
-                                       {{"id", 2}, {"source", 1}, {"tap", "plugin_output"}, {"device", 2}, {"output", 1}}))
-             .ok)
-        throw std::runtime_error("plug-in output Audio From fixture");
-    auto spec = p.spec();
-    spec.tracks = {2};
-    spec.endSample = 3000;
-    auto captured = render::captureFreezeAudio(*p.store, spec, p.loader(counts));
-    if (!captured.ready())
-        throw std::runtime_error("plug-in output capture: " + captured.error());
-    auto prepared = freeze::prepareFreeze(*p.store, captured, 0, 100);
-    if (!prepared.ready())
-        throw std::runtime_error("plug-in output freeze: " + prepared.error());
-    const auto frozen = freeze::commitFreeze(*p.store, prepared, 0);
-    if (!frozen.ok)
-        throw std::runtime_error(frozen.error);
-    check(freeze::state(db, 1).at("frozen") == 0 && freeze::state(db, 2).at("frozen") == 1,
-          "ADR-0292: only the listening track is frozen");
-    freeze::FingerprintSpec heard;
-    heard.root = 2;
-    const auto current = [&] {
-        const auto row = detail::captureRow(db, "frozen_renders", "track_id", 2);
-        return row && freeze::cacheMatch(*row, freeze::fingerprint(*p.store, heard)) == freeze::CacheMatch::Current;
-    };
-    check(current(), "the listening track starts frozen and current");
-    History history(*p.store);
-    const auto mode = [&] {
-        return db.execAndGet("SELECT coalesce((SELECT mode||coalesce(':'||output_ref,'') FROM track_outputs "
-                             "WHERE track_id=1),'normal')").getString();
-    };
-    for (const auto &[payload, after, message] :
-         {std::tuple{Payload{{"id", 1}, {"mode", "sends_only"}}, std::string("sends_only"),
-                     "Audio To Sends Only on a plug-in output source"},
-          std::tuple{Payload{{"id", 1}, {"mode", "ext_out"}, {"ref", "ext:stereo:3"}}, std::string("ext_out:ext:stereo:3"),
-                     "Audio To Ext. Out on a plug-in output source"}}) {
-        const auto result = OpJournal(*p.store).commit(op("routing.setTrackAudioOutputMode", payload));
-        check(result.ok && mode() == after && current(), (std::string(message) + ": " + result.error).c_str());
-        check(history.undo().ok && mode() == "normal" && current(),
-              (std::string(message) + ", and Undo keeps the freeze current").c_str());
-        check(history.redo().ok && mode() == after && current(),
-              (std::string(message) + ", and Redo keeps the freeze current").c_str());
-        const auto normal = OpJournal(*p.store).commit(op("routing.setTrackAudioOutputMode", {{"id", 1}, {"mode", "normal"}}));
-        check(normal.ok && mode() == "normal" && current(),
-              ("the source's Audio To back to Normal: " + normal.error).c_str());
-    }
-    // The source's fader, pan, mute and split pan are after the plug-in.
-    for (const auto &request : {op("mixer.setVolume", {{"id", 1}, {"db", -12.0}}), op("mixer.setPan", {{"id", 1}, {"pan", 0.5}}),
-                                op("track.setMute", {{"id", 1}, {"muted", true}}),
-                                op("mixer.setPanMode", {{"id", 1}, {"mode", "split"}})}) {
-        const auto moved = OpJournal(*p.store).commit(request);
-        check(moved.ok && current(), (request.opType + " on a plug-in output source keeps the freeze current: " +
-                                      moved.error).c_str());
-    }
-    const auto later = OpJournal(*p.store).commit(op("routing.setTrackAudioOutputMode", {{"id", 2}, {"mode", "sends_only"}}));
-    check(later.ok && current(), ("after a fader move on the source, the song stays editable: " + later.error).c_str());
-    check(history.undo().ok, "Undo of the later edit");
-    // A fader the freeze hears through the source's devices is refused with a sentence, and the
-    // song stays editable after it.
-    const auto key = OpJournal(*p.store).commit(op("mixer.setVolume", {{"id", 3}, {"db", -12.0}}));
-    check(!key.ok && key.error.find("frozen source changed") != std::string::npos && current(),
-          "a fader the freeze hears through the source's devices is refused");
-    const auto after = OpJournal(*p.store).commit(op("routing.setTrackAudioOutputMode", {{"id", 2}, {"mode", "ext_out"}, {"ref", "ext:stereo:1"}}));
-    check(after.ok && current(), ("after a refused fader, the song stays editable: " + after.error).c_str());
-    check(history.undo().ok, "Undo of the frozen track's Ext. Out");
-    db.exec("SAVEPOINT vca;INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(5,'vca','VCA',4);"
-            "INSERT INTO mixer_strip(track_id,volume_db) VALUES(5,-6);UPDATE mixer_strip SET vca_group_id=5 WHERE track_id=1");
-    check(current(), "a VCA on the plug-in output source moves only its fader");
-    db.exec("ROLLBACK TO vca;RELEASE vca");
-    db.exec("SAVEPOINT into_source;INSERT INTO track_outputs VALUES(3,'sends_only',NULL)");
-    check(!current(),
-          "Sends Only on a track that plays into the source changes what the freeze holds");
-    db.exec("ROLLBACK TO into_source;RELEASE into_source");
-    // The plug-in itself is in the freeze.
-    const auto device = OpJournal(*p.store).commit(op("device.setEnabled", {{"id", 2}, {"enabled", false}}));
-    check(!device.ok && device.error.find("frozen source changed") != std::string::npos,
-          "a change to the source's plug-in is refused while the freeze holds its output");
-    const auto before = freeze::fingerprint(*p.store, heard).hash;
-    db.exec("SAVEPOINT plugin_state;UPDATE devices SET name='Renamed' WHERE id=2;");
-    check(freeze::fingerprint(*p.store, heard).hash == before, "a device name is not in the freeze");
-    db.exec("INSERT INTO state_blobs(hash_blake3,data,size_bytes) VALUES('other',x'02',1);"
-            "UPDATE plugin_state SET state_hash='other' WHERE device_id=2");
-    check(freeze::fingerprint(*p.store, heard).hash != before, "the source plug-in's state is in the freeze");
-    db.exec("ROLLBACK TO plugin_state;RELEASE plugin_state");
-}
 void recovery() {
     Project p;
     Counts counts;
@@ -981,10 +762,6 @@ int main() {
         lifecycle();
         flattenFrozenTrack(0);
         flattenFrozenTrack(750);
-        flattenRefusesPreFxAudioFrom();
-        flattenRefusesPluginOutputAudioFrom();
-        frozenRoutingStaysLive();
-        pluginSourceStaysLive();
         recovery();
         refusals();
         mutedMidiDoesNotForward();

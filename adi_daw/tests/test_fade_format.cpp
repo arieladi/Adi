@@ -57,14 +57,11 @@ void check(bool ok, const std::string& what) {
 void section(const std::string& name) { std::printf("[%s]\n", name.c_str()); }
 
 /// A 1.23 reader's gate names no fade marker. Since 1.30 every song also
-/// carries org.adidaw.clip-warp/settings at minimum reader 1030, and since
-/// 1.31 org.adidaw.track-routing/audio_io at 1031; those markers alone are
-/// all such a reader may be told.
+/// carries org.adidaw.clip-warp/settings at minimum reader 1030; that marker
+/// alone is all such a reader may be told.
 bool noFadeRefusal(const std::string& problem) {
     return problem.empty() ||
-           problem == "Unsupported essential project extension org.adidaw.clip-warp/settings (minimum reader 1.30)" ||
-           problem == "Unsupported essential project extension org.adidaw.clip-warp/settings (minimum reader 1.30), "
-                      "org.adidaw.track-routing/audio_io (minimum reader 1.31)";
+           problem == "Unsupported essential project extension org.adidaw.clip-warp/settings (minimum reader 1.30)";
 }
 
 constexpr std::int64_t kQuarter = 5765760;

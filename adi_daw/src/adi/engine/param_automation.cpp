@@ -87,7 +87,9 @@ void DeviceAutomation::run(Lane& lane, EventList& out, std::int32_t frame, std::
 bool DeviceAutomation::selectBypassForBlock(bool manualBypass, std::int32_t arrival) noexcept {
     if (!activator_) return manualBypass;
     const double fallback = manualBypass ? 0.0 : 1.0;
-    const bool next = heldValueAt(*activator_, transport_.inputSample(0, arrival), fallback) < 0.5;
+    // Parked, the Activator reads at the playhead like every other lane (the lead's answer of 29 December).
+    const bool next =
+        heldValueAt(*activator_, transport_.inputSample(0, transport_.playing() ? arrival : 0), fallback) < 0.5;
     // Values offered while off would be discarded with the DSP call. Chase
     // the native parameter lanes from the first active input sample instead.
     if (bypassForBlock_ && !next)
@@ -112,8 +114,10 @@ void DeviceAutomation::emitAtInput(EventList& out, std::int32_t frames, std::int
     if (bypassForBlock_ || lanes_.empty() || frames <= 0) return;
     if (!transport_.playing()) {
         // Parked: one position, the same every block, so a lane sends once and
-        // then again only when the playhead is moved (the chase on locate).
-        const std::int64_t at = transport_.inputSample(0, arrival);
+        // then again only when the playhead is moved (the chase on locate). That
+        // position is the playhead for every device, built-in or hosted plug-in,
+        // whatever its arrival (the lead's answer of 29 December).
+        const std::int64_t at = transport_.inputSample(0, 0);
         for (Lane& lane : lanes_) offer(lane, out, 0, at);
         return;
     }

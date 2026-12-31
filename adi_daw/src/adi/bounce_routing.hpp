@@ -16,13 +16,4 @@ inline bool hasPreFxListener(const engine::GraphPlan &plan, std::int64_t track, 
         return input.second.sourceTrack == track && input.second.tap == engine::Tap::PreFx;
     });
 }
-// A plug-in output is a dry signal from one device on the track. Bounce in
-// Place and Flatten remove or switch off every device there, so another
-// track that hears one of its outputs would fall silent.
-inline bool hasPluginOutputListener(const engine::GraphPlan &plan, std::int64_t track) {
-    return std::ranges::any_of(plan.trackInputs, [&](const auto &input) {
-        return input.first != track && input.second.sourceTrack == track &&
-               input.second.tap == engine::Tap::PluginOutput;
-    });
-}
 } // namespace adi
