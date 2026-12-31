@@ -408,6 +408,7 @@ bool AppControl::answerConsent(const ConsentRequest& request, ConsentTerm term) 
         if (std::none_of(scopes.begin(), scopes.end(), [&](const ConsentRequest& other) {
                 return other.projectUuid == request.projectUuid &&
                        other.destination.connection == destination.connection &&
+                       other.destination.connectionInstance == destination.connectionInstance &&
                        other.capability == request.capability;
             }))
             scopes.push_back(request);

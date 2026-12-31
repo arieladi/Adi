@@ -317,6 +317,47 @@ void testConcurrentLockContention() {
     check(grantFailures.load() == 0, "concurrent user approvals are not dropped on lock contention");
 }
 
+void testConcurrentConnectionOnceIsolation() {
+    std::puts("[concurrent loopback clients keep independent one-time approvals]");
+    LedgerFixture fixture("concurrent_once");
+    ConsentRequest first{"shared-project",
+                         {"loopback:mcp:pairing-1", "external control client", true, 1},
+                         ConsentCapability::ProjectRead,
+                         {{ConsentData::TrackNames, 64}},
+                         {},
+                         "payload-fingerprint"};
+    auto second = first;
+    second.destination.connectionInstance = 2;
+    auto third = first;
+    third.destination.connectionInstance = 3;
+
+    check(fixture.ledger.grant(first, ConsentTerm::ThisTime, kNow),
+          "approve one-time disclosure for first connection");
+    check(fixture.ledger.grant(second, ConsentTerm::ThisTime, kNow),
+          "approve one-time disclosure for second connection on the same pairing");
+    check(fixture.ledger.authorize(third, kNow) == ConsentDecision::ConsentRequired,
+          "a third connection cannot spend either one-time approval");
+    check(fixture.ledger.authorize(first, kNow) == ConsentDecision::Allowed,
+          "second connection approval did not overwrite first connection pending one-time grant");
+    check(fixture.ledger.authorize(second, kNow) == ConsentDecision::Allowed,
+          "second connection keeps its own one-time grant");
+    check(fixture.ledger.authorize(first, kNow) == ConsentDecision::ConsentRequired &&
+              fixture.ledger.authorize(second, kNow) == ConsentDecision::ConsentRequired,
+          "both one-time grants are consumed after use");
+
+    check(fixture.ledger.grant(first, ConsentTerm::ThisTime, kNow) &&
+              fixture.ledger.grant(second, ConsentTerm::ThisTime, kNow) &&
+              fixture.ledger.revoke(first) &&
+              fixture.ledger.authorize(first, kNow) == ConsentDecision::ConsentRequired &&
+              fixture.ledger.authorize(second, kNow) == ConsentDecision::Allowed,
+          "revoking the first one-time choice preserves the second connection's choice");
+    check(fixture.ledger.grant(first, ConsentTerm::OneDay, kNow) &&
+              fixture.ledger.authorize(third, kNow) == ConsentDecision::Allowed &&
+              fixture.ledger.revoke(first) &&
+              fixture.ledger.authorize(third, kNow) == ConsentDecision::ConsentRequired,
+          "standing consent and its revocation still apply across the pairing");
+}
+
 }  // namespace
 
 int main() {
@@ -328,6 +369,7 @@ int main() {
         testLocality();
         testPluginServerBinding();
         testConcurrentLockContention();
+        testConcurrentConnectionOnceIsolation();
     } catch (const std::exception& e) {
         check(false, e.what());
     }
