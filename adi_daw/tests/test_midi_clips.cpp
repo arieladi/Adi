@@ -2626,6 +2626,45 @@ void chaseControlsPitchProgramSwitch() {
     }
 }
 void chaseNotesSwitch(){
+    for (const bool chase : {false, true}) {
+        Fixture slot(48000, 64);
+        slot.clip(11, 0, 36036);
+        auto& db = slot.store->db();
+        db.exec("INSERT INTO scenes(id,ord,name) VALUES(100,0,'One');"
+                "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(1,100,11);"
+                "INSERT INTO clip_launch(clip_id,launch_quant) VALUES(11,8);"
+                "UPDATE clips SET loop_enabled=1,loop_start_ticks=12012,loop_len_ticks=48048,"
+                "content_offset_ticks=24024 WHERE id=11");
+        test::seedSessionMarker(db);
+        slot.load();
+        slot.session.setChaseMidiNotes(chase);
+        slot.clock = 23888;
+        slot.session.transport().locate(slot.clock);
+        slot.render();
+        LaunchRequest launch;
+        launch.kind = LaunchRequestKind::SlotPress;
+        launch.track = 1;
+        launch.scene = 100;
+        launch.clip = 11;
+        launch.incarnation = slot.session.launchIncarnation();
+        check(slot.session.postLaunchGesture(std::array{launch}), "SC-232: launch a slot inside a held note");
+        const auto before = allocations.load();
+        while (slot.clock < 24280)
+            slot.render();
+        int launches = 0, wraps = 0;
+        for (const auto& heard : std::span(slot.instrument->heard).first(slot.instrument->count)) {
+            if (heard.e.type != EventType::NoteOn)
+                continue;
+            if (heard.clock == 24000)
+                ++launches;
+            if (heard.clock == 24150)
+                ++wraps;
+        }
+        check(launches == (chase ? 1 : 0) && wraps == (chase ? 1 : 0) &&
+                  slot.instrument->balance() == 0 && allocations.load() == before,
+              chase ? "SC-232: Session chases a held note at launch and loop entry without allocating"
+                    : "SC-232: Session leaves a held note silent at launch and loop entry with Chase off");
+    }
     const auto ons=[](const Fixture& f,std::size_t from){
         int n=0;
         for(std::size_t i=from;i<f.instrument->count;++i)if(f.instrument->heard[i].e.type==EventType::NoteOn)++n;

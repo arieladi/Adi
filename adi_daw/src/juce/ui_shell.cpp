@@ -1882,6 +1882,17 @@ bool AppCommands::perform(const InvocationInfo &info) {
         return false;
     auto id = info.commandID;
     if (info.invocationMethod == InvocationInfo::fromKeyPress) {
+        // SC-787: a tool has already declined this key. An explicit menu choice is separate.
+        if (arrangementEditKey(id)) {
+            const auto focused = [](const juce::Component &c) { return c.isShowing() && c.hasKeyboardFocus(true); };
+            const auto &clip = active_->clipView;
+            const auto &mix = active_->mixViewPanel;
+            if (focused(active_->browser) || focused(active_->undoHistory) || focused(active_->grooves) ||
+                midiToolsFocused(clip) || focused(clip.sample) || focused(clip.envelopes) || focused(clip.audioEnvelopes) ||
+                mix.hasChannelControlFocus() || mix.hasAnalyzerControlFocus() || mix.stack.hasToolbarFocus() ||
+                (id != RenameTrack && mix.stack.hasDeviceContext()))
+                return true;
+        }
         if ((id == ToggleSends || id == ToggleMixerSends) && !active_->state().mixerView)
             return true;
         if (id == ToggleInOut && active_->state().mixerView)
@@ -2229,7 +2240,7 @@ void StatusBar::paint(juce::Graphics &g) {
         g.setColour(ink);
         if (root_.clipView.audio()) {
             if (const auto *node = root_.clipView.node())
-                root_.arrangement.canvas.paintWaveform(g, *node, node->posTicks, inner.getX(), inner.getRight(),
+                root_.arrangement.canvas.paintWaveform(g, *node, node->muted, node->posTicks, inner.getX(), inner.getRight(),
                                                        inner.getY(), inner.getBottom(), ink);
         } else if (!range)
             g.fillRect(inner.withSizeKeepingCentre(inner.getWidth(), 2.f));
@@ -6026,7 +6037,7 @@ bool AdiRootComponent::quantizeArrangement() {
         }
         if (read.clip->kind != "midi")
             continue;
-        auto edit = quantizeNotes(*read.clip, {}, grid, ClipWindow::of(*read.clip).toSource(0), settings);
+        auto edit = withOverlaps(*read.clip, quantizeNotes(*read.clip, {}, grid, ClipWindow::of(*read.clip).toSource(0), settings));
         if (!edit.refusal.empty())
             return fail(std::move(edit.refusal));
         for (auto &operation : edit.ops)

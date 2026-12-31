@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/engine/midi_controllers.hpp"
+#include "adi/engine/snapshot.hpp"
 #include "adi/engine/timeline_clips.hpp"
 #include "adi/engine/curves.hpp"
+#include "adi/engine/warp_arrangement_clock.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -22,7 +24,6 @@ namespace {
 constexpr std::int64_t tickLimit = std::int64_t{1} << 50;
 constexpr double sampleLimit = static_cast<double>(std::int64_t{1} << 50);
 constexpr std::size_t pointBudget = 1000000, spanBudget = 1000000;
-constexpr double ppq = 5765760.0;
 std::int64_t roundedSample(double sample) {
     if (!std::isfinite(sample) || sample < 0 || sample > sampleLimit)
         throw std::runtime_error("controller time outside supported sample range");
@@ -35,61 +36,41 @@ double difference(std::int64_t left, std::int64_t right) noexcept {
     return static_cast<double>(left) - static_cast<double>(right);
 }
 struct Clock {
-    struct Step {
-        std::int64_t tick;
-        double sample, speed;
-    };
-    std::vector<Step> steps;
-    Clock(const rows::Model &model, double rate) {
+    WarpArrangementClock warp;
+    static TempoMap validatedTempo(const rows::Model &model, double rate) {
         if (!std::isfinite(rate) || rate < 44100 || rate > 768000)
             throw std::runtime_error("controller rate outside 44.1-768 kHz");
-        steps.push_back({0, 0, 120.0 * ppq / (60.0 * rate)});
         std::int64_t previous = -1;
         for (const auto &row : model.tempo) {
-            if (row.posTicks < 0 || row.posTicks <= previous || !std::isfinite(row.bpm) || row.bpm <= 0)
+            if (row.posTicks < 0 || row.posTicks <= previous || !std::isfinite(row.bpm) || row.bpm <= 0 ||
+                row.bpm >= 1000.0)
                 throw std::runtime_error("invalid controller tempo map");
             previous = row.posTicks;
-            const auto &before = steps.back();
-            const auto sample = before.sample + difference(row.posTicks, before.tick) / before.speed;
-            const auto speed = row.bpm * ppq / (60.0 * rate);
-            if (!std::isfinite(sample) || sample < 0 || !std::isfinite(speed) || speed <= 0)
-                throw std::runtime_error("controller tempo arithmetic overflow");
-            if (sample > sampleLimit)
-                break;
-            if (row.posTicks == 0)
-                steps.back() = {0, 0, speed};
-            else
-                steps.push_back({row.posTicks, sample, speed});
         }
+        return TempoMap::fromRows(model.tempo);
     }
-    const Step &atSample(double sample) const noexcept {
-        auto found = std::upper_bound(steps.begin(), steps.end(), sample,
-                                      [](double value, const Step &step) { return value < step.sample; });
-        return found == steps.begin() ? steps.front() : *--found;
-    }
+    Clock(const rows::Model &model, double rate) : warp(validatedTempo(model, rate), rate) {}
     double sampleAt(std::int64_t tick) const {
         if (tick < 0)
             throw std::runtime_error("negative controller placement");
-        auto found = std::upper_bound(steps.begin(), steps.end(), tick,
-                                      [](std::int64_t value, const Step &step) { return value < step.tick; });
-        const auto &step = found == steps.begin() ? steps.front() : *--found;
-        const auto sample = step.sample + difference(tick, step.tick) / step.speed;
-        if (!std::isfinite(sample) || sample > sampleLimit)
+        const double sample = warp.frameAtTick(static_cast<double>(tick));
+        if (!std::isfinite(sample) || sample < 0 || sample > sampleLimit)
             throw std::runtime_error("controller placement exceeds supported range");
         return sample;
+    }
+    double tickAtSample(double sample) const noexcept {
+        return warp.tickAtFrame(sample);
     }
     std::int64_t wholeTick(double sample, bool roundUp = false) const {
         if (!std::isfinite(sample) || sample < 0 || sample > sampleLimit)
             throw std::runtime_error("invalid controller source clock");
-        const auto &step = atSample(sample);
-        const auto delta = (sample - step.sample) * step.speed;
-        if (!std::isfinite(delta) || delta < 0 || delta > static_cast<double>(tickLimit) ||
-            step.tick > tickLimit)
+        const double exact = warp.tickAtFrame(sample);
+        if (!std::isfinite(exact) || exact < 0 || exact > static_cast<double>(tickLimit))
             throw std::runtime_error("controller musical clock exceeds supported range");
-        const auto integral = static_cast<std::int64_t>(roundUp ? std::ceil(delta) : std::floor(delta));
-        if (integral > tickLimit - step.tick)
+        const auto integral = static_cast<std::int64_t>(roundUp ? std::ceil(exact) : std::floor(exact));
+        if (integral > tickLimit)
             throw std::runtime_error("controller musical clock exceeds supported range");
-        return step.tick + integral;
+        return integral;
     }
 };
 struct Point {
@@ -201,9 +182,8 @@ bool MidiControllerProgram::valueAt(std::size_t index, std::int64_t sample, doub
     const auto &right = *found;
     const auto &left = *--found;
     const auto clockSample = static_cast<double>(sample) - span.clockOffset;
-    const auto &step = data_->clock->atSample(clockSample);
     const auto elapsed =
-        std::max(0.0, difference(step.tick, span.songBase) + (clockSample - step.sample) * step.speed);
+        std::max(0.0, data_->clock->tickAtSample(clockSample) - static_cast<double>(span.songBase));
     const auto duration = difference(right.time, left.time);
     const auto position =
         duration > 0 ? std::clamp((elapsed + difference(span.sourceBase, left.time)) / duration, 0.0, 1.0)

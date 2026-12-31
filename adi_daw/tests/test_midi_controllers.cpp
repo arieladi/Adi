@@ -5,6 +5,7 @@
 #include "adi/engine/midi_clips.hpp"
 #include "adi/engine/midi_controllers.hpp"
 #include "adi/engine/mpe_output.hpp"
+#include "adi/engine/snapshot.hpp"
 #include "juce/clap_host.hpp"
 #include <array>
 #include <atomic>
@@ -677,10 +678,59 @@ void compensatedPlayback() {
     }
 }
 
+void tempoRampsAndLateOrigin() {
+    constexpr std::int64_t quarter = 5765760;
+    {
+        auto input = model();
+        input.tempo = {{0, 90.0, 2, 1.0}, {4 * quarter, 210.0, 0, 0.0}};
+        input.clips[0].lengthTicks = 4 * quarter;
+        input.controllers[0].points = {{1, 0, 0.0, 0.0f, 1, 0}, {2, 4 * quarter, 1.0, 0.0f, 0, 0}};
+        MidiControllerPrograms ramp(input, 48000);
+        const auto program = ramp.forTrack(1);
+        double mid = -1.0;
+        bool ok = false;
+        const auto tempo = TempoMap::fromRows(input.tempo);
+        const auto midFrame = static_cast<std::int64_t>(std::llround(tempo.ticksToSeconds(2 * quarter) * 48000.0));
+        if (program) {
+            audio::CallbackScope callback;
+            ok = program->valueAt(0, midFrame, mid);
+        }
+        check(ramp.problems().empty() && ok && std::abs(mid - 0.5) < 2e-5 &&
+                  callbackAllocations.load(std::memory_order_relaxed) == 0,
+              "MIDI controller curve keeps musical phase through a Bezier tempo ramp without allocating");
+    }
+    {
+        auto input = model();
+        input.tempo = {{0, 90.0, 1, 0.0}, {4 * quarter, 180.0, 0, 0.0}};
+        input.clips[0].lengthTicks = 8 * quarter;
+        input.controllers[0].controller = 64;
+        input.controllers[0].points = {{1, 0, 0.0, 0.0f, 0, 0}, {2, 4 * quarter, 1.0, 0.0f, 0, 0}, {3, 8 * quarter, 0.0, 0.0f, 0, 0}};
+        MidiControllerPrograms ramp(input, 48000);
+        const auto program = ramp.forTrack(1);
+        const auto tempo = TempoMap::fromRows(input.tempo);
+        const auto rampEndSample = static_cast<std::int64_t>(std::llround(tempo.ticksToSeconds(4 * quarter) * 48000.0));
+        check(ramp.problems().empty() && program && at(*program, rampEndSample - 1) == 0.0 &&
+                  at(*program, rampEndSample) == 1.0,
+              "sustain pedal after a linear tempo ramp aligns with TempoMap note timing");
+    }
+    {
+        auto input = model();
+        input.tempo = {{2400, 60.0, 0, 0.0}};
+        input.clips[0].lengthTicks = 4800;
+        input.controllers[0].points = {{1, 0, 0.0, 0.0f, 1, 0}, {2, 2400, 1.0, 0.0f, 0, 0}};
+        MidiControllerPrograms late(input, 48048);
+        const auto program = late.forTrack(1);
+        check(late.problems().empty() && program && std::abs(at(*program, 10) - 0.5) < 1e-12 &&
+                  at(*program, 20) == 1.0,
+              "a first tempo event after tick zero applies back to tick zero like TempoMap");
+    }
+}
+
 } // namespace
 int main() {
     try {
         timelines();signedPrefixAndNativeEnd();
+        tempoRampsAndLateOrigin();
         overlapsAndBounds();
         wire();
         graphDelivery();

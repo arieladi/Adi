@@ -2,6 +2,7 @@
 // Retained function controls and prepared drag targets, with a software peer only.
 // No native host, OS window, desktop input, capture or audio device is involved.
 #include "../src/juce/ui_shell.hpp"
+#include "ui_escape_drag.hpp"
 #include "../src/juce/ui_look.hpp"
 #include "../src/juce/ui_stack_picker.hpp"
 #include "adi/ui/project_document.hpp"
@@ -894,24 +895,24 @@ void functions(AppCommands &commands, const std::filesystem::path &directory) {
     events.clear();
     control->slider.onDragStart(); control->slider.setValue(.5, juce::sendNotificationSync);
     strip.cancelFunctionInteractions(); control->slider.onDragEnd();
-    check(events.size() == 3 && events.back().kind == engine::ParamEventKind::End && events.back().value == .5,
+    check(events.size() == 3 && events.back().kind == engine::ParamEventKind::Cancel && events.back().value == .5,
           "owner cancellation closes its gesture once; a late release cannot close another owner");
     events.clear();
     control->slider.onDragStart(); rejectValue = true;
     control->slider.setValue(.6, juce::sendNotificationSync); control->slider.onDragEnd();
-    check(events.size() == 3 && events.back().kind == engine::ParamEventKind::End && events.back().value == .5,
-          "rejected parameter move closes at its last accepted value");
+    check(events.size() == 3 && events.back().kind == engine::ParamEventKind::Cancel && events.back().value == .5,
+          "rejected parameter move cancels the last accepted preview");
     rejectValue = false;
     events.clear();
     control->slider.onDragStart();
     publication = std::make_shared<ParameterPublication>(*publication); publication->back().instance = 73;
     strip.cancelFunctionInteractions(); control->slider.onDragEnd();
-    check(events.size() == 2 && events.back().kind == engine::ParamEventKind::End && events.back().instance == 72,
+    check(events.size() == 2 && events.back().kind == engine::ParamEventKind::Cancel && events.back().instance == 72,
           "stale cancellation reaches the retained old owner rather than the replacement runtime");
     strip.frame(2); native = strip.panels[1].get(); control = native->controls.front().get();
     events.clear();
     control->slider.onDragStart(); peer.setVisible(false);
-    check(events.size() == 2 && events.back().kind == engine::ParamEventKind::End,
+    check(events.size() == 2 && events.back().kind == engine::ParamEventKind::Cancel,
           "ancestor hiding ends a native gesture without a frame or native input");
     bool foreignLive = true;
     const auto beforeForeign = additions;
@@ -1097,15 +1098,15 @@ void parameterPages(AppCommands &commands, const std::filesystem::path &director
     panel->chooseParameterPage("clip");
     events.clear(); clip->slider.onDragStart(); clip->slider.setValue(.6, juce::sendNotificationSync);
     panel->chooseParameterPage("limiter"); clip->slider.onDragEnd(); clip->slider.setValue(.7, juce::sendNotificationSync);
-    check(events.size() == 3 && events.back().kind == engine::ParamEventKind::End && events.back().parameter == "cgain" &&
-              events.back().value == .6, "page change ends the exact held gesture; hidden late callbacks cannot resume it");
+    check(events.size() == 3 && events.back().kind == engine::ParamEventKind::Cancel && events.back().parameter == "cgain" &&
+              events.back().value == .6, "page change cancels the held gesture and hidden callbacks cannot resume it");
     events.clear(); limiter->slider.onDragStart(); panel->chooseParameterPage("clip"); clip->slider.onDragStart();
     limiter->slider.onDragEnd(); clip->slider.setValue(.65, juce::sendNotificationSync); clip->slider.onDragEnd();
-    check(events.size() == 5 && events[1].parameter == "lgain" && events[1].kind == engine::ParamEventKind::End &&
+    check(events.size() == 5 && events[1].parameter == "lgain" && events[1].kind == engine::ParamEventKind::Cancel &&
               events.back().parameter == "cgain" && events.back().kind == engine::ParamEventKind::End,
           "late release from a hidden page cannot end the new page's gesture");
     events.clear(); reject = true; panel->setParameterPageEnabled("limiter", true); reject = false;
-    check(events.size() == 3 && events.back().kind == engine::ParamEventKind::End && events.back().value == 0,
+    check(events.size() == 3 && events.back().kind == engine::ParamEventKind::Cancel && events.back().value == 0,
           "rejected page-enable value closes at its last accepted state");
     auto stalePageEnable = panel->parameterPages[0].enabled->onClick;
     publication = std::make_shared<ParameterPublication>(*publication);
@@ -1113,11 +1114,11 @@ void parameterPages(AppCommands &commands, const std::filesystem::path &director
     strip.frame(2); events.clear(); stalePageEnable();
     check(events.empty() && panel->parameterPages[0].name == "Clip revised", "superseded page metadata invalidates retained header actions");
     events.clear(); clip->slider.onDragStart(); panel->setVisible(false); clip->slider.onDragEnd();
-    check(events.size() == 2 && events.back().kind == engine::ParamEventKind::End,
+    check(events.size() == 2 && events.back().kind == engine::ParamEventKind::Cancel,
           "hiding a page panel closes its exact held parameter owner");
     panel->setVisible(true);
     events.clear(); clip->slider.onDragStart(); strip.fold(panel->id); clip->slider.onDragEnd();
-    check(events.size() == 2 && events.back().kind == engine::ParamEventKind::End,
+    check(events.size() == 2 && events.back().kind == engine::ParamEventKind::Cancel,
           "folding the function closes a held page gesture without waiting for native input");
     strip.fold(panel->id);
     stalePageEnable = panel->parameterPages[0].enabled->onClick;
@@ -3063,6 +3064,9 @@ void externalPluginSidechainControls(AppCommands &commands, const std::filesyste
               listenBtn && listenBtn->isEnabled(),
           "SC-302: connecting sidechain enables Tap, S/C Gain, and S/C Listen on the external plug-in");
 
+    test::escapeSliders(document->store(), document.get(), check, {{"Sidechain gain", gainSlider, gainSlider}});
+    check(document->store().db().execAndGet("SELECT gain_db FROM routing WHERE kind='sidechain' AND dst_id=30")
+              .getDouble() == 0., "Escape leaves sidechain routing at unity");
     // Render at 0 dB: plug-in receives key = 0.50, outputs wet = 0.10.
     const float out0 = renderTrackPeak();
     const float key0 = liveProbe->lastKeyPeak.load();

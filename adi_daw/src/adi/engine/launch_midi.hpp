@@ -72,6 +72,7 @@ private:
 
     [[nodiscard]] const std::size_t* stableIndex(std::uint64_t id) const noexcept;
     std::int64_t id_ = 0;
+    std::int64_t startTick_ = 0;
     std::int64_t loopStart_ = -1;
     MidiProgram selectors_{};
     std::vector<Note> notes_;
@@ -103,6 +104,14 @@ struct LaunchMidiControllers {
     bool (*reset)(void*, EventList&, std::int32_t offset) noexcept = nullptr;
 };
 
+/// SC-232 / SC-08: per-block MIDI chase switches mirrored from MidiClipState.
+struct LaunchMidiChase {
+    bool notes = true;
+    bool controllers = true;
+    bool pitchBend = true;
+    bool programChange = true;
+};
+
 /// One driver-owned track state, shared across prepared graph generations.
 /// Events are written to the graph's EventList, with block-relative frames.
 /// The graph forwards delivery/rejection back to the driver. No ownership is
@@ -119,7 +128,8 @@ public:
     /// new note image. Call release when the transport stops without a section.
     [[nodiscard]] bool render(const LaunchBlock&, const LaunchSection&, std::int32_t baseOffset,
                               const LaunchMidiClip*, LaunchMidiRevision,
-                              LaunchMidiVoiceIds, EventList&, LaunchMidiControllers = {}) noexcept;
+                              LaunchMidiVoiceIds, EventList&, LaunchMidiControllers = {},
+                              LaunchMidiChase = {}) noexcept;
     [[nodiscard]] bool release(EventList&, std::int32_t offset, LaunchMidiControllers = {}) noexcept;
     [[nodiscard]] std::int64_t activeClip() const noexcept { return clip_; }
     [[nodiscard]] bool canRetainControllers(const LaunchMidiClip*, LaunchMidiRevision) const noexcept;
@@ -171,6 +181,8 @@ private:
     std::uint64_t pass_ = 0, draw_ = 0;
     bool loopPass_ = false;
     std::uint64_t controllerIdentity_ = 0;
+    bool suppressCc_ = false, suppressPitch_ = false;
+    std::int64_t suppressStartTick_ = 0;
     LaunchMidiRevision revision_{};
 };
 

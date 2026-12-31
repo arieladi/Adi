@@ -654,6 +654,17 @@ void ScrubArea::mouseDown(const juce::MouseEvent &e) {
     // View's launch settings (ADR-0203 d10), so nothing is quantized yet.
     view.root.playFrom(view.geometry.tick(e.position.x));
 }
+bool ScrubArea::cancelDrag() {
+    if (brace_ == BracePart::None && locatorDragged_ == 0 && dragged_ < 0)
+        return false;
+    brace_ = BracePart::None;
+    locatorDragged_ = 0;
+    locatorTo_ = -1;
+    locatorMoved_ = false;
+    dragged_ = movingTo_ = -1;
+    repaint();
+    return true;
+}
 void ScrubArea::mouseDrag(const juce::MouseEvent &e) {
     lastDragX_ = e.position.x;
     updateDrag(e, true);
@@ -2732,6 +2743,22 @@ FadeEditorPanel::FadeEditorPanel(AdiRootComponent &root, std::vector<std::int64_
     // stretch's bend, any other by raising or lowering every point between its fixed ends alike. Each move
     // bends the curve the slider's gesture started from, so the slider back at its start gives that curve back
     // exactly, and a curve given back is not chosen by it.
+    bendSlider.enableDragEscape();
+    bendSlider.onDragStart = [this] {
+        shapeAtPress_ = held();
+        if (crossfade_) otherAtPress_ = outInHand_ ? crossIn_ : crossOut_;
+        chosenAtPress_ = shapeChosen_;
+        touchedAtPress_ = crossTouched_;
+    };
+    bendSlider.onDragEnd = [this] {
+        if (!bendSlider.isCancellingDrag()) return;
+        held() = shapeAtPress_;
+        if (crossfade_) (outInHand_ ? crossIn_ : crossOut_) = otherAtPress_;
+        shapeChosen_ = chosenAtPress_;
+        crossTouched_ = touchedAtPress_;
+        bend_ = bendSlider.getValue();
+        repaint();
+    };
     bendSlider.onValueChange = [this] {
         auto &curve = held();
         const double wanted = bendSlider.getValue();
@@ -3474,6 +3501,7 @@ void FadeEditorPanel::mouseUp(const juce::MouseEvent &e) {
     pastSlop_ = false;
 }
 bool FadeEditorPanel::keyPressed(const juce::KeyPress &key) {
+    if (key == juce::KeyPress::escapeKey && bendSlider.cancelValueDrag()) return true;
     // Escape puts back what a drag in hand changed; the drag goes on doing nothing until the button is up.
     if (key != juce::KeyPress(juce::KeyPress::escapeKey) || (!dragging_ && !slidingFrom_))
         return false;
@@ -6169,6 +6197,12 @@ void TrackHeaderList::focusLost(FocusChangeType) {
     repaint();
 }
 bool TrackHeaderList::keyPressed(const juce::KeyPress &key) {
+    if (key == juce::KeyPress::escapeKey && moveId_ != 0) {
+        moveId_ = selectOnUp_ = 0;
+        moving_ = false;
+        repaint();
+        return true;
+    }
     if (key == juce::KeyPress(juce::KeyPress::F10Key, juce::ModifierKeys::shiftModifier, 0))
         return view.selectionMenu(true);
     if (key == juce::KeyPress::deleteKey || key == juce::KeyPress::backspaceKey)
@@ -6287,7 +6321,8 @@ void ArrangementCanvas::paint(juce::Graphics &g) {
         // strip and body alike, inside a thin bright outline (the director's answer of 3 December,
         // as the fades sheet draws selected clips).
         const auto ownColour = c->color ? look::paletteColour(*c->color) : trackColour;
-        const auto baseColour = c->muted || track.muted ? look::mutedClip : ownColour;
+        const bool muted = c->muted || track.muted;
+        const auto baseColour = muted ? look::mutedClip : ownColour;
         const auto clipColour = picked ? baseColour.brighter(0.25f) : baseColour;
         g.setColour(clipColour);
         g.fillRect(left, static_cast<float>(clipY + 1), std::max(1.f, right - left), static_cast<float>(clipHeight - 4));
@@ -6311,10 +6346,10 @@ void ArrangementCanvas::paint(juce::Graphics &g) {
         const bool unavailable = offline ||
             (view.root.clipPlaybackUnavailable && view.root.clipPlaybackUnavailable(c->id));
         if (!offline)
-            paintWaveform(g, *c, contentPos, left, right, static_cast<float>(clipY + 1 + kClipBarHeight),
+            paintWaveform(g, *c, muted, contentPos, left, right, static_cast<float>(clipY + 1 + kClipBarHeight),
                           static_cast<float>(clipY + clipHeight - 3));
         if (!c->audio)
-            paintNotes(g, *c, contentPos, pos + length, left, right, static_cast<float>(clipY + 1 + kClipBarHeight),
+            paintNotes(g, *c, muted, contentPos, pos + length, left, right, static_cast<float>(clipY + 1 + kClipBarHeight),
                        static_cast<float>(clipY + clipHeight - 3));
         // Its name in its title strip, cut at the clip's end, as Live's (the manual's demo
         // arrangement).
@@ -10230,7 +10265,7 @@ void ArrangementCanvas::paintCurveShaping(juce::Graphics &g, const engine::ClipN
     }
 }
 
-void ArrangementCanvas::paintWaveform(juce::Graphics &g, const engine::ClipNode &clip, std::int64_t pos, float left,
+void ArrangementCanvas::paintWaveform(juce::Graphics &g, const engine::ClipNode &clip, bool muted, std::int64_t pos, float left,
                                       float right, float top, float bottom, std::optional<juce::Colour> selectorInk) const {
     // Live's audio clip (manual 6.1, chapter 9): its waveform across the body, each channel in a
     // band of its own, inside the clip's source window only. The colour is ADI's until measured.
@@ -10256,7 +10291,7 @@ void ArrangementCanvas::paintWaveform(juce::Graphics &g, const engine::ClipNode 
     const ClipSourceMap source(moved, snapshot != nullptr ? snapshot->tempo.get() : nullptr, rate);
     const float zoom = selectorInk ? 1.f : view.waveformZoomScale();
     const auto gain = std::abs(clip.gainDb) <= 120.f ? std::pow(10.f, clip.gainDb / 20.f) * zoom : 0.f;
-    const auto waveColour = selectorInk.value_or(look::ink.withAlpha(clip.muted ? 0.4f : 0.85f));
+    const auto waveColour = selectorInk.value_or(look::ink.withAlpha(muted ? 0.4f : 0.85f));
     g.setColour(waveColour);
     const int limit = selectorInk ? static_cast<int>(right) : getWidth();
     const auto [from, to] = ArrangementGeometry::visibleColumns(left, right, 0, limit);
@@ -10292,7 +10327,7 @@ void ArrangementCanvas::paintWaveform(juce::Graphics &g, const engine::ClipNode 
         }
         // At overview scales several short repeats can share one pixel and one boundary mark.
         if (!selectorInk && column.repeats && x + 1 < to) {
-            paintLoopTurn(g, x + 1, top, bottom, clip.muted);
+            paintLoopTurn(g, x + 1, top, bottom, muted);
             g.setColour(waveColour);
         }
     }
@@ -10343,7 +10378,7 @@ void ArrangementCanvas::paintLiveMidiTake(juce::Graphics &g, const LiveMidiTake 
     g.setColour(look::record.darker(0.5f));
     g.drawRect(left, top, width, static_cast<float>(height - 4), 1.f);
 }
-void ArrangementCanvas::paintNotes(juce::Graphics &g, const engine::ClipNode &clip, std::int64_t pos,
+void ArrangementCanvas::paintNotes(juce::Graphics &g, const engine::ClipNode &clip, bool muted, std::int64_t pos,
                                    std::int64_t clipEnd, float left, float right, float top, float bottom) const {
     if (bottom <= top || right <= left || !clip.midiPreview)
         return;
@@ -10372,7 +10407,7 @@ void ArrangementCanvas::paintNotes(juce::Graphics &g, const engine::ClipNode &cl
         for (auto turn = firstTurn + firstVisiblePass(firstTurn) * period; turn < visibleEnd; turn += period * stride) {
             const int x = juce::roundToInt(geo.drawableX(turn));
             if (static_cast<float>(x) > left && static_cast<float>(x) < right)
-                paintLoopTurn(g, x, top, bottom, clip.muted);
+                paintLoopTurn(g, x, top, bottom, muted);
         }
     }
     if (bottom - top < 4.f || held.bars.empty())
@@ -10392,7 +10427,7 @@ void ArrangementCanvas::paintNotes(juce::Graphics &g, const engine::ClipNode &cl
         if (x1 <= x0)
             return;
         const float y = top + 1.f + inner - (static_cast<float>(n.key - lowest) + 1.f) * pitch + (pitch - thick) * .5f;
-        g.setColour(look::ink.withAlpha(clip.muted || !n.active ? 0.35f : 0.9f));
+        g.setColour(look::ink.withAlpha(muted || !n.active ? 0.35f : 0.9f));
         g.fillRect(x0, y, std::min(std::max(1.f, x1 - x0), right - x0), thick);
     };
     for (const auto &n : held.bars) {
@@ -12265,6 +12300,8 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
         repaint();
         return true;
     }
+    if (takeKey == juce::KeyPress::escapeKey && view.scrub.cancelDrag())
+        return true;
     // The chooser beside the pointer (sheet fades-1, 2): with the button held, its number key picks a relation.
     if (fadeDrag_ && !fadeDragCancelled_ && !fadeDrag_->curve && fadeDragAudioClips_ >= 2 &&
         !takeMods.isCommandDown() && !takeMods.isAltDown() && !takeMods.isCtrlDown() && takeKey >= '1' &&

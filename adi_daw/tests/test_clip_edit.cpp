@@ -16,6 +16,8 @@
 #include "adi/blob.hpp"
 #include "adi/digest.hpp"
 #include "adi/engine/automation.hpp"
+#include "adi/engine/midi_clips.hpp"
+#include "adi/engine/transport.hpp"
 #include "adi/store_rows.hpp"
 #include "adi/engine/snapshot.hpp"
 #include "adi/engine/project_view.hpp"
@@ -2880,6 +2882,51 @@ void groupedSplits() {
           db.execAndGet("SELECT count(*) FROM clips WHERE id=9223372036854775807 AND track_id=22").getInt()==1,
           "a refused clip leaves the last available identity for the next valid split");
 }
+void loopedMidiSplitWrapsStartMarker() {
+    constexpr std::int64_t q = 5765760;
+    Project p;
+    auto& db = p.store->db();
+    db.exec("INSERT INTO tracks(id,kind,name) VALUES(22,'midi','Keys');"
+            "UPDATE clips SET track_id=22,kind='midi',pos_ticks=0,length_ticks=" + std::to_string(16 * q) +
+            ",loop_enabled=1,loop_start_ticks=0,loop_len_ticks=" + std::to_string(4 * q) +
+            ",content_offset_ticks=0 WHERE id=8;"
+            "INSERT INTO clip_properties(clip_id,end_marker_ticks) VALUES(8," + std::to_string(2 * q) + ");");
+    NoteRecord n{};
+    n.note_id = 1;
+    n.start_ticks = 0;
+    n.dur_ticks = 3 * q;
+    n.key = 60;
+    n.vel_on = 100;
+    n.probability = 10000;
+    check(p.store->putEventStream(8, "notes", writeStream<NoteRecord>(FourCC::Notes, std::array{n}, 1, StreamFlags::SortedByTime)),
+          "seed looped MIDI clip with an End marker");
+    const auto before = digestProject(*p.store).text;
+    const auto split = clip_edit::prepareSplit(*p.store, 8, 18, {0, 6 * q}, 48000);
+    check(split.ok && clip_edit::commitPrepared(*p.store, split).ok,
+          "splitting a looped MIDI clip past its first repeat commits");
+    check(db.execAndGet("SELECT content_offset_ticks FROM clips WHERE id=18").getInt64() == 2 * q,
+          "the right piece wraps its Start marker into the active loop window");
+    check(db.execAndGet("SELECT end_marker_ticks FROM clip_properties WHERE clip_id=18").getInt64() == 4 * q,
+          "the right piece keeps End strictly past its wrapped Start marker");
+    OpRequest unloop;
+    unloop.opType = "clip.setLoop";
+    unloop.payload = {{"id", 18}, {"on", false}};
+    unloop.label = "Deactivate Loop";
+    check(OpJournal(*p.store).commit(unloop).ok, "turning Loop off on the split piece succeeds");
+    engine::Transport transport;
+    const auto clips = engine::MidiClips(rows::readModel(*p.store), transport, 48000, engine::makeMidiClipState());
+    check(clips.problems().empty() && !clips.clipUnavailable(18),
+          "turning Loop off on the split looped MIDI clip leaves it valid and audible");
+    check(History(*p.store).undo().ok && History(*p.store).undo().ok && digestProject(*p.store).text == before,
+          "Undo restores the original looped clip and its End marker");
+    const auto del = clip_edit::prepareDeleteRange(*p.store, {{22}, {0, 0}, {0, 6 * q}}, 48000);
+    check(del.ok && clip_edit::commitPrepared(*p.store, del).ok &&
+              db.execAndGet("SELECT content_offset_ticks FROM clips WHERE id=8").getInt64() == 2 * q &&
+              db.execAndGet("SELECT end_marker_ticks FROM clip_properties WHERE clip_id=8").getInt64() == 4 * q,
+          "left-trimming a looped MIDI clip via Delete Range wraps Start and raises End");
+    check(History(*p.store).undo().ok && digestProject(*p.store).text == before,
+          "Undo restores the looped clip after Delete Range");
+}
 } // namespace
 
-int main(){try{pasteGrooveAndModulation();authoredClipVolumeEnvelope();authoredManualFadeShapes();clipVolumeThroughFirstBeatWarp();selectedClipVolumeLevelMove();copyClipVolumeWindows();rawMoveOverlap();nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();manualFadeCommands();manualCrossfades();clipboardAndSplits();edgeFadesOnSplit();edgeFadesOnNewClips();edgeFadesOnTimeEdits();silenceAndCurves();rangeCommands();copySchemaWork();copyLinkWork();selectedTrackWork();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();consolidateMidiLeavesSlotClips();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();clipOwnedLaneDeletion();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{pasteGrooveAndModulation();loopedMidiSplitWrapsStartMarker();authoredClipVolumeEnvelope();authoredManualFadeShapes();clipVolumeThroughFirstBeatWarp();selectedClipVolumeLevelMove();copyClipVolumeWindows();rawMoveOverlap();nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();manualFadeCommands();manualCrossfades();clipboardAndSplits();edgeFadesOnSplit();edgeFadesOnNewClips();edgeFadesOnTimeEdits();silenceAndCurves();rangeCommands();copySchemaWork();copyLinkWork();selectedTrackWork();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();consolidateMidiLeavesSlotClips();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();clipOwnedLaneDeletion();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

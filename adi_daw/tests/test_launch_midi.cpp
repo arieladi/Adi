@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/engine/launch_midi.hpp"
+#include "adi/engine/automation.hpp"
+#include "adi/engine/midi_controllers.hpp"
 
 #include "adi/blob.hpp"
 #include "adi/textproj.hpp"
 
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -488,6 +491,252 @@ void driverAllocations() {
     check(good && allocations == 0, "MIDI slot driver allocates nothing over repeated release/onset");
     std::printf("%d MIDI slot sections in %.0f us, %zu allocations\n", passes, us, allocations);
 }
+
+void chaseAfterGroove() {
+    // Groove moves the first attack into [10,18) and the second out of it.
+    // Only the latter is a chase, despite the opposite authored order.
+    const std::array notes{note(7, 7, 4, 42, 60), note(7, 14, 7, 43, 64)};
+    auto amount = std::make_shared<AutomationLaneProgram>();
+    amount->defaultValue = 100.;
+    std::vector<groove::PreparedHit> hits(2);
+    hits[0].timing = 6.;
+    hits[1].timing = -6.;
+    const auto clip = LaunchMidiClip::prepare(7, notes, {}, {}, nullptr, {}, nullptr, amount, hits);
+    check(clip.has_value(), "SC-232: prepare grooved launch");
+    if (!clip) return;
+    for (const bool enabled : {false, true}) {
+        Driver driver;
+        driver.block.sample = 10;
+        LaunchMidiChase chase{};
+        chase.notes = enabled;
+        const auto before = allocations;
+        countAllocations = true;
+        const bool ok = driver.track.render(driver.block, section(7, 10, 18, 8, 10), 0, &*clip,
+                                            driver.revision, driver.ids, driver.output, {}, chase);
+        countAllocations = false;
+        int played = 0, chased = 0, total = 0;
+        for (auto i = 0; i < driver.output.size(); ++i) {
+            const auto& event = driver.output.at(i);
+            if (event.type != EventType::NoteOn) continue;
+            ++total;
+            if (event.dim == 60 && event.frame == 3) ++played;
+            if (event.dim == 64 && event.frame == 0) ++chased;
+        }
+        check(ok && allocations == before && played == 1 && chased == (enabled ? 1 : 0) && total == played + chased,
+              enabled ? "SC-232: chase the already sounding shifted note once, play the delayed attack at frame 3"
+                      : "SC-232: with chase off, only the delayed attack plays at frame 3");
+    }
+}
+
+void chaseFlagsRespectSettings() {
+    std::array rows{note(7, -3, 12, 42, 60), note(7, 4, 8, 43, 64)};
+    controllers::Lane ccLane;
+    ccLane.id = 1;
+    ccLane.clipId = 7;
+    ccLane.channel = 3;
+    ccLane.controller = 7;
+    ccLane.points = {{1, 0, 0.8, 0.f, 0, 0}, {2, 8, 0.2, 0.f, 0, 0}};
+    controllers::Lane pbLane;
+    pbLane.id = 2;
+    pbLane.clipId = 7;
+    pbLane.channel = 3;
+    pbLane.controller = controllers::kPitchBend;
+    pbLane.points = {{1, 0, 0.75, 0.f, 0, 0}, {2, 8, 0.25, 0.f, 0, 0}};
+    const std::array<const controllers::Lane*, 2> lanes{&ccLane, &pbLane};
+    MidiProgram selectors{};
+    selectors.program = 12;
+    const auto clip = LaunchMidiClip::prepare(7, rows, {}, lanes, nullptr, selectors);
+    check(clip.has_value(), "SC-232: prepare Session MIDI clip with notes, CC, pitch bend and program");
+    if (!clip)
+        return;
+
+    struct CtrlSink {
+        std::array<std::pair<std::uint16_t, double>, 32> sent{};
+        std::size_t count = 0;
+        bool has(std::uint16_t addr, double value) const noexcept {
+            for (std::size_t i = 0; i < count; ++i)
+                if (sent[i].first == addr && std::abs(sent[i].second - value) < 1e-9)
+                    return true;
+            return false;
+        }
+        bool any(std::uint16_t addr) const noexcept {
+            for (std::size_t i = 0; i < count; ++i)
+                if (sent[i].first == addr)
+                    return true;
+            return false;
+        }
+    };
+    const auto makeSink = [](CtrlSink& sink) -> LaunchMidiControllers {
+        return {&sink,
+                [](void* ctx, EventList&, std::int32_t, std::uint16_t addr, double val) noexcept {
+                    auto& s = *static_cast<CtrlSink*>(ctx);
+                    if (s.count < s.sent.size())
+                        s.sent[s.count++] = {addr, val};
+                    return true;
+                },
+                [](void*, EventList&, std::int32_t) noexcept { return true; }};
+    };
+    const auto ccAddr = controllerAddress(3, 7);
+    const auto pbAddr = controllerAddress(3, controllers::kPitchBend);
+
+    // 1. Notes chase OFF suppresses mid-note start at launch and loop wrap, while playing onsets at/after start.
+    {
+        Driver driver;
+        LaunchMidiChase chase{};
+        chase.notes = false;
+        const auto allocBefore = allocations;
+        countAllocations = true;
+        const bool ok1 = driver.track.render(driver.block, section(7, 0, 6, 6, 0), 0, &*clip,
+                                             driver.revision, driver.ids, driver.output, {}, chase);
+        countAllocations = false;
+        int noteOns = 0, onKey = -1;
+        for (auto i = 0; i < driver.output.size(); ++i)
+            if (driver.output.at(i).type == EventType::NoteOn) {
+                ++noteOns;
+                onKey = driver.output.at(i).dim;
+            }
+        check(ok1 && allocations == allocBefore && noteOns == 1 && onKey == 64,
+              "SC-232: chase.notes off skips pre-start note at Session launch while playing onsets inside the section");
+        driver.deliver();
+        // Loop wrap back to tick 4: note 42 (-3..9) still spans tick 4, note 43 starts AT tick 4.
+        driver.block.sample = 6;
+        check(driver.track.render(driver.block, section(7, 4, 8, 4, 6, 6), 0, &*clip,
+                                  driver.revision, driver.ids, driver.output, {}, chase),
+              "SC-232: render loop wrap with chase.notes off");
+        noteOns = 0;
+        onKey = -1;
+        for (auto i = 0; i < driver.output.size(); ++i)
+            if (driver.output.at(i).type == EventType::NoteOn) {
+                ++noteOns;
+                onKey = driver.output.at(i).dim;
+            }
+        check(noteOns == 1 && onKey == 64,
+              "SC-232: chase.notes off does not chase a spanning note on loop wrap while playing a note starting at the wrap");
+    }
+
+    // 2. Controllers chase OFF suppresses mid-clip CC while keeping pitch bend chase and firing later authored CC.
+    {
+        Driver driver;
+        driver.block.sample = 4;
+        CtrlSink sink;
+        LaunchMidiChase chase{};
+        chase.controllers = false;
+        chase.programChange = false;
+        const auto allocBefore = allocations;
+        countAllocations = true;
+        const bool ok1 = driver.track.render(driver.block, section(7, 4, 8, 4, 4), 0, &*clip,
+                                             driver.revision, driver.ids, driver.output, makeSink(sink), chase);
+        countAllocations = false;
+        bool sawProgram = false;
+        for (auto i = 0; i < driver.output.size(); ++i)
+            if (driver.output.at(i).type == EventType::ProgramChange)
+                sawProgram = true;
+        check(ok1 && allocations == allocBefore && !sink.any(ccAddr) && sink.has(pbAddr, 0.75) && !sawProgram,
+              "SC-232: mid-clip launch suppresses CC and program change when off while still chasing pitch bend");
+        driver.deliver();
+        sink.count = 0;
+        driver.block.sample = 8;
+        check(driver.track.render(driver.block, section(7, 8, 12, 4, 8, 4), 0, &*clip,
+                                  driver.revision, driver.ids, driver.output, makeSink(sink), chase) &&
+                  sink.has(ccAddr, 0.2),
+              "SC-232: subsequent authored CC breakpoint still fires after mid-clip chase suppression");
+    }
+
+    // 3. Pitch bend chase OFF suppresses mid-clip pitch bend while keeping CC chase; tick 0 launch still sends authored events.
+    {
+        Driver driver;
+        driver.block.sample = 4;
+        CtrlSink sink;
+        LaunchMidiChase chase{};
+        chase.pitchBend = false;
+        check(driver.track.render(driver.block, section(7, 4, 8, 4, 4), 0, &*clip,
+                                  driver.revision, driver.ids, driver.output, makeSink(sink), chase) &&
+                  sink.has(ccAddr, 0.8) && !sink.any(pbAddr),
+              "SC-232: pitchBend chase off suppresses mid-clip pitch bend while keeping CC chase");
+        driver.deliver();
+        sink.count = 0;
+        driver.block.sample = 8;
+        check(driver.track.render(driver.block, section(7, 8, 12, 4, 8, 4), 0, &*clip,
+                                  driver.revision, driver.ids, driver.output, makeSink(sink), chase) &&
+                  sink.has(pbAddr, 0.25),
+              "SC-232: subsequent authored pitch bend breakpoint still fires when pitchBend chase is off");
+
+        Driver atZero;
+        CtrlSink zeroSink;
+        LaunchMidiChase allOff{false, false, false, false};
+        check(atZero.track.render(atZero.block, section(7, 0, 4, 4, 0), 0, &*clip,
+                                  atZero.revision, atZero.ids, atZero.output, makeSink(zeroSink), allOff),
+              "SC-232: launch at tick 0 with all chase flags off");
+        bool sawProgram = false;
+        for (auto i = 0; i < atZero.output.size(); ++i)
+            if (atZero.output.at(i).type == EventType::ProgramChange)
+                sawProgram = true;
+        check(zeroSink.has(ccAddr, 0.8) && zeroSink.has(pbAddr, 0.75) && sawProgram,
+              "SC-232: launching directly at tick 0 still emits authored tick-0 CC, pitch bend and program change");
+    }
+
+    // 4. Non-zero authored Start marker: launching at the clip's Start marker still fires Program Change
+    // with chase.programChange off, while mid-clip launch past Start suppresses it unless chase is on.
+    {
+        rows::Clip offsetRegion{};
+        offsetRegion.id = 12;
+        offsetRegion.kind = "midi";
+        offsetRegion.contentOffsetTicks = 4;
+        offsetRegion.lengthTicks = 12;
+        std::array offsetNotes{note(12, 4, 8, 50, 60)};
+        const auto offsetClip = LaunchMidiClip::prepare(12, offsetNotes, {}, {}, nullptr, selectors, &offsetRegion);
+        check(offsetClip.has_value(), "SC-232: prepare Session MIDI clip with non-zero Start marker");
+        if (offsetClip) {
+            LaunchMidiChase noProgram{};
+            noProgram.programChange = false;
+            const auto hasProgram = [](const EventList& list) {
+                for (auto i = 0; i < list.size(); ++i)
+                    if (list.at(i).type == EventType::ProgramChange)
+                        return true;
+                return false;
+            };
+            Driver atStart;
+            atStart.block.sample = 4;
+            check(atStart.track.render(atStart.block, section(12, 4, 8, 4, 4), 0, &*offsetClip,
+                                       atStart.revision, atStart.ids, atStart.output, {}, noProgram) &&
+                      hasProgram(atStart.output),
+                  "SC-232: launching at a non-zero authored Start marker emits Program Change even when chase is off");
+            Driver midClip;
+            midClip.block.sample = 6;
+            check(midClip.track.render(midClip.block, section(12, 6, 10, 4, 6), 0, &*offsetClip,
+                                       midClip.revision, midClip.ids, midClip.output, {}, noProgram) &&
+                      !hasProgram(midClip.output),
+                  "SC-232: launching past a non-zero authored Start marker suppresses Program Change when chase is off");
+            Driver midClipChased;
+            midClipChased.block.sample = 6;
+            LaunchMidiChase withProgram{};
+            withProgram.programChange = true;
+            check(midClipChased.track.render(midClipChased.block, section(12, 6, 10, 4, 6), 0, &*offsetClip,
+                                             midClipChased.revision, midClipChased.ids, midClipChased.output, {}, withProgram) &&
+                      hasProgram(midClipChased.output),
+                  "SC-232: launching past a non-zero authored Start marker chases Program Change when chase is on");
+            offsetRegion.loopEnabled = true;
+            offsetRegion.loopStartTicks = 2;
+            offsetRegion.loopLenTicks = 8;
+            offsetRegion.contentOffsetTicks = 20; // Wrap twice to tick 4.
+            const auto looped = LaunchMidiClip::prepare(12, offsetNotes, {}, {}, nullptr, selectors, &offsetRegion);
+            const auto programAt = [&](std::int64_t source, LaunchMidiChase flags, bool expected) {
+                if (!looped)
+                    return false;
+                Driver turn;
+                turn.block.sample = source;
+                const auto before = allocations;
+                countAllocations = true;
+                const bool rendered = turn.track.render(turn.block, section(12, source, source + 3, 3, source),
+                                                       0, &*looped, turn.revision, turn.ids, turn.output, {}, flags);
+                countAllocations = false;
+                return rendered && allocations == before && hasProgram(turn.output) == expected;
+            };
+            check(programAt(4, noProgram, true) && programAt(6, noProgram, false) && programAt(6, withProgram, true),
+                  "SC-232: a wrapped Start still sends Program Change and later starts follow Chase without allocating");
+        }
+    }
+}
 } // namespace
 
 int main() {
@@ -501,6 +750,8 @@ int main() {
     captureRetargetKeepsDelayedPair();
     rateLimitedRegionEditKeepsHeldNote();
     driverAllocations();
+    chaseFlagsRespectSettings();
+    chaseAfterGroove();
     std::printf("launch MIDI: %d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

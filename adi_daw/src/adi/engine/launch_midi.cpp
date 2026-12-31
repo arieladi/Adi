@@ -140,12 +140,16 @@ std::optional<LaunchMidiClip> LaunchMidiClip::prepare(
     const auto launchStart = region ? region->contentOffsetTicks : -tickLimit;
     auto limit = lastTick;
     if (region) {
+        clip.startTick_ = region->contentOffsetTicks;
         const auto endOf = [](std::int64_t first, std::int64_t length) {
             return length > 0 && first <= lastTick - length ? first + length : lastTick;
         };
         if (region->loopEnabled) {
             clip.loopStart_ = region->loopStartTicks;
-            limit = endOf(clip.loopStart_, region->loopLenTicks.value_or(0));
+            const auto loopLength = region->loopLenTicks.value_or(0);
+            limit = endOf(clip.loopStart_, loopLength);
+            if (loopLength > 0 && clip.startTick_ >= limit)
+                clip.startTick_ = clip.loopStart_ + (clip.startTick_ - limit) % loopLength;
         } else {
             limit = region->endMarkerTicks.value_or(endOf(launchStart, region->lengthTicks.value_or(0)));
         }
@@ -345,6 +349,9 @@ bool LaunchMidiTrack::release(EventList& out, std::int32_t offset, LaunchMidiCon
     if (complete) {
         clip_ = 0;
         controllerIdentity_ = 0;
+        suppressCc_ = false;
+        suppressPitch_ = false;
+        suppressStartTick_ = 0;
     }
     return complete;
 }
@@ -491,7 +498,8 @@ void LaunchMidiTrack::noteOffRejected(const Event& event) noexcept {
 
 bool LaunchMidiTrack::render(const LaunchBlock& block, const LaunchSection& section, std::int32_t baseOffset,
                              const LaunchMidiClip* clip, LaunchMidiRevision revision,
-                             LaunchMidiVoiceIds ids, EventList& out, LaunchMidiControllers controls) noexcept {
+                             LaunchMidiVoiceIds ids, EventList& out, LaunchMidiControllers controls,
+                             LaunchMidiChase chase) noexcept {
     constexpr auto lastOffset = std::numeric_limits<std::int32_t>::max();
     if (section.track != track_ || block.sample < 0 || block.frames <= 0 ||
         block.sample > lastTick - block.frames || baseOffset < 0 || baseOffset > lastOffset - block.frames ||
@@ -549,13 +557,35 @@ bool LaunchMidiTrack::render(const LaunchBlock& block, const LaunchSection& sect
     if (chaseControls && (controllerIdentity_ || clip->controllerIdentity_) && controls.reset &&
         !controls.reset(controls.context,out,firstOffset)) return false;
     if (section.framesSinceStart == 0 && (section.run != run_ || clip_ == 0) &&
+        (chase.programChange || section.sourceTick == clip->startTick_) &&
         !sendMidiProgram(out, firstOffset, clip->selectors_)) return false;
+    if (restart) {
+        suppressCc_ = !chase.controllers;
+        suppressPitch_ = !chase.pitchBend;
+        suppressStartTick_ = section.sourceTick;
+    } else if (controllerIdentity_ != clip->controllerIdentity_) {
+        suppressCc_ = false;
+        suppressPitch_ = false;
+    }
     auto controlsBlocked = false;
     const auto emitControllers = [&](std::int64_t sample, std::int32_t offset) {
         const auto tick = std::max(static_cast<double>(section.sourceTick),projection.sourceTick(sample,section));
         for (const auto& lane : std::span(clip->controls_.data(),clip->controls_.size())) {
             const std::span points(lane.points.data(),lane.points.size());
             const auto value = valueAt(points,projection,sample,0,tick,std::nullopt);
+            const bool laneSuppressed = lane.address >= kWheelAddress ? suppressPitch_ : suppressCc_;
+            if (laneSuppressed) {
+                const auto authored = std::lower_bound(points.begin(), points.end(), suppressStartTick_,
+                    [](const auto& point, std::int64_t at) { return point.tick < at; });
+                const bool reachedAuthored = authored != points.end() && projection.sample(authored->tick) <= sample;
+                if (!reachedAuthored) {
+                    const auto startSample = projection.sample(suppressStartTick_);
+                    const auto startValue = valueAt(points, projection, startSample, 0,
+                                                    static_cast<double>(suppressStartTick_), std::nullopt);
+                    if (value == startValue)
+                        continue;
+                }
+            }
             if (!controls.send(controls.context,out,offset,lane.address,value)) {
                 controlsBlocked = true;
                 return;
@@ -601,7 +631,7 @@ bool LaunchMidiTrack::render(const LaunchBlock& block, const LaunchSection& sect
         return {tick, tick + duration, static_cast<double>(level) / 127.};
     };
     const auto reach = moving ? moving->reach : 0;
-    if ((restart || adopt) && !clip->notes_.empty()) {
+    if (((restart && chase.notes) || adopt) && !clip->notes_.empty()) {
         const std::span notes{clip->notes_.data(), clip->notes_.size()};
         const auto firstPossible = std::ranges::upper_bound(notes, section.sourceTick - reach, {},
                                                            &LaunchMidiClip::Note::longestEnd);

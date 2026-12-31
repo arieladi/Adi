@@ -703,6 +703,33 @@ void phaseNudgeDuringPlayback(const std::filesystem::path &path) {
     check(upDelta > normalDelta,
           "SC-358 doc: Phase Nudge Up advances more musical ticks over 40 blocks than 120 BPM");
 
+    // UI-thread phase nudge must not enter the audio driver's render scope or invalidate an active block.
+    {
+        const auto blocksBefore = doc->session().graph().stats().blocks;
+        check(doc->setPhaseNudge(0) && doc->phaseNudge() == 0 &&
+                  doc->session().graph().stats().blocks == blocksBefore,
+              "phase nudge release does not enter the audio render scope");
+
+        std::atomic<bool> inRender{false}, nudged{false};
+        bool renderValid = false, processed = false;
+        std::thread driver([&] {
+            auto render = doc->session().beginRender();
+            inRender.store(true, std::memory_order_release);
+            while (!nudged.load(std::memory_order_acquire))
+                std::this_thread::yield();
+            renderValid = render.valid();
+            processed = render.process(io);
+        });
+        while (!inRender.load(std::memory_order_acquire))
+            std::this_thread::yield();
+        const bool engaged = doc->setPhaseNudge(1);
+        nudged.store(true, std::memory_order_release);
+        driver.join();
+        check(engaged && doc->phaseNudge() == 1 && renderValid && processed &&
+                  doc->session().graph().stats().blocks == blocksBefore + 1,
+              "phase nudge during an active audio block leaves the driver's RenderBlock valid");
+    }
+
     // Stopping clears any active nudge and resets performed tempo on tick().
     doc->mailbox().post(ui::TransportMailbox::Command::Stop);
     doc->process(io);
@@ -6275,6 +6302,139 @@ void captureDuringAutomation(const std::filesystem::path &dir) {
     }
 }
 
+void cancelDeviceSurface(const std::filesystem::path &dir) {
+    using Event = engine::ParamEventKind;
+    const auto loader = [](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
+        return request.ref && request.ref->uid == test::kKnobsUid
+            ? std::make_unique<test::Knobs>("7", "vst3", "8") : nullptr;
+    };
+    struct Case {
+        const char *name;
+        bool pair = false, recording = false, overridden = false, busy = false, save = false;
+    };
+    for (const auto &testCase : {
+             Case{"knob"}, Case{"xy", true}, Case{"overridden", false, false, true},
+             Case{"record", false, true}, Case{"record-xy", true, true},
+             Case{"mixed-xy", true, true, true}, Case{"busy-stop", false, true, false, true},
+             Case{"busy-save", false, true, false, true, true}, Case{"busy-xy", true, true, false, true},
+             Case{"busy-xy-save", true, true, true, true, true}}) {
+        const auto verify = [&](bool ok, const char *message) {
+            check(ok, (std::string(testCase.name) + " - " + message).c_str());
+        };
+        std::string error;
+        auto doc = ui::ProjectDocument::open(dir / (std::string("escape-") + testCase.name + ".adi"), true, loader, error);
+        verify(doc != nullptr, "open project");
+        if (!doc) continue;
+        doc->prepare(48000, 64);
+        rows::PluginRef plugin;
+        plugin.format = "vst3";
+        plugin.uid = test::kKnobsUid;
+        plugin.name = "UI knobs";
+        plugin.subtype = "effect";
+        verify(doc->insertPlugin(plugin, 4), "insert device");
+        const auto devices = doc->parameterFeed().current();
+        const auto target = std::find_if(devices->begin(), devices->end(), [](const auto &entry) {
+            return entry.uid == test::kKnobsUid && entry.available;
+        });
+        verify(target != devices->end(), "device has a guarded target");
+        if (target == devices->end()) continue;
+        const auto id = target->id;
+        doc->setParameterDemand(doc.get(), {id});
+        automation::LaneSpec lane;
+        lane.ownerKind = "device";
+        lane.ownerId = id;
+        std::vector<OpRequest> lanes;
+        for (int axis = 0; axis < 2; ++axis) {
+            lane.id = axis + 1;
+            lane.paramRef = axis == 0 ? "7" : "8";
+            lane.paramName = axis == 0 ? "Cutoff" : "Gain";
+            lane.defaultValue = axis == 0 ? .5 : .25;
+            lanes.push_back(automation::createLane(lane));
+        }
+        verify(doc->ops().submit(std::move(lanes)).ok && doc->synchronise(), "install both lanes");
+        doc->tick(0);
+        auto *knobs = dynamic_cast<test::Knobs *>(doc->session().instanceFor(id));
+        verify(knobs != nullptr, "live test device");
+        if (!knobs) continue;
+        if (testCase.overridden) verify(doc->overrideAutomationLane(1), "existing override");
+        const auto scalar = [&](Event event, double value) {
+            return doc->parameterGestureExpected(id, "7", event, value, target->runtime, target->instance);
+        };
+        const auto head = [&] { return OpJournal(doc->store()).headSeq(); };
+        if (std::string_view(testCase.name) == "knob") {
+            const auto before = head();
+            for (const auto &[mouseFirst, guarded] : {std::pair{true, true}, std::pair{false, true},
+                                                       std::pair{true, false}, std::pair{false, false}}) {
+                const auto offer = [&](bool mouse, Event kind, double value) {
+                    return mouse && guarded ? scalar(kind, value) : doc->parameterGesture(id, "7", kind, value);
+                };
+                verify(offer(mouseFirst, Event::Begin, .5), "first surface owns the knob");
+                const bool accepted = offer(!mouseFirst, Event::Begin, .5);
+                verify(!accepted, mouseFirst ? "MIDI cannot join the mouse drag" : "mouse cannot join the MIDI turn");
+                if (accepted) {
+                    (void)offer(!mouseFirst, Event::Value, .93);
+                    (void)offer(!mouseFirst, Event::End, .93);
+                }
+                verify(offer(mouseFirst, Event::Cancel, .5) && head() == before &&
+                           knobs->getParam("7").normalized == .5, "only the original surface can release the gesture");
+            }
+        }
+        using Pair = engine::ParameterPairEvent;
+        std::shared_ptr<const gesture::OwnerToken> owner;
+        const auto pair = [&](Pair event) {
+            const engine::ParameterPair values{{{"7", event == Pair::Begin ? .5 : .7},
+                                                {"8", event == Pair::Begin ? .25 : .75}}};
+            return doc->parameterPairGestureExpected(id, values, event, target->runtime, target->instance, owner);
+        };
+        if (testCase.recording) {
+            doc->setAutomationArmed(true);
+            verify(doc->startRecording(0, 0, false), "record automation");
+        } else {
+            doc->session().transport().play();
+        }
+        std::array<float, 64> left{}, right{};
+        float *outputs[]{left.data(), right.data()};
+        engine::AudioIo io{outputs, nullptr, 2, 0, 64};
+        doc->process(io);
+        const auto before = head();
+        const auto overrides = doc->session().overriddenLanes();
+        const auto song = digestProject(doc->store()).text;
+        verify(testCase.pair ? pair(Pair::Begin) && pair(Pair::Value)
+                             : scalar(Event::Begin, .5) && scalar(Event::Value, .7), "preview accepted");
+        doc->process(io);
+        doc->tick(1);
+        verify(knobs->getParam("7").normalized == .7 && (!testCase.pair || knobs->getParam("8").normalized == .75),
+               "preview changed the live values");
+        if (testCase.recording)
+            verify(doc->session().writingAutomationLanes().contains(1), "writing before Escape");
+        knobs->refuse = testCase.busy;
+        const bool cancelled = testCase.pair ? pair(Pair::Cancel) : scalar(Event::Cancel, .7);
+        verify(cancelled != testCase.busy, "busy device defers restoration");
+        verify(doc->session().writingAutomationLanes().empty() && doc->session().overriddenLanes() == overrides,
+               "Escape restores exactly the initial writing and override sets");
+        knobs->refuse = false;
+        if (!testCase.busy) {
+            const auto feed = doc->parameterFeed().current();
+            const auto *panel = ui::publishedDevice(*feed, id);
+            verify(panel && panel->parameters().size() == 2 && panel->parameters()[0].playing == .5 &&
+                       panel->parameters()[0].overridden == overrides.contains(1) &&
+                       panel->parameters()[1].playing == .25 && !panel->parameters()[1].overridden &&
+                       doc->view().current()->automationOverridden == !overrides.empty() && doc->error().empty(),
+                   "restored sound and automation are published before another tick");
+        }
+        if (testCase.save) verify(doc->requirePluginState(), "save fence settles the cancelled preview");
+        if (testCase.recording) doc->stopRecording();
+        doc->tick(2);
+        verify(knobs->getParam("7").normalized == .5 && knobs->getParam("8").normalized == .25 &&
+                   doc->session().overriddenLanes() == overrides, "original sound and overrides after the next frame");
+        verify(head() == before && !doc->store().getAutomationData(1, {}) && !doc->store().getAutomationData(2, {}),
+               "neither Stop nor Save can commit cancelled automation");
+        verify(digestProject(doc->store()).text == song, "song matches the state before the drag");
+        verify(scalar(Event::Begin, .5) && scalar(Event::Cancel, .5), "fresh drag after cancellation");
+        doc->release();
+    }
+}
+
 void arrangementAutomation(const std::filesystem::path &dir) {
     std::string error;
     auto doc=ui::ProjectDocument::open(dir/"automation-record.adi",true,test::knobsLoader("7"),error);
@@ -10532,6 +10692,39 @@ void mixerDragHeard(const std::filesystem::path &dir) {
           "a drag back to where it began is no undo step");
     // Pan, the same way.
     gesture::RelativeScalarSelection pan{gesture::ScalarKind::TrackPan, 8, {}, {-1, 1, std::nullopt}};
+    struct CancelCase {
+        const gesture::RelativeScalarSelection &selection;
+        double value;
+        const char *label;
+    };
+    for (bool recording : {false, true}) {
+        if (recording) {
+            doc->setAutomationArmed(true);
+            check(doc->startRecording(0, 0, false), "record mixer automation for the cancellation test");
+            (void)heard();
+        }
+        const auto head = OpJournal(doc->store()).headSeq();
+        const auto song = digestProject(doc->store()).text;
+        const auto overrides = doc->session().overriddenLanes();
+        const auto restored = [&] {
+            return !doc->mixerDragging() && doc->session().overriddenLanes() == overrides &&
+                   doc->session().writingAutomationLanes().empty() && OpJournal(doc->store()).headSeq() == head &&
+                   digestProject(doc->store()).text == song &&
+                   doc->store().db().execAndGet("SELECT count(*) FROM ops").getInt() == ops + 1;
+        };
+        for (const auto &row : {CancelCase{fader, -40, "Change Track Volume"}, CancelCase{pan, 1., "Change Track Panning"}}) {
+            check(doc->beginMixerDrag(row.selection, std::nullopt, row.label) && doc->mixerDrag(row.value) &&
+                      heard() / base < .03, "the held control audibly changes the left channel");
+            doc->cancelMixerDrag();
+            check(restored() && std::abs(heard() / base - 1) < .03, "Escape restores the song and audible mix");
+            check(!doc->mixerDrag(row.value) && !doc->endMixerDrag() && restored() &&
+                      std::abs(heard() / base - 1) < .03, "a late release cannot change the song or sound");
+        }
+        if (recording) {
+            doc->stopRecording();
+            check(restored(), "Stop cannot write the cancelled mixer passes");
+        }
+    }
     check(doc->beginMixerDrag(pan, .5, "Change Track Panning") && doc->endMixerDrag() &&
               std::abs(doc->store().db().execAndGet("SELECT pan FROM mixer_strip WHERE track_id = 8").getDouble() - .5) < 1e-9 &&
               doc->ops().nextUndo()->label == "Change Track Panning",
@@ -16329,6 +16522,7 @@ int main(int argc, char **argv) {
     }
     if (groups.begin("record", "automation")) {
         test::TempDirectory automationDir("ui_document", "automation-record");
+        cancelDeviceSurface(automationDir.path());
         arrangementAutomation(automationDir.path());
         recordedAutomationLinear(automationDir.path());
         recordedAutomationHoldsWhileStationary(automationDir.path());
