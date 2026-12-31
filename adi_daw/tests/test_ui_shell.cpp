@@ -52420,6 +52420,18 @@ void automationMode(AppCommands &commands, const std::filesystem::path &dir) {
     // With no breakpoint the line is the fader's level across the lane.
     const double level = root.automationCurrent(volumeTarget(4));
     const float lineY = audio->scaleBottom - static_cast<float>(automationLevel(automationRange(volumeTarget(4)), level)) * (audio->scaleBottom - audio->top);
+    {
+        const auto strip = canvas.createComponentSnapshot({16, juce::roundToInt(lineY) - 2, 120, 5});
+        int changes = 0;
+        for (int y = 0; y < strip.getHeight(); ++y) {
+            int rowChanges = 0;
+            for (int x = 1; x < strip.getWidth(); ++x)
+                if (strip.getPixelAt(x, y) != strip.getPixelAt(x - 1, y))
+                    ++rowChanges;
+            changes = std::max(changes, rowChanges);
+        }
+        check(changes > 30, "SC-778: an envelope with no breakpoints is dotted across the lane");
+    }
     // A14: a click in the lane away from the line adds nothing; it selects there, as without the mode
     // (Live 12 manual 25.5.2).
     const auto titleBefore = root.undoTitle(false);
@@ -53852,6 +53864,34 @@ void automationAdditionalLanes(AppCommands &commands, const std::filesystem::pat
     };
     const auto volumeTargetHere = volumeTarget(track);
     const auto panTargetHere = panTarget(track);
+#if JUCE_MAC
+    constexpr int allLanesKey = juce::ModifierKeys::commandModifier;
+#else
+    constexpr int allLanesKey = juce::ModifierKeys::altModifier;
+#endif
+    const auto allLanesClick = [&](juce::Rectangle<int> box) {
+        const auto at = box.getCentre().toFloat();
+        const int flags = allLanesKey | juce::ModifierKeys::leftButtonModifier;
+        headers.mouseDown(pressAt(headers, at, flags));
+        headers.mouseUp(pressAt(headers, at, flags));
+        root.frame();
+    };
+    const auto menuContains = [](const juce::PopupMenu &menu, const char *name) {
+        for (juce::PopupMenu::MenuItemIterator it(menu); it.next();)
+            if (it.getItem().text == name)
+                return true;
+        return false;
+    };
+    const auto mainHeader = root.arrangement.headerMenu(1);
+    check(menuContains(mainHeader, "Show Automation") && menuContains(mainHeader, "Add Automation Lane") &&
+              menuContains(mainHeader, "Add Lane for Each Automated Envelope"),
+          "SC-778: Main has the automation lane commands");
+    allLanesClick(headers.automationLaneButtonBox(track, 0, laneTop(root, track), true));
+    check(visible(volumeTargetHere) && visible(panTargetHere),
+          "SC-778: modified Plus shows the selected envelope and all automated envelopes");
+    check(root.command(AppCommands::Undo), "undo modified Plus");
+    root.frame();
+    check(root.additionalAutomationLanes(track).empty(), "SC-778: adding the lanes was one Undo step");
     check(plus() && !root.automationOverlayShown(track) && visible(volumeTargetHere),
           "Plus promotes Volume below the clips and hides the main overlay");
     const bool undone = root.command(AppCommands::Undo);
@@ -53944,6 +53984,46 @@ void automationAdditionalLanes(AppCommands &commands, const std::filesystem::pat
     commands.clipClipboard().held = std::monostate{};
     root.frame();
 
+    auto &geometry = root.arrangement.geometry;
+    if (root.additionalAutomationLanes(track).size() == 2) {
+        const int first = laneTop(root, track) + geometry.heightFor(track);
+        const int height = root.additionalAutomationLanes(track).front().height;
+        const juce::Point<float> centre{55.f, static_cast<float>(first + height / 2)};
+        bool laneMenu = false;
+        root.arrangement.onContextMenu = [&](juce::Point<int>, bool header, const engine::AutomationLaneNode *lane,
+                                             const juce::PopupMenu &menu) {
+            laneMenu = header && lane && lane->id == volume.id && menuContains(menu, "Remove Automation Lane") &&
+                       menuContains(menu, "Show Automation") && menuContains(menu, "Delete All Automation") &&
+                       menuContains(menu, "Add Lane for Each Automated Envelope");
+        };
+        headers.mouseDown(pressAt(headers, centre, juce::ModifierKeys::rightButtonModifier));
+        root.arrangement.onContextMenu = {};
+        check(laneMenu, "SC-778: an extra lane header offers view and clear commands for its track");
+        headers.mouseDown(pressAt(headers, centre, juce::ModifierKeys::leftButtonModifier));
+        headers.mouseUp(pressAt(headers, centre, juce::ModifierKeys::leftButtonModifier));
+        check(headers.keyPressed(juce::KeyPress(juce::KeyPress::leftKey)) && !root.automationLanesExpanded(track) &&
+                  !geometry.foldedTracks.contains(track) && geometry.selection.track == track,
+              "SC-778: Left from an extra lane folds its siblings and returns to the unfolded parent");
+        check(headers.keyPressed(juce::KeyPress(juce::KeyPress::rightKey)) && root.automationLanesExpanded(track),
+              "SC-778: Right at the parent reveals the automation lanes");
+        root.frame();
+        const auto otherHeight = root.additionalAutomationLanes(track).back().height;
+        const juce::Point<float> edge{55.f, static_cast<float>(first + height - 1)};
+        const auto taller = edge.translated(0.f, 17.f);
+        headers.mouseDown(pressAt(headers, edge, juce::ModifierKeys::leftButtonModifier));
+        headers.mouseDrag(dragAt(headers, edge, taller));
+        headers.mouseUp(dragAt(headers, edge, taller));
+        root.frame();
+        check(root.additionalAutomationLanes(track).front().height == height + 17 &&
+                  root.additionalAutomationLanes(track).back().height == otherHeight,
+              "SC-778: resizing the unzoomed Volume lane by its bottom edge leaves Pan alone");
+        allLanesClick(headers.automationLaneRemoveBox(0, first, root.additionalAutomationLanes(track).front().height));
+        check(!visible(volumeTargetHere) && !visible(panTargetHere) && hasOriginal(volumeTargetHere) && hasOriginal(panTargetHere),
+              "SC-778: modified Minus hides this and subsequent lanes without removing points");
+        check(root.command(AppCommands::Undo), "undo modified Minus");
+        root.frame();
+        check(visible(volumeTargetHere) && visible(panTargetHere), "SC-778: one Undo brings both rows back");
+    }
     const auto &lanes = root.additionalAutomationLanes(track);
     if (!lanes.empty()) {
         const auto top = laneTop(root, track) + root.arrangement.geometry.heightFor(track);
@@ -54312,6 +54392,9 @@ void automationBreakpointDrags(AppCommands &commands, const std::filesystem::pat
     const juce::Point<float> movedFirst{x(original[0].time + bar / 2), first.y};
     press(first);
     drag(first, movedFirst);
+    check(canvas.automationValueReadout().isNotEmpty() &&
+              renderedPixel(canvas, {juce::roundToInt(movedFirst.x), juce::roundToInt(body->top) + 4}) == juce::Colours::black,
+          "SC-778: dragging multiple points reads the held value and draws a vertical guide through its tick");
     check(undoStep() == baseline && readPoints() == original, "a held breakpoint drag has not written history");
     release(first, movedFirst);
     const auto translated = readPoints();
@@ -54325,6 +54408,15 @@ void automationBreakpointDrags(AppCommands &commands, const std::filesystem::pat
           "dragging one selected breakpoint moves both by the same time offset");
     if (!undoGesture("one Undo restores both selected breakpoints"))
         return;
+    {
+        const auto restored = canvas.createComponentSnapshot({juce::roundToInt(first.x) - 8, juce::roundToInt(first.y) - 8, 16, 16});
+        int halo = 0;
+        for (int row = 0; row < restored.getHeight(); ++row)
+            for (int col = 0; col < restored.getWidth(); ++col)
+                if (restored.getPixelAt(col, row) == look::accent && std::max(std::abs(col - 8), std::abs(row - 8)) >= 4)
+                    ++halo;
+        check(halo > 0, "SC-778: Undo briefly highlights the restored breakpoint");
+    }
 
     canvas.clearAutomationSelection();
     const juce::Point<float> middle{(first.x + second.x) / 2, (first.y + second.y) / 2};
@@ -54337,6 +54429,7 @@ void automationBreakpointDrags(AppCommands &commands, const std::filesystem::pat
         return;
     press(segmentStart);
     drag(segmentStart, segmentEnd);
+    check(canvas.automationValueReadout().isNotEmpty(), "SC-778: a held segment reads the nearest endpoint");
     check(undoStep() == baseline && readPoints() == original, "a held segment drag has not written history");
     release(segmentStart, segmentEnd);
     const auto raised = readPoints();
@@ -54836,6 +54929,9 @@ void automationRangeEdits(AppCommands &commands,const std::filesystem::path &dir
     check(root.command(AppCommands::Undo),"Undo the automation range edit");
     root.frame();
     check(clipIntact() && point(volume,3*bar/4,-6),"Undo restores the selected breakpoint");
+    const auto envelopeChord = [&](int code) {
+        return canvas.keyPressed(juce::KeyPress(code, juce::ModifierKeys::commandModifier | juce::ModifierKeys::altModifier, 0));
+    };
     auto savedClipboard=std::move(commands.clipClipboard());
     choose(bar,bar/2);
     check(root.command(AppCommands::Copy),"Copy handles a backward automation time selection");
@@ -54869,6 +54965,41 @@ void automationRangeEdits(AppCommands &commands,const std::filesystem::path &dir
     check(root.command(AppCommands::Undo),"Undo the Pan cut");
     root.frame();
     check(hasPanPoint(3*bar/4),"Undo restores the Pan automation");
+    choose(bar/2, bar);
+    check(envelopeChord('C') && clipIntact(), "SC-778: copy just the selected envelope");
+    const auto undoEnvelope = [&](const char *what) {
+        root.frame();
+        check(clipIntact() && point(volume,3*bar/4,-6), what);
+        check(root.command(AppCommands::Undo), "SC-778: Undo just the envelope edit");
+        root.frame();
+    };
+    if (envelopeChord('X')) {
+        check(!hasPanPoint(3*bar/4), "SC-778: envelope Cut removes the selected Pan point");
+        undoEnvelope("SC-778: Cut leaves the clip and Volume alone");
+    } else {
+        check(false, "SC-778: envelope Cut chord");
+    }
+    if (envelopeChord(juce::KeyPress::deleteKey)) {
+        check(!hasPanPoint(3*bar/4), "SC-778: envelope Delete removes the selected Pan point");
+        undoEnvelope("SC-778: Delete leaves the clip and Volume alone");
+    } else {
+        check(false, "SC-778: envelope Delete chord");
+    }
+    if (envelopeChord('D')) {
+        check(hasPanPoint(5*bar/4), "SC-778: envelope Duplicate extends Pan");
+        undoEnvelope("SC-778: Duplicate leaves the clip and Volume alone");
+    } else {
+        check(false, "SC-778: envelope Duplicate chord");
+    }
+    canvas.mouseDown(pressAt(canvas,at(bar)));
+    canvas.mouseUp(pressAt(canvas,at(bar)));
+    root.frame();
+    if (envelopeChord('V')) {
+        check(hasPanPoint(5*bar/4), "SC-778: envelope Paste inserts Pan at the marker");
+        undoEnvelope("SC-778: Paste leaves the clip and Volume alone");
+    } else {
+        check(false, "SC-778: envelope Paste chord");
+    }
     commands.clipClipboard()=std::move(savedClipboard);
     // Clicking the material title is explicitly a clip selection even when the envelope is drawn.
     canvas.mouseDown(pressAt(canvas,{at(bar/2).x,body->top-6}));
@@ -56975,6 +57106,7 @@ void automationTempoAxis(AppCommands &commands, const std::filesystem::path &dir
     lane.id = 34;
     lane.ownerId = track;
     lane.paramRef = pan.paramRef;
+    lane.valueDomain = pan.valueDomain;
     lane.minValue = pan.minimum;
     lane.maxValue = pan.maximum;
     auto write = automation::writePoints(44, lane.id, nullptr,
@@ -57012,7 +57144,9 @@ void automationTempoAxis(AppCommands &commands, const std::filesystem::path &dir
     const auto x = [&](auto tick) { return static_cast<float>(geometry.x(tick)); };
     const auto centre = (body->top + body->scaleBottom) / 2.f;
     const auto atTempo = juce::Point<float>{x(2 * bar), centre};
-    check(renderedPixel(canvas, atTempo.roundToInt()) == look::record &&
+    const auto authoredPan = envelopeOf(*root.current(), pan);
+    check(authoredPan.data && authoredPan.data->points.size() == 2 &&
+              renderedPixel(canvas, atTempo.roundToInt()) == look::record &&
               canvas.automationLineAt(atTempo).has_value(),
           "the drawn line reaches the centre at the middle beat despite the tempo change");
     const juce::Point<float> from{x(3 * bar / 2), body->scaleBottom - 8.f};

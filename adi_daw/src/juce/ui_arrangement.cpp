@@ -1964,6 +1964,7 @@ void ArrangementView::paint(juce::Graphics &g) {
     }
 }
 void ArrangementView::frame(bool modelChanged) noexcept {
+    canvas.stepAutomationPulse();
     if (const bool deleting = root.setLocatorDeletes(); deleting != deleteLocator_) {
         deleteLocator_ = deleting;
         setLocator_.setTitle(deleteLocator_ ? "Delete Locator" : "Set Locator");
@@ -4142,6 +4143,52 @@ bool ArrangementView::deleteTakeHeader() {
 namespace {
 juce::String automationChooserLabel(const AutomationTarget &target, bool device);
 }
+void ArrangementView::addLaneMenu(juce::PopupMenu &menu, std::int64_t track) {
+    const auto *channel = reader().findTrack(track);
+    const bool mainTrack = channel && channel->kind == "master";
+    const auto shown = root.automationTarget(track);
+    juce::PopupMenu show;
+    std::map<std::string, juce::PopupMenu> byDevice;
+    std::vector<std::string> order;
+    const auto publication = root.devices.publication ? root.devices.publication() : nullptr;
+    for (const auto &t : root.automationChoices(track)) {
+        const auto key = t.ownerKind == "device" ? t.device + "#" + std::to_string(t.ownerId) : std::string("Mixer");
+        if (!byDevice.count(key))
+            order.push_back(key);
+        auto label = automationChooserLabel(t, false);
+        if (t.lastTouched) label += " (last touched)";
+        byDevice[key].addItem(label, true, t == shown,
+                              [safe = SafePointer<ArrangementView>(this), track, t,
+                               touchSource = t.lastTouched ? publication : nullptr] {
+                                  if (!safe) return;
+                                  if (touchSource) {
+                                      const auto *captured = publishedDevice(*touchSource, t.ownerId);
+                                      if (!captured || !safe->root.devices.addLastTouchedParameter(*captured))
+                                          return;
+                                  }
+                                  if (safe) safe->root.showAutomation(track, t);
+                              });
+    }
+    if (mainTrack && !root.grooves.available)
+        byDevice["Mixer"].addItem("Global Groove Amount (requires Groove Pool)", false, false, [] {});
+    for (const auto &key : order)
+        show.addSubMenu(juce::String::fromUTF8(key.substr(0, key.rfind('#') == std::string::npos ? key.size() : key.rfind('#')).c_str()),
+                        byDevice[key]);
+    menu.addSeparator();
+    menu.addSubMenu("Show Automation", show, show.getNumItems() > 0);
+    if (root.automationMode()) {
+        const juce::Component::SafePointer<ArrangementView> safe(this);
+        const auto laneTarget = root.automationTarget(track);
+        menu.addItem("Add Automation Lane", root.automationOverlayShown(track) && !isSongTempo(laneTarget), false, [safe, track, laneTarget] {
+            if (safe)
+                safe->root.addAutomationLane(track, laneTarget);
+        });
+        menu.addItem("Add Lane for Each Automated Envelope", [safe, track] {
+            if (safe)
+                safe->root.addAutomatedLanes(track);
+        });
+    }
+}
 juce::PopupMenu ArrangementView::headerMenu(std::int64_t contextTrack, bool fromMixer) {
     auto &commands = root.commands();
     commands.activate(root);
@@ -4170,45 +4217,14 @@ juce::PopupMenu ArrangementView::headerMenu(std::int64_t contextTrack, bool from
     }
     menu.addCommandItem(&commands.manager, AppCommands::InsertAudioTrack);
     menu.addCommandItem(&commands.manager, AppCommands::InsertMidiTrack);
-    // Live's lane chooser (DF-W37; manual 25.2): the track's mixer, then each device's parameters; the
-    // one chosen shows on the track's lane in Automation Mode.
-    const auto addAutomationMenu = [&] {
-        const auto shown = root.automationTarget(track);
-        juce::PopupMenu show;
-        std::map<std::string, juce::PopupMenu> byDevice;
-        std::vector<std::string> order;
-        const auto publication = root.devices.publication ? root.devices.publication() : nullptr;
-        for (const auto &t : root.automationChoices(track)) {
-            const auto key = t.ownerKind == "device" ? t.device + "#" + std::to_string(t.ownerId) : std::string("Mixer");
-            if (!byDevice.count(key))
-                order.push_back(key);
-            auto label = automationChooserLabel(t, false);
-            if (t.lastTouched) label += " (last touched)";
-            byDevice[key].addItem(label, true, t == shown,
-                                  [safe = SafePointer<ArrangementView>(this), track, t,
-                                   touchSource = t.lastTouched ? publication : nullptr] {
-                                      if (!safe) return;
-                                      if (touchSource) {
-                                          const auto *captured = publishedDevice(*touchSource, t.ownerId);
-                                          if (!captured || !safe->root.devices.addLastTouchedParameter(*captured))
-                                              return;
-                                      }
-                                      if (safe) safe->root.showAutomation(track, t);
-                                  });
-        }
-        if (mainTrack && !root.grooves.available)
-            byDevice["Mixer"].addItem("Global Groove Amount (requires Groove Pool)", false, false, [] {});
-        for (const auto &key : order)
-            show.addSubMenu(juce::String::fromUTF8(key.substr(0, key.rfind('#') == std::string::npos ? key.size() : key.rfind('#')).c_str()),
-                            byDevice[key]);
-        menu.addSeparator();
-        menu.addSubMenu("Show Automation", show, show.getNumItems() > 0);
-    };
+
     if (mainTrack) {
         menu.addCommandItem(&commands.manager, AppCommands::InsertReturnTrack);
         // Main's mixer title keeps its short menu even while Arrangement shows automation.
-        if (!fromMixer && root.automationMode())
-            addAutomationMenu();
+        if (!fromMixer && root.automationMode()) {
+            addLaneMenu(menu, track);
+            root.addTrackAutomationDeleteItem(menu, track);
+        }
         menu.addSeparator();
         addColours();
         return menu;
@@ -4291,19 +4307,7 @@ juce::PopupMenu ArrangementView::headerMenu(std::int64_t contextTrack, bool from
         menu.addItem("Auto Fades on This Track...", [safe = SafePointer<ArrangementView>(this), track] {
             if (safe) safe->showAutoFades(track);
         });
-    addAutomationMenu();
-    if (root.automationMode()) {
-        const juce::Component::SafePointer<ArrangementView> safe(this);
-        const auto laneTarget = root.automationTarget(track);
-        menu.addItem("Add Automation Lane", root.automationOverlayShown(track) && !isSongTempo(laneTarget), false, [safe, track, laneTarget] {
-            if (safe)
-                safe->root.addAutomationLane(track, laneTarget);
-        });
-        menu.addItem("Add Lane for Each Automated Envelope", [safe, track] {
-            if (safe)
-                safe->root.addAutomatedLanes(track);
-        });
-    }
+    addLaneMenu(menu, track);
     menu.addSeparator();
     menu.addCommandItem(&commands.manager, AppCommands::GroupTracks);
     const auto *target = reader().findTrack(track);
@@ -5812,6 +5816,12 @@ void TrackHeaderList::mouseDown(const juce::MouseEvent &e) {
     const auto position = e.getPosition();
     const bool popup = e.mods.isPopupMenu();
     const bool anchored = at < rows.size() && rows[at].place.foot();
+    ordinaryLane_.reset();
+#if JUCE_MAC
+    const bool severalLanes = e.mods.isCommandDown();
+#else
+    const bool severalLanes = e.mods.isAltDown();
+#endif
     const bool split = at < rows.size() && onResizeEdge(e.y - top, view.geometry.heightFor(rows[at].track->id), anchored);
     foldPressed_ = false;
     resizeId = moveId_ = 0;
@@ -5843,6 +5853,15 @@ void TrackHeaderList::mouseDown(const juce::MouseEvent &e) {
                         const auto *envelope = current ? envelopeOf(*current, lane.target).lane : nullptr;
                         const juce::Component::SafePointer<TrackHeaderList> safe(this);
                         juce::PopupMenu menu;
+                        view.addLaneMenu(menu, track);
+                        view.root.addTrackAutomationDeleteItem(menu, track);
+                        if (lane.target.ownerKind == "device") {
+                            juce::PopupMenu deviceMenu;
+                            view.root.addDeviceAutomationDeleteItem(deviceMenu, lane.target.ownerId);
+                            if (deviceMenu.getNumItems() != 0)
+                                menu.addSubMenu(juce::String::fromUTF8(lane.target.device.c_str()), deviceMenu);
+                        }
+                        menu.addSeparator();
                         menu.addItem("Remove Automation Lane", [safe, track, target = lane.target] {
                             if (safe)
                                 safe->view.root.removeAutomationLane(track, target);
@@ -5856,7 +5875,12 @@ void TrackHeaderList::mouseDown(const juce::MouseEvent &e) {
                     } else if (!repeated && automationLaneRemoveBox(depth, laneTop, laneHeight).contains(position)) {
                         laneButtonPressed_ = true;
                         const auto target = lane.target;
-                        view.root.removeAutomationLane(track, target);
+                        view.root.removeAutomationLane(track, target, severalLanes);
+                    } else if (!repeated && e.mods.isLeftButtonDown() && onResizeEdge(e.y - laneTop, laneHeight, false)) {
+                        focusIfShowing(*this);
+                        ordinaryLane_.emplace(track, lane.target);
+                        initialHeight = laneHeight;
+                        resizeLane_ = true;
                     } else if (!repeated) {
                         focusIfShowing(*this);
                         view.selectAutomationLane(track, lane.target);
@@ -5884,7 +5908,10 @@ void TrackHeaderList::mouseDown(const juce::MouseEvent &e) {
             if (automationLaneButtonBox(track, depth, top, true).contains(position)) {
                 if (!repeated) {
                     laneButtonPressed_ = true;
-                    view.root.addAutomationLane(track, view.root.automationTarget(track));
+                    if (severalLanes)
+                        view.root.addAutomatedLanes(track, true);
+                    else
+                        view.root.addAutomationLane(track, view.root.automationTarget(track));
                 }
                 return;
             }
@@ -5976,8 +6003,20 @@ void TrackHeaderList::mouseMove(const juce::MouseEvent &e) {
     const auto at = view.geometry.rowAt(view.reader(), e.y, &top);
     const bool split = at < rows.size() && onResizeEdge(e.y - top, view.geometry.heightFor(rows[at].track->id),
                                                         rows[at].place.foot());
-    const auto lane = view.zoomedLaneSpan();
-    const bool laneSplit = lane && onResizeEdge(e.y - lane->getStart(), lane->getLength(), false);
+    bool laneSplit = false;
+    if (at < rows.size()) {
+        const auto track = rows[at].track->id;
+        int laneTop = top + view.geometry.heightFor(track);
+        if (e.y >= laneTop && view.root.automationLanesExpanded(track))
+            for (const auto &lane : view.root.additionalAutomationLanes(track)) {
+                const int height = view.laneHeight(track, lane.target, lane.height);
+                if (e.y < laneTop + height) {
+                    laneSplit = onResizeEdge(e.y - laneTop, height, false);
+                    break;
+                }
+                laneTop += height;
+            }
+    }
     setMouseCursor(split || laneSplit ? juce::MouseCursor::UpDownResizeCursor : juce::MouseCursor::NormalCursor);
 }
 TrackHeaderList::Drop TrackHeaderList::returnDropAt(int y) const {
@@ -6150,7 +6189,9 @@ void TrackHeaderList::mouseDrag(const juce::MouseEvent &e) {
     pressMoved_ = pressMoved_ || movedPastSlop(e);
     resizeDelta_ = e.getDistanceFromDragStartY();
     if (resizeLane_) {
-        if (pressMoved_)
+        if (pressMoved_ && ordinaryLane_)
+            view.root.resizeAutomationLane(ordinaryLane_->first, ordinaryLane_->second, initialHeight + resizeDelta_);
+        else if (pressMoved_)
             view.dragZoomedLane(initialHeight + resizeDelta_);
     } else if (resizeId && pressMoved_) {
         initialHeight += view.dragTrackHeight(resizeId, initialHeight + (resizeFromTop_ ? -resizeDelta_ : resizeDelta_),
@@ -6222,6 +6263,12 @@ bool TrackHeaderList::keyPressed(const juce::KeyPress &key) {
         !key.getModifiers().isAnyModifierKeyDown() && renaming_ == 0 && selection.track != 0 &&
         (keyboardFocus_ || nothingElse)) {
         const bool fold = code == juce::KeyPress::leftKey;
+        if (view.root.automationMode() && !view.geometry.foldedTracks.contains(selection.track) &&
+            selection.picked.empty() && selection.toTrack == 0 && !view.root.additionalAutomationLanes(selection.track).empty()) {
+            if (fold == view.root.automationLanesExpanded(selection.track))
+                view.root.toggleAutomationLanes(selection.track);
+            return true;
+        }
         const auto &groups = view.root.state().foldedGroups;
         const auto &tracks = view.geometry.foldedTracks;
         const auto selected = view.geometry.selectedTracks(view.reader());
@@ -6948,6 +6995,36 @@ void ArrangementCanvas::paintAutomationRulerTicks(juce::Graphics &g, int width, 
     }
 }
 
+void ArrangementCanvas::pulseAutomationUndo(const engine::Snapshot &before) {
+    restoredPoints_.clear();
+    const auto current = view.root.current();
+    if (!current)
+        return;
+    for (const auto &body : laneBodies()) {
+        const auto prior = envelopeOf(before, body.target);
+        const auto after = envelopeOf(*current, body.target);
+        if (!after.data || after.data == prior.data)
+            continue;
+        for (const auto &p : after.data->points) {
+            if (prior.data) {
+                const auto &old = prior.data->points;
+                const auto range = std::ranges::equal_range(old, p.time, {}, &engine::AutomationPointNode::time);
+                if (std::ranges::find(range, p) != range.end())
+                    continue;
+            }
+            restoredPoints_.emplace(after.data->id, p.id);
+        }
+    }
+    pulseUntil_ = juce::Time::getMillisecondCounterHiRes() + 360.;
+    repaint();
+}
+void ArrangementCanvas::stepAutomationPulse() noexcept {
+    if (restoredPoints_.empty())
+        return;
+    if (juce::Time::getMillisecondCounterHiRes() >= pulseUntil_)
+        restoredPoints_.clear();
+    repaint();
+}
 void ArrangementCanvas::paintAutomation(juce::Graphics &g) const {
     // Each track's Volume envelope across its lane: the line, and a round dot on each breakpoint; with no
     // breakpoint, the fader's level as a line. The dragged point where the mouse has it.
@@ -7010,6 +7087,13 @@ void ArrangementCanvas::paintAutomation(juce::Graphics &g) const {
                 g.drawVerticalLine(juce::roundToInt(geo.drawableX(geo.selection.insert)), body.top, body.bottom);
             }
         }
+        // The guide belongs behind the curves so every lane keeps its
+        // colour where it crosses the pointer's time.
+        if (drag && draggingAutomationValue_) {
+            const int guide = juce::roundToInt(geo.drawableX(drag->anchorTick + drag->timeDelta));
+            g.setColour(juce::Colours::black);
+            g.drawVerticalLine(guide, body.top, body.bottom);
+        }
         std::vector<AutomationMark> points;
         if (env.data != nullptr)
             for (std::size_t index = 0; index < env.data->points.size(); ++index) {
@@ -7045,7 +7129,8 @@ void ArrangementCanvas::paintAutomation(juce::Graphics &g) const {
             g.setColour(envelopeColour);
             if (points.empty()) {
                 const float y = automationY(view.root.automationCurrent(target), range, body.top, body.scaleBottom);
-                g.drawLine(0, y, right, y, kAutomationLineWidth);
+                for (float x = 0; x < right; x += 5.f)
+                    g.fillEllipse(x, y - 1.f, kAutomationLineWidth, kAutomationLineWidth);
                 return;
             }
             strokeEnvelope(projection.path(points, 0, right));
@@ -7067,6 +7152,12 @@ void ArrangementCanvas::paintAutomation(juce::Graphics &g) const {
                     return pick && env.lane && env.data && pick->track == body.track->id && pick->target == target &&
                            pick->lane == env.lane->id && pick->data == env.data->id && pick->point == p.id;
                 };
+                if (env.data && restoredPoints_.contains({env.data->id, p.id})) {
+                    const auto remaining = (pulseUntil_ - juce::Time::getMillisecondCounterHiRes()) / 360.;
+                    const auto size = 12.f + 5.f * static_cast<float>(std::clamp(1. - remaining, 0., 1.));
+                    g.setColour(look::accent);
+                    g.drawEllipse(juce::Rectangle<float>(size, size).withCentre(p.at), 2.f);
+                }
                 const bool chosen = p.selected || matches(chosenPoint_);
                 const bool focused = matches(keyboardAutomationFocus_);
                 paintBreakpoint(g, p.at, chosen ? BreakpointLook::Chosen : focused ? BreakpointLook::Focused
@@ -8293,6 +8384,23 @@ void ArrangementCanvas::updateAutomationDrag(const juce::MouseEvent &e) {
             showAutomationValue(lane.target,
                 automationDragValue(*envelope.lane, lane.target, lane.points.front().value, drag.valueDelta),
                 e.position, true);
+    } else {
+        for (const auto &lane : drag.lanes) {
+            if (lane.points.empty() || (drag.movesSelection && lane.data != drag.anchorData))
+                continue;
+            // A selected point keeps the readout on its own lane. A segment
+            // follows the endpoint nearest the mouse, even across its middle.
+            const auto distance = [&](const auto &point) {
+                return drag.movesSelection ? std::abs(geo.x(point.time) - geo.x(drag.anchorTick))
+                                           : std::abs(geo.x(point.time + drag.timeDelta) - e.position.x);
+            };
+            const auto nearest = std::ranges::min_element(lane.points, {}, distance);
+            const auto envelope = envelopeOf(*current, lane.target);
+            if (envelope.lane)
+                showAutomationValue(lane.target,
+                    automationDragValue(*envelope.lane, lane.target, nearest->value, drag.valueDelta), e.position, true);
+            break;
+        }
     }
     repaint();
 }
@@ -9132,7 +9240,7 @@ void ArrangementCanvas::mouseExit(const juce::MouseEvent &) {
         automationTransformHover_.reset();
         repaint();
     }
-    if(!pointDrag_)clearAutomationValueReadout();
+    if (!pointDrag_ && !automationDrag_) clearAutomationValueReadout();
     hoverAutomationPoint({});
     if (hoverClip_ != 0) {
         hoverClip_ = 0;
@@ -12280,7 +12388,31 @@ bool ArrangementCanvas::automationKeyPressed(const juce::KeyPress &key) {
     return false;
 }
 
+bool ArrangementCanvas::automationShortcut(const juce::KeyPress &key) {
+    // Manual 41.5: Alt restricts the edit to the selected envelope. In a clip
+    // the same Delete chord still belongs to fades and crossfades.
+    if (!hasAutomationSelection() || automationValueAddress_ ||
+        key.getModifiers().getRawFlags() != (juce::ModifierKeys::commandModifier | juce::ModifierKeys::altModifier))
+        return false;
+    using Edit = AdiRootComponent::ClipCommand;
+    const int code = key.getKeyCode();
+    if (code == juce::KeyPress::deleteKey || code == juce::KeyPress::backspaceKey)
+        view.root.deleteAutomationRange();
+    else if (code == 'C' || code == 'c')
+        view.root.clipClipboard(Edit::Copy);
+    else if (code == 'X' || code == 'x')
+        view.root.clipClipboard(Edit::Cut);
+    else if (code == 'V' || code == 'v')
+        view.root.clipClipboard(Edit::Paste);
+    else if (code == 'D' || code == 'd')
+        view.root.clipClipboard(Edit::Duplicate);
+    else
+        return false;
+    return true;
+}
 bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
+    if (automationShortcut(pressed))
+        return true;
     const auto command = view.root.commands().manager.getKeyMappings()->findCommandForKeyPress(pressed);
     if (command == AppCommands::ShowTakeLanes || command == AppCommands::InsertTakeLane)
         return view.root.keyPressed(pressed);
