@@ -558,10 +558,7 @@ bool trackRoleApply(OpContext& c,const Payload& p,std::string& err) {
         Payload role;if(!trackRoleValue(c,p,role,err))return false;
         SQLite::Statement update(c.db,"UPDATE tracks SET role=? WHERE id=?");
         if(role.is_null())update.bind(1);else update.bind(1,role.get<std::string>());
-        update.bind(2,p.at("id").get<std::int64_t>());
-        if(update.exec()!=1)return false;
-        cleanCueSettings(c.db);
-        return true;
+        update.bind(2,p.at("id").get<std::int64_t>());return update.exec()==1;
     }catch(const std::exception& exception){err=exception.what();return false;}
 }
 bool trackRoleInverse(OpContext& c,const Payload& p,Payload& inverse,std::string& err) {

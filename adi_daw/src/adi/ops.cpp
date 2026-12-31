@@ -15,6 +15,7 @@
 #include "adi/row_capture.hpp"
 #include "adi/store.hpp"
 #include "adi/auto_filter_scale.hpp"
+#include "adi/cue_settings.hpp"
 #include "adi/track_image.hpp"
 #include "adi/track_colours.hpp"
 
@@ -833,6 +834,7 @@ CommitResult OpJournal::commitImpl(std::span<const OpRequest> reqs, const Commit
                 r.error = "cannot capture applied operation: " + err;
                 return r;
             }
+            reconcileCueTargets(db, d->name);
             if (!d->ephemeral) head = seq;   // the chain advances; ephemeral does not
         }
 

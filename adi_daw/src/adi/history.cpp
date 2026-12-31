@@ -11,6 +11,7 @@
 
 #include "adi/store.hpp"
 #include "adi/auto_filter_scale.hpp"
+#include "adi/cue_settings.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
 
@@ -132,6 +133,7 @@ bool applyOne(OpContext& ctx, const ChainOp& recorded, bool asInverse, std::stri
     replayContext.replay = OpReplayMetadata{recorded.opType, recorded.inverse,
                                            recorded.hasInverse, asInverse};
     if (!filter_scale::apply(*target, replayContext, *payload, err)) return false;
+    reconcileCueTargets(ctx.db, targetName);
     return applied == nullptr || applied->append(ctx.store, opType, targetName, *payload,
         recorded.seq, recorded.txnId, asInverse, err);
 }

@@ -15,7 +15,8 @@ struct CueSettings {
 };
 std::string monitorOutputRef(int first, bool mono);
 CueSettings readCueSettings(const Store&);
-void cleanCueSettings(SQLite::Database&);
+// Session maintenance after the journal has applied the edit or its inverse.
+void reconcileCueTargets(SQLite::Database&, std::string_view applied);
 bool cueModeApply(OpContext&,const Payload&,std::string&);
 bool cueOutputApply(OpContext&,const Payload&,std::string&);
 bool mainOutputApply(OpContext&,const Payload&,std::string&);

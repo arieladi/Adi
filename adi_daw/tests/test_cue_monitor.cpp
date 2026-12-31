@@ -10,6 +10,7 @@
 #include "adi/store.hpp"
 #include "adi/textproj.hpp"
 #include "temp_directory.hpp"
+#include "session_layer_net.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <array>
 #include <algorithm>
@@ -92,6 +93,28 @@ struct Fixture {
         return session.load(*store,[this](const DeviceRequest& request,std::string&){return std::make_unique<Effect>(request.device->id==2?2.0:0.1,request.device->id==9?masterDelay:0,request.device->id==2?refFrames:masterFrames);},spec);}
     void process(Block& b){session.process(b.io);}
 };
+// ADR-0269 d10. Even with saved controls, neither an edit nor its inverse
+// may depend on the monitor state. Exercise the registered handlers alone.
+void checkTrackHandler(Fixture& f, const char* op, const Payload& payload) {
+    auto& db = f.store->db();
+    SQLite::Transaction rollback(db);
+    const auto* descriptor = OpRegistry::instance().find(op);
+    OpContext context{*f.store, db};
+    std::string error;
+    Payload inverse;
+    test::SessionLayerNet net(*f.store);
+    net.arm(op);
+    const bool ok = descriptor && descriptor->buildInverse(context, payload, inverse, error) &&
+                    descriptor->apply(context, payload, error);
+    net.disarm();
+    check(ok, "track edit and inverse preparation succeed with saved monitoring");
+    auto touches = net.touches(op);
+    if (std::string_view(op) == "track.delete") {
+        touches.erase("delete session_state");
+        touches.erase("read session_state key"); // manual Arm cleanup
+    }
+    check(touches.empty(), "track handlers leave Cue controls outside the undoable edit");
+}
 void deletedCueAndReferenceTracks() {
     Fixture f;
     const auto tempId = RowIds(f.store->db()).next("tracks");
@@ -106,6 +129,7 @@ void deletedCueAndReferenceTracks() {
               f.op("cue.setTrack", {{"id", tempId}, {"on", true}}) &&
               f.op("cue.setReference", {{"on", true}, {"id", tempId}}),
           "cue and reference the highest track id alongside custom output settings");
+    checkTrackHandler(f, "track.delete", {{"id", tempId}});
     check(f.op("track.delete", {{"id", tempId}}), "delete the cued and referenced track");
     const auto afterDelete = readCueSettings(*f.store);
     check(afterDelete.selectedTracks == std::vector<std::int64_t>{1} &&
@@ -113,6 +137,14 @@ void deletedCueAndReferenceTracks() {
               afterDelete.firstMainOutputChannel == 2 && afterDelete.firstOutputChannel == 4 &&
               afterDelete.volumeDb == -6.0 && afterDelete.cueMode && !afterDelete.soloInPlace,
           "deleting a track removes its cue and reference ids while keeping surviving monitor settings");
+    check(History(*f.store).undo().ok && readCueSettings(*f.store) == afterDelete,
+          "Undo restores the track without arming its old Cue or Reference");
+    check(f.op("cue.setTrack", {{"id", tempId}, {"on", true}}) &&
+              f.op("cue.setVolume", {{"db", -3.0}}) && History(*f.store).redo().ok,
+          "Redo still deletes the track after independent Cue changes");
+    const auto afterRedo = readCueSettings(*f.store);
+    check(afterRedo.selectedTracks == std::vector<std::int64_t>{1} && afterRedo.volumeDb == -3.0,
+          "Redo drops just the deleted monitor target and keeps the newer Cue volume");
     const auto reusedId = RowIds(f.store->db()).next("tracks");
     check(reusedId == tempId && f.op("track.create", {{"id", reusedId}, {"kind", "audio"}, {"name", "Fresh"}}),
           "the next created track reuses the deleted highest track id");
@@ -157,6 +189,7 @@ void deletedReferenceRole() {
               readCueSettings(*roleFix.store).referenceOn &&
               readCueSettings(*roleFix.store).referenceTrack == 2,
           "role-based reference track activates cleanly");
+    checkTrackHandler(roleFix, "track.setRole", {{"id", 2}, {"role", nullptr}});
     check(roleFix.op("track.setRole", {{"id", 2}, {"role", nullptr}}),
           "clear the reference role through track.setRole");
     const auto afterRoleClear = readCueSettings(*roleFix.store);

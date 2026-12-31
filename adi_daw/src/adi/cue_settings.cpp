@@ -160,7 +160,13 @@ CueSettings readControls(const SQLite::Database& db, Payload* cleaned) {
 CueSettings readCueSettings(const Store& store) {
     return readControls(store.db(), nullptr);
 }
-void cleanCueSettings(SQLite::Database& db) {
+void reconcileCueTargets(SQLite::Database& db, std::string_view applied) {
+    if (applied != "track.delete" && applied != "track.setRole") return;
+    // ADR-0269 d9-10. The undoable handlers and their inverses never see
+    // monitor values. Reconcile only existing controls after the edit, before
+    // another operation in the same transaction can reuse the removed ID.
+    if (!db.execAndGet("SELECT EXISTS(SELECT 1 FROM session_state WHERE key='cue.controls')").getInt())
+        return;
     Payload cleaned;
     readControls(db, &cleaned);
     if (cleaned.is_null()) return;
