@@ -3599,6 +3599,20 @@ CLAIMED SC-1048, core-1, 30 December 2026. Plan 310 lines on codex/control-day.
 CLAIMED SC-1049, core-1, 30 December 2026. Plan 130 lines on codex/control-day.
 CLAIMED SC-1050, core-1, 30 December 2026. Plan 55 lines on codex/control-day.
 
+SC-1040 a0885724f, plan 35, +24/-4. adi_changeset_tests testGuardrails, internal operations.
+SC-1041 e6edfed0f, plan 30, +25/-1. adi_changeset_tests testGuardrails, Undo-only fields.
+SC-1042 593202db0, plan 35, +25/-4. adi_changeset_tests testGuardrails, marker prompt removal.
+SC-1043 b0acfbd31, plan 285, +266/-3. adi_app_control_tests testLiveDragAndSyncGuard, active edits, groups, session sync.
+SC-1044 de8fcb123, plan 140, +120/-5. adi_app_control_tests testAgentToolTimeoutAfterTaken, delayed owner.
+SC-1045 b17e4a974, plan 430, +333/-18. testWire, testResponseFrameLimits and testLevel2, reply limits including level 2.
+SC-1046 7559c7f5c, plan 90, +74/-3. adi_consent_tests testConcurrentLockContention and testBadLocalFiles.
+SC-1047 568d04109, plan 95, +135/-5. adi_app_control_tests testLoopbackStandingConsentSurvivesReconnect, consent per pairing and route.
+SC-1048 cb5f69724, plan 310, +242/-28. adi_control_mcp_tests testIdempotentPropose, both eviction orders and live status.
+SC-1049 0ddadfc13, plan 130, +121/-9. adi_app_control_tests testLivePolicyReconfigure, existing connection, stop, startup notice.
+SC-1050 518cb7cd0, plan 55, +44/-1. adi_control_mcp_tests testProjectionDetails, track and bar filters.
+
+For win: codex/control-day at 6049a0edf is ready. All 11 rows included. Merged main 1d85573d6. Linux Debug with warnings as errors, six focused suites passed, then 446 passed, one optional loudness comparison skipped, zero failures in 3372.68 s. Windows gate still needed. Run the full GUI set, app control and consent suites. Check testLivePolicyReconfigure with an occupied port at startup and in Settings, disable and reconnect, tier and request limits, standing versus one-time consent, Windows file locks, slow agent calls, large replies and live review during drag, knob movement, export, rendering, take completion, recording and frozen group playback.
+
 ## Export matches playback · core-2 · 30 December 2026
 
 CLAIMED SC-1105, core-2, 30 December 2026. Export, Freeze, Bounce and recombined tracks compared against live audio across generated songs. Plan 480 test lines and 6 build lines.
