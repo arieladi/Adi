@@ -1029,6 +1029,10 @@ void pasteAutomationTime(Store& store,RowEdits& plan,clip_edit::CopyIds& ids,con
             const auto convert = steps == 10 ? filter_scale::current : filter_scale::previous;
             contract["default_value"] = convert(contract.at("default_value").get<double>());
         }
+        if(lane) {
+            if(lane->contains("visible"))contract["visible"]=lane->at("visible");
+            if(lane->contains("height"))contract["height"]=lane->at("height");
+        }
         if(!lane || *lane!=contract)throw std::runtime_error("automation clipboard lane changed its owner or contract");
         const int base=static_cast<int>(detail::signedInteger(lane->at("time_base")));
         if(base!=0 && base!=1)throw std::runtime_error("automation clipboard has an unknown clock");

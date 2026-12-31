@@ -2686,6 +2686,15 @@ class AdiApplication final : public juce::JUCEApplication,
         juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon, "ADI",
                                                juce::String(text));
     }
+    void reopenBackgroundAudioForPlayback() {
+        if (!bridge_ || !settings_ || !backgroundAudio_.released)
+            return;
+        const auto error = backgroundAudio_.reopenForPlayback(manager_, *settings_, juce::Process::isForegroundProcess());
+        if (!backgroundAudio_.released && error.isEmpty())
+            applyInputChannels();
+        if (error.isNotEmpty() && root_)
+            root_->status.setAudioDeviceProblem("Could not reopen the audio device: " + error);
+    }
     void pollBackgroundAudio() {
         if (!bridge_ || !settings_ ||
             (!backgroundAudio_.released && !settings_->stored().contains("audio.releaseDeviceInBackground")))
@@ -2702,22 +2711,37 @@ class AdiApplication final : public juce::JUCEApplication,
         const auto error = backgroundAudio_.update(manager_, *settings_, foreground, playing);
         if (backgroundAudio_.released && !wasReleased)
             bridge_->acknowledgeDeviceSetup(); // an intentional stop, no device-loss warning
+        if (wasReleased && !backgroundAudio_.released && error.isEmpty())
+            applyInputChannels();
         if (error.isNotEmpty() && root_)
             root_->status.setAudioDeviceProblem("Could not reopen the audio device: " + error);
     }
     void detachAudio() {
         backgroundAudio_ = {};
+        userDeviceChoice_.reset();
+        returnedDeviceGuard_.clear();
         if (bridge_)
             manager_.removeAudioCallback(bridge_.get());
         manager_.closeAudioDevice();
         bridge_.reset();
         live_.reset();
+        if (document_)
+            document_->stopDetachedTransport();
     }
     void auditionSample(std::filesystem::path path, double fraction) {
         if (audioExport_)
             return;
         if (!document_ && !bridge_ && !noAudio_ && !audioEngineOff_)
             attachAudio();
+        if (!noAudio_) {
+            reopenBackgroundAudioForPlayback();
+            const auto why = audioPlaybackProblem(manager_.getCurrentAudioDevice(), audioEngineOff_, true);
+            if (!why.empty()) {
+                if (root_)
+                    root_->say(why);
+                return;
+            }
+        }
         previewError_.clear();
         samplePreview_.play(std::move(path), fraction);
     }
@@ -3486,6 +3510,12 @@ class AdiApplication final : public juce::JUCEApplication,
             if (applicationCommand(AppCommands::Settings))
                 settingsWindow_->panel().showPage("Audio");
         };
+        root->audioPlaybackUnavailable = [this]() -> std::string {
+            if (noAudio_)
+                return {};
+            reopenBackgroundAudioForPlayback();
+            return audioPlaybackProblem(manager_.getCurrentAudioDevice(), audioEngineOff_, false);
+        };
         root->prepareRecordingInput = [this](std::function<void(bool)> complete) {
             return prepareAudioRecording(std::move(complete));
         };
@@ -4000,6 +4030,7 @@ class AdiApplication final : public juce::JUCEApplication,
     }
     AdiRootComponent::RecordingInput prepareAudioRecording(std::function<void(bool)> complete) {
         using RecordingInput = AdiRootComponent::RecordingInput;
+        reopenBackgroundAudioForPlayback();
         if (!manager_.getCurrentAudioDevice() ||
             settings_->get("audio.inputDevice").get<std::string>() == kNoInputDevice)
             return RecordingInput::ready;
@@ -4086,9 +4117,12 @@ class AdiApplication final : public juce::JUCEApplication,
     }
     // Microphone access arrived: open the input Settings > Audio keeps, as the startup would have.
     void openInputAfterPermission() {
-        if (!bridge_ || manager_.getCurrentAudioDevice() == nullptr)
+        if (!bridge_)
             return;
         const auto setup = audioStartupSetup(*settings_);
+        if (!manager_.getCurrentAudioDevice() &&
+            (setup.outputDeviceName != kNoOutputDevice || setup.inputDeviceName.isEmpty()))
+            return;
         if (setup.inputDeviceName == kNoInputDevice)
             return;
         if (const auto error = openAudioDevice(manager_, setup, *settings_, true); error.isNotEmpty() && root_)
@@ -4136,6 +4170,11 @@ class AdiApplication final : public juce::JUCEApplication,
                                                     audioInputPermission() == AudioInputPermission::granted, openingDevice);
                  error.isNotEmpty())
             audioProblem(error.toStdString());
+        attachAudioCallback(setup.bufferSize);
+    }
+    void attachAudioCallback(int requestedBufferSize) {
+        if (document_)
+            document_->stopDetachedTransport();
         if (document_)
             document_->configureGraphWorkers([this](std::int32_t granted) -> std::uint32_t {
                 if (!settings::graphWorkersEnabled(settings_->get(settings::kGraphWorkersKey), granted))
@@ -4157,7 +4196,7 @@ class AdiApplication final : public juce::JUCEApplication,
                                                    smokeOutput_ == juce::File{} ? &midiOutputFeed_ : nullptr);
         refreshTestTone();
         bridge_ = std::make_unique<device::DeviceBridge>(*live_);
-        bridge_->setRequestedBlockSize(setup.bufferSize);
+        bridge_->setRequestedBlockSize(requestedBufferSize);
         manager_.addAudioCallback(bridge_.get());
         applyInputChannels(); // the tracks' monitoring inputs (N65)
         // The meters are the session's strips', which outlive a device change; a strip bound
@@ -6049,10 +6088,27 @@ class AdiApplication final : public juce::JUCEApplication,
                                 report("This change will disable active track routings. To view and modify track "
                                        "routings, choose In/Out from the View menu.");
                         };
-                        page->onSetupChanged = [this](bool applied) {
-                            userChoseDevice_ = true; // SC-378: the user's own choice, saved as made
-                            systemRecordingInput_ = false; // An input chosen there is the user's.
+                        page->onSetupChanged = [this](bool applied, bool deviceChanged) {
+                            if (deviceChanged) {
+                                returnedDeviceGuard_.clear();
+                                if (manager_.getCurrentAudioDevice()) {
+                                    // A delayed device notification must match the setup the page actually chose.
+                                    userDeviceChoice_ = manager_.getAudioDeviceSetup();
+                                    systemRecordingInput_ = false;
+                                }
+                            }
+                            if (applied && audioEngineOff_ && !bridge_ && manager_.getCurrentAudioDevice() != nullptr) {
+                                audioEngineOff_ = false;
+                                if (root_) {
+                                    root_->status.setAudioDeviceProblem({});
+                                    root_->say("The audio engine is on.");
+                                }
+                                attachAudioCallback(manager_.getAudioDeviceSetup().bufferSize);
+                                return;
+                            }
                             if (applied) {
+                                if (!manager_.getCurrentAudioDevice() && document_)
+                                    document_->stopDetachedTransport();
                                 if (bridge_)
                                     bridge_->acknowledgeDeviceSetup();
                                 if (root_)
@@ -6164,6 +6220,10 @@ class AdiApplication final : public juce::JUCEApplication,
     void applyInputChannels() {
         if (!document_)
             return;
+        // Consume the pending restart flag before reading the physical grant and publishing masks
+        // so a concurrent driver restart cannot have its new flag dropped after we finish writing.
+        if (bridge_)
+            (void)bridge_->takeOutputConfigNeeded();
         document_->setExternalAudioInputs(readExternalAudioInputs(manager_, *settings_));
         const auto outputs = bridge_ ? bridge_->physicalOutputChannels() : std::nullopt;
         if (outputs)
@@ -6188,12 +6248,11 @@ class AdiApplication final : public juce::JUCEApplication,
         }
     }
     void changeListenerCallback(juce::ChangeBroadcaster *) override {
-        if (!settings_ || noAudio_ || reloadingHistory_)
+        if (!settings_ || noAudio_ || reloadingHistory_ || audioEngineOff_ || backgroundAudio_.released)
             return;
         applyInputChannels(); // a device with other inputs, or none
         const auto setup = manager_.getAudioDeviceSetup();
-        if (!manager_.getCurrentAudioDevice())
-            return;
+        const bool hasDevice = manager_.getCurrentAudioDevice() != nullptr;
         const bool inputPermitted = audioInputPermission() == AudioInputPermission::granted;
         // SC-378: an interface unplugged opens the system's device in its place, and plugged back nothing
         // returned to it, the system's device saved over the user's choice. The choice is kept: while its
@@ -6201,13 +6260,18 @@ class AdiApplication final : public juce::JUCEApplication,
         // it is reopened. A change made on the Audio page is the user's, and saved as before.
         {
             settings::DeviceWatch watch;
-            watch.userChose = std::exchange(userChoseDevice_, false);
+            const auto choice = std::exchange(userDeviceChoice_, std::nullopt);
+            watch.userChose = choice && hasDevice && *choice == setup;
             watch.chosenOutput = settings_->get("audio.outputDevice").get<std::string>();
+            if (watch.chosenOutput == kNoOutputDevice)
+                watch.chosenOutput.clear();
             watch.chosenInput = settings_->get("audio.inputDevice").get<std::string>();
             if (!inputPermitted || watch.chosenInput == kNoInputDevice)
                 watch.chosenInput.clear(); // SC-383: No Device holds nothing to come back to
-            watch.openOutput = setup.outputDeviceName.toStdString();
-            watch.openInput = setup.inputDeviceName.toStdString();
+            if (hasDevice) {
+                watch.openOutput = setup.outputDeviceName.toStdString();
+                watch.openInput = setup.inputDeviceName.toStdString();
+            }
             if (auto *kind = manager_.getCurrentDeviceTypeObject()) {
                 for (const auto &n : kind->getDeviceNames(false)) watch.outputs.push_back(n.toStdString());
                 for (const auto &n : kind->getDeviceNames(true)) watch.inputs.push_back(n.toStdString());
@@ -6218,6 +6282,7 @@ class AdiApplication final : public juce::JUCEApplication,
             };
             switch (settings::deviceChange(watch)) {
             case settings::DeviceChange::Hold:
+                returnedDeviceGuard_.clear();
                 if (!holdingDevice_ && root_) {
                     const auto playing = watch.openOutput.empty() ? std::string("no output")
                                                                   : "“" + watch.openOutput + "”";
@@ -6229,36 +6294,49 @@ class AdiApplication final : public juce::JUCEApplication,
                     settingsWindow_->panel().refreshValues();
                 return;
             case settings::DeviceChange::Return: {
-                auto back = setup;
-                back.outputDeviceName = juce::String::fromUTF8(watch.chosenOutput.c_str());
-                back.inputDeviceName = juce::String::fromUTF8(watch.chosenInput.c_str());
+                if (returnedDeviceGuard_.blocked(watch.chosenOutput, watch.chosenInput))
+                    return;
                 const auto said = missing();
                 holdingDevice_ = false;
-                if (const auto error = manager_.setAudioDeviceSetup(back, true); error.isNotEmpty())
+                if (const auto error = reopenReturnedAudioDevice(
+                        manager_, *settings_, juce::String::fromUTF8(watch.chosenOutput.c_str()),
+                        juce::String::fromUTF8(watch.chosenInput.c_str()), inputPermitted);
+                    error.isNotEmpty()) {
+                    returnedDeviceGuard_.noteFailure(watch.chosenOutput, watch.chosenInput);
+                    holdingDevice_ = true;
                     report("The audio device " + said + " is back but did not open: " + error.toStdString());
-                else if (root_) {
-                    root_->status.setAudioDeviceProblem({});
-                    root_->say(said + " is back.");
+                } else {
+                    returnedDeviceGuard_.clear();
+                    if (root_) {
+                        root_->status.setAudioDeviceProblem({});
+                        root_->say(said + " is back.");
+                    }
                 }
+                applyInputChannels();
                 return; // the reopen's own change message saves its grant
             }
             case settings::DeviceChange::Keep:
+                returnedDeviceGuard_.clear();
                 holdingDevice_ = false;
                 break;
             }
         }
+        if (!hasDevice)
+            return;
         // A grant the setting does not offer (WASAPI's 480) keeps the request; the page shows the grant.
         // SC-379: Windows Audio's mode is kept, not folded into shared mode.
         const auto type = juce::String(settings::driverSettingFor(manager_.getCurrentAudioDeviceType().toStdString()));
         std::string why;
         // Keep deferred input choices and leave the system's recording input unnamed.
         const auto keptInput = settings_->get("audio.inputDevice").get<std::string>();
+        const auto keptOutput = settings_->get("audio.outputDevice").get<std::string>();
+        const bool keepOutputChoice = keptOutput == kNoOutputDevice && setup.outputDeviceName.isEmpty();
         const bool keepInputChoice = !inputPermitted || (systemRecordingInput_ && keptInput.empty()) ||
                                      (keptInput == kNoInputDevice && setup.inputDeviceName.isEmpty());
         if (!settings::keepGrant(*settings_,
                                  {type.toStdString(), keepInputChoice ? keptInput : setup.inputDeviceName.toStdString(),
-                                  setup.outputDeviceName.toStdString(), static_cast<int>(setup.sampleRate),
-                                  setup.bufferSize},
+                                  keepOutputChoice ? keptOutput : setup.outputDeviceName.toStdString(),
+                                  static_cast<int>(setup.sampleRate), setup.bufferSize},
                                  {}, why))
             report(why);
         if (!settings_->save(why))
@@ -6434,9 +6512,12 @@ class AdiApplication final : public juce::JUCEApplication,
             root_->refreshMidiControls();
             if (root_->status.setPlaybackProblems(document_->session().problems()))
                 root_->arrangement.canvas.repaint();
-            if (bridge_)
+            if (bridge_) {
+                if (bridge_->takeOutputConfigNeeded())
+                    applyInputChannels();
                 if (auto problem = bridge_->takeDeviceProblem(); problem.isNotEmpty())
                     root_->status.setAudioDeviceProblem(std::move(problem));
+            }
             // SC-384: a rate or buffer the engine cannot use, said; cleared when a usable one runs again.
             if (auto format = document_->takeFormatProblem())
                 root_->status.setAudioDeviceProblem(juce::String::fromUTF8(format->c_str()));
@@ -6648,7 +6729,9 @@ class AdiApplication final : public juce::JUCEApplication,
     ProjectPluginLoad projectPlugins_;
     ScanStatusLine scanLine_; // SC-330: the scan's progress in the Status Bar
     std::unique_ptr<juce::FileChooser> presetChooser_; // SC-329: Load Preset File
-    bool userChoseDevice_ = false, holdingDevice_ = false; // SC-378
+    std::optional<juce::AudioDeviceManager::AudioDeviceSetup> userDeviceChoice_;
+    ReturnedDeviceGuard returnedDeviceGuard_;
+    bool holdingDevice_ = false; // SC-378
     bool systemRecordingInput_ = false, audioPermissionPending_ = false, launchPermissionsAsked_ = false;
     std::future<void> localNetworkProbe_;
     std::function<void(bool)> afterAudioPermission_;

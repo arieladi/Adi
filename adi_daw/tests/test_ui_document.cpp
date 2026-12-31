@@ -166,6 +166,47 @@ void newerSongKeepsMpeOutput(const std::filesystem::path &dir) {
     }
 }
 
+void detachedTransportStopsPlayback(const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ui::ProjectDocument::open(dir / "detached-transport.adi", true, {}, error);
+    check(document != nullptr, "SC-385: open project for detached transport stop test");
+    if (!document) return;
+    document->prepare(48000.0, 512);
+    check(document->mailbox().post(ui::TransportMailbox::Command::Play), "SC-385: queue Play");
+    std::array<float, 512> l{}, r{};
+    float *out[]{l.data(), r.data()};
+    engine::AudioIo io{};
+    io.out = out;
+    io.numOut = 2;
+    io.frames = 512;
+    document->process(io);
+    check(document->mailbox().playing() && document->mailbox().desiredPlaying(),
+          "SC-385: transport is playing before turning Audio Engine off");
+    const auto stopped = document->mailbox().position();
+    document->stopDetachedTransport();
+    check(document->mailbox().playing(), "SC-865: never take ownership from a running driver");
+    document->release();
+    document->stopDetachedTransport();
+    check(!document->mailbox().playing() && !document->mailbox().desiredPlaying() &&
+              !document->session().transport().playing(),
+          "SC-385: detaching the audio engine stops playback and clears Play state");
+    check(document->mailbox().post(ui::TransportMailbox::Command::Play), "SC-385: queue Play while detached");
+    check(document->mailbox().post(ui::TransportMailbox::Command::Locate, 7777) &&
+              document->mailbox().post(ui::TransportMailbox::Command::PlaySelection, textproj::kPPQ, 2 * textproj::kPPQ),
+          "SC-865: queue a locate and a beat selection while detached");
+    document->stopDetachedTransport();
+    check(!document->mailbox().desiredPlaying() && document->mailbox().settled(),
+          "SC-385: queued commands are discarded while detached");
+    document->prepare(48000.0, 512);
+    io.streamTimeSamples = 512;
+    document->process(io);
+    check(!document->mailbox().playing() && !document->session().transport().playing(),
+          "SC-385: turning Audio Engine back on does not unexpectedly resume prior playback");
+    check(document->mailbox().position() == stopped && document->session().transport().playbackRemaining() == 0,
+          "SC-865: stale detached Locate and Play Selection cannot move the stopped playhead");
+    document->release();
+}
+
 // SC-384: a rate or buffer the engine cannot use is said in plain words, once, and cleared when a usable
 // format runs again.
 void unusableFormatSaid(const std::filesystem::path &dir) {
@@ -180,7 +221,15 @@ void unusableFormatSaid(const std::filesystem::path &dir) {
     check(low && low->find("32000 Hz") != std::string::npos && low->find("44.1 kHz") != std::string::npos &&
               low->find("Settings > Audio") != std::string::npos,
           "SC-384: 32 kHz is said: ADI needs 44.1 kHz or more, and where to choose");
+    check(document->mailbox().sampleRate() == 48000.0 && document->session().spec().sampleRate == 48000.0,
+          "SC-860: a refused 32 kHz prepare keeps the mailbox and session at the last valid rate");
     check(!document->takeFormatProblem().has_value(), "SC-384: said once");
+    document->prepare(44100.5, 512);
+    const auto fractional = document->takeFormatProblem();
+    check(fractional && fractional->find("whole-number") != std::string::npos &&
+              fractional->find("Settings > Audio") != std::string::npos &&
+              document->mailbox().sampleRate() == 48000.0 && document->session().spec().sampleRate == 48000.0,
+          "SC-860: a non-integer rate is reported and keeps the mailbox at the last valid rate");
     document->prepare(48000.0, 8192);
     const auto big = document->takeFormatProblem();
     check(big && big->find("8192") != std::string::npos && big->find("4096") != std::string::npos,
@@ -379,6 +428,72 @@ void deviceGraphWorkers(const std::filesystem::path &dir) {
     check(driver.open(*document, 48000, 256, minimum).opened && workerCount() == 2,
           "graph workers: a restarted device reapplies its actual grant");
     driver.close();
+}
+void rateChangePreservesContinueAndSelection(const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ui::ProjectDocument::open(dir / "rate-continue-selection.adi", true, {}, error);
+    check(document != nullptr, "SC-382: open project for Continue and PlaySelection rate test");
+    if (!document) return;
+    document->prepare(44100.0, 512);
+    std::array<float, 512> l{}, r{};
+    float *out[]{l.data(), r.data()};
+    engine::AudioIo io{};
+    io.out = out;
+    io.numOut = 2;
+    io.frames = 512;
+    // Play from 4.0 s at 44.1 kHz, then Stop so stoppedAt_ records the stop position.
+    const std::int64_t start44 = 4 * 44100;
+    check(document->mailbox().post(ui::TransportMailbox::Command::Locate, start44) &&
+              document->mailbox().post(ui::TransportMailbox::Command::Play),
+          "SC-382: start playback at 4.0 s (44.1 kHz)");
+    document->process(io);
+    io.streamTimeSamples += io.frames;
+    check(document->mailbox().post(ui::TransportMailbox::Command::Stop), "SC-382: stop playback");
+    document->process(io);
+    io.streamTimeSamples += io.frames;
+    const std::int64_t stopped44 = document->mailbox().position();
+    const auto expected96 = static_cast<std::int64_t>(
+        std::llround(static_cast<long double>(stopped44) / 44100.0L * 96000.0L));
+    // Switch to 96 kHz: mailbox position and Continue stop point must both reflect 96 kHz.
+    document->prepare(96000.0, 512);
+    check(document->mailbox().position() == expected96,
+          "SC-382: prepare republishes the rescaled position to the mailbox");
+    check(document->mailbox().post(ui::TransportMailbox::Command::Continue), "SC-382: post Continue at 96 kHz");
+    document->process(io);
+    io.streamTimeSamples += io.frames;
+    check(document->mailbox().playing() && document->mailbox().position() == expected96 + 512,
+          "SC-382: Continue resumes at the same song time at 96 kHz instead of jumping to raw 44.1 kHz samples");
+    check(document->mailbox().post(ui::TransportMailbox::Command::Stop), "SC-382: stop after Continue");
+    document->process(io);
+    io.streamTimeSamples += io.frames;
+    // PlaySelection across a rate change (44.1 kHz -> 96 kHz) must preserve its end boundary.
+    document->prepare(44100.0, 512);
+    // At default 120 BPM, one quarter note (kPPQ ticks) is 0.5 s: 22050 samples at 44.1 kHz, 48000 at 96 kHz.
+    check(document->mailbox().post(ui::TransportMailbox::Command::PlaySelection, 0, textproj::kPPQ),
+          "SC-382: start PlaySelection of one beat at 44.1 kHz");
+    document->process(io);
+    io.streamTimeSamples += io.frames;
+    check(document->mailbox().playing() && document->session().transport().playbackRemaining() > 0,
+          "SC-382: PlaySelection is running with a finite end boundary");
+    document->prepare(96000.0, 512);
+    check(document->session().transport().playing() && document->session().transport().playbackRemaining() > 0,
+          "SC-382: rate change keeps PlaySelection's end boundary instead of clearing it");
+    for (int block = 0; block < 100 && document->mailbox().playing(); ++block) {
+        document->process(io);
+        io.streamTimeSamples += io.frames;
+    }
+    check(!document->mailbox().playing() && document->mailbox().position() == 48000,
+          "SC-382: PlaySelection still stops at 0.5 s (48000 samples) after switching to 96 kHz");
+    // The final 96 kHz sample and its end both round to one second at 44.1 kHz.
+    auto &clock = document->session().transport();
+    clock.locate(95999);
+    clock.play();
+    clock.setPlaybackEnd(96000);
+    document->prepare(44100.0, 512);
+    document->process(io);
+    check(!document->mailbox().playing() && document->mailbox().position() == 44100,
+          "SC-867: an end rounded onto the playhead stops there without opening an unlimited selection");
+    document->release();
 }
 double bin(const std::array<float, 2048> &data, int k) {
     std::complex<double> sum{};
@@ -6556,6 +6671,52 @@ void arrangementAutomation(const std::filesystem::path &dir) {
             if(const auto point=points.at(i);point && point->time==0 && std::abs(point->value + 9) < 1e-9)carried=true;
     }
     check(carried,"the held value is recorded at the next loop start");
+    doc->mailbox().post(ui::TransportMailbox::Command::Locate,0);
+    block();
+    check(doc->beginMixerDrag(volume,std::nullopt,"Change Track Volume") && doc->mixerDrag(-9),
+          "start a second looped automation touch before turning Loop off");
+    block();doc->tick(10);
+    block();doc->tick(11);
+    block();
+    block();
+    OpRequest loopOff;loopOff.opType="transport.setLoop";loopOff.payload={{"on",false},{"start",0},{"end",61501}};
+    check(doc->ops().submit(loopOff).ok && doc->synchronise(),"disable Loop right after a wrap");
+    block();
+    const bool movedAfterOff=doc->mixerDrag(-3);
+    block();
+    const bool committedAfterOff=doc->endMixerDrag();
+    bool keptAfterOff=false;
+    if(const auto data=doc->store().getAutomationData(loopLane,{})) {
+        const StreamReader<AutomationPoint> points(*data,FourCC::Automation);
+        for(std::uint32_t i=0;i<points.count();++i)
+            if(const auto point=points.at(i);point && std::abs(point->value + 3) < 1e-9)keptAfterOff=true;
+    }
+    check(movedAfterOff && committedAfterOff && keptAfterOff,
+          "disabling Loop after a wrap preserves and commits the recorded automation pass");
+    OpRequest loopRetime;loopRetime.opType="transport.setLoop";loopRetime.payload={{"on",true},{"start",0},{"end",123002}};
+    check(doc->ops().submit(loopRetime).ok && doc->synchronise(),"enable a 512-sample loop for a tempo-retimed fold");
+    doc->mailbox().post(ui::TransportMailbox::Command::Locate,0);
+    block();
+    check(doc->beginMixerDrag(volume,std::nullopt,"Change Track Volume") && doc->mixerDrag(-9),
+          "start a looped automation touch before raising tempo");
+    for(int i=0;i<5;++i){block();doc->tick(12+i);}
+    std::vector<OpRequest> faster(2);
+    faster[0].opType="project.removeTempoEvent";faster[0].payload={{"pos",0}};
+    faster[1].opType="project.insertTempoEvent";faster[1].payload={{"pos",0},{"bpm",240.0},{"curve",0}};
+    check(doc->ops().submit(faster).ok && doc->synchronise(),
+          "increase tempo during looped automation recording to trigger Transport::retimeLoop");
+    block();
+    const bool movedAfterTempo=doc->mixerDrag(-4);
+    block();
+    const bool committedAfterTempo=doc->endMixerDrag();
+    bool keptAfterTempo=false;
+    if(const auto data=doc->store().getAutomationData(loopLane,{})) {
+        const StreamReader<AutomationPoint> points(*data,FourCC::Automation);
+        for(std::uint32_t i=0;i<points.count();++i)
+            if(const auto point=points.at(i);point && std::abs(point->value + 4) < 1e-9)keptAfterTempo=true;
+    }
+    check(movedAfterTempo && committedAfterTempo && keptAfterTempo,
+          "raising tempo during looped automation recording folds cleanly without losing the recorded pass");
     check(doc->recording() && doc->session().automationRecording() && !doc->landingTake(),
           "polling keeps an automation-only recording open");
     doc->release();
@@ -6943,6 +7104,112 @@ void recordedAutomationHoldsWhileStationary(const std::filesystem::path &dir) {
           "SC-546 hold: stationary hosted plug-in control holds flat across pause");
 
     doc->stopRecording();
+    // Seed constant -18 dB across the timeline on track 4's volume lane so recording 0 dB overwrites -18 dB
+    // rather than landing past Step 1's outgoing 0 dB guard.
+    const auto dataId = doc->store().db().execAndGet(
+        "SELECT id FROM automation_data WHERE lane_id=" + std::to_string(volumeLane) + " AND clip_id IS NULL").getInt64();
+    check(doc->ops().submit(std::vector<OpRequest>{
+              automation::clearLane(volumeLane),
+              automation::writePoints(
+                  dataId, volumeLane, nullptr,
+                  Payload::array({Payload{{"id", 99}, {"time", 0}, {"value", -18.0}, {"curve", 0}, {"tension", 0.0}}}))}).ok &&
+              doc->synchronise() && !doc->session().overriddenLanes().contains(volumeLane),
+          "set track 4 volume lane to constant -18 dB");
+    automation::LaneSpec track5Spec;
+    track5Spec.id = 910;
+    track5Spec.ownerKind = "track";
+    track5Spec.ownerId = 5;
+    track5Spec.paramRef = "volume";
+    track5Spec.paramName = "Volume";
+    track5Spec.valueDomain = "real";
+    track5Spec.unit = "dB";
+    track5Spec.defaultValue = 0.0;
+    track5Spec.minValue = -150.0;
+    track5Spec.maxValue = 6.0;
+    track5Spec.enabled = false;
+    check(doc->ops().submit(std::vector<OpRequest>{
+              automation::createLane(track5Spec),
+              automation::writePoints(
+                  910, 910, nullptr,
+                  Payload::array({Payload{{"id", 1}, {"time", 0}, {"value", -12.0}, {"curve", 0}, {"tension", 0.0}}}))}).ok &&
+              doc->synchronise(),
+          "seed disabled track 5 volume lane at -12 dB");
+
+    // 4a. First touch on an automated fader straight onto its saved 0 dB baseline records 0 dB over -18 dB.
+    check(doc->startRecording(0, 0, false), "start recording pass over constant -18 dB");
+    block();
+    const auto savedRecStart = doc->session().transport().position();
+    {
+        const auto beforeAll = engine::compileAutomation(doc->session().model(), 48000.0);
+        const auto *beforeProgram = beforeAll ? beforeAll->lane(volumeLane) : nullptr;
+        check(beforeProgram && std::abs(engine::valueAt(*beforeProgram, savedRecStart) + 18.0) < 0.05,
+              "track 4 volume lane is -18 dB at savedRecStart before recording");
+    }
+    check(doc->beginMixerDrag(volume, std::nullopt, "Change Track Volume") && doc->mixerDrag(0.0),
+          "automated fader touch landing directly on saved 0 dB during recording");
+    block();
+    block();
+    check(doc->endMixerDrag(), "release saved-baseline recorded touch");
+    {
+        const auto savedRecProgramAll = engine::compileAutomation(doc->session().model(), 48000.0);
+        const auto *savedRecProgram = savedRecProgramAll ? savedRecProgramAll->lane(volumeLane) : nullptr;
+        check(savedRecProgram && std::abs(engine::valueAt(*savedRecProgram, savedRecStart + 32)) < 0.05,
+              "first recording touch directly onto the saved 0 dB baseline writes 0 dB over -18 dB");
+    }
+    // 4b. Touching a track at its saved 0 dB baseline with a disabled lane must not record into that disabled lane.
+    const gesture::RelativeScalarSelection track5Vol{gesture::ScalarKind::TrackVolume, 5, {}, {-70, 6, -150}};
+    const auto opsBeforeDisabled = doc->store().db().execAndGet("SELECT count(*) FROM ops").getInt();
+    check(doc->beginMixerDrag(track5Vol, std::nullopt, "Change Track Volume") && doc->mixerDrag(0.0),
+          "touch track 5 fader at saved 0 dB while its automation lane is disabled");
+    block();
+    check(doc->endMixerDrag() && doc->store().db().execAndGet("SELECT count(*) FROM ops").getInt() == opsBeforeDisabled,
+          "touching a track at saved 0 dB with a disabled lane writes no automation op");
+    doc->stopRecording();
+
+    // 4c. Grouped recording: co-selected automated track 5 landing directly on saved 0 dB also records 0 dB.
+    check(doc->ops().submit(std::vector<OpRequest>{
+              automation::setLaneEnabled(910, true),
+              automation::clearLane(volumeLane),
+              automation::writePoints(
+                  dataId, volumeLane, nullptr,
+                  Payload::array({Payload{{"id", 100}, {"time", 0}, {"value", -18.0}, {"curve", 0}, {"tension", 0.0}}}))}).ok &&
+              doc->synchronise(),
+          "enable track 5 volume lane (-12 dB) and reset track 4 volume lane (-18 dB)");
+    check(doc->startRecording(0, 0, false), "start grouped recording pass");
+    block();
+    const auto groupRecStart = doc->session().transport().position();
+    const gesture::RelativeScalarSelection groupVol{gesture::ScalarKind::TrackVolume, 4, {4, 5}, {-70, 6, -150}};
+    check(doc->beginMixerDrag(groupVol, std::nullopt, "Change Track Volume") && doc->mixerDrag(-6.0),
+          "grouped drag moves driver track 4 to -6 dB and co-selected track 5 directly onto saved 0 dB");
+    block();
+    block();
+    check(doc->endMixerDrag(), "release grouped recorded drag");
+    {
+        const auto groupProgramAll = engine::compileAutomation(doc->session().model(), 48000.0);
+        const auto *p4 = groupProgramAll ? groupProgramAll->lane(volumeLane) : nullptr;
+        const auto *p5 = groupProgramAll ? groupProgramAll->lane(910) : nullptr;
+        check(p4 && p5 && std::abs(engine::valueAt(*p4, groupRecStart + 32) + 6.0) < 0.05 &&
+                  std::abs(engine::valueAt(*p5, groupRecStart + 32)) < 0.05,
+              "grouped recording writes both driver (-6 dB) and co-selected track landing on saved 0 dB");
+    }
+    doc->stopRecording();
+
+    // Outside recording, dragging an automated fader to its saved 0 dB baseline overrides automation without an extra Undo step.
+    check(doc->ops().submit(std::vector<OpRequest>{
+              automation::clearLane(volumeLane),
+              automation::writePoints(
+                  dataId, volumeLane, nullptr,
+                  Payload::array({Payload{{"id", 101}, {"time", 0}, {"value", -18.0}, {"curve", 0}, {"tension", 0.0}}}))}).ok &&
+              doc->synchronise() && !doc->session().overriddenLanes().contains(volumeLane),
+          "reset track 4 volume lane to constant -18 dB before release override check");
+    const auto opsBeforeOverride = doc->store().db().execAndGet("SELECT count(*) FROM ops").getInt();
+    check(doc->beginMixerDrag(volume, std::nullopt, "Change Track Volume") && doc->mixerDrag(0.0) &&
+              doc->endMixerDrag(),
+          "drag automated track 4 volume to its saved 0 dB baseline and release");
+    check(doc->session().overriddenLanes().contains(volumeLane) &&
+              doc->view().current()->findAutomationLane(volumeLane)->overridden &&
+              doc->store().db().execAndGet("SELECT count(*) FROM ops").getInt() == opsBeforeOverride,
+          "releasing an automated fader drag on its saved 0 dB baseline overrides the lane with no redundant op");
     doc->release();
 }
 void mixerDragAfterSessionLaunchKeepsOverride(const std::filesystem::path &dir) {
@@ -10742,6 +11009,94 @@ void mixerDragHeard(const std::filesystem::path &dir) {
               std::abs(doc->store().db().execAndGet("SELECT pan FROM mixer_strip WHERE track_id = 8").getDouble() - .5) < 1e-9 &&
               doc->ops().nextUndo()->label == "Change Track Panning",
           "a pan drag lands as one step too");
+    // Multi-track drag led by an automated track moves co-selected tracks by the drag delta, not the automation offset.
+    {
+        automation::LaneSpec autoVol;
+        autoVol.id = 801;
+        autoVol.ownerId = 8;
+        autoVol.paramRef = "volume";
+        autoVol.paramName = "Volume";
+        autoVol.valueDomain = "real";
+        std::vector<OpRequest> autoOps;
+        autoOps.push_back(automation::createLane(autoVol));
+        autoOps.push_back(automation::writePoints(
+            801, 801, nullptr,
+            Payload::array({Payload{{"id", 1}, {"time", 0}, {"value", -18.0}, {"curve", 0}, {"tension", 0.0}}})));
+        autoVol.id = 802;
+        autoVol.ownerId = 5;
+        autoOps.push_back(automation::createLane(autoVol));
+        autoOps.push_back(automation::writePoints(
+            802, 802, nullptr,
+            Payload::array({Payload{{"id", 1}, {"time", 0}, {"value", -150.0}, {"curve", 0}, {"tension", 0.0}}})));
+        check(doc->ops().submit(std::move(autoOps)).ok && doc->synchronise(),
+              "seed an automated -18 dB volume on track 8 and automated silence on track 5");
+        const gesture::RelativeScalarSelection group{
+            gesture::ScalarKind::TrackVolume, 8, {8, 4, 5}, {-70, 6, -150}};
+        check(doc->beginMixerDrag(group, -17.0, "Change Track Volume"),
+              "start a group drag on the automated fader");
+        const auto preview = doc->view().current();
+        const auto *parked = preview->findAutomationLane(802);
+        check(parked && !parked->overridden && preview->findTrack(5) && preview->findTrack(5)->volumeDb == 0.0,
+              "SC-824: a silent automated peer keeps following its lane during the drag");
+        check(doc->endMixerDrag(),
+              "drag automated track 8 up 1 dB together with unautomated track 4");
+        check(!doc->session().overriddenLanes().contains(802) &&
+                  doc->store().db().execAndGet("SELECT volume_db FROM mixer_strip WHERE track_id = 5").getDouble() == 0.0,
+              "SC-824: an automated peer at silence keeps its saved gain and automation on release");
+        const double track8 = doc->store().db().execAndGet("SELECT volume_db FROM mixer_strip WHERE track_id = 8").getDouble();
+        const double track4 = doc->store().db().execAndGet("SELECT volume_db FROM mixer_strip WHERE track_id = 4").getDouble();
+        check(std::abs(track8 + 17.0) < 1e-6 && std::abs(track4 - 1.0) < 1e-6,
+              "multi-track drag led by an automated track raises the co-selected track by +1 dB instead of slamming it to -17 dB");
+    }
+    {
+        check(doc->reenableAutomation(801) && doc->beginMixerDrag(fader, -17.0, "Change Track Volume", 901) &&
+                  doc->beginMixerDrag(pan, -0.8, "Change Track Panning", 902),
+              "SC-1609: hold mapped pan while bringing the automated fader to its saved value");
+        const auto panHeld = [&] {
+            return doc->mixerDragging() && std::abs(doc->view().current()->findTrack(8)->pan + 0.8) < 1e-6 &&
+                   std::abs(doc->store().db().execAndGet("SELECT pan FROM mixer_strip WHERE track_id = 8").getDouble() - .5) < 1e-9;
+        };
+        check(panHeld(), "SC-1609: the second turn is visible in preview and not committed");
+        check(doc->endMixerDrag(901) && doc->session().overriddenLanes().contains(801),
+              "SC-1609: settling the first turn overrides its saved volume");
+        check(panHeld(), "SC-1609: a refresh for the settled fader keeps the other pan turn in preview");
+        doc->cancelMixerDrag(902);
+        check(!doc->mixerDragging() && std::abs(doc->view().current()->findTrack(8)->pan - .5) < 1e-6,
+              "SC-1609: cancelling the remaining turn restores the saved pan");
+        StoreError issue{};
+        auto other = Store::open(dir / "drag.adi", issue);
+        check(other != nullptr, "SC-1609: another window opens the song during the two turns");
+        enum class FinishTurn { Cancel, Refuse, Commit };
+        for (const auto finish : {FinishTurn::Cancel, FinishTurn::Refuse, FinishTurn::Commit}) {
+            check(doc->beginMixerDrag(fader, -6.0, "Change Track Volume", 901) &&
+                      doc->beginMixerDrag(pan, -0.8, "Change Track Panning", 902),
+                  "SC-1609: two controls held before cancellation or refusal");
+            OpRequest rename;
+            rename.opType = "track.rename";
+            rename.payload = {{"id", 4}, {"name", finish == FinishTurn::Refuse ? "Retry" : "Change"}};
+            rename.label = "Rename Track";
+            check(doc->ops().submit(rename).ok && doc->mixerDrag(-0.8, 902) && panHeld(),
+                  "SC-1609: the open pan is visible after a separate edit");
+            // This edit arrives after the last MIDI message. The other knob need not move again.
+            rename.payload["name"] = "Outside";
+            check(other && OpJournal(*other).commit(rename).ok && panHeld(),
+                  "SC-1609: a second connection edits the song while the pan is held");
+            if (finish == FinishTurn::Refuse) {
+                doc->store().db().exec("CREATE TEMP TRIGGER refuse_fader BEFORE INSERT ON main.ops "
+                                       "WHEN NEW.op_type='mixer.setVolume' BEGIN SELECT RAISE(ABORT,'refused fader'); END");
+                const bool committed = doc->endMixerDrag(901);
+                doc->store().db().exec("DROP TRIGGER refuse_fader");
+                check(!committed && std::abs(storedDb() + 17.0) < 1e-6, "SC-1609: the fader commit was refused");
+                check(panHeld(), "SC-1609: a refused fader leaves the held pan in preview");
+            } else if (finish == FinishTurn::Cancel) {
+                doc->cancelMixerDrag(901);
+                check(panHeld(), "SC-1609: cancelling a fader leaves the held pan in preview");
+            } else {
+                check(doc->endMixerDrag(901) && panHeld(), "SC-1609: a commit after an edit keeps the other turn in preview");
+            }
+            doc->cancelMixerDrag(902);
+        }
+    }
     doc->release();
 }
 struct ProcessMemory {
@@ -15605,7 +15960,8 @@ void outsideFirstUndo(const std::filesystem::path &dir) {
         check(pair.other->ops().restoreHistoryHead(start, 300).ok && pair.other->synchronise(),
               "undo state and knob after partial refusal");
         pair.first->tick(400);
-        check(pair.instance(*pair.first)->patch == 1 && pair.follows("cutoff", 0.5) && pair.savesCleanly(),
+        // This device keeps cutoff out of its state bytes, so only the patch can come back with them.
+        check(pair.instance(*pair.first)->patch == 1 && pair.savesCleanly(),
               "outside Undo restores the original opening state after partial refusal");
     }
 }
@@ -16213,6 +16569,14 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures\n", checks, failures);
         return failures != 0;
     }
+    if (argc == 2 && std::string_view(argv[1]) == "--automation-mixer-only") {
+        test::TempDirectory dir("ui_document", "automation-mixer");
+        arrangementAutomation(dir.path());
+        recordedAutomationHoldsWhileStationary(dir.path());
+        mixerDragHeard(dir.path());
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--drum-kit-only") {
         test::TempDirectory dir("ui_document", "kit");
         playDrumKit(dir.path());
@@ -16669,10 +17033,12 @@ int main(int argc, char **argv) {
     if (groups.begin("takes", "document-lifetime") && !documentLifetime(temp))
         return 1;
     groups.run("devices", "deviceGraphWorkers", [&] { deviceGraphWorkers(temp.path()); });
+    groups.run("devices", "detachedTransportStopsPlayback", [&] { detachedTransportStopsPlayback(temp.path()); });
     groups.run("devices", "unusableFormatSaid", [&] { unusableFormatSaid(temp.path()); });
     groups.run("devices", "newerSongKeepsMpeOutput", [&] { newerSongKeepsMpeOutput(temp.path()); });
     groups.run("devices", "refusedBeginOwnership", [&] { refusedBeginOwnership(temp.path()); });
     groups.run("devices", "playbackProblemProjection", [&] { playbackProblemProjection(); });
+    groups.run("devices", "rateChangePreservesContinueAndSelection", [&] { rateChangePreservesContinueAndSelection(temp.path()); });
     groups.run("devices", "interruptedStartup", [&] { interruptedStartup(temp.path()); });
     groups.run("devices", "heldOffAfterACrash", [&] { heldOffAfterACrash(temp.path()); });
     groups.run("devices", "rememberedRouteStartsANewInstance", [&] { rememberedRouteStartsANewInstance(temp.path()); });
