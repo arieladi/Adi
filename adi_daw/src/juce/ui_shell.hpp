@@ -1283,6 +1283,9 @@ class AdiRootComponent final : public juce::Component,
                                                                                    const std::string &parameter) const;
     // The target's value now, where its control stands: the line drawn while its lane has no point.
     double automationCurrent(const AutomationTarget &target) const;
+    // The target's sounding value now, following active automation at the playhead
+    // before falling back to the saved baseline.
+    double automationPlaying(const AutomationTarget &target) const;
     // For a typed value, tick is the point's expected, unchanged native time.
     bool moveAutomationPoint(std::int64_t track, std::uint64_t point, std::int64_t tick, double value, bool exactValue = false);
     bool moveAutomationPoint(std::int64_t track, const AutomationTarget &, std::uint64_t point, std::int64_t tick,

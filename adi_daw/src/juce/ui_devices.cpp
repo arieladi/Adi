@@ -1888,7 +1888,7 @@ DevicePanelView::DevicePanelView(DeviceChainStrip &s, const DevicePanelData &d, 
         if (!safe || !safe->validTarget() || !safe->data) return;
         safe->strip.root.followDeviceAutomation(safe->id, std::string(kDeviceActivatorParamRef));
         if (!safe || !safe->data) return;
-        const bool requested = safe->nativeFunction() ? !safe->data->enabled : safe->enabled.getToggleState();
+        const bool requested = safe->nativeFunction() ? !safe->data->enabledNow() : safe->enabled.getToggleState();
         if (!safe->strip.setEnabledExpected(*safe->data, requested) && safe && safe->data)
             safe->enabled.setToggleState(safe->data->enabledNow(), juce::dontSendNotification);
     };
@@ -5035,7 +5035,8 @@ bool DeviceChainStrip::action(const std::string &op, Payload p) {
 bool DeviceChainStrip::setEnabledExpected(const DevicePanelData &expected, bool enabled) {
     const auto safe = SafePointer<DeviceChainStrip>(this);
     const auto id = expected.id;
-    const bool removeNative = !enabled && expected.enabled && !expected.plugin && mix::functionForUid(expected.uid);
+    const bool removeNative = !enabled && expected.enabled && !expected.playingEnabled.has_value() &&
+                              !expected.plugin && mix::functionForUid(expected.uid);
     // Retain the click's operation and identity before revalidation can
     // replace the publication or destroy its panel.
     DevicePanelData identity;
@@ -5045,8 +5046,8 @@ bool DeviceChainStrip::setEnabledExpected(const DevicePanelData &expected, bool 
     if (!validExpected(identity) || !safe)
         return false;
     // Compatibility: older projects, control clients and Bounce can leave a
-    // native function bypassed. Its first activation recovers it; deactivating
-    // an active native function still means remove plus Undo.
+    // native function bypassed. Its first activation recovers it. Remove only
+    // a manually enabled function. A playing switch is an automation override.
     if (removeNative)
         return safe->action("device.remove", {{"id", id}});
     return safe->action("device.setEnabled", {{"id", id}, {"enabled", enabled}});

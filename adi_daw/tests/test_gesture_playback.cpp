@@ -148,6 +148,20 @@ public:
         ++verifiedCaptures;
         return native_.captureVerified(store, base, owner, strategy, requests, verifiedImage);
     }
+    g::CaptureResult captureWithClaims(const Store& store, const g::Base& base, const g::OwnerToken& owner,
+                                       g::Strategy strategy, std::span<const OpRequest> requests,
+                                       std::span<const g::TargetClaim> claims) override {
+        insideCapture();
+        return native_.captureWithClaims(store, base, owner, strategy, requests, claims);
+    }
+    g::CaptureResult captureVerifiedWithClaims(const Store& store, const g::Base& base, const g::OwnerToken& owner,
+                                               g::Strategy strategy, std::span<const OpRequest> requests,
+                                               const OpPresentationImageGuard& verifiedImage,
+                                               std::span<const g::TargetClaim> claims) override {
+        insideCapture();
+        ++verifiedCaptures;
+        return native_.captureVerifiedWithClaims(store, base, owner, strategy, requests, verifiedImage, claims);
+    }
     void insideCapture() {
         ++captures;
         captureInTransaction = captureInTransaction && sqlite3_get_autocommit(store_.db().getHandle()) == 0;
@@ -779,6 +793,17 @@ void relativeScalarOrigins() {
            "other gain entering floor maps to silence");
     values(*down, *downOrigin, -64, {{1, -69}, {2, -64}},
            "floored preview does not park an originally audible member");
+    f.store->db().exec("UPDATE mixer_strip SET volume_db=0,pan=0 WHERE track_id IN (1,2)");
+    auto [autoVol, autoVolOrigin] =
+        capture({g::ScalarKind::TrackVolume, 1, {1, 2}, {-70, 6, -150}, {{1, -18.0}}});
+    values(*autoVol, *autoVolOrigin, -17, {{1, -17}, {2, 1}},
+           "automated driver offsets co-selected track by the drag delta, not the automation offset");
+    values(*autoVol, *autoVolOrigin, -18, {{1, -18}},
+           "returning to an automated driver start holds its sounding value without moving co-selected tracks");
+    auto [autoPan, autoPanOrigin] =
+        capture({g::ScalarKind::TrackPan, 1, {1, 2}, {-1, 1, {}}, {{1, -0.5}}});
+    values(*autoPan, *autoPanOrigin, -0.4, {{1, -0.4}, {2, 0.1}},
+           "automated pan driver shifts co-selected pan by the drag delta");
 
     f.store->db().exec(
         "UPDATE mixer_strip SET pan=CASE track_id WHEN 1 THEN 0.2 WHEN 2 THEN -0.3 ELSE 0 END;"
@@ -1135,6 +1160,25 @@ void automationPreview(Precision precision) {
     check(f.session.overriddenLanes().contains(6) && f.view.current()->findAutomationLane(6)->overridden,
           "foreign committed manual edit preserves existing automation override semantics");
     f.sound(0.0025, 0.005, "foreign manual override remains audible after ordinary refresh");
+    // Crossing the saved baseline mid-drag must keep the automated lane suspended.
+    OpRequest resetSaved; resetSaved.opType = "mixer.setVolume"; resetSaved.payload = {{"id", 1}, {"db", 0.0}};
+    require(OpJournal(*f.store).commit(resetSaved).ok, "restore track 1 saved volume to 0 dB");
+    const auto quietLane = automation::writePoints(8, 6, nullptr,
+        Payload::array({Payload{{"id", UINT64_MAX - 7}, {"time", 0}, {"value", -20.0}, {"curve", 0}, {"tension", 0.0}}}));
+    require(OpJournal(*f.store).commit(quietLane).ok && f.coordinator->drain(4100).status.ok(),
+            "automate track 1 volume to -20 dB while saved baseline is 0 dB");
+    check(f.session.reenableAutomation(), "re-enable -20 dB volume automation before crossing saved baseline");
+    require(f.session.refresh(*f.store), "refresh -20 dB volume automation");
+    f.view.refresh(*f.store, f.session.overriddenLanes());
+    f.sound(0.025, 0.05, "automated -20 dB is heard before crossing saved baseline");
+    auto crossing = f.begin(g::relativeScalarProducer({g::ScalarKind::TrackVolume, 1, {}, {-70, 6, -150}, {{1, -20.0}}}));
+    f.update(*crossing, std::make_unique<g::RelativeScalarInput>(-10.0), "drag away from -20 dB");
+    f.update(*crossing, std::make_unique<g::RelativeScalarInput>(0.0), "cross saved 0 dB baseline mid-drag");
+    check(f.view.current()->findAutomationLane(6)->overridden,
+          "crossing the saved baseline mid-drag keeps the automated lane suspended in the preview snapshot");
+    f.sound(0.25, 0.5, "holding the saved 0 dB baseline mid-drag keeps live audio at 0 dB instead of dropping to -20 dB");
+    f.cancel(*crossing, "cancel saved-baseline crossing drag");
+    f.sound(0.025, 0.05, "cancelling resumes -20 dB automation");
     f.clean("automation native gate");
 }
 void retainedRefusal(Precision precision) {

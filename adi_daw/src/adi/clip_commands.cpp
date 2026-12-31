@@ -1241,6 +1241,289 @@ void appendPlannedFades(SQLite::Database& db,edit::RowEdits& plan,const std::vec
         edit_plan::detail::appendEdgeFades(requests,*row,fade.payload.contains("in"),fade.payload.contains("out"),time,fade.label.c_str());
 }
 
+struct TempoRow {
+    std::int64_t id=0,pos=0;
+    double bpm=120.0,tension=0.0;
+    int curve=0;
+    Payload row;
+};
+bool isTempoRamp(const TempoRow& a,const TempoRow& b) noexcept {
+    return (a.curve==1 || a.curve==2) && b.pos>a.pos && a.bpm!=b.bpm;
+}
+std::vector<TempoRow> readTempoRows(SQLite::Database& db,edit::RowEdits* plan=nullptr) {
+    std::set<std::int64_t> ids;
+    SQLite::Statement rows(db,"SELECT id FROM tempo_map ORDER BY pos_ticks,id");
+    while(rows.executeStep())ids.insert(rows.getColumn(0).getInt64());
+    if(plan)for(const auto& change:plan->changes())
+        if(change.at("table")=="tempo_map")ids.insert(detail::signedInteger(change.at("id")));
+    std::vector<TempoRow> out;
+    for(const auto id:ids) {
+        const auto row=plan?plan->current("tempo_map",id):edit::row(db,"tempo_map",id);
+        if(!row)continue;
+        out.push_back({id,detail::signedInteger(row->at("pos_ticks")),row->at("bpm").get<double>(),
+                       row->at("tension").get<double>(),static_cast<int>(detail::signedInteger(row->at("curve"))),*row});
+    }
+    std::sort(out.begin(),out.end(),[](const TempoRow& a,const TempoRow& b) {
+        return a.pos<b.pos || (a.pos==b.pos && a.id<b.id);
+    });
+    return out;
+}
+Payload makeTempoRow(SQLite::Database& db,std::int64_t id,std::int64_t pos,double bpm,int curve,double tension) {
+    return edit::defaultRow(db,"tempo_map",{{"id",id},{"pos_ticks",pos},{"bpm",bpm},{"curve",curve},{"tension",tension}});
+}
+struct TempoPiece {
+    std::int64_t pos=0;
+    double bpm=120.0;
+    int curve=0;
+    double tension=0.0;
+};
+double tempoBezierParam(double x,double tension) noexcept {
+    if(x<=0.0)return 0.0;
+    if(x>=1.0)return 1.0;
+    const double b=1.0+tension;
+    const double disc=std::max(0.0,b*b-4.0*tension*x);
+    const double denom=b+std::sqrt(disc);
+    return denom>0.0?2.0*x/denom:0.0;
+}
+// An edited curve can only store a single tension per segment. Match the
+// midpoint and subdivide if that would move the rest of the curve too far.
+double fitTempoBezierTension(double u0,double u1,double tension) noexcept {
+    constexpr auto bezier=static_cast<std::uint8_t>(engine::CurveShape::Bezier);
+    const double y0=engine::curveShape(bezier,u0,tension);
+    const double y1=engine::curveShape(bezier,u1,tension);
+    const double span=y1-y0;
+    if(!(std::abs(span)>1e-15))return 0.0;
+    const double ym=(engine::curveShape(bezier,0.5*(u0+u1),tension)-y0)/span;
+    const double s=0.5*(ym+0.5);
+    const double denom=s*(1.0-s);
+    if(!(denom>1e-15))return ym<0.5?1.0:-1.0;
+    return std::clamp((0.5-s)/denom,-1.0,1.0);
+}
+double tempoBezierSubError(double u0,double u1,double tension,double fitted) noexcept {
+    constexpr auto bezier=static_cast<std::uint8_t>(engine::CurveShape::Bezier);
+    const double y0=engine::curveShape(bezier,u0,tension);
+    const double y1=engine::curveShape(bezier,u1,tension);
+    const double span=y1-y0;
+    constexpr std::array<double,9> probes{0.05,0.15,0.25,0.35,0.65,0.75,0.85,0.95,0.99};
+    double worst=0.0;
+    for(const double f:probes) {
+        const double approx=y0+span*engine::curveShape(bezier,f,fitted);
+        const double exact=engine::curveShape(bezier,u0+(u1-u0)*f,tension);
+        worst=std::max(worst,std::abs(approx-exact));
+    }
+    return worst;
+}
+void appendTempoBezierPieces(const TempoRow& left,const TempoRow& right,
+                             std::int64_t segBegin,std::int64_t segEnd,int depth,
+                             std::vector<TempoPiece>& out) {
+    constexpr auto bezier=static_cast<std::uint8_t>(engine::CurveShape::Bezier);
+    const double parentSpan=static_cast<double>(right.pos-left.pos);
+    const double tension=std::isfinite(left.tension)?std::clamp(left.tension,-1.0,1.0):0.0;
+    const double u0=std::clamp(static_cast<double>(segBegin-left.pos)/parentSpan,0.0,1.0);
+    const double u1=std::clamp(static_cast<double>(segEnd-left.pos)/parentSpan,0.0,1.0);
+    const double startBpm=engine::curveValue(left.bpm,right.bpm,u0,bezier,tension);
+    const double fitted=fitTempoBezierTension(u0,u1,tension);
+    constexpr double toleranceBpm=0.005;
+    if(depth>=10 || segEnd-segBegin<=1 ||
+       std::abs(right.bpm-left.bpm)*tempoBezierSubError(u0,u1,tension,fitted)<=toleranceBpm) {
+        out.push_back({segBegin,startBpm,2,fitted});
+        return;
+    }
+    const double s0=tempoBezierParam(u0,tension);
+    const double s1=tempoBezierParam(u1,tension);
+    const double sm=0.5*(s0+s1);
+    const double um=std::clamp((1.0+tension)*sm-tension*sm*sm,u0,u1);
+    const auto midTick=left.pos+static_cast<std::int64_t>(std::llround(um*parentSpan));
+    if(midTick<=segBegin || midTick>=segEnd) {
+        out.push_back({segBegin,startBpm,2,fitted});
+        return;
+    }
+    appendTempoBezierPieces(left,right,segBegin,midTick,depth+1,out);
+    appendTempoBezierPieces(left,right,midTick,segEnd,depth+1,out);
+}
+std::vector<TempoPiece> tempoRampPieces(const TempoRow& left,const TempoRow& right,
+                                        std::int64_t segBegin,std::int64_t segEnd) {
+    const double parentSpan=static_cast<double>(right.pos-left.pos);
+    const double tension=left.curve==2 && std::isfinite(left.tension)?std::clamp(left.tension,-1.0,1.0):0.0;
+    const double u0=std::clamp(static_cast<double>(segBegin-left.pos)/parentSpan,0.0,1.0);
+    const double startBpm=engine::curveValue(left.bpm,right.bpm,u0,
+        static_cast<std::uint8_t>(engine::CurveShape::Bezier),tension);
+    if(left.curve!=2 || tension==0.0 || (segBegin==left.pos && segEnd==right.pos))
+        return {{segBegin,startBpm,left.curve,left.curve==2?tension:0.0}};
+    std::vector<TempoPiece> out;
+    appendTempoBezierPieces(left,right,segBegin,segEnd,0,out);
+    return out;
+}
+void insertTempoTime(SQLite::Database& db,edit::RowEdits& plan,CopyIds& ids,const edit::TimeMap& time,
+                     std::int64_t atTicks,std::int64_t ticks) {
+    const auto rows=readTempoRows(db,&plan);
+    for(const auto& entry:rows) {
+        if(entry.pos>=atTicks && entry.pos!=0) {
+            auto moved=entry.row;
+            moved["pos_ticks"]=edit::addTime(entry.pos,ticks);
+            plan.set("tempo_map",entry.id,moved);
+        }
+    }
+    if(atTicks==0) {
+        if(rows.size()>=2 && rows[0].pos==0 && isTempoRamp(rows[0],rows[1])) {
+            auto root=rows[0].row;
+            root["curve"]=0;root["tension"]=0.0;
+            plan.set("tempo_map",rows[0].id,root);
+            const auto resumeId=ids.next("tempo_map");
+            plan.set("tempo_map",resumeId,makeTempoRow(db,resumeId,ticks,rows[0].bpm,rows[0].curve,rows[0].tension));
+        }
+        return;
+    }
+    const auto rightIt=std::lower_bound(rows.begin(),rows.end(),atTicks,
+        [](const TempoRow& entry,std::int64_t pos){return entry.pos<pos;});
+    if(rightIt==rows.begin() || rightIt==rows.end())return;
+    const auto& left=*(rightIt-1);
+    const auto& right=*rightIt;
+    if(!isTempoRamp(left,right))return;
+    if(atTicks<right.pos) {
+        const double midBpm=time.bpmAt(atTicks);
+        const auto leftPieces=tempoRampPieces(left,right,left.pos,atTicks);
+        for(std::size_t i=0;i<leftPieces.size();++i) {
+            const auto& piece=leftPieces[i];
+            if(i==0) {
+                auto updated=left.row;
+                updated["curve"]=piece.curve;
+                updated["tension"]=piece.tension;
+                plan.set("tempo_map",left.id,updated);
+            } else {
+                const auto knotId=ids.next("tempo_map");
+                plan.set("tempo_map",knotId,makeTempoRow(db,knotId,piece.pos,piece.bpm,piece.curve,piece.tension));
+            }
+        }
+        const auto holdId=ids.next("tempo_map");
+        plan.set("tempo_map",holdId,makeTempoRow(db,holdId,atTicks,midBpm,0,0.0));
+        const auto rightPieces=tempoRampPieces(left,right,atTicks,right.pos);
+        for(const auto& piece:rightPieces) {
+            const auto resumeId=ids.next("tempo_map");
+            plan.set("tempo_map",resumeId,
+                     makeTempoRow(db,resumeId,edit::addTime(piece.pos,ticks),piece.bpm,piece.curve,piece.tension));
+        }
+    } else {
+        const auto holdId=ids.next("tempo_map");
+        plan.set("tempo_map",holdId,makeTempoRow(db,holdId,atTicks,right.bpm,0,0.0));
+    }
+}
+void deleteTempoTime(SQLite::Database& db,edit::RowEdits& plan,CopyIds& ids,const edit::TimeMap& time,
+                     std::int64_t beginTicks,std::int64_t endTicks) {
+    const auto rows=readTempoRows(db,&plan);
+    const bool hasRamp=std::any_of(rows.begin(),rows.end(),[](const TempoRow& entry){return entry.curve!=0;});
+    if(!hasRamp) {
+        std::optional<std::int64_t> active;
+        for(const auto& entry:rows)if(entry.pos<=endTicks)active=entry.id;
+        for(const auto& entry:rows) {
+            if(entry.pos>=beginTicks && entry.pos<endTicks && active!=entry.id)
+                plan.set("tempo_map",entry.id,std::nullopt);
+            else if(entry.pos>=beginTicks) {
+                auto moved=entry.row;
+                moved["pos_ticks"]=entry.pos>=endTicks?entry.pos-(endTicks-beginTicks):beginTicks;
+                plan.set("tempo_map",entry.id,moved);
+            }
+        }
+        return;
+    }
+    const auto beginRight=std::lower_bound(rows.begin(),rows.end(),beginTicks,
+        [](const TempoRow& entry,std::int64_t pos){return entry.pos<pos;});
+    const bool hasIncomingRamp=beginTicks>0 && beginRight!=rows.begin() && beginRight!=rows.end() &&
+                               isTempoRamp(*(beginRight-1),*beginRight);
+    const double incomingBpm=hasIncomingRamp?time.bpmBefore(beginTicks):0.0;
+    const auto endRight=std::upper_bound(rows.begin(),rows.end(),endTicks,
+        [](std::int64_t pos,const TempoRow& entry){return pos<entry.pos;});
+    const bool exactEnd=endRight!=rows.begin() && (endRight-1)->pos==endTicks;
+    const bool endInRamp=!exactEnd && endRight!=rows.begin() && endRight!=rows.end() &&
+                         isTempoRamp(*(endRight-1),*endRight);
+    const double afterBpm=exactEnd?(endRight-1)->bpm:endInRamp?time.bpmAt(endTicks):
+                          endRight!=rows.begin()?(endRight-1)->bpm:
+                          rows.empty()?120.0:rows.front().bpm;
+    const int afterCurve=exactEnd?(endRight-1)->curve:endInRamp?(endRight-1)->curve:0;
+    const double afterTension=exactEnd?(endRight-1)->tension:endInRamp?(endRight-1)->tension:0.0;
+    std::optional<std::int64_t> reusedAtBegin;
+    if(!exactEnd && beginTicks==0 && !rows.empty() && rows.front().pos==0)reusedAtBegin=rows.front().id;
+    for(const auto& entry:rows) {
+        if(entry.pos>=beginTicks && entry.pos<endTicks && reusedAtBegin!=entry.id)
+            plan.set("tempo_map",entry.id,std::nullopt);
+        else if(entry.pos>=endTicks) {
+            auto moved=entry.row;
+            moved["pos_ticks"]=entry.pos-(endTicks-beginTicks);
+            plan.set("tempo_map",entry.id,moved);
+        }
+    }
+    if(!exactEnd) {
+        const bool interiorChanged=std::any_of(rows.begin(),rows.end(),[&](const TempoRow& entry) {
+            return entry.pos>=beginTicks && entry.pos<endTicks;
+        });
+        if(endInRamp) {
+            const auto outPieces=tempoRampPieces(*(endRight-1),*endRight,endTicks,endRight->pos);
+            for(std::size_t i=0;i<outPieces.size();++i) {
+                const auto& piece=outPieces[i];
+                const auto pos=piece.pos-(endTicks-beginTicks);
+                if(i==0 && reusedAtBegin) {
+                    plan.set("tempo_map",*reusedAtBegin,
+                             makeTempoRow(db,*reusedAtBegin,0,piece.bpm,piece.curve,piece.tension));
+                } else {
+                    const auto joinId=ids.next("tempo_map");
+                    plan.set("tempo_map",joinId,
+                             makeTempoRow(db,joinId,pos,piece.bpm,piece.curve,piece.tension));
+                }
+            }
+        } else if(reusedAtBegin) {
+            plan.set("tempo_map",*reusedAtBegin,makeTempoRow(db,*reusedAtBegin,0,afterBpm,afterCurve,afterTension));
+        } else if(hasIncomingRamp || interiorChanged) {
+            const auto joinId=ids.next("tempo_map");
+            plan.set("tempo_map",joinId,makeTempoRow(db,joinId,beginTicks,afterBpm,afterCurve,afterTension));
+        }
+    }
+    if(hasIncomingRamp) {
+        const auto& left=*(beginRight-1);
+        const auto& right=*beginRight;
+        if(incomingBpm!=afterBpm) {
+            if(beginTicks-1>left.pos) {
+                const auto inPieces=tempoRampPieces(left,right,left.pos,beginTicks-1);
+                for(std::size_t i=0;i<inPieces.size();++i) {
+                    const auto& piece=inPieces[i];
+                    if(i==0) {
+                        auto updated=left.row;
+                        updated["curve"]=piece.curve;
+                        updated["tension"]=piece.tension;
+                        plan.set("tempo_map",left.id,updated);
+                    } else {
+                        const auto knotId=ids.next("tempo_map");
+                        plan.set("tempo_map",knotId,
+                                 makeTempoRow(db,knotId,piece.pos,piece.bpm,piece.curve,piece.tension));
+                    }
+                }
+                const auto capId=ids.next("tempo_map");
+                // There can be only one point at the join. End the incoming
+                // slope at the last surviving tick and hold to the jump.
+                plan.set("tempo_map",capId,makeTempoRow(db,capId,beginTicks-1,time.bpmAt(beginTicks-1),0,0.0));
+            } else {
+                auto flat=left.row;
+                flat["curve"]=0;flat["tension"]=0.0;
+                plan.set("tempo_map",left.id,flat);
+            }
+        } else if(beginTicks<right.pos) {
+            const auto inPieces=tempoRampPieces(left,right,left.pos,beginTicks);
+            for(std::size_t i=0;i<inPieces.size();++i) {
+                const auto& piece=inPieces[i];
+                if(i==0) {
+                    auto updated=left.row;
+                    updated["curve"]=piece.curve;
+                    updated["tension"]=piece.tension;
+                    plan.set("tempo_map",left.id,updated);
+                } else {
+                    const auto knotId=ids.next("tempo_map");
+                    plan.set("tempo_map",knotId,
+                             makeTempoRow(db,knotId,piece.pos,piece.bpm,piece.curve,piece.tension));
+                }
+            }
+        }
+    }
+}
+
 PreparedEdit prepareInsertion(Store& store,std::int64_t atTicks,std::int64_t ticks,double referenceRate,
                               std::optional<std::int64_t> exactNanos,bool keepMeterAtStart=false,bool edgeFades=false) {
     PreparedEdit result;
@@ -1281,7 +1564,8 @@ PreparedEdit prepareInsertion(Store& store,std::int64_t atTicks,std::int64_t tic
             plan.set("clips",id,image.at("row"));
             retainDetails(plan,image);
         }
-        for(const char* table:{"tempo_map","time_signature_map","key_map"}) {
+        insertTempoTime(db,plan,ids,time,atTicks,ticks);
+        for(const char* table:{"time_signature_map","key_map"}) {
             SQLite::Statement points(db,"SELECT id FROM "+std::string(table)+" WHERE pos_ticks>=? AND pos_ticks<>0 ORDER BY pos_ticks");
             points.bind(1,atTicks);
             while(points.executeStep()) {
@@ -1395,7 +1679,8 @@ PreparedEdit prepareDeleteTime(Store& store,std::int64_t beginTicks,std::int64_t
             image["row"][position]=first-(end-begin);plan.set("clips",id,image.at("row"));
             retainDetails(plan,image);
         }
-        for(const char* table:{"tempo_map","time_signature_map","key_map"}) {
+        deleteTempoTime(db,plan,ids,time,beginTicks,endTicks);
+        for(const char* table:{"time_signature_map","key_map"}) {
             std::vector<Payload> points;
             SQLite::Statement rows(db,"SELECT id FROM "+std::string(table)+" ORDER BY pos_ticks,id");
             while(rows.executeStep())points.push_back(*plan.current(table,rows.getColumn(0).getInt64()));
@@ -2180,7 +2465,47 @@ TimeCopy copyTime(Store& store,std::int64_t beginTicks,std::int64_t endTicks,dou
             if(!image.at("tuning").is_null())tunings.insert(detail::signedInteger(image.at("tuning").at("tuning_id")));
             timeline["maps"].push_back(std::move(image));
         };
-        for(const char* table:{"tempo_map","time_signature_map","key_map"}) {
+        {
+            const auto tempoRows=readTempoRows(db);
+            auto emitTempoImage=[&](const Payload& baseRow,double bpm,int curve,double tension,std::int64_t relative) {
+                auto row=baseRow;
+                row["bpm"]=bpm;row["curve"]=curve;row["tension"]=tension;
+                appendMap(mapImage(store,"tempo_map",row),relative);
+            };
+            const auto atOrAfterBegin=std::lower_bound(tempoRows.begin(),tempoRows.end(),beginTicks,
+                [](const TempoRow& entry,std::int64_t pos){return entry.pos<pos;});
+            const bool exactBegin=atOrAfterBegin!=tempoRows.end() && atOrAfterBegin->pos==beginTicks;
+            const auto firstStartIt=exactBegin?atOrAfterBegin:
+                atOrAfterBegin!=tempoRows.begin()?atOrAfterBegin-1:tempoRows.end();
+            if(firstStartIt!=tempoRows.end() && firstStartIt+1!=tempoRows.end() &&
+               isTempoRamp(*firstStartIt,*(firstStartIt+1))) {
+                const auto& srcLeft=*firstStartIt;
+                const auto& srcRight=*(firstStartIt+1);
+                const auto pieceEnd=std::min(srcRight.pos,endTicks);
+                for(const auto& piece:tempoRampPieces(srcLeft,srcRight,beginTicks,pieceEnd))
+                    emitTempoImage(srcLeft.row,piece.bpm,piece.curve,piece.tension,piece.pos-beginTicks);
+            } else {
+                appendMap(mapContext(store,"tempo_map",beginTicks),0);
+            }
+            for(std::size_t i=0;i<tempoRows.size();++i) {
+                const auto& entry=tempoRows[i];
+                if(entry.pos<=beginTicks || entry.pos>=endTicks)continue;
+                if(i+1<tempoRows.size() && isTempoRamp(entry,tempoRows[i+1]) && tempoRows[i+1].pos>endTicks) {
+                    for(const auto& piece:tempoRampPieces(entry,tempoRows[i+1],entry.pos,endTicks))
+                        emitTempoImage(entry.row,piece.bpm,piece.curve,piece.tension,piece.pos-beginTicks);
+                } else {
+                    appendMap(mapImage(store,"tempo_map",entry.row),entry.pos-beginTicks);
+                }
+            }
+            const auto endRight=std::lower_bound(tempoRows.begin(),tempoRows.end(),endTicks,
+                [](const TempoRow& entry,std::int64_t pos){return entry.pos<pos;});
+            if(endRight!=tempoRows.begin() && endRight!=tempoRows.end() &&
+               isTempoRamp(*(endRight-1),*endRight)) {
+                timeline["tempoEndBpm"]=time.bpmBefore(endTicks);
+                timeline["tempoLastBpm"]=time.bpmAt(endTicks-1);
+            }
+        }
+        for(const char* table:{"time_signature_map","key_map"}) {
             appendMap(mapContext(store,table,beginTicks),0);
             SQLite::Statement points(db,"SELECT id FROM "+std::string(table)+" WHERE pos_ticks>? AND pos_ticks<? ORDER BY pos_ticks,id");points.bind(1,beginTicks);points.bind(2,endTicks);
             while(points.executeStep()) {
@@ -2272,7 +2597,66 @@ PreparedEdit preparePasteTime(Store& store,const TimeCopy& copy,std::int64_t atT
                 filterClips.push_back(std::move(image));
             }
         }
-        for(const char* table:{"tempo_map","time_signature_map","key_map"}) {
+        {
+            const auto originalTempo=readTempoRows(db);
+            const auto destRight=std::lower_bound(originalTempo.begin(),originalTempo.end(),atTicks,
+                [](const TempoRow& entry,std::int64_t pos){return entry.pos<pos;});
+            const bool destHasIncomingRamp=atTicks>0 && destRight!=originalTempo.begin() &&
+                destRight!=originalTempo.end() && isTempoRamp(*(destRight-1),*destRight);
+            const double destAtBpm=destHasIncomingRamp?time.bpmBefore(atTicks):0.0;
+            const auto plannedTempo=readTempoRows(db,&plan);
+            const auto plannedAt=[&](std::int64_t pos)->const TempoRow* {
+                for(const auto& entry:plannedTempo)if(entry.pos==pos)return &entry;
+                return nullptr;
+            };
+            std::int64_t lastPlacedPos=atTicks,lastPlacedId=0;
+            for(const auto& image:copy.timeline.at("maps"))if(image.at("table")=="tempo_map") {
+                const auto relative=detail::signedInteger(image.at("row").at("pos_ticks"));
+                if(relative<0 || relative>=copy.ticks)throw std::runtime_error("copied map point exceeds the clipboard span");
+                const auto pos=edit::addTime(atTicks,relative);
+                if(relative==0 && destHasIncomingRamp && image.at("row").at("bpm").get<double>()!=destAtBpm) {
+                    const TempoRow* prevPlanned=nullptr;
+                    for(const auto& entry:plannedTempo)
+                        if(entry.pos<atTicks)prevPlanned=&entry;
+                    if(prevPlanned && atTicks-1>prevPlanned->pos) {
+                        const auto capId=ids.next("tempo_map");
+                        plan.set("tempo_map",capId,makeTempoRow(db,capId,atTicks-1,time.bpmAt(atTicks-1),0,0.0));
+                    } else if(prevPlanned) {
+                        auto flat=prevPlanned->row;
+                        flat["curve"]=0;flat["tension"]=0.0;
+                        plan.set("tempo_map",prevPlanned->id,flat);
+                    }
+                }
+                const auto* existing=plannedAt(pos);
+                const auto id=existing?existing->id:ids.next("tempo_map");
+                placeMap(plan,image,id,pos);
+                if(pos>=lastPlacedPos){lastPlacedPos=pos;lastPlacedId=id;}
+            }
+            double destAfterBpm=120.0;
+            if(const auto* atEnd=plannedAt(endTicks)) {
+                destAfterBpm=atEnd->bpm;
+            } else {
+                const auto target=mapContext(store,"tempo_map",atTicks);
+                placeMap(plan,target,ids.next("tempo_map"),endTicks);
+                destAfterBpm=target.at("row").at("bpm").get<double>();
+            }
+            if(copy.timeline.contains("tempoEndBpm")) {
+                const double copiedEndBpm=copy.timeline.at("tempoEndBpm").get<double>();
+                if(copiedEndBpm!=destAfterBpm) {
+                    if(endTicks-1>lastPlacedPos) {
+                        const auto capId=ids.next("tempo_map");
+                        const auto lastBpm=copy.timeline.at("tempoLastBpm").get<double>();
+                        plan.set("tempo_map",capId,makeTempoRow(db,capId,endTicks-1,lastBpm,0,0.0));
+                    } else if(lastPlacedId!=0) {
+                        if(auto lastRow=plan.current("tempo_map",lastPlacedId)) {
+                            (*lastRow)["curve"]=0;(*lastRow)["tension"]=0.0;
+                            plan.set("tempo_map",lastPlacedId,*lastRow);
+                        }
+                    }
+                }
+            }
+        }
+        for(const char* table:{"time_signature_map","key_map"}) {
             const auto target=mapContext(store,table,atTicks);bool restored=false;
             // A real boundary event (except the protected root) moved to the
             // far join. Its original binding already restores the destination.

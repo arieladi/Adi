@@ -461,10 +461,11 @@ inline FollowedLane followedLane(const engine::Snapshot &snapshot, std::string_v
         return out;
     out.automated = true;
     out.overridden = lane->overridden;
+    const bool held = lane->valueDomain == "enum" || lane->paramRef == "mute";
     if (!out.overridden && lane->timeBase == 0)
         for (const auto &data : lane->envelopes)
             if (data && !data->clipId)
-                out.value = envelopeValue(*data, tick, false,
+                out.value = envelopeValue(*data, tick, held,
                                           engine::automationFloor(lane->ownerKind, lane->paramRef, lane->valueDomain));
     return out;
 }

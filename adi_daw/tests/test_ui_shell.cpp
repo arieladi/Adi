@@ -19469,6 +19469,7 @@ void midiLearnModes(const std::filesystem::path &dir) {
                   !document->session().overriddenLanes().contains(91) && std::abs(control.getValue() - savedPan) < 1.e-8,
               "mouse release and MIDI settle leave the original pan, lane, song and history");
     }
+    const auto acceptBoundDrag = root.beginBoundDrag;
     int refused = 0;
     root.beginBoundDrag = [&](std::int64_t, const gesture::RelativeScalarSelection &, const std::string &) {
         ++refused;
@@ -19478,6 +19479,166 @@ void midiLearnModes(const std::filesystem::path &dir) {
     root.settleRemoteMidi();
     check(refused == 1 && !document->session().overriddenLanes().contains(91),
           "refusing the bound drag does not override the mapped mixer lane");
+    root.beginBoundDrag = acceptBoundDrag;
+    check(document->ops().undo().ok && document->synchronise(), "remove the refused-turn pan lane before testing pickup");
+    root.frame();
+    // MIDI-mapped controls follow playing automation for before-value comparison and takeover.
+    {
+        root.overrideLane = [&](std::int64_t id) { return document->overrideAutomationLane(id); };
+        const auto seedLane = [&](std::int64_t id, const char *ownerKind, std::int64_t ownerId, const char *paramRef,
+                                  const char *paramName, const char *domain, double value) {
+            automation::LaneSpec spec;
+            spec.id = id;
+            spec.ownerKind = ownerKind;
+            spec.ownerId = ownerId;
+            spec.paramRef = paramRef;
+            spec.paramName = paramName;
+            spec.valueDomain = domain;
+            std::vector<OpRequest> ops;
+            ops.push_back(automation::createLane(spec));
+            ops.push_back(automation::writePoints(
+                id, id, nullptr,
+                Payload::array({Payload{{"id", 1}, {"time", 0}, {"value", value}, {"curve", 0}, {"tension", 0.0}}})));
+            return document->ops().submit(std::move(ops)).ok && document->synchronise();
+        };
+        // 1. Automated-OFF Track Activator (saved Active, automated Muted): MIDI ON overrides instead of being dropped.
+        check(seedLane(951, "track", 40, "mute", "Track Activator", "enum", 1.0),
+              "MIDI map: seed automated-off Track Activator lane");
+        root.frame();
+        check(root.automationCurrent(activatorTarget(40)) == 0.0 && root.automationPlaying(activatorTarget(40)) == 1.0,
+              "MIDI map: automationPlaying reports automated Track Activator state");
+        check(root.armMidiMap(activatorTarget(40)), "MIDI map: arm Track Activator");
+        input(33, 0);
+        root.toggleMidiMap();
+        const auto opsBeforeMute = store.db().execAndGet("SELECT count(*) FROM ops").getInt();
+        input(33, 127);
+        root.frame();
+        check(document->session().overriddenLanes().contains(951) && !root.current()->findTrack(40)->muted &&
+                  store.db().execAndGet("SELECT count(*) FROM ops").getInt() == opsBeforeMute,
+              "MIDI map: sending ON to an automated-off Track Activator overrides its lane and restores Active");
+
+        // 2. Automated Pan (+1.0 while saved is -1.0): MIDI message returning to saved -1.0 overrides instead of being dropped.
+        check(root.submitEdit("mixer.setPan", {{"id", 40}, {"pan", -1.0}}, "Set Pan") &&
+                  seedLane(952, "track", 40, "pan", "Pan", "real", 1.0),
+              "MIDI map: seed automated +1.0 pan with saved -1.0 baseline");
+        root.frame();
+        check(root.armMidiMap(panTarget(40)), "MIDI map: arm pan for saved-value return");
+        input(34, 64);
+        root.toggleMidiMap();
+        input(34, 0);
+        root.settleRemoteMidi();
+        root.frame();
+        check(document->session().overriddenLanes().contains(952) && std::abs(pan() + 1.0) < 1e-6,
+              "MIDI map: restoring an automated pan to its saved value via MIDI overrides the lane");
+
+        // 3. Pickup takeover tracks sounding automated value (-1.0), not static saved value (0.0).
+        check(root.submitEdit("mixer.setPan", {{"id", 40}, {"pan", 0.0}}, "Center Pan") &&
+                  document->ops().submit(automation::writePoints(
+                      952, 952, nullptr,
+                      Payload::array({Payload{{"id", 2}, {"time", 0}, {"value", -1.0}, {"curve", 0}, {"tension", 0.0}}}))).ok &&
+                  document->synchronise() && document->reenableAutomation(),
+              "MIDI map: automate pan to -1.0 while saved pan is 0.0");
+        root.frame();
+        check(prefs.set("midi.takeoverMode", "pickup", {}, error), "MIDI map: switch to Pickup takeover");
+        check(root.armMidiMap(panTarget(40)), "MIDI map: arm pan with Pickup takeover");
+        input(35, 64);
+        root.toggleMidiMap();
+        input(35, 0);
+        input(35, 10);
+        root.settleRemoteMidi();
+        root.frame();
+        check(document->session().overriddenLanes().contains(952) && std::abs(pan() - (10. / 127. * 2. - 1.)) < .02,
+              "MIDI map: Pickup takeover catches the sounding automated value (-1.0) instead of static 0.0");
+        check(prefs.set("midi.takeoverMode", "none", {}, error), "MIDI map: restore jump takeover");
+
+        // 4. Automated-OFF Device Activator (saved enabled=true, playingEnabled=false):
+        // MIDI ON overrides and immediately publishes cleared playingEnabled so a same-frame MIDI OFF works without tick().
+        {
+            auto devDoc = ProjectDocument::open(dir / "midi-learn-dev-activator.adi", true,
+                                                test::knobsLoader("7", "vst3"), error);
+            check(devDoc != nullptr, "MIDI map: open project with loaded VST3 device");
+            if (devDoc) {
+                devDoc->store().db().exec(
+                    std::string("INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(77,'vst3','") +
+                    test::kKnobsUid + "','Filter','effect')");
+                std::vector<OpRequest> addDev(2);
+                addDev[0].opType = "chain.create";
+                addDev[0].payload = {{"id", 77}, {"track", 4}, {"ord", 0}, {"name", "Devices"}};
+                addDev[1].opType = "device.insert";
+                addDev[1].payload = {
+                    {"id", 77}, {"chain", 77}, {"ord", 0}, {"ref", 77}, {"name", "Filter"}, {"latency", 0}};
+                check(devDoc->ops().submit(std::move(addDev)).ok && devDoc->synchronise(),
+                      "MIDI map: insert loaded VST3 device 77 on track 4");
+                {
+                    AdiRootComponent devRoot(devDoc->view(), devDoc->ops(), devDoc->mailbox(), commands, devDoc->views(),
+                                             devDoc->sessionState(), "midi-learn-dev-activator");
+                    devRoot.afterEdit = [&] { devDoc->synchronise(); };
+                    devRoot.devices.publication = [&] { return devDoc->parameterFeed().current(); };
+                    devRoot.overrideLane = [&](std::int64_t id) { return devDoc->overrideAutomationLane(id); };
+                    devRoot.setSize(1480, 920);
+                    devRoot.frame();
+                    automation::LaneSpec devSpec;
+                    devSpec.id = 953;
+                    devSpec.ownerKind = "device";
+                    devSpec.ownerId = 77;
+                    devSpec.paramRef = std::string(kDeviceActivatorParamRef);
+                    devSpec.paramName = "Device Activator";
+                    devSpec.valueDomain = "enum";
+                    std::vector<OpRequest> devOps;
+                    devOps.push_back(automation::createLane(devSpec));
+                    devOps.push_back(automation::writePoints(
+                        953, 953, nullptr,
+                        Payload::array({Payload{{"id", 1}, {"time", 0}, {"value", 0.0}, {"curve", 0}, {"tension", 0.0}}})));
+                    check(devDoc->ops().submit(std::move(devOps)).ok && devDoc->synchronise(),
+                          "MIDI map: seed automated-off Device Activator lane");
+                    devDoc->prepare(48000, 64);
+                    engine::AudioIo devIo;
+                    devIo.frames = 64;
+                    devIo.numOut = 2;
+                    devIo.out = outputs;
+                    devDoc->process(devIo);
+                    devDoc->tick(1);
+                    devDoc->process(devIo);
+                    devDoc->tick(2);
+                    devRoot.frame();
+                    const auto pub = devDoc->parameterFeed().current();
+                    const auto *dev = pub ? publishedDevice(*pub, 77) : nullptr;
+                    check(dev != nullptr && dev->enabled && dev->playingEnabled == false,
+                          "MIDI map: live publication carries automated-off Device Activator beside saved enabled=true");
+                    if (dev) {
+                        const auto devTarget = deviceActivatorTarget(*dev);
+                        check(devRoot.automationCurrent(devTarget) == 1.0 && devRoot.automationPlaying(devTarget) == 0.0,
+                              "MIDI map: automationPlaying reports automated Device Activator state");
+                        check(devRoot.armMidiMap(devTarget), "MIDI map: arm Device Activator");
+                        const auto sendDev = [&](int raw) {
+                            devRoot.remoteMidi("Keys", 2, 36, raw, false, juce::Time::getMillisecondCounterHiRes());
+                        };
+                        sendDev(127);
+                        devRoot.toggleMidiMap();
+                        const auto opsBeforeDev = devDoc->store().db().execAndGet("SELECT count(*) FROM ops").getInt();
+                        sendDev(127);
+                        const auto afterOn = devDoc->parameterFeed().current();
+                        const auto *devAfterOn = afterOn ? publishedDevice(*afterOn, 77) : nullptr;
+                        check(devDoc->session().overriddenLanes().contains(953) &&
+                                  devDoc->store().db().execAndGet("SELECT count(*) FROM ops").getInt() == opsBeforeDev &&
+                                  devAfterOn && !devAfterOn->playingEnabled.has_value() && devAfterOn->enabledNow() &&
+                                  devRoot.automationPlaying(devTarget) == 1.0,
+                              "MIDI map: MIDI ON overrides automated-off Device Activator and publishes enabledNow immediately");
+                        sendDev(0);
+                        check(devDoc->store().db().execAndGet("SELECT enabled FROM devices WHERE id=77").getInt() == 0,
+                              "MIDI map: immediate same-frame MIDI OFF after override turns the Device Activator off without tick()");
+                        devDoc->tick(3);
+                        const auto afterOff = devDoc->parameterFeed().current();
+                        const auto *devAfterOff = afterOff ? publishedDevice(*afterOff, 77) : nullptr;
+                        check(devAfterOff && !devAfterOff->enabledNow(),
+                              "MIDI map: publication reflects Device Activator turned off after same-frame MIDI OFF");
+                    }
+                }
+                devDoc->release();
+            }
+        }
+        root.overrideLane = {};
+    }
     root.beginMixerDrag = {};
     root.mixerDrag = {};
     root.endMixerDrag = {};
@@ -50148,6 +50309,84 @@ void mixerDragLive(AppCommands &commands, const std::filesystem::path &dir) {
     three->volume.onDragEnd();
     root.frame();
     check(std::abs(volumeOf(4) + 12) < 1e-6, "without the live gesture the release commits the value");
+    // Discrete edits (double-click, typing, Delete) onto an automated control's saved value override its lane.
+    {
+        root.overrideLane = [&](std::int64_t id) { return document->overrideAutomationLane(id); };
+        OpRequest resetVol; resetVol.opType = "mixer.setVolume"; resetVol.payload = {{"id", 4}, {"db", 0.0}};
+        OpRequest resetPan; resetPan.opType = "mixer.setPan"; resetPan.payload = {{"id", 4}, {"pan", 0.0}};
+        check(document->ops().submit(std::vector<OpRequest>{resetVol, resetPan}).ok && document->synchronise(),
+              "reset track 4 saved volume and pan to defaults");
+        root.frame();
+        std::vector<std::int64_t> rets;
+        returnsFor(root.current()->tracks, 4, rets);
+        const auto *sendRoute = !rets.empty() ? findSend(root.current()->sends, 4, rets.front()) : nullptr;
+        check(sendRoute != nullptr && !three->sendKnobs().empty(), "track 4 has an existing Send A row at silence");
+        if (sendRoute && !three->sendKnobs().empty()) {
+            const auto automatedSendId = sendRoute->id;
+            const auto addConst = [&](std::int64_t id, const char *ownerKind, std::int64_t ownerId,
+                                      const char *paramRef, const char *name, double value) {
+                automation::LaneSpec spec;
+                spec.id = id;
+                spec.ownerKind = ownerKind;
+                spec.ownerId = ownerId;
+                spec.paramRef = paramRef;
+                spec.paramName = name;
+                spec.valueDomain = "real";
+                std::vector<OpRequest> ops;
+                ops.push_back(automation::createLane(spec));
+                ops.push_back(automation::writePoints(
+                    id, id, nullptr,
+                    Payload::array({Payload{{"id", 1}, {"time", 0}, {"value", value}, {"curve", 0}, {"tension", 0.0}}})));
+                return document->ops().submit(std::move(ops)).ok && document->synchronise();
+            };
+            check(addConst(911, "track", 4, "volume", "Volume", -18.0) &&
+                      addConst(912, "track", 4, "pan", "Pan", 0.5) &&
+                      addConst(913, "routing", automatedSendId, "gain_db", "Send A", -6.0),
+                  "seed active automation on track 4 volume, pan and send");
+            root.frame();
+            check(std::abs(three->volume.getValue() + 18.0) < 1e-6 && std::abs(three->pan.getValue() - 0.5) < 1e-6 &&
+                      std::abs(three->sendKnobs().front()->getValue() + 6.0) < 1e-6,
+                  "strip controls follow their active automation before discrete reset");
+            const auto opsBefore = opCount();
+            three->volume.mouseDoubleClick(pressAt(three->volume, {3.f, 3.f}, juce::ModifierKeys::leftButtonModifier));
+            three->pan.mouseDoubleClick(pressAt(three->pan, {3.f, 3.f}, juce::ModifierKeys::leftButtonModifier));
+            auto &send = *three->sendKnobs().front();
+            send.mouseDoubleClick(pressAt(send, {3.f, 3.f}, juce::ModifierKeys::leftButtonModifier));
+            root.frame();
+            check(document->session().overriddenLanes().contains(911) &&
+                      document->session().overriddenLanes().contains(912) &&
+                      document->session().overriddenLanes().contains(913) &&
+                      std::abs(three->volume.getValue()) < 1e-6 && std::abs(three->pan.getValue()) < 1e-6 &&
+                      send.getValue() == kSendFloorDb && opCount() == opsBefore,
+                  "double-clicking automated Volume, Pan and Send back to their saved values overrides each lane without snapping back");
+            OpRequest savedVol;
+            savedVol.opType = "mixer.setVolume";
+            savedVol.payload = {{"id", 4}, {"db", -6.1}};
+            check(document->ops().submit(savedVol).ok && document->synchronise() && document->reenableAutomation(),
+                  "set saved volume to -6.1 dB and re-enable track 4 automation");
+            root.frame();
+            check(std::abs(three->volume.getValue() + 18.0) < 1e-6 && std::abs(three->pan.getValue() - 0.5) < 1e-6,
+                  "re-enabled automation follows -18 dB volume and +0.5 pan before residual edit check");
+            const auto opsBeforeResidual = opCount();
+            three->volume.setValue(-6.1, juce::sendNotificationSync);
+            three->pan.setValue(-1e-14, juce::sendNotificationSync);
+            root.frame();
+            check(document->session().overriddenLanes().contains(911) &&
+                      document->session().overriddenLanes().contains(912) &&
+                      opCount() == opsBeforeResidual,
+                  "discrete Volume/Pan edits with float or 1e-14 FMA residuals override without a redundant Undo op");
+            savedVol.payload["db"] = -64.3;
+            check(document->ops().submit(savedVol).ok && document->synchronise() && document->reenableAutomation(),
+                  "SC-825: re-enable automation above a quiet saved volume");
+            root.frame();
+            const auto beforeQuietReset = opCount();
+            three->volume.setValue(-64.3, juce::sendNotificationSync);
+            root.frame();
+            check(document->session().overriddenLanes().contains(911) &&
+                      std::abs(three->volume.getValue() + 64.3) < 1e-5 && opCount() == beforeQuietReset,
+                  "SC-825: typing the saved -64.3 dB overrides automation without writing a rounding change");
+        }
+    }
     document->release();
 }
 void multiTrackSendDrag(AppCommands &commands, const std::filesystem::path &dir) {
@@ -51194,6 +51433,39 @@ void mixerAutomationReset(AppCommands &commands, const std::filesystem::path &di
     check(reset(row->volumeMenuItems(), volume, 1) && root.automationCurrent(volume) == 0. &&
               root.command(AppCommands::Undo) && root.automationCurrent(volume) == -6.,
           "SC-555: a changed saved value resets in exactly one undoable edit");
+    // Return to Default on a statically muted track that is automated ON must return to Active, not toggle to Muted.
+    check(root.submitEdit("track.setMute", {{"id", 4}, {"muted", true}}, "Deactivate Track"),
+          "mute track 4 statically before testing Return to Default on automated-ON activator");
+    const auto *muteLane = envelopeOf(*root.current(), active).lane;
+    check(muteLane != nullptr && !muteLane->envelopes.empty(), "track 4 has an authored mute lane");
+    if (muteLane && !muteLane->envelopes.empty()) {
+        check(doc->ops().submit(automation::writePoints(
+                  muteLane->envelopes.front()->id, muteLane->id, nullptr,
+                  Payload::array({Payload{{"id", 10}, {"time", 0}, {"value", 0.0}, {"curve", 0}, {"tension", 0.0}}}))).ok &&
+                  doc->synchronise() && doc->reenableAutomation(),
+              "automate statically muted track 4 to Active (0.0)");
+        play();
+        check(row->active.getToggleState(), "track activator follows automated ON even when saved muted");
+        check(reset(row->activatorMenuItems(), active, 1) && row->active.getToggleState() &&
+                  !root.current()->findTrack(4)->muted,
+              "Return to Default on an automated-ON muted track sets Active and overrides instead of muting");
+        const auto *restored = envelopeOf(*root.current(), active).lane;
+        check(restored && !restored->envelopes.empty() &&
+                  doc->ops().submit(automation::writePoints(
+                      restored->envelopes.front()->id, restored->id, nullptr,
+                      Payload::array({Payload{{"id", 11}, {"time", 0}, {"value", 1.0}, {"curve", 0}, {"tension", 0.0}}}))).ok &&
+                  doc->synchronise() && doc->reenableAutomation(),
+              "SC-826: automate a saved active track to muted");
+        play();
+        check(!row->active.getToggleState(), "SC-826: the activator shows the automated mute");
+        const auto beforeToggle = OpJournal(doc->store()).headSeq();
+        check(root.activateTrack(4, false), "SC-826: activate the automated muted track");
+        play();
+        const auto *clicked = envelopeOf(*root.current(), active).lane;
+        check(clicked && clicked->overridden && row->active.getToggleState() &&
+                  !root.current()->findTrack(4)->muted && OpJournal(doc->store()).headSeq() == beforeToggle,
+              "SC-826: activating the track overrides its mute lane without a redundant edit");
+    }
 }
 
 void mixerShowsAutomation(AppCommands &commands, const std::filesystem::path &dir) {
