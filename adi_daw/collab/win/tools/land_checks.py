@@ -408,11 +408,24 @@ def built_no_code(rows: list[dict], files: list[str] | None, stack_top: bool) ->
                and c["conclusion"] == "SKIPPED" for c in rows)
 
 
+def skipped_pr_jobs(workflow: str, jobs: list[dict]) -> bool:
+    """Recognise a skipped plan and its skipped gate or UI matrix together."""
+    if any((j.get("conclusion") or "").upper() != "SKIPPED" for j in jobs):
+        return False
+    names = {j.get("name") or "" for j in jobs}
+    if workflow == GATE_WORKFLOW:
+        return PLAN in names and GATE in names
+    return (workflow == GUI_WORKFLOW and GUI_PLAN in names
+            and any(name.startswith(GUI_PREFIX) for name in names))
+
+
 def judge(rollup: list[dict], base: str = "main", head_sha: str = "",
-          ui_run: dict | None = None, files: list[str] | None = None):
+          ui_run: dict | None = None, files: list[str] | None = None,
+          merged: bool = False):
     """base: the pull request's base branch. head_sha: its head commit.
     ui_run: the newest dispatched Step 7 UI run on that commit, or None.
     files: every file the pull request changes, or None when that is not known.
+    merged: inspecting an already-merged pull request in a dry run.
     Returns the seven fields of the verdict line, the checks that counted, and
     the heavy legs a HEAVY verdict misses."""
     stack_top = bool(base) and base != "main"
@@ -429,6 +442,17 @@ def judge(rollup: list[dict], base: str = "main", head_sha: str = "",
                 else:
                     ui_bad.append(ui_run.get("url") or "")  # ended with no job at all
     checks = [normalise(c) for c in rollup]
+
+    if merged:
+        # On a merged pull request, pull_request: closed leaves a newer
+        # all-skipped run that would otherwise hide the run it merged on.
+        by_run: dict[tuple[str, int], list[dict]] = {}
+        for c in checks:
+            if c["run"] is not None:
+                by_run.setdefault((c["workflow"], c["run"]), []).append(c)
+        skipped_runs = {k for k, grp in by_run.items()
+                        if skipped_pr_jobs(k[0], grp)}
+        checks = [c for c in checks if c["run"] is None or (c["workflow"], c["run"]) not in skipped_runs]
 
     newest: dict[str, int] = {}
     for c in checks:
@@ -519,9 +543,10 @@ def judge(rollup: list[dict], base: str = "main", head_sha: str = "",
 
 
 def decide(rollup: list[dict], base: str = "main", head_sha: str = "",
-           ui_run: dict | None = None, files: list[str] | None = None) -> list[str]:
+           ui_run: dict | None = None, files: list[str] | None = None,
+           merged: bool = False) -> list[str]:
     """judge()'s verdict line alone."""
-    return judge(rollup, base, head_sha, ui_run, files)[0]
+    return judge(rollup, base, head_sha, ui_run, files, merged)[0]
 
 
 # ---------------------------------------------------------------------------
@@ -830,7 +855,8 @@ def main() -> int:
         return 2
     base = (data.get("baseRefName") if isinstance(data, dict) else None) or "main"
     head_sha = (data.get("headRefOid") if isinstance(data, dict) else None) or ""
-    fields, rows, missing = judge(rollup, base, head_sha, ui_run, changed_files(data))
+    merged = "--merged" in sys.argv[1:]
+    fields, rows, missing = judge(rollup, base, head_sha, ui_run, changed_files(data), merged)
     print("\t".join(fields))
     print(f"HEAD\t{head_sha}")
     for name in missing:

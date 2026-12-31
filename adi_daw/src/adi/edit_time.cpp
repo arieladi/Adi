@@ -88,13 +88,26 @@ double TimeMap::automationPhase(int timeBase, std::int64_t first, std::int64_t l
     return static_cast<double>(sample - first) / static_cast<double>(last - first);
 }
 
+double TimeMap::bpmAt(std::int64_t ticks)const {
+    if(ticks<0)throw std::runtime_error("edit ticks must be nonnegative");
+    return tempo_.bpmAt(ticks);
+}
 double TimeMap::bpmBefore(std::int64_t ticks)const {
     if(ticks<0)throw std::runtime_error("edit ticks must be nonnegative");
-    double result=tempo_.events.front().bpm;
-    for(const auto& event:tempo_.events) {
-        if(event.posTicks>=ticks)break;
-        result=event.bpm;
+    if(ticks==0)return tempo_.events.front().bpm;
+    const engine::TempoEvent* left=&tempo_.events.front();
+    for(std::size_t i=0;i<tempo_.events.size();++i) {
+        const auto& right=tempo_.events[i];
+        if(right.posTicks<ticks) {
+            left=&right;
+            continue;
+        }
+        if(right.posTicks>ticks)
+            return tempo_.bpmAt(ticks);
+        const bool ramp=(left->curve==1 || left->curve==2) && right.posTicks>left->posTicks &&
+                        left->bpm!=right.bpm;
+        return ramp?right.bpm:left->bpm;
     }
-    return result;
+    return left->bpm;
 }
 } // namespace adi::edit

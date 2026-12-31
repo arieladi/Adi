@@ -3,11 +3,14 @@
 #include "adi/warp_commands.hpp"
 #include "adi/clip_image.hpp"
 #include "adi/material_commands.hpp"
+#include "decode_test_cache.hpp"
+#include "adi/audio/decode.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/digest.hpp"
 #include "adi/edit_rows.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/history.hpp"
+#include "adi/media/blake3.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/store.hpp"
@@ -20,6 +23,8 @@
 #include <cstring>
 #include <cstdlib>
 #include <fstream>
+#include <stop_token>
+#include <utility>
 namespace {
 using namespace adi;using namespace adi::engine;constexpr std::int64_t q=textproj::kPPQ;
 int checks=0,failures=0;
@@ -32,7 +37,7 @@ struct Fixture {
         std::vector<float> input(beats ? 44100+1234 : 44100,0);
         if(beats)for(std::size_t beat=0;beat<4;++beat)input[1234+11025*beat]=1;
         {audio::WavWriter writer(temporary.path()/"source.wav",44100,1,audio::WavFormat::Float32);writer.write(input.data(),static_cast<std::uint32_t>(input.size()));writer.close();}
-        clip_edit::ImportOptions options;options.source=temporary.path()/"source.wav";options.track=1;options.clipId=7;options.mediaId=8;options.at={0,q};
+        clip_edit::ImportOptions options;options.copyIn=false;options.source=temporary.path()/"source.wav";options.track=1;options.clipId=7;options.mediaId=8;options.at={0,q};
         auto imported=clip_edit::prepareImportAudio(*store,options,48000);const auto committed=clip_edit::commitMaterial(*store,imported);
         if(!committed.ok)throw std::runtime_error(committed.error);
     }
@@ -97,6 +102,9 @@ void replaceWarpedSource() {
     if(!captured.ok || !captured.audio)return;
     if(!apply(fixture,clip_edit::prepareSetSource(store,7,captured.mediaId,captured.audio->frames,captured.audio->sampleRate,
                                                   std::move(imported)),"commit import and unequal-duration replacement as one edit"))return;
+    check(db.execAndGet("SELECT count(*) FROM media_files WHERE id=19 AND rel_path LIKE 'audio/%' "
+                        "AND abs_path_hint IS NULL").getInt() == 1 && std::filesystem::exists(file),
+          "PD-17: replacing a clip sample commits a verified copy and keeps the source");
     SQLite::Statement current(db,"SELECT warp_markers FROM audio_clips WHERE clip_id=7");
     current.executeStep();
     const auto bytes=current.getColumn(0);
@@ -691,8 +699,49 @@ void cancellationAndCaptureGuards() {
     {std::ofstream changed(f.temporary.path()/"source.wav",std::ios::binary|std::ios::app);changed<<"changed";}
     check(pending.ok && !clip_edit::commitPrepared(*f.store,pending).ok && digestProject(*f.store).text==before,"a changed source file after analysis rolls back the entire edit");
 }
+void decodeCancellation() {
+    test::TempDirectory temporary{"warp_actions", "decode-cancel"};
+    StoreError error{};
+    auto store = Store::createEmpty(temporary.path() / "song.adi", error);
+    if (!store) throw std::runtime_error(toString(error));
+    store->db().exec("INSERT INTO tracks(id,kind,name) VALUES(1,'audio','Warp'),(9,'master','Main')");
+    const auto encoded = temporary.path() / "beats-8bit.wav";
+    test::writeDecodeFixture(encoded, 48000);
+    const auto hash = media::blake3File(encoded).hex;
+    clip_edit::ImportOptions importOptions;
+    importOptions.source = encoded;
+    importOptions.track = 1;
+    importOptions.clipId = 7;
+    importOptions.mediaId = 8;
+    importOptions.at = {0, q};
+    importOptions.copyIn = false;
+    importOptions.warp = false;
+    auto imported = clip_edit::prepareImportAudio(*store, importOptions, 48000);
+    check(imported.edit.ok && clip_edit::commitMaterial(*store, imported).ok,
+          "import unwarped 8-bit WAV without populating DecodeCache");
+    const auto cached = [&] {
+        for (const auto& entry : audio::defaultDecodeCache().entries())
+            if (entry.hash == hash)
+                return true;
+        return false;
+    };
+    std::stop_source midStop;
+    int checkpoints = 0;
+    clip_edit::WarpOptions warpOptions;
+    warpOptions.analysis.tempoHint = 120;
+    warpOptions.stop = midStop.get_token();
+    clip_edit::PreparedEdit cancelled;
+    {
+        test::ScopedCheckpoint guard([&] { ++checkpoints; midStop.request_stop(); });
+        cancelled = clip_edit::prepareSetWarp(*store, 7, warpOptions, 48000);
+    }
+    check(!cancelled.ok && checkpoints == 1 && !cached(),
+          "prepareSetWarp interrupts playableFile mid-decode when stop_token fires");
+}
 }
 int main() {
+    test::TempDirectory home{"warp_actions", "home"};
+    test::useDecodeTestHome(home.path());
     try {
         actionAndHistory();
         warpFromHereClampsBounds();
@@ -714,6 +763,7 @@ int main() {
         modesAndGuards();
         futureMapRefusesRewrite();
         cancellationAndCaptureGuards();
+        decodeCancellation();
         warpAsLoopClearsExpiredSplitFade();
     } catch (const std::exception& e) {
         check(false, e.what());

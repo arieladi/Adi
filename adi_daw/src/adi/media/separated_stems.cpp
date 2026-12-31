@@ -5,6 +5,7 @@
 #include "adi/engine/snapshot.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/media/media_ops.hpp"
+#include "adi/media/owned_sample.hpp"
 #include "adi/media/publish_file.hpp"
 #include "adi/store.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -22,7 +23,7 @@
 namespace adi::media {
 namespace fs=std::filesystem;
 struct PreparedSeparation::Data {
-    struct Asset {fs::path privateFile,target;std::string hash;std::uint64_t bytes=0;};
+    struct Asset {fs::path privateFile,target;std::string hash;std::uint64_t bytes=0;bool reuse=false;};
     fs::path folder,project;
     std::string client,actorDetail,request;
     std::optional<std::int64_t> head;
@@ -160,7 +161,7 @@ PreparedSeparation prepareSeparatedStems(Store& store,const SeparationResult& re
             require(fs::is_regular_file(fs::symlink_status(path)),"stem result must be a real regular file");
             const auto bytes=fs::file_size(path);require(bytes<=options.maximumBytes-total,"stem result exceeds byte budget");total+=bytes;sizes.push_back(bytes);
         }
-        tick(options);data->folder=reserve(projectFolder(store));
+        tick(options);require(!store.projectFileMoved(),kProjectMoved);data->folder=reserve(projectFolder(store));
         for(std::size_t i=0;i<result.stems.size();++i) {
             const auto& stem=result.stems[i];const auto source=root/pathFromUtf8(stem.file);
             const auto path=data->folder/("stem-"+std::to_string(i)+".wav");copy(source,path,sizes[i],options);
@@ -182,13 +183,21 @@ PreparedSeparation prepareSeparatedStems(Store& store,const SeparationResult& re
         require(end>options.positionTicks && tempo.ticksToSeconds(end)>=endSeconds,"stem clip window would truncate source audio");
         std::map<std::string,std::int64_t> byHash;std::vector<std::int64_t> mediaIds;
         for(std::size_t i=0;i<data->assets.size();++i) {
-            const auto& asset=data->assets[i];
-            if(const auto found=byHash.find(asset.hash);found!=byHash.end()){mediaIds.push_back(found->second);continue;}
+            auto& asset=data->assets[i];
+            if(const auto found=byHash.find(asset.hash);found!=byHash.end()){
+                mediaIds.push_back(found->second);
+                asset.target.clear(); // only the first capture publishes this digest
+                continue;
+            }
             OpRequest op;const auto imported=prepareImport(store,asset.privateFile,options.stems[i].media,options.createdUtc,op);
             require(imported.ok && imported.audio && imported.audio->frames==result.frames && imported.audio->sampleRate==rate &&
                 (imported.audio->channels==1 || imported.audio->channels==2),"cannot capture native stem media");
             if(imported.existing) {
                 const auto row=mediaRow(store.db(),imported.mediaId);
+                if (const auto kept = ownedSample(projectFolder(store), row, options.stop); !kept.empty()) {
+                    asset.target = kept;
+                    asset.reuse = true;
+                }
                 require(row.at("sample_rate")==rate && row.at("frames")==result.frames && row.at("channels")==imported.audio->channels,"existing stem media has inconsistent audio metadata");
             }
             Payload paths={{"rel_path",pathUtf8(fs::relative(asset.target,projectFolder(store)))},{"abs_path_hint",nullptr},{"missing",0}};
@@ -223,16 +232,24 @@ CommitResult commitSeparatedStems(Store& store,PreparedSeparation& prepared,std:
     try {
         require(store.clientId()==data->client && store.path()==data->project && generation==data->options.documentGeneration,"stem result belongs to another document/client/generation");
         require(!store.readOnly(),"stem result project is read-only");
+        require(!store.projectFileMoved(),kProjectMoved);
         require(!extra.expectHead || *extra.expectHead==data->head,"caller head policy differs from captured stem result");
         tick(data->options);CommitOptions options;options.expectHead.emplace(data->head);
-        options.beforeCommit=[data,extra](SQLite::Database& db,std::int64_t txn,std::string& error) {
+        options.beforeCommit=[&store,data,extra](SQLite::Database& db,std::int64_t txn,std::string& error) {
             try {
+                require(!store.projectFileMoved(),kProjectMoved);
                 const auto folder=data->folder.parent_path()/"audio";
-                require(!fs::is_symlink(fs::symlink_status(folder)),"stem audio folder must not be a symlink");fs::create_directories(folder);
+                require(!fs::is_symlink(fs::symlink_status(folder)),"stem audio folder must not be a symlink");fs::create_directory(folder);
                 for(std::size_t i=0;i<data->assets.size();++i) {
                     tick(data->options);const auto& asset=data->assets[i];
                     const auto verified=blake3File(asset.privateFile,data->options.stop);
                     require(verified && verified.hex==asset.hash,"captured private stem changed before publication");
+                    if (asset.target.empty()) continue;
+                    if (asset.reuse) {
+                        require(blake3FileNoBlock(asset.target, data->options.stop).hex == asset.hash,
+                                "owned stem changed before publication");
+                        continue;
+                    }
                     const auto publication=data->folder/("publish-"+std::to_string(i)+".wav");std::error_code ignored;fs::remove(publication,ignored);
                     copy(asset.privateFile,publication,asset.bytes,data->options);
                     const auto copied=blake3File(publication,data->options.stop);

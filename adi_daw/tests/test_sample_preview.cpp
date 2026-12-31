@@ -289,6 +289,41 @@ void compressed() {
             return block.pcm[0][0] != 0.f;
         }) && block.pcm[0][0] == block.pcm[1][0], "native AAC PCM feeds both output channels for a mono file");
     }
+    // SC-391: a cut-short compressed download previews its intact waveform and audio.
+    const auto truncated = media::pathFromUtf8(ADI_PREVIEW_DECODE_FIXTURES) / "truncated.flac";
+    preview.select(truncated);
+    check(await([&] { return static_cast<bool>(preview.status().waveform); }) &&
+              preview.status().waveform->frames > 0 && preview.status().waveform->frames < frames,
+          "SC-391: truncated FLAC builds its Browser preview waveform");
+    Block cutBlock;
+    const auto drainCut = [&](bool &heardAny) {
+        return await([&] {
+            for (int i = 0; i < 128; ++i) {
+                const auto before = preview.status();
+                if (before.phase == Phase::Finished || before.phase == Phase::Failed)
+                    return true;
+                cutBlock.render(preview, 48000.);
+                for (const float v : cutBlock.pcm[0])
+                    if (v != 0.f)
+                        heardAny = true;
+                const auto after = preview.status();
+                if (after.phase == Phase::Finished || after.phase == Phase::Failed)
+                    return true;
+                if (after.position <= before.position)
+                    break;
+            }
+            const auto phase = preview.status().phase;
+            return phase == Phase::Finished || phase == Phase::Failed;
+        });
+    };
+    preview.play(truncated);
+    bool heardCut = false;
+    check(drainCut(heardCut) && heardCut && preview.status().phase == Phase::Finished && preview.status().error.empty(),
+          "SC-391: truncated FLAC plays through Browser preview and finishes cleanly");
+    preview.play(truncated, .5);
+    bool heardSeek = false;
+    check(drainCut(heardSeek) && heardSeek && preview.status().phase == Phase::Finished && preview.status().error.empty(),
+          "SC-391: seeking a truncated FLAC preview uses the decoded waveform length");
     const auto cache = appdata::pathsFor(appdata::App::Daw).cache;
     check(!std::filesystem::exists(cache / "decoded"), "compressed sample preview creates no decoded cache");
 }

@@ -45,7 +45,11 @@ std::uint64_t newDraw() noexcept {
 }
 void Pattern::apply(Tick clip, std::uint64_t voice, Tick& start, Tick& level, double amount,
                     Tick* duration, std::uint64_t draw) const {
-    if (start < -maxLength || start > maxLength || notes.empty()) return;
+    prepareHit(clip, voice, start, draw).apply(start, level, amount, duration);
+}
+PreparedHit Pattern::prepareHit(Tick clip, std::uint64_t voice, Tick start, std::uint64_t draw) const {
+    PreparedHit result;
+    if (start < -maxLength || start > maxLength || notes.empty()) return result;
     const Tick remainder = positiveMod(start, base);
     const Tick correction = remainder * 2 >= base ? base - remainder : -remainder;
     const Tick cell = positiveMod(start + correction, length);
@@ -55,18 +59,16 @@ void Pattern::apply(Tick clip, std::uint64_t voice, Tick& start, Tick& level, do
     const auto& b = right == notes.end() ? notes.front() : *right;
     const auto before = positiveMod(cell - a.start_ticks, length);
     const auto after = positiveMod(b.start_ticks - cell, length);
-    const double global = amount / 100.;
-    double delta = static_cast<double>(correction) * quantize / 100.;
+    result.correction = static_cast<double>(correction) * quantize / 100.;
     // The nearest hit measured from this Base division supplies its offset.
     // Empty divisions still receive straight quantization and Random.
     if (2 * std::min(before, after) <= base) {
         const auto& hit = before < after ? a : b;
-        delta += static_cast<double>(before < after ? -before : after) * timing / 100. * global;
-        const double target = velocity < 0 ? 128. - hit.vel_on : hit.vel_on;
-        level = std::clamp<Tick>(std::llround(std::lerp(static_cast<double>(level), target,
-                                                       std::abs(velocity) / 100. * global)), 1, 127);
+        result.timing = static_cast<double>(before < after ? -before : after) * timing / 100.;
+        result.target = velocity < 0 ? 128. - hit.vel_on : hit.vel_on;
+        result.velocity = std::abs(velocity) / 100.;
     }
-    if (random > 0 && global > 0) {
+    if (random > 0) {
         // SC-240: a 240-tick sixteenth at 960 PPQ gave ±51.3 ticks at 100%.
         // Draw each edge separately. A voice keeps its timing across graph rebuilds.
         const auto id = static_cast<std::uint64_t>(clip);
@@ -74,15 +76,26 @@ void Pattern::apply(Tick clip, std::uint64_t voice, Tick& start, Tick& level, do
                            static_cast<std::uint32_t>(voice),static_cast<std::uint32_t>(voice>>32),
                            static_cast<std::uint32_t>(draw),static_cast<std::uint32_t>(draw>>32)};
         std::minstd_rand rng(seed);
-        const double radius = static_cast<double>(base) * (51.3/240.) * random / 100. * global;
-        const auto edge = [&]() -> Tick {
-            return std::llround(delta + (2. * static_cast<double>(rng()) / std::minstd_rand::max() - 1.) * radius);
-        };
-        const auto on = edge();
+        result.radius = static_cast<double>(base) * (51.3/240.) * random / 100.;
+        const auto noise = [&]() { return 2. * static_cast<double>(rng()) / std::minstd_rand::max() - 1.; };
+        result.onNoise = noise();
+        result.offNoise = noise();
+    }
+    return result;
+}
+void PreparedHit::apply(Tick& start, Tick& level, double amount, Tick* duration) const noexcept {
+    const double global = amount / 100.;
+    const double delta = correction + timing * global;
+    if (target > 0)
+        level = std::clamp<Tick>(std::llround(std::lerp(static_cast<double>(level), target, velocity * global)), 1, 127);
+    if (radius > 0 && global > 0) {
+        const auto spread = radius * global;
+        const Tick on = std::llround(delta + onNoise * spread);
         if (duration && *duration>0 && *duration<=maxLength) {
             // Keep the two edges at least one sample apart even at 8 kHz and 999 BPM.
             constexpr Tick minimumDuration = textproj::kPPQ / 480;
-            *duration = std::max(minimumDuration, *duration + (edge()-on));
+            const Tick off = std::llround(delta + offNoise * spread);
+            *duration = std::max(minimumDuration, *duration + (off-on));
         }
         start += on;
         return;

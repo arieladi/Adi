@@ -787,6 +787,42 @@ void refusals() {
           "changed history head refuses old document capture");
 }
 
+void freezeAfterFolderMove() {
+#if !defined(_WIN32)
+    Project p;
+    const auto old = p.root.path() / "Song", moved = p.root.path() / "Moved";
+    fs::create_directory(old);
+    if (!p.store->saveAs(old / "Song.adi").ok) throw std::runtime_error("save freeze fixture");
+    Counts counts;
+    fs::rename(old, moved);
+    check(!capture(p, counts).ready() && !fs::exists(old), "freeze refuses a missing project folder");
+    fs::create_directory(old);
+    {
+        const auto late = capture(p, counts);
+        if (late.ready()) {
+            auto edit = freeze::prepareFreeze(*p.store, late, 0, 100);
+            check(!edit.ready() || !freeze::commitFreeze(*p.store, edit, 0).ok,
+                  "a new Freeze cannot attach to an unrelated replacement folder");
+        }
+    }
+    if (!fs::is_empty(old)) return;
+    fs::remove(old);
+    fs::rename(moved, old);
+    const auto audio = capture(p, counts);
+    auto prepared = freeze::prepareFreeze(*p.store, audio, 0, 100);
+    check(prepared.ready(), "a freeze prepares before the folder moves");
+    if (!prepared.ready()) return;
+    fs::rename(old, moved);
+    fs::create_directory(old);
+    check(!freeze::commitFreeze(*p.store, prepared, 0).ok && fs::is_empty(old),
+          "Freeze cannot publish to a replacement folder after a move");
+    if (fs::is_empty(old)) {
+        fs::remove(old);
+        fs::rename(moved, old);
+    }
+#endif
+}
+
 void frozenPreFxSidechain() {
     Project p;
     auto &db = p.store->db();
@@ -924,6 +960,7 @@ int main() {
         recovery();
         refusals();
         mutedMidiDoesNotForward();
+        freezeAfterFolderMove();
         warmSession();
         finalizingProgress();
         integrity();

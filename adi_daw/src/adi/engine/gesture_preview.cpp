@@ -96,7 +96,7 @@ struct GenerationLayout {
 };
 std::shared_ptr<Image> readImage(const Store& store,const Base& base,const std::set<std::int64_t>& overridden,
                                const TempoFor& tempoFor,const Snapshot* previous,
-                               const std::map<std::int64_t,std::int64_t>& auditions) {
+                               const std::map<std::int64_t,std::int64_t>& auditions, double rate) {
     std::optional<SQLite::Transaction> read;
     if(sqlite3_get_autocommit(store.db().getHandle())!=0)
         read.emplace(const_cast<SQLite::Database&>(store.db()),SQLite::TransactionBehavior::DEFERRED);
@@ -117,7 +117,7 @@ std::shared_ptr<Image> readImage(const Store& store,const Base& base,const std::
                              SnapshotBuilder::fromStore(store,overridden,false);
     auto playback=out->model;
     playback.tempo=tempoFor(playback);
-    out->clips=readClipProject(store,playback);
+    out->clips=readClipProject(store,playback,false,rate,&overridden);
     if(read) {
         read->commit();
         if(stamp && gesture::detail::storeWriteStamp(store)==stamp)out->storeStamp=stamp;
@@ -179,6 +179,33 @@ Tables topology(Tables value, const std::set<std::int64_t>& trackDelayTargets = 
         ++it;
     }
     return value;
+}
+// Call only after topology matches. That comparison already covers
+// the non-control columns of the strip, pan and summing tables, including
+// the equivalence between a missing strip and its default settings.
+Tables frozenReaderBasis(Tables tables) {
+    stripChainSwitches(tables);
+    tables.erase("mixer_strip");
+    tables.erase("mixer_pan_settings");
+    tables.erase("group_summing");
+    for (const auto* name : {"tracks", "routing"}) {
+        const auto found = tables.find(name);
+        if (found == tables.end()) continue;
+        for (auto& row : found->second) {
+            if (found->first == "tracks") {
+                row.erase("muted");
+                row.erase("soloed");
+            } else if (row.at("kind") == "send") {
+                row.erase("gain_db");
+                row.erase("pan");
+            }
+        }
+        // Removing a field can change canonical row order.
+        std::sort(found->second.begin(), found->second.end(), [](const Payload& a, const Payload& b) {
+            return adi::detail::signedInteger(a.at("id")) < adi::detail::signedInteger(b.at("id"));
+        });
+    }
+    return tables;
 }
 const std::set<std::string> scalarOps{"mixer.setVolume","mixer.setPan","mixer.setPanLeft","mixer.setPanRight",
     "mixer.setInputGain","routing.setGain","routing.setPan","group.setSummingDrive","track.setMute","track.setSolo",
@@ -466,11 +493,13 @@ struct Captured final:gesture::CapturedPresentation {
     gesture::Strategy strategy;
     bool trackDelay = false;
     std::vector<Patch> changes;
+    std::vector<gesture::TargetClaim> claims;
     std::uint64_t epoch;
     Captured(OwnerToken token,std::shared_ptr<const Image> projected,std::shared_ptr<const Image> base,
-             gesture::Strategy kind,std::vector<Patch> patch,std::uint64_t format,bool delayOnly)
+             gesture::Strategy kind,std::vector<Patch> patch,std::vector<gesture::TargetClaim> claimed,
+             std::uint64_t format,bool delayOnly)
         :owner(std::move(token)),image(std::move(projected)),committed(std::move(base)),strategy(kind),
-         trackDelay(delayOnly),changes(std::move(patch)),epoch(format){}
+         trackDelay(delayOnly),changes(std::move(patch)),claims(std::move(claimed)),epoch(format){}
 };
 struct Generation {
     std::shared_ptr<ClipPlayback> clips;
@@ -497,6 +526,7 @@ struct Active {
     gesture::Strategy strategy;
     bool trackDelay;
     std::vector<Patch> changes;
+    std::vector<gesture::TargetClaim> claims;
     std::shared_ptr<Restore> restore=std::make_shared<Restore>();
     std::unique_ptr<PublishedControls> restoreControls;
     std::shared_ptr<const Snapshot> restoreSnapshot;
@@ -504,9 +534,9 @@ struct Active {
     std::shared_ptr<Generation> previewGeneration;
     bool current=true;
     Active(const Captured& value):owner(value.owner),image(value.image),strategy(value.strategy),
-        trackDelay(value.trackDelay),changes(value.changes){}
+        trackDelay(value.trackDelay),changes(value.changes),claims(value.claims){}
     Active(const Active& value):owner(value.owner),image(value.image),strategy(value.strategy),
-        trackDelay(value.trackDelay),changes(value.changes),
+        trackDelay(value.trackDelay),changes(value.changes),claims(value.claims),
         restore(value.restore),restoreSnapshot(value.restoreSnapshot),restoreGeneration(value.restoreGeneration),
         previewGeneration(value.previewGeneration),current(value.current){}
 };
@@ -522,7 +552,7 @@ std::shared_ptr<GestureAudio> makeGestureAudio(){return std::make_shared<Audio>(
 std::shared_ptr<const GestureControls> nativeGestureControls(Session& owner) {
     auto result=std::make_shared<Controls>();
     HearingFlags hearing;hearing.soloInPlace=owner.cueSettings_.soloInPlace;
-    hearing.soloIsCue=owner.spec_.performanceState && owner.cueSettings_.cueMode;
+    hearing.soloIsCue=owner.cueSettings_.cueMode;
     hearing.referenceTrack=owner.cueSettings_.projectReferenceTrack;
     result->mixer=owner.strips_.prepareControls(owner.model_,&owner.transport_,owner.stripAutomation_,owner.spec_.delayCompensation,hearing);
     result->summing=owner.summing_.prepareControls(owner.model_);
@@ -564,7 +594,7 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
         const auto program=compileAutomation(playback,owner->spec_.sampleRate);
         const auto bound=bindStripAutomation(program,suspended);
         HearingFlags hearing;hearing.soloInPlace=committed->cue.soloInPlace;
-        hearing.soloIsCue=owner->spec_.performanceState && committed->cue.cueMode;hearing.referenceTrack=committed->cue.projectReferenceTrack;
+        hearing.soloIsCue=committed->cue.cueMode;hearing.referenceTrack=committed->cue.projectReferenceTrack;
         auto out=std::make_shared<Controls>();
         out->mixer=owner->strips_.prepareControls(model,&owner->transport_,bound,owner->spec_.delayCompensation,hearing);
         out->summing=owner->summing_.prepareControls(model);
@@ -585,18 +615,23 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
         auto* owner=engine();auto result=owner->overridden_;result.insert(owner->writingAutomation_.begin(),owner->writingAutomation_.end());
         const auto program=compileAutomation(committed->model,owner->spec_.sampleRate);
         const auto bound=bindStripAutomation(program,{});
-        for(const auto& item:owners)if(item->current)for(const auto& patch:item->changes) {
-            if(patch.operation=="routing.setGain") {
-                if(const auto found=bound->sendLaneFor.find(patch.id);found!=bound->sendLaneFor.end())result.insert(found->second);
-                continue;
+        const auto suspendEndpoint=[&](const std::string& operation,std::int64_t id) {
+            if(operation=="routing.setGain") {
+                if(const auto found=bound->sendLaneFor.find(id);found!=bound->sendLaneFor.end())result.insert(found->second);
+                return;
             }
             std::optional<StripParam> parameter;
-            if(patch.operation=="mixer.setVolume")parameter=StripParam::Volume;
-            else if(patch.operation=="mixer.setPan")parameter=StripParam::Pan;
-            else if(patch.operation=="mixer.setPanLeft")parameter=StripParam::PanLeft;
-            else if(patch.operation=="mixer.setPanRight")parameter=StripParam::PanRight;
-            else if(patch.operation=="track.setMute")parameter=StripParam::Mute;
-            if(parameter)if(const auto found=bound->laneFor.find({patch.id,*parameter});found!=bound->laneFor.end())result.insert(found->second);
+            if(operation=="mixer.setVolume")parameter=StripParam::Volume;
+            else if(operation=="mixer.setPan")parameter=StripParam::Pan;
+            else if(operation=="mixer.setPanLeft")parameter=StripParam::PanLeft;
+            else if(operation=="mixer.setPanRight")parameter=StripParam::PanRight;
+            else if(operation=="track.setMute")parameter=StripParam::Mute;
+            if(parameter)if(const auto found=bound->laneFor.find({id,*parameter});found!=bound->laneFor.end())result.insert(found->second);
+        };
+        for(const auto& item:owners)if(item->current) {
+            for(const auto& patch:item->changes)suspendEndpoint(patch.operation,patch.id);
+            for(const auto& claim:item->claims)
+                if(claim.kind==gesture::ClaimKind::ScalarEndpoint)suspendEndpoint(claim.endpoint,claim.id);
         }
         return result;
     }
@@ -609,7 +644,8 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
         return {std::move(out),annotateSnapshot(*scalarSnapshot(*committed->snapshot,model),suspended(owners))};
     }
     std::shared_ptr<Generation> generation(const std::shared_ptr<const Image>& image,
-        const std::set<std::int64_t>* committedOverrides=nullptr,bool preserveReaders=false) {
+        const std::set<std::int64_t>* committedOverrides=nullptr,bool preserveReaders=false,
+        NodePreparePolicy preparation=NodePreparePolicy::PreservePrepared) {
         auto* owner=engine();if(!owner)throw std::runtime_error("preview Session ended");
         auto out=std::make_shared<Generation>();out->image=image;
         auto playback=image->model;
@@ -625,19 +661,22 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
             out->clips = renderedGeneration ? renderedGeneration->clips : owner->clips_;
             out->midi = renderedGeneration ? renderedGeneration->midi : owner->midi_;
         }
+        auto excluded = committedOverrides ? *committedOverrides : owner->overridden_;
+        excluded.insert(owner->writingAutomation_.begin(),owner->writingAutomation_.end());
         const bool reusedReaders = out->clips && out->midi;
         if (!reusedReaders) {
             if (!owner->frozenSources_.empty() || !owner->frozenGroupChildren_.empty())
                 throw std::runtime_error("structural preview of frozen playback requires retained readers");
-            out->clips=std::make_shared<ClipPlayback>(image->clips,owner->transport_,owner->spec_.sampleRate,
+            const auto projected = reprojectClipGrooves(image->clips, playback, owner->spec_.sampleRate, excluded);
+            out->clips=std::make_shared<ClipPlayback>(projected,owner->transport_,owner->spec_.sampleRate,
                 owner->spec_.channels,owner->spec_.maxFrames,owner->spec_.progressiveDecoder, false,
                 ClipPlayback::WarpPlayback::Streaming, true);
             out->midi=std::make_shared<MidiClips>(playback,owner->transport_,owner->spec_.sampleRate,owner->midiState_,
-                                                 owner->eventPathFor(image->model, *timing),clipNoteExpressions(*image->clips),
-                                                 owner->spec_.performanceState && !owner->spec_.exporting, &clipGrooves(*image->clips));
+                                                 owner->eventPathFor(image->model, *timing),clipNoteExpressions(*projected),
+                                                 owner->spec_.performanceState && !owner->spec_.exporting, &clipGrooves(*projected),
+                                                 clipGrooveAmount(*projected));
         }
         const auto program=compileAutomation(playback,owner->spec_.sampleRate);
-        auto excluded=committedOverrides?*committedOverrides:owner->overridden_;excluded.insert(owner->writingAutomation_.begin(),owner->writingAutomation_.end());
         out->strips=bindStripAutomation(program,excluded);
         out->devices=owner->bindResolvedDeviceAutomation(program,excluded,image->model);
         out->controls=controls(image->model,excluded);
@@ -739,7 +778,7 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
         out->rebuild.monitors=options.monitors;out->rebuild.transportState=timing;
         out->rebuild.nodePreparation=NodePreparePolicy::PreservePrepared;
         auto ready=owner->graph_.prepare(image->model,options,owner->spec_.sampleRate,owner->spec_.maxFrames,
-                                        out->rebuild.transformPlan,timing,NodePreparePolicy::PreservePrepared);
+                                        out->rebuild.transformPlan,timing,preparation);
         if(!ready.ok())throw std::runtime_error(ready.error);
         out->ready=std::move(ready.graph);return out;
     }
@@ -774,7 +813,7 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
                     PresentationStatus{PresentationState::Pending,"earlier device delivery or capture is pending",{}};
             }
             const auto previous=project()->committed();
-            auto next=readImage(store,base,owner->overridden_,tempoRule(owner),previous.get(),owner->auditionedTakeLanes_);
+            auto next=readImage(store,base,owner->overridden_,tempoRule(owner),previous.get(),owner->auditionedTakeLanes_,owner->spec_.sampleRate);
             // The document and the coordinator can see the same key transaction
             // on different ticks. Publish it once, keeping the running readers.
             if (active.empty()) {
@@ -801,12 +840,17 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
                 return {};
             }
             const bool topologyChanged=committed && encodeTables(topology(committed->tables))!=encodeTables(topology(next->tables));
-            // With a frozen track no base generation is staged below, so nothing would carry new
-            // transport settings (the metronome, its level and sound, the loop brace) to the
-            // audio's TimingView: the click stayed as it was until another edit. Refresh instead.
+            // Frozen playback retains its readers. Controls alone cannot carry
+            // new clips, automation, key gains or timing into those readers.
+            const bool needsInputGain = std::any_of(next->model.strips.begin(), next->model.strips.end(),
+                [owner](const rows::MixerStrip& strip) {
+                    return strip.inputGainDb != 0.0 && !owner->inputGains_.contains(strip.trackId);
+                });
             const bool frozen=!owner->frozenSources_.empty() || !owner->frozenGroupChildren_.empty();
             const bool frozenTransportChanged=frozen && owner->transportSettings_!=next->transport;
-            if(topologyChanged || owner->cueSettings_!=next->cue || frozenTransportChanged) {
+            if(topologyChanged || needsInputGain || owner->cueSettings_!=next->cue || frozenTransportChanged ||
+               (frozen && committed && committed->bytes != next->bytes &&
+                frozenReaderBasis(committed->tables) != frozenReaderBasis(next->tables))) {
                 // Foreign topology is ordinary committed work, never a scratch
                 // preview. Withdraw overlays, refresh the real Session, and
                 // retain every gesture as suspended against the new base.
@@ -854,6 +898,7 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
                 preserveReaders = before == after;
             }
             auto nextOverrides=manualOverrides(owner->model_,next->model,owner->overridden_,owner->writingAutomation_,owner->spec_.sampleRate);
+            detectGrooveOverride(owner->clipProject_.get(), next->clips.get(), owner->writingAutomation_, nextOverrides);
             next->snapshot=annotateSnapshot(*next->snapshot,nextOverrides);next->overrides=nextOverrides;
             const auto old=committed;committed=next;
             std::shared_ptr<Generation> baseGeneration;
@@ -866,6 +911,9 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
             // A foreign clip/tempo/automation edit also has to become audible
             // while a scalar gesture is suspended. Stage the full base once.
             try {
+                auto excludedOverrides=nextOverrides;
+                excludedOverrides.insert(owner->writingAutomation_.begin(),owner->writingAutomation_.end());
+                next->clips=reprojectClipGrooves(next->clips,nextPlayback,owner->spec_.sampleRate,excludedOverrides);
                 if(!onlyChainSwitches && !frozen)baseGeneration=generation(next,&nextOverrides,preserveReaders);
                 baseControls=std::make_unique<PublishedControls>();
                 if(!baseGeneration) {baseControls->value=controls(next->model,nextOverrides);baseControls->generation=owner->gestureAudio_->currentGeneration();}
@@ -888,15 +936,17 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
         } catch(const std::exception& error){return refused(error.what());}
     }
     gesture::CaptureResult capture(const Store& store,const Base& base,const OwnerToken& token,gesture::Strategy strategy,
-                                   std::span<const OpRequest> requests,const OpPresentationImageGuard* verifiedImage) {
+                                   std::span<const OpRequest> requests,const OpPresentationImageGuard* verifiedImage,
+                                   std::span<const gesture::TargetClaim> claims={}) {
         auto* owner=engine();if(!owner || !project())return {failed(Error::SourceLost,"preview endpoint ended"),{}, {}};
         if(!committed || !sameBase(committed->base,base))return {failed(Error::StaleBase,"preview committed base is stale"),{}, {}};
         try {
             auto changes=patches(requests,strategy);
+            std::vector<gesture::TargetClaim> claimed(claims.begin(),claims.end());
             if(verifiedImage && strategy==gesture::Strategy::LiveValues && verifiedImage->image==committed->viewBytes &&
                std::all_of(changes.begin(),changes.end(),[](const Patch& change){return change.operation=="mixer.setVolume";})) {
                 if(auto image=faderImage(store,*committed,changes)) {
-                    auto value=std::make_unique<Captured>(token,image,committed,strategy,std::move(changes),owner->runtimeEpoch_,false);
+                    auto value=std::make_unique<Captured>(token,image,committed,strategy,std::move(changes),std::move(claimed),owner->runtimeEpoch_,false);
                     image->snapshot=annotateSnapshot(*image->snapshot,suspended({std::make_shared<Active>(*value)}));
                     return {{},image->snapshot,std::move(value),OpPresentationImageGuard{committed->viewBytes}};
                 }
@@ -917,7 +967,7 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
                 if(change.operation=="group.setSummingDrive" && !owner->summing_.bussOf(change.id))
                     return {failed(Error::UnsupportedPreview,"drive preview requires an existing native summing buss"),{}, {}};
             }
-            auto image=readImage(store,base,owner->overridden_,tempoRule(owner),committed->snapshot.get(),owner->auditionedTakeLanes_);
+            auto image=readImage(store,base,owner->overridden_,tempoRule(owner),committed->snapshot.get(),owner->auditionedTakeLanes_,owner->spec_.sampleRate);
             if(encodeTables(topology(image->tables, trackDelayTargets))!=
                encodeTables(topology(committed->tables, trackDelayTargets)))
                 return {failed(Error::UnsupportedPreview,"preview changes native topology, device material, width or latency"),{}, {}};
@@ -925,7 +975,7 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
             const bool unchangedReaders = requests.empty() && std::none_of(active.begin(), active.end(),
                 [&](const auto& entry) { return !entry->trackDelay && entry->owner.sameOwner(token); });
             const bool delayOnly = !trackDelayTargets.empty() || unchangedReaders;
-            auto value=std::make_unique<Captured>(token,image,committed,strategy,std::move(changes),owner->runtimeEpoch_,delayOnly);
+            auto value=std::make_unique<Captured>(token,image,committed,strategy,std::move(changes),std::move(claimed),owner->runtimeEpoch_,delayOnly);
             if(strategy==gesture::Strategy::LiveValues)image->snapshot=annotateSnapshot(*image->snapshot,suspended({std::make_shared<Active>(*value)}));
             return {{},image->snapshot,std::move(value),OpPresentationImageGuard{committed->viewBytes}};
         } catch(const std::exception& error){return {failed(Error::UnsupportedPreview,error.what()),{}, {}};}
@@ -1003,6 +1053,8 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
                 auto composed=compose(next);nextControls=std::move(composed.first);nextSnapshot=std::move(composed.second);
             }
             if(entry->strategy!=gesture::Strategy::Structural)std::static_pointer_cast<Audio>(owner->gestureAudio_)->publish(nextControls);
+            if (entry->current && entry->strategy == gesture::Strategy::Structural && !entry->restoreGeneration)
+                entry->restoreGeneration = generation(committed, nullptr, entry->trackDelay);
             if(entry->current && entry->restoreGeneration && entry->restoreGeneration->ready &&
                !owner->graph_.publish(*entry->restoreGeneration->ready)) {
                 entry->restore->result=PresentationState::Pending;entry->restore->diagnostic=owner->graph_.error();
@@ -1029,21 +1081,25 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
         auto* owner=engine();if(!owner || !project())return {PresentationState::Detached,"preview endpoint ended after durable commit",{}};
         try {
             const bool cleared=owner->applyLaunchedClipAutomationOverrides(false);
-            auto actual=readImage(store,base,owner->overridden_,tempoRule(owner),committed->snapshot.get(),owner->auditionedTakeLanes_);
+            auto actual=readImage(store,base,owner->overridden_,tempoRule(owner),committed->snapshot.get(),owner->auditionedTakeLanes_,owner->spec_.sampleRate);
             const auto entry=*at;
             const bool matching=entry->image->faderOnly ? sameFaderImage(*entry->image,*committed,*actual)
                                                          : entry->image->bytes==actual->bytes;
-            if(cleared || !matching || entry->image->cue!=actual->cue || entry->image->transport!=actual->transport) {
+            if(!entry->current || cleared || !matching || entry->image->cue!=actual->cue || entry->image->transport!=actual->transport) {
                 const auto status=adopt(store,base,&receipt);
                 if(status.state!=PresentationState::Current)return status;
                 return clear(token);
             }
             auto nextOverrides=manualOverrides(owner->model_,actual->model,owner->overridden_,owner->writingAutomation_,owner->spec_.sampleRate);
+            detectGrooveOverride(owner->clipProject_.get(), actual->clips.get(), owner->writingAutomation_, nextOverrides);
             actual->snapshot=annotateSnapshot(*actual->snapshot,nextOverrides);actual->overrides=nextOverrides;
             rows::Model nextModel=actual->model,nextPlayback=actual->model;
             DeviceLayout nextLayout(nextModel);
             auto rackBasis = owner->racks_.empty() ? std::vector<std::uint8_t>{} : rackControlBasis(actual->tables);
             nextPlayback.tempo=owner->playbackTempo(nextPlayback);
+            auto excludedOverrides=nextOverrides;
+            excludedOverrides.insert(owner->writingAutomation_.begin(),owner->writingAutomation_.end());
+            actual->clips=reprojectClipGrooves(actual->clips,nextPlayback,owner->spec_.sampleRate,excludedOverrides);
             committed=actual;owner->model_=std::move(nextModel);owner->playbackModel_=std::move(nextPlayback);
             owner->deviceLayout_.emplace(std::move(nextLayout));
             owner->rackControlBasis_ = std::move(rackBasis);
@@ -1057,22 +1113,99 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
             return {};
         } catch(const std::exception& error){return {PresentationState::Pending,error.what(),{}};}
     }
-    bool rebuild() {
+    bool rebuild(bool restoreFormat) {
         auto* owner=engine();if(!owner || !committed)return false;
         try {
-            auto basis=committed;
-            for(const auto& entry:active)if(entry->current && entry->strategy==gesture::Strategy::Structural)basis=entry->image;
-            auto staged=generation(basis);
-            std::unique_ptr<PublishedControls> overlay;
-            if(std::none_of(active.begin(),active.end(),[](const auto& entry){return entry->strategy==gesture::Strategy::Structural;})) {
-                auto value=compose(active);overlay=std::move(value.first);overlay->generation=staged->tag;
-                // A tag for an unpublished graph is inert in the old graph.
-                std::static_pointer_cast<Audio>(owner->gestureAudio_)->publish(overlay);
+            const auto* previous = dynamic_cast<const Session::TimingView*>(
+                owner->devices_.rebuildSpec().transportState.get());
+            const bool deviceChanged = !previous || previous->spec.sampleRate != owner->spec_.sampleRate ||
+                previous->spec.maxFrames != owner->spec_.maxFrames || previous->spec.channels != owner->spec_.channels;
+            const bool formatChanged = restoreFormat || deviceChanged || previous->spec.precision != owner->spec_.precision;
+            if (deviceChanged) owner->strips_.setFormat(owner->spec_.channels, owner->spec_.maxFrames);
+            const bool frozen = !owner->frozenSources_.empty() || !owner->frozenGroupChildren_.empty();
+            // A structural preview is exclusive. Its cancel graph belongs to
+            // the same host configuration and node revisions as its preview.
+            const auto structural = !active.empty() && active.front()->strategy == gesture::Strategy::Structural
+                ? active.front() : nullptr;
+            if (frozen && deviceChanged) {
+                refreshing = true;
+                bool rebuilt = false;
+                try { rebuilt = owner->rebuild(); } catch (...) { refreshing = false; throw; }
+                refreshing = false;
+                if (!rebuilt) return false;
+                if (owner->clipProject_ != committed->clips) {
+                    auto image = std::make_shared<Image>(*committed);
+                    image->clips = owner->clipProject_;
+                    committed = std::move(image);
+                }
+                renderedGeneration.reset();
+                if (!structural) {
+                    auto value = compose(active);
+                    value.first->generation = owner->gestureAudio_->currentGeneration();
+                    std::static_pointer_cast<Audio>(owner->gestureAudio_)->publish(value.first);
+                } else {
+                    for (auto& entry : active) {
+                        entry->current = false;
+                        entry->previewGeneration.reset();
+                        entry->restoreGeneration.reset();
+                    }
+                    if (auto* target = project()) target->showCommitted();
+                }
+                return true;
             }
-            if(!owner->graph_.publish(*staged->ready)) {owner->error_=owner->graph_.error();return false;}
+            const bool preview = structural && structural->current &&
+                (!structural->trackDelay || owner->spec_.delayCompensation);
+            auto grooveExclusions=owner->overridden_;
+            grooveExclusions.insert(owner->writingAutomation_.begin(),owner->writingAutomation_.end());
+            auto nextClipProject=reprojectClipGrooves(owner->clipProject_,owner->playbackModel_,owner->spec_.sampleRate,grooveExclusions);
+            // A generation may be built from a structural preview. Keep the
+            // committed projection separate and publish it only on success.
+            auto nextCommitted=committed;
+            if (nextClipProject != committed->clips) {
+                auto image=std::make_shared<Image>(*committed);
+                image->clips=nextClipProject;
+                nextCommitted=std::move(image);
+            }
+            const bool keepReaders = frozen ||
+                (structural && structural->trackDelay && nextClipProject == committed->clips);
+            auto staged = generation(preview ? structural->image : nextCommitted, nullptr, keepReaders,
+                formatChanged ? NodePreparePolicy::PrepareAll : NodePreparePolicy::PreservePrepared);
+            std::shared_ptr<Generation> restored;
+            if (structural && structural->current && !deviceChanged)
+                restored = generation(nextCommitted, nullptr, keepReaders);
+            if (!structural) {
+                auto value = compose(active);
+                value.first->generation = staged->tag;
+                // A tag for an unpublished graph is inert in the old graph.
+                std::static_pointer_cast<Audio>(owner->gestureAudio_)->publish(value.first);
+            }
+            if (!owner->graph_.publish(*staged->ready)) { owner->error_=owner->graph_.error(); return false; }
+            owner->live_ = true;
             owner->gestureAudio_->publishedGeneration(staged->tag);
             owner->stripAutomation_=staged->strips;owner->deviceAutomation_=staged->devices;
-            owner->devices_.attachHost(owner->graph_,std::move(staged->rebuild));renderedGeneration=std::move(staged);
+            committed=std::move(nextCommitted);
+            owner->clipProject_=std::move(nextClipProject);
+            owner->devices_.attachHost(owner->graph_,std::move(staged->rebuild));renderedGeneration=staged;
+            if (structural && structural->current) {
+                structural->previewGeneration = staged;
+                structural->restoreGeneration = std::move(restored);
+                // Publishing a device format change advances the host's
+                // format epoch. Prepare Cancel in that epoch, retry in clear
+                // if the owner cannot allocate its graph just now.
+                if (deviceChanged) {
+                    try { structural->restoreGeneration = generation(committed, nullptr, keepReaders); }
+                    catch (const std::exception&) {}
+                }
+            }
+            if (deviceChanged)
+                (void)owner->mainLoudness_.prepare(owner->spec_.sampleRate, owner->spec_.channels);
+            try {
+                owner->presentationPending_ = !owner->cueMonitor_.publish(owner->cueSettings_, owner->spec_.sampleRate,
+                    owner->spec_.maxFrames, owner->spec_.channels, owner->spec_.performanceState, owner->graph_.currentGraph());
+                owner->attachTaps();
+            } catch (const std::exception&) {
+                owner->presentationPending_ = true;
+            }
             owner->error_.clear();return true;
         } catch(const std::exception& error){owner->error_=error.what();return false;}
     }
@@ -1098,9 +1231,9 @@ std::optional<bool> refreshGestureRuntime(const std::shared_ptr<GestureRuntime>&
     const auto status=runtime->adopt(store,{source,History(const_cast<Store&>(store)).head(),source.sequence()},nullptr);
     return status.state==PresentationState::Current || status.state==PresentationState::Pending;
 }
-std::optional<bool> rebuildGestureRuntime(const std::shared_ptr<GestureRuntime>& runtime) {
+std::optional<bool> rebuildGestureRuntime(const std::shared_ptr<GestureRuntime>& runtime, bool restoreFormat) {
     if(!runtime || runtime->refreshing || runtime->active.empty())return std::nullopt;
-    return runtime->rebuild();
+    return runtime->rebuild(restoreFormat);
 }
 ClipPlayback* gestureClips(const std::shared_ptr<GestureRuntime>& runtime) noexcept {
     return runtime && runtime->renderedGeneration ? runtime->renderedGeneration->clips.get():nullptr;
@@ -1138,6 +1271,10 @@ CaptureResult EnginePresentation::capture(const Store& store,const Base& base,co
     std::span<const OpRequest> requests){return data_->runtime->capture(store,base,owner,strategy,requests,nullptr);}
 CaptureResult EnginePresentation::captureVerified(const Store& store,const Base& base,const OwnerToken& owner,Strategy strategy,
     std::span<const OpRequest> requests,const OpPresentationImageGuard& verifiedImage){return data_->runtime->capture(store,base,owner,strategy,requests,&verifiedImage);}
+CaptureResult EnginePresentation::captureWithClaims(const Store& store,const Base& base,const OwnerToken& owner,Strategy strategy,
+    std::span<const OpRequest> requests,std::span<const TargetClaim> claims){return data_->runtime->capture(store,base,owner,strategy,requests,nullptr,claims);}
+CaptureResult EnginePresentation::captureVerifiedWithClaims(const Store& store,const Base& base,const OwnerToken& owner,Strategy strategy,
+    std::span<const OpRequest> requests,const OpPresentationImageGuard& verifiedImage,std::span<const TargetClaim> claims){return data_->runtime->capture(store,base,owner,strategy,requests,&verifiedImage,claims);}
 PrepareResult EnginePresentation::prepare(std::unique_ptr<const CapturedPresentation> value){return data_->runtime->prepare(std::move(value));}
 PresentationStatus EnginePresentation::publish(std::unique_ptr<PreparedPresentation> value){return data_->runtime->publish(std::move(value));}
 PresentationStatus EnginePresentation::promote(const Store& store,const Base& base,const OwnerToken& owner,const AppliedBatch& receipt){return data_->runtime->promote(store,base,owner,receipt);}

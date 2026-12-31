@@ -177,8 +177,8 @@ void parametersAndState() {
         const auto* descriptor=d->paramAt(i);
         const auto& id=descriptor->id;
         const bool configuration=id=="1"||id=="2"||id=="7"||id=="8"||id=="19"||id=="73";
-        check(descriptor->automatable!=configuration&&descriptor->configurable==configuration,
-              "latency/shape controls are owner configuration; ordinary audio controls retain automation");
+        check(descriptor->automatable==(!configuration && id!="12") && descriptor->configurable==configuration,
+              "only ordinary audio controls accept automation, and only shape controls accept configuration");
     }
     check(!d->setParam("20",device::ParamValue::fromNormalized(1)),"limiter-only provider never exposes a fake Clip stage");
     check(d->getParam("1").real==0,"Transparent default");
@@ -225,6 +225,72 @@ public:
     }
     mix::limit_chain::Settings last;int prepares=0,blocks=0,restores=0;bool busy=false;
 };
+void listeningControls() {
+    rows::PluginRef ref;
+    ref.format="internal";ref.uid="org.adidaw.mix.limiter";ref.name="Limiter";
+    engine::DeviceRequest request;request.ref=&ref;request.channels=2;
+    auto backend=std::make_unique<RecordingBackend>();
+    auto* recording=backend.get();
+    std::string error;
+    auto chain=device::makeMixFunction(request,error,std::move(backend));
+    check(chain!=nullptr,"load the full chain for audition");
+    if(!chain)return;
+    const auto* gain=chain->paramAt(11);
+    check(gain && gain->automatable && !chain->listeningOnlyParam("11"),
+          "Gain Compensation is an authored automatable control");
+    check(chain->setParam("11",device::ParamValue::fromNormalized(1)), "turn on Gain Compensation");
+    const auto before=chain->saveState("state");
+    auto old=Payload::from_cbor(before);
+    namespace clip=mix::clip;
+    const auto solo=21+static_cast<int>(clip::solo);
+    for (const int index : {12,21+static_cast<int>(clip::delta),solo,solo+1,solo+2,solo+3}) {
+        const auto key=std::to_string(index);
+        const device::ParamDescriptor* declaration=nullptr;
+        for(std::int32_t i=0;i<chain->paramCount();++i)
+            if(chain->paramAt(i)->id==key) declaration=chain->paramAt(i);
+        check(declaration && !declaration->automatable && !declaration->configurable &&
+              chain->listeningOnlyParam(key), "listening switch cannot be automated or mapped");
+        check(chain->setParam(key,device::ParamValue::fromNormalized(1)), "live listening switch works");
+        old["params"][key]=1.0;
+    }
+    check(chain->saveState("state")==before,"listening switches do not change saved state");
+    const auto heard=[&](bool on) {
+        const auto& s=recording->last;
+        if(s.limiter.audition!=on || (s.clip[clip::delta]!=0)!=on)return false;
+        for(std::size_t i=0;i<4;++i)
+            if((s.clip[clip::solo+i]!=0)!=on)return false;
+        return true;
+    };
+    std::array<std::vector<float>,2> audio{std::vector<float>(64),std::vector<float>(64)};
+    chain->prepare(48000,64);
+    process(*chain,audio,0,64,1);
+    check(heard(true),"Clip and Limiter audition reach the live processor");
+    process(*chain,audio,0,64,2,{},true);
+    check(heard(false),"export excludes the live listening switches");
+    check(recording->last.limiter.unity,"export keeps Gain Compensation");
+    chain->setOffline(true);
+    process(*chain,audio,0,64,3);
+    check(heard(false),"offline capture excludes audition even without export quality");
+    check(recording->last.limiter.unity,"offline rendering keeps Gain Compensation");
+    chain->setOffline(false);
+    process(*chain,audio,0,64,4);
+    check(heard(true),"returning to live playback restores the audition");
+    chain->release();
+    check(chain->loadState("state",Payload::to_cbor(old)) && chain->saveState("state")==before &&
+              chain->getParam("12").normalized==0,"legacy state cannot turn on audition on recall");
+    check(chain->getParam("11").normalized==1,"saved state recalls Gain Compensation");
+    check(chain->loadState("state",before), "reset before testing the automation stream");
+    chain->prepare(48000,64);
+    engine::Event event{};
+    event.type=engine::EventType::ParamValue;event.paramId=12;event.value=1;
+    process(*chain,audio,0,64,5,{&event,1});
+    check(heard(false),"a legacy automation point cannot reactivate audition");
+    event.paramId=11;
+    event.value=0;
+    process(*chain,audio,0,64,6,{&event,1});
+    check(!recording->last.limiter.unity,"automation can disable Gain Compensation");
+    chain->release();
+}
 void capabilitiesAndPolicy() {
     auto pure=make();if(!pure)return;
     pure->setParam("19",device::ParamValue::fromNormalized(0));
@@ -570,6 +636,7 @@ void duplicatePrepareKeepsLimiterState() {
 }
 int main() {
     exactAdapter();loudnessDemand();loudnessMaximaFollowPublishedReadings();parametersAndState();capabilitiesAndPolicy();layouts();exportConfigurationAutomation();latencyHandoff();disableAtLatencyOffer();
+    listeningControls();
     duplicatePrepareKeepsLimiterState();
     std::printf("mix limiter: %d checks, %d failures\n",checks,failures);return failures?1:0;
 }

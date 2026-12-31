@@ -16,6 +16,7 @@
 #include "adi/store.hpp"
 #include "adi/textproj.hpp"
 #include "session_schema_fixture.hpp"
+#include "groove_fixture.hpp"
 #include "temp_directory.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -554,6 +555,48 @@ void prepareMidiProbe(Project& project, float tuningCents) {
             "store a native note crossing the capture exit");
 }
 
+void grooveCapture() {
+    Project project;
+    prepareMidiProbe(project,0.f);
+    auto& db = project.db();
+    test::applyGrooves(db);
+    NoteRecord hit{};
+    hit.start_ticks = tick(25);
+    hit.dur_ticks = tick(10);
+    hit.note_id = 1;
+    hit.vel_on = 44;
+    hit.key = 36;
+    hit.probability = 10000;
+    const auto data = writeStream<NoteRecord>(FourCC::Notes,std::array{hit});
+    SQLite::Statement pattern(db,"INSERT INTO groove_pool(id,name,length_ticks,base_ticks,velocity,data) "
+                                 "VALUES(1,'Late',?,?,100,?)");
+    pattern.bind(1,tick(40));
+    pattern.bind(2,tick(20));
+    pattern.bind(3,data.data(),static_cast<int>(data.size()));
+    pattern.exec();
+    db.exec("INSERT INTO clip_grooves VALUES(51,1); INSERT INTO groove_global VALUES(1,0);"
+            "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,value_domain,unit,min_value,max_value) "
+            "VALUES(1,'track',99,'grooveAmount','real','%',0,130)");
+    const std::array<AutomationPoint,3> points{{{0,0.,0,1,0,0,1},{tick(75),100.,0,1,0,0,2},
+                                               {tick(80),0.,0,1,0,0,3}}};
+    require(project.store->putAutomationData(1,std::nullopt,writeStream<AutomationPoint>(
+        FourCC::Automation,points,1,StreamFlags::SortedByTime)),"store recorded Main groove lane");
+    const auto source = project.freeze();
+    std::array<LaunchTransition,8> edges{};
+    LaunchCaptureBuffer tape(edges);
+    const auto heard = renderMidi(*project.store,&tape);
+    require(heard.size()==2 && heard.front().sample==80 && heard.front().type==EventType::NoteOn &&
+            heard.front().value==44./127 && heard.back().sample==730 && heard.back().type==EventType::NoteOff,
+            "a recorded launch uses the original song attack for timing and velocity, then stops once");
+    const auto plan = planLaunchCapture(tape,{0,0},{809,tick(809)},{});
+    const auto edit = prepareSessionPerformance(*project.store,source,plan,48000);
+    if (!edit.ok) throw std::runtime_error(edit.error);
+    const auto committed = clip_edit::commitPrepared(*project.store,edit);
+    if (!committed.ok) throw std::runtime_error(committed.error);
+    require(renderMidi(*project.store,nullptr)==heard,
+            "the recorded Arrangement keeps the grooved attack, velocity and truncated release");
+}
+
 void expressionCapture(Curve shape) {
     Project project;
     prepareMidiProbe(project, 31.25f);
@@ -847,6 +890,7 @@ void multipleHeldControllersCapture() {
 int main() {
     try {
         captureAndReopen();
+        grooveCapture();
         performanceEnvelopes(false);
         performanceEnvelopes(true);
         tempoEnvelope(true);

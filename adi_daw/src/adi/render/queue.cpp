@@ -255,9 +255,9 @@ void validate(const Job& j) {
     if (j.collision != Collision::Fail && j.collision != Collision::Increment && j.collision != Collision::Replace)
         throw std::invalid_argument("unsupported export collision policy");
     if (!j.regionId && (j.beginSample < 0 || j.endSample <= j.beginSample)) throw std::invalid_argument("export range must be nonempty and nonnegative");
-    if (!std::isfinite(j.session.sampleRate) || j.session.sampleRate < 8000 || j.session.sampleRate > 768000 ||
+    if (!std::isfinite(j.session.sampleRate) || j.session.sampleRate < 44100 || j.session.sampleRate > 768000 ||
         std::floor(j.session.sampleRate) != j.session.sampleRate)
-        throw std::invalid_argument("export sample rate must be an integer from 8000 through 768000");
+        throw std::invalid_argument("export sample rate must be an integer from 44100 through 768000");
     if (j.session.channels < 1 || j.session.channels > 64 || j.session.maxFrames < 1 || j.session.maxFrames > 4096)
         throw std::invalid_argument("export needs 1..64 channels and 1..4096 frames per block");
     if (j.session.precision != engine::Precision::Float32 && j.session.precision != engine::Precision::Float64)
@@ -270,8 +270,8 @@ void validate(const Job& j) {
     if (j.encoding.dither != audio::WavDither::None && j.encoding.dither != audio::WavDither::Triangular && j.encoding.dither != audio::WavDither::Rectangular)
         throw std::invalid_argument("unsupported export dither");
     if (j.container == PcmContainer::Flac) {
-        if (j.session.channels > 8 || j.encoding.format == audio::WavFormat::Float32)
-            throw std::invalid_argument("FLAC requires 16 or 24 bit audio and at most eight channels.");
+        if (j.session.channels > 8 || j.encoding.format == audio::WavFormat::Float32 || j.session.sampleRate > 655350)
+            throw std::invalid_argument("FLAC requires 16 or 24 bit audio, at most eight channels and at most 655350 Hz.");
         if (!flacExportAvailable()) throw std::runtime_error("FLAC export requires the pinned libFLAC build");
     }
     if (j.container == PcmContainer::Mp3) {
@@ -1386,6 +1386,7 @@ void sweepPinnedCopies(const fs::path& folder) noexcept {
 } // namespace
 
 std::shared_ptr<const PinnedProject> PinnedProject::capture(Store& live) {
+    if (live.projectFileMoved()) throw std::runtime_error(kProjectMoved);
     const auto folder = media::projectFolder(live);
     sweepPinnedCopies(folder);
     static std::atomic<std::uint64_t> sequence{0};

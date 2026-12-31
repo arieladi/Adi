@@ -5,6 +5,9 @@
 #include "adi/media/blake3.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
+#include "adi/media/owned_sample.hpp"
+#include "adi/media/published_rollback.hpp"
+#include "adi/audio/io_audit.hpp"
 #include "adi/store.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <array>
@@ -21,7 +24,7 @@ struct StemImport::Data {
     struct Asset {
         fs::path privateFile, target;
         std::string hash;
-        bool published = false;
+        bool reuse = false;
     };
     fs::path folder;
     std::string identity;
@@ -106,6 +109,7 @@ bool StemImport::ready() const noexcept {
     return data_ && !data_->committed && error_.empty();
 }
 StemImport prepareStemImport(Store &store, const fs::path &input, const StemImportOptions &options) {
+    if (audio::onAudioThread) return {};
     StemImport prepared;
     try {
         if (store.readOnly())
@@ -126,6 +130,8 @@ StemImport prepareStemImport(Store &store, const fs::path &input, const StemImpo
         const auto hash = blake3File(source, options.stop);
         if (!hash)
             throw std::runtime_error("cannot hash NI container");
+        if (store.projectFileMoved())
+            throw std::runtime_error(kProjectMoved);
         data->folder = reserve(projectFolder(store));
         const auto captured = data->folder / "original.stem.mp4";
         copyAsset(source, captured, [&] { tick(options); });
@@ -175,10 +181,12 @@ StemImport prepareStemImport(Store &store, const fs::path &input, const StemImpo
                 parent.getColumn(1).getInt() != 0)
                 throw std::runtime_error("NI import parent is missing, locked or not a group");
         }
+        if (store.projectFileMoved())
+            throw std::runtime_error(kProjectMoved);
         const auto audioFolder = projectFolder(store) / "audio";
         if (fs::is_symlink(fs::symlink_status(audioFolder)))
             throw std::runtime_error("NI import audio folder must not be a symlink");
-        fs::create_directories(audioFolder);
+        fs::create_directory(audioFolder);
         std::map<std::string, std::int64_t> byHash;
         std::vector<std::int64_t> mediaIds;
         for (std::size_t i = 0; i < sources.size(); ++i) {
@@ -200,7 +208,11 @@ StemImport prepareStemImport(Store &store, const fs::path &input, const StemImpo
                  imported.audio->frames != static_cast<std::int64_t>(movie.tracks[0].frames) ||
                  imported.audio->sampleRate != movie.tracks[0].sampleRate || imported.audio->channels != 2))
                 throw std::runtime_error("decoded NI stem dimensions changed");
-            const auto target = audioFolder / ("stems-" + content.hex + (i ? ".wav" : ".stem.mp4"));
+            const auto kept = imported.existing
+                ? ownedSample(projectFolder(store), mediaRow(store.db(), imported.mediaId), options.stop)
+                : fs::path{};
+            const auto target = kept.empty() ? audioFolder / ("stems-" + content.hex + (i ? ".wav" : ".stem.mp4"))
+                                             : kept;
             Payload paths = {{"rel_path", pathUtf8(fs::relative(target, projectFolder(store)))},
                              {"abs_path_hint", nullptr},
                              {"missing", 0}};
@@ -217,7 +229,7 @@ StemImport prepareStemImport(Store &store, const fs::path &input, const StemImpo
             op.label = "Import NI Stems";
             op.actor = Actor::Import;
             data->requests.push_back(std::move(op));
-            data->assets.push_back({path, target, content.hex, false});
+            data->assets.push_back({path, target, content.hex, !kept.empty()});
             byHash.emplace(content.hex, imported.mediaId);
             mediaIds.push_back(imported.mediaId);
         }
@@ -259,6 +271,7 @@ StemImport prepareStemImport(Store &store, const fs::path &input, const StemImpo
 }
 CommitResult commitStemImport(Store &store, StemImport &prepared, std::uint64_t generation, Actor actor,
                               const CommitOptions &extra) {
+    if (audio::onAudioThread) return {};
     CommitResult refused;
     auto data = prepared.data_;
     if (!prepared.ready()) {
@@ -271,10 +284,19 @@ CommitResult commitStemImport(Store &store, StemImport &prepared, std::uint64_t 
             refused.error = "NI import belongs to a different document generation/project";
             return refused;
         }
+        if (store.projectFileMoved()) {
+            refused.error = kProjectMoved;
+            return refused;
+        }
         tick(data->options);
         CommitOptions options;
         options.expectHead.emplace(data->head);
-        options.beforeCommit = [data, extra](SQLite::Database &db, std::int64_t txn, std::string &error) {
+        detail::PublishedRollback owned;
+        options.beforeCommit = [&store, data, extra, &owned](SQLite::Database &db, std::int64_t txn, std::string &error) {
+            if (store.projectFileMoved()) {
+                error = kProjectMoved;
+                return false;
+            }
             for (auto &asset : data->assets) {
                 cancel(data->options);
                 if (!fs::is_directory(fs::symlink_status(asset.target.parent_path()))) {
@@ -286,6 +308,13 @@ CommitResult commitStemImport(Store &store, StemImport &prepared, std::uint64_t 
                     error = "NI private asset changed after capture";
                     return false;
                 }
+                if (asset.reuse) {
+                    if (blake3FileNoBlock(asset.target, data->options.stop).hex != asset.hash) {
+                        error = "owned stem changed before publication";
+                        return false;
+                    }
+                    continue;
+                }
                 // publishFile moves its input. Keep the only decoded/source copy
                 // intact until SQL commit, even after a late failure and retry.
                 auto publication = asset.privateFile;
@@ -293,8 +322,19 @@ CommitResult commitStemImport(Store &store, StemImport &prepared, std::uint64_t 
                 std::error_code ignored;
                 fs::remove(publication, ignored);
                 copyAsset(asset.privateFile, publication, [&] { cancel(data->options); });
-                const auto published = publishFile(publication, asset.target, {},
-                                                   PublishPolicy::AtomicOnly);
+                if (blake3FileNoBlock(publication, data->options.stop).hex != asset.hash) {
+                    error = "stem changed while staging publication";
+                    return false;
+                }
+                PublishHooks hooks;
+                hooks.digest = asset.hash;
+                hooks.stop = data->options.stop;
+                owned.files.push_back({asset.target, {}, asset.hash});
+                const auto published = publishFile(publication, asset.target, hooks, PublishPolicy::AtomicOnly);
+                if (published.status == PublishStatus::published)
+                    owned.files.back().identity = published.identity;
+                else
+                    owned.files.pop_back();
                 if (published.status == PublishStatus::exists &&
                     fs::is_regular_file(fs::symlink_status(asset.target))) {
                     const auto existing = blake3File(asset.target);
@@ -307,7 +347,6 @@ CommitResult commitStemImport(Store &store, StemImport &prepared, std::uint64_t 
                                 : published.error;
                     return false;
                 }
-                asset.published = true;
             }
             cancel(data->options);
             return !extra.beforeCommit || extra.beforeCommit(db, txn, error);
@@ -316,23 +355,14 @@ CommitResult commitStemImport(Store &store, StemImport &prepared, std::uint64_t 
         for (auto &op : requests)
             op.actor = actor;
         auto result = OpJournal(store).commit(requests, options);
-        if (result.ok)
+        if (result.ok) {
+            owned.committed = true;
             data->committed = true;
-        else
-            for (auto &asset : data->assets)
-                if (asset.published) {
-                    std::error_code ignored;
-                    fs::remove(asset.target, ignored);
-                    asset.published = false;
-                }
+        } else if (const auto warning = owned.rollback(); !warning.empty()) {
+            result.error += " " + warning;
+        }
         return result;
     } catch (const std::exception &error) {
-        for (auto &asset : data->assets)
-            if (asset.published) {
-                std::error_code ignored;
-                fs::remove(asset.target, ignored);
-                asset.published = false;
-            }
         refused.error = error.what();
         return refused;
     }
