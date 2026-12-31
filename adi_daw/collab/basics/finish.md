@@ -4002,3 +4002,15 @@ Windows with warnings as errors passed six validators, the full core run (444 li
 ## Sample Editor and mixer review · Codex Pro inspector · 2026-12-31
 
 CLAIMED SC-1720, SC-1721, SC-1722, SC-1723, SC-1724, SC-1725, SC-1726, SC-1727, SC-1728, SC-1729, inspector, 2026-12-31 · Review of SC-764, SC-766, SC-768 and SC-770. Keyboard priority, Arrangement buttons, reversed Warp commands, frozen selection, waveform readiness, selection notification, remapped commands, frozen controls, marker selection and CPU bars. Check the four blockers first and keep the other changes small. Plan 110 source and 210 test lines. Stack the two reviewed branches for one final run.
+
+## Take recovery after review · Codex Pro recorder · 31 December 2026
+Test-only 558c25d7b gave the same 11 expected failures on Windows and Mac (four recording, six takes, one history). On fb00bb937 the focused Windows recording and four window groups passed. Ten Mac tests passed on fb00bb937, then again on the merged 2158a706a including all document groups, shell roots, window state and recording commands.
+SC-1730 · midiCrashRecovery · planned +18 / -2, final +10 / -2. Match the SQLite main path even through another spelling. Keep the native identity, move and project checks.
+SC-1731 · midiCrashRecovery · planned +65 / -6, final +38 / -1. The suggested direct lease call is private. Store adopts the original file only after a verified recovery succeeds. Pure identity queries grant no rights. Reopen the named copy and verify all clips, recorded media and cleanup for both MIDI and mixed crashes.
+SC-1732 · recoverInterruptedLoop · planned +17 / -3, final +15 / -3. Refuse a reused MIDI track for audio before staging and again at commit preparation.
+SC-1733 · recoveredUnnamedStaysOnClose · planned +60 / -4, final +43 / -2. Closing after a missing recording and ephemeral Arm retains the song for a retry. Ordinary untouched new songs still allow discard.
+SC-1734 · midiCrashRecovery · planned +30 / -3, final +25 / -8. A named snapshot after Not Now keeps Take Snapshot when recovery runs later.
+SC-1735 · recoverAfterProcessExit · planned +25 / -2, final +25 / -0. Reject nonzero high half with POSIX and legacy 64-bit identities, retain the wide case.
+SC-1736 · keptRedoReload · planned +40 / -4, final +22 / -2. Keep separate reader locks and transfer creation rights only from the same original file after history reload.
+Full Windows runs fb00bb937 and 2158a706a (merged main ab05b07d4) each passed with warnings as errors, six validators, 444 core entries (optional FFmpeg skipped), 18 window, four export, four plug-in tests, all 27 GUI targets and SC-506 native Save. No changes to the song format, artwork or audio callback.
+For win: codex/take-recovery at 2158a706a is ready. Resolved landing 40 with the close warning guard, live and quantized loops, all recovery cases and recordingBoundaries. keptRedoReload runs on separate projects for the deliberate reload refusal and the successful first Save. Check the named copy, retained offline source, document takes and large groups.
