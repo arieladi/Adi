@@ -31,6 +31,7 @@
 #include "adi/audio/wav_file.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/textproj.hpp"
+#include "adi/ui/loop_edits.hpp"
 #include "adi/ui/meters.hpp"
 #include "adi/ui/shared_analysis.hpp"
 #include "adi/ui/midi_tracks.hpp"
@@ -2702,6 +2703,22 @@ void positionsTyped() {
           "5/4 from bar 5, on and on");
     for (const auto tick : {std::int64_t{0}, 7 * q, 11 * q + q / 2, 30 * q + q / 4})
         check(ui::tickOf(ui::barPosition(tick, meters), meters) == tick, "tickOf undoes barPosition");
+    {
+        constexpr auto kMax = std::numeric_limits<std::int64_t>::max();
+        const auto noopNext = [](std::int64_t tick, bool forward) { return forward ? kMax : tick; };
+        const ui::LoopRange huge{kMax - 100, kMax};
+        check(!ui::braceKey(huge, ui::BraceKey::Up, false, noopNext).has_value() &&
+                  !ui::braceKey(huge, ui::BraceKey::Right, false, noopNext).has_value() &&
+                  !ui::braceKey({0, kMax / 2 + 1}, ui::BraceKey::Up, true, noopNext).has_value(),
+              "braceKey refuses shifts and doublings that would overflow signed 64-bit ticks");
+        const auto last = ui::braceKey({kMax - 200, kMax - 100}, ui::BraceKey::Up, false, noopNext);
+        check(last && *last == huge, "braceKey allows a move ending exactly at the last tick");
+        check(!ui::braceKey({-1, 4}, ui::BraceKey::Up, false, noopNext),
+              "braceKey refuses an invalid starting range before measuring its length");
+        const auto halved = ui::braceKey({0, kMax - 1}, ui::BraceKey::Down, true, noopNext);
+        check(halved && halved->start == 0 && halved->end == (kMax - 1) / 2,
+              "braceKey still halves a very large loop brace without overflow");
+    }
 }
 
 void fragmentaryBars() {

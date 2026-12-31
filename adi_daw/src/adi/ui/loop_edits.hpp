@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -81,9 +82,10 @@ inline LoopEdit loopSelection(const TransportSettings &t, std::optional<LoopRang
 enum class BraceKey { Left, Right, Up, Down };
 template <class Next>
 std::optional<LoopRange> braceKey(LoopRange r, BraceKey key, bool command, Next &&next) {
-    const auto length = r.length();
-    if (length <= 0)
+    constexpr auto kMax = std::numeric_limits<std::int64_t>::max();
+    if (r.start < 0 || r.end <= r.start)
         return std::nullopt;
+    const auto length = r.length();
     LoopRange to = r;
     if (!command) {
         switch (key) {
@@ -92,13 +94,13 @@ std::optional<LoopRange> braceKey(LoopRange r, BraceKey key, bool command, Next 
             to.start = next(r.start, key == BraceKey::Right);
             break;
         case BraceKey::Up:
-            to.start = r.start + length;
+            to.start = r.end;
             break;
         case BraceKey::Down:
             to.start = r.start - length;
             break;
         }
-        if (to.start < 0)
+        if (to.start < 0 || length > kMax - to.start)
             return std::nullopt;
         to.end = to.start + length;
     } else {
@@ -108,6 +110,8 @@ std::optional<LoopRange> braceKey(LoopRange r, BraceKey key, bool command, Next 
             to.end = next(r.end, key == BraceKey::Right);
             break;
         case BraceKey::Up:
+            if (length > (kMax - r.start) / 2)
+                return std::nullopt;
             to.end = r.start + 2 * length;
             break;
         case BraceKey::Down:
