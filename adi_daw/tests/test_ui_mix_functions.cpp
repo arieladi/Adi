@@ -2316,6 +2316,30 @@ void cleanCompressor(AppCommands &commands, const std::filesystem::path &directo
               std::any_of(restoredParams->begin(), restoredParams->end(), [&](const auto &d) {
                   return d.id == found->id && d.uid == "org.adidaw.mix.compressor";
               }), "one Undo recovers the active function removed by the actual folded dot");
+    const auto cleanId = found->id;
+    const auto activator = deviceActivatorTarget(*found);
+    check(root.addAutomationPoint(2, activator, 0, 0.0, true) && doc->synchronise(),
+          "SC-1607: add a Device Activator lane to Clean before the first audio block");
+    refresh();
+    const auto automated = doc->parameterFeed().current();
+    const auto clean = std::find_if(automated->begin(), automated->end(),
+                                    [cleanId](const auto &entry) { return entry.id == cleanId; });
+    const auto beforeClick = root.current();
+    const auto *authored = envelopeOf(*beforeClick, activator).lane;
+    check(authored && authored->enabled && clean != automated->end() && clean->enabled && !clean->playingEnabled.has_value(),
+          "SC-1607: Clean is enabled and has an active lane but no published playback value");
+    if (authored && clean != automated->end()) {
+        const auto kept = [&](bool on) {
+            refresh();
+            return enabledInStore(cleanId) == on && root.current()->findAutomationLane(authored->id);
+        };
+        const bool bypassed = strip.setEnabledExpected(*clean, false) && kept(false);
+        check(bypassed, "SC-1607: the first bypass before playback keeps Clean and its lane");
+        if (bypassed) {
+            check(clickDot(cleanId) && kept(true), "SC-1607: reactivating Clean keeps its lane");
+            check(clickDot(cleanId) && kept(false), "SC-1607: bypassing the overridden Clean keeps its lane");
+        }
+    }
     peer.removeChildComponent(&root);
     peer.removeFromDesktop();
 }

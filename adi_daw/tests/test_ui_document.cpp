@@ -11048,6 +11048,22 @@ void mixerDragHeard(const std::filesystem::path &dir) {
         check(std::abs(track8 + 17.0) < 1e-6 && std::abs(track4 - 1.0) < 1e-6,
               "multi-track drag led by an automated track raises the co-selected track by +1 dB instead of slamming it to -17 dB");
     }
+    {
+        check(doc->reenableAutomation(801) && doc->beginMixerDrag(fader, -17.0, "Change Track Volume", 901) &&
+                  doc->beginMixerDrag(pan, -0.8, "Change Track Panning", 902),
+              "SC-1609: hold mapped pan while bringing the automated fader to its saved value");
+        const auto panHeld = [&] {
+            return doc->mixerDragging() && std::abs(doc->view().current()->findTrack(8)->pan + 0.8) < 1e-6 &&
+                   std::abs(doc->store().db().execAndGet("SELECT pan FROM mixer_strip WHERE track_id = 8").getDouble() - .5) < 1e-9;
+        };
+        check(panHeld(), "SC-1609: the second turn is visible in preview and not committed");
+        check(doc->endMixerDrag(901) && doc->session().overriddenLanes().contains(801),
+              "SC-1609: settling the first turn overrides its saved volume");
+        check(panHeld(), "SC-1609: a refresh for the settled fader keeps the other pan turn in preview");
+        doc->cancelMixerDrag(902);
+        check(!doc->mixerDragging() && std::abs(doc->view().current()->findTrack(8)->pan - .5) < 1e-6,
+              "SC-1609: cancelling the remaining turn restores the saved pan");
+    }
     doc->release();
 }
 struct ProcessMemory {

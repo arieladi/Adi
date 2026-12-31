@@ -19480,7 +19480,8 @@ void midiLearnModes(const std::filesystem::path &dir) {
     check(refused == 1 && !document->session().overriddenLanes().contains(91),
           "refusing the bound drag does not override the mapped mixer lane");
     root.beginBoundDrag = acceptBoundDrag;
-    check(document->ops().undo().ok && document->synchronise(), "remove the refused-turn pan lane before testing pickup");
+    check(document->ops().undo().ok && document->synchronise() && !document->view().current()->findAutomationLane(91),
+          "remove the refused-turn pan lane before testing pickup");
     root.frame();
     // MIDI-mapped controls follow playing automation for before-value comparison and takeover.
     {
@@ -19526,9 +19527,14 @@ void midiLearnModes(const std::filesystem::path &dir) {
         input(34, 64);
         root.toggleMidiMap();
         input(34, 0);
+        const auto openTurn = document->view().current();
+        check(document->mixerDragging() && openTurn->findAutomationLane(952) &&
+                  openTurn->findAutomationLane(952)->overridden &&
+                  !document->session().overriddenLanes().contains(952),
+              "SC-1608: a mapped pan turn suspends automation only in the preview until it settles");
         root.settleRemoteMidi();
         root.frame();
-        check(document->session().overriddenLanes().contains(952) && std::abs(pan() + 1.0) < 1e-6,
+        check(!document->mixerDragging() && document->session().overriddenLanes().contains(952) && std::abs(pan() + 1.0) < 1e-6,
               "MIDI map: restoring an automated pan to its saved value via MIDI overrides the lane");
 
         // 3. Pickup takeover tracks sounding automated value (-1.0), not static saved value (0.0).
