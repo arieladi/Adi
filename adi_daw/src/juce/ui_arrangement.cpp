@@ -1644,17 +1644,19 @@ void ArrangementView::clearHiddenTakeState() {
         takeSelection.reset();
     if (takeHeaderTarget && !open(takeHeaderTarget->track))
         takeHeaderTarget.reset();
-    std::vector<std::int64_t> hidden;
-    for (const auto &entry : auditionedTakes)
-        if (!open(entry.first))
-            hidden.push_back(entry.first);
-    for (const auto track : hidden)
-        if (const auto audition = auditionedTakes.find(track); audition != auditionedTakes.end()) {
-            if (reader().findTrack(track) == nullptr)
-                auditionedTakes.erase(audition);
-            else
-                toggleTakeAudition(track, audition->second);
+    // This runs on every project generation. A toggle may refresh the view
+    // and invalidate iterators, so resume by key even if the toggle refused.
+    for (auto it = auditionedTakes.begin(); it != auditionedTakes.end();) {
+        const auto [track, lane] = *it;
+        if (open(track)) {
+            ++it;
+        } else if (reader().findTrack(track) == nullptr) {
+            it = auditionedTakes.erase(it);
+        } else {
+            toggleTakeAudition(track, lane);
+            it = auditionedTakes.upper_bound(track);
         }
+    }
 }
 void ArrangementView::chooseView(std::int64_t group) {
     root.state().viewGroup = group;
