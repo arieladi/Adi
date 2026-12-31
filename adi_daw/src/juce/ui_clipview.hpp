@@ -338,6 +338,7 @@ class NoteEditor final : public juce::Component {
     std::optional<NoteBox> boxOf(const engine::ClipNote &) const noexcept;
     // Opens on a clip: its whole length across the editor, its notes in view (manual 10.2).
     void showClip();
+    void cancelDrags();
     // Where this component draws text, for a picture that masks it (each platform's fonts differ).
     std::vector<juce::Rectangle<int>> textAreas() const;
 
@@ -503,6 +504,7 @@ class SampleEditor final : public juce::Component {
     bool hasMarkerDrag() const noexcept;
     bool cancelMarkerDrag();
     bool deleteWarpMarker();
+    void cancelDrags();
     juce::PopupMenu warpContextMenu();
     bool chooseWarpContextItem(int);
     std::function<void(juce::Point<int>)> onWarpContextMenu;
@@ -664,6 +666,7 @@ class ClipViewPanel final : public juce::Component,
         return cancelledNotes || cancelledSample;
     }
     void cancelTool();
+    void cancelDrags();
     bool finishTool();
     // Add Interval: the size, in semitones, or in the scale's degrees while the clip's Scale Mode is on.
     int intervalSize = 7;

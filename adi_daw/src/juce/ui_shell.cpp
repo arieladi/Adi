@@ -8349,6 +8349,13 @@ bool AdiRootComponent::restoreHistory(const std::function<History::Result()> &re
                                      const std::function<bool()> &reload) {
     if (recordingHoldsHistory())
         return fail(kRecordingHistoryMessage);
+    if (!commitInfoText())
+        return false;
+    clipView.cancelTool();
+    mixViewPanel.stack.cancelInteractions();
+    devices.cancelFunctionInteractions();
+    arrangement.cancelDrags();
+    clipView.cancelDrags();
     if (!settleHeldEdits())
         return false;
     const auto result = restore();
@@ -9124,6 +9131,8 @@ bool AdiRootComponent::command(int id) {
         }
         mixViewPanel.stack.cancelInteractions();
         devices.cancelFunctionInteractions();
+        arrangement.cancelDrags();
+        clipView.cancelDrags();
     }
     if (mixViewPanel.stack.hasDeviceContext()) {
         if (id == AppCommands::Cut || id == AppCommands::Copy || id == AppCommands::Paste ||

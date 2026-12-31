@@ -61221,6 +61221,63 @@ void userShortcuts(AppCommands &commands, settings::AppSettings &settings) {
     check(!undo.defaultKeypresses.isEmpty() && keysOf(AppCommands::Undo).size() == static_cast<std::size_t>(undo.defaultKeypresses.size()),
           "with no overrides Undo has the key map's keys again");
 }
+void midDragUndoCancelsDrag(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "mid-drag-undo.adi", true, {}, error);
+    check(document != nullptr, "mid-drag Undo: open project");
+    if (!document) return;
+    auto windowRoot = std::make_unique<AdiRootComponent>(document->view(), document->ops(), document->mailbox(),
+                                                          commands, document->views(), document->sessionState(), "mid-drag-undo");
+    auto &root = *windowRoot;
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1440, 900);
+    root.frame();
+    constexpr auto bar = textproj::kWhole;
+    check(root.submitEdit("clip.create", {{"id", 50}, {"track", 2}, {"kind", "midi"},
+                                          {"pos", 0}, {"length", bar}}, "Add MIDI Clip") &&
+              root.submitEdit("track.rename", {{"id", 2}, {"name", "Renamed"}}, "Rename Track"),
+          "mid-drag Undo: create clip and second edit to undo");
+    root.frame();
+    auto &canvas = root.arrangement.canvas;
+    const auto &geo = root.arrangement.geometry;
+    const juce::Point<float> from{static_cast<float>(geo.x(bar / 2)), static_cast<float>(laneTop(root, 2) + 8)};
+    const juce::Point<float> to{static_cast<float>(geo.x(2 * bar)), from.y};
+    const auto left = juce::ModifierKeys::leftButtonModifier;
+    canvas.mouseDown(pressAt(canvas, from, left));
+    canvas.mouseDrag(dragAt(canvas, from, to, left));
+    check(canvas.movingClip() == 50, "mid-drag Undo: clip move drag is active");
+    check(root.command(AppCommands::Undo), "mid-drag Undo: Undo runs during active drag");
+    root.frame();
+    canvas.mouseUp(dragAt(canvas, from, to));
+    root.frame();
+    const auto *track = root.reader().findTrack(2);
+    check(track && track->clips.size() == 1 && track->clips.front()->posTicks == 0 &&
+              document->ops().canRedo(),
+          "mid-drag Undo cancels the active clip drag so mouseUp does not commit or wipe Redo");
+    // TrackHeaderList reorder drag must also cancel on Redo/restoreHistory so mouseUp does not move tracks.
+    auto &headers = root.arrangement.headers;
+    const auto order = [&] {
+        std::vector<std::int64_t> ids;
+        for (const auto &t : root.reader().tracks())
+            if (t && t->kind != "master") ids.push_back(t->id);
+        return ids;
+    };
+    const auto beforeHeaderDrag = order();
+    const juce::Point<float> hFrom{static_cast<float>(headers.nameLeft(0) + 30), static_cast<float>(laneTop(root, 2) + 12)};
+    const juce::Point<float> hTo{hFrom.x, static_cast<float>(laneTop(root, 5) + 12)};
+    headers.mouseDown(pressAt(headers, hFrom, left));
+    headers.mouseDrag(dragAt(headers, hFrom, hTo, left));
+    check(headers.drop().has_value(), "mid-drag Undo: track header reorder drag is active");
+    check(root.command(AppCommands::Redo), "mid-drag Undo: Redo runs during active header drag");
+    root.frame();
+    check(!headers.drop().has_value(), "mid-drag Undo: Redo cancels active track header drag");
+    headers.mouseUp(dragAt(headers, hFrom, hTo));
+    root.frame();
+    check(order() == beforeHeaderDrag, "mid-drag Undo: mouseUp after cancelled header drag does not reorder tracks");
+    commands.detach(root);
+    document->release();
+}
+
 void redoShortcut(const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "redo-shortcut.adi", true, {}, error);
@@ -63813,6 +63870,7 @@ int main(int argc, char **argv) {
         runFixture("arrangement", "objectInfoText", [&] { objectInfoText(commands, temp.path()); });
         runFixture("arrangement", "locators", [&] { locators(commands, temp.path()); });
         runFixture("arrangement", "windowPlaces", [&] { windowPlaces(temp.path()); });
+        runFixture("arrangement", "midDragUndoCancelsDrag", [&] { midDragUndoCancelsDrag(commands, temp.path()); });
         runFixture("arrangement", "redoShortcut", [&] { redoShortcut(temp.path()); });
         runFixture("arrangement", "undoRedoControlBar", [&] { undoRedoControlBar(temp.path()); });
         runFixture("arrangement", "keymapGolden", [&] { keymapGolden(commands, settings, temp.path(), write); });

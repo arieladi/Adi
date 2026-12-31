@@ -1620,6 +1620,11 @@ void ArrangementView::leaveOut() {
     }
     std::sort(geometry.foldedAway.begin(), geometry.foldedAway.end());
 }
+void ArrangementView::cancelDrags() {
+    scrub.cancelDrag();
+    headers.cancelDrags();
+    canvas.cancelDrags();
+}
 void ArrangementView::firstShownIfHidden() {
     if (geometry.shown(geometry.selection.track))
         return;
@@ -6179,6 +6184,18 @@ void TrackHeaderList::mouseDrag(const juce::MouseEvent &e) {
         repaint();
     }
 }
+void TrackHeaderList::cancelDrags() {
+    const bool active = resizeId != 0 || resizeLane_ || moveId_ != 0 || moving_ ||
+                        selectOnUp_ != 0 || foldPressed_ || laneButtonPressed_;
+    resizeId = moveId_ = selectOnUp_ = 0;
+    resizeDelta_ = 0;
+    resizeFromTop_ = resizeLane_ = moving_ = movingReturn_ = pressMoved_ = false;
+    foldPressed_ = laneButtonPressed_ = false;
+    drop_ = {};
+    dropY_ = 0;
+    if (active)
+        repaint();
+}
 void TrackHeaderList::mouseUp(const juce::MouseEvent &e) {
     if (std::exchange(foldPressed_, false))
         return;
@@ -8534,6 +8551,75 @@ bool ArrangementCanvas::automationAddDragIsCurrent() const {
     return automationAddDrag_ && !automationAddDrag_->cancelled && view.root.automationMode() && !view.root.drawMode() &&
            automationAddDrag_->generation == view.root.committedGeneration() &&
            view.root.automationTargetShown(automationAddDrag_->track, automationAddDrag_->target);
+}
+void ArrangementCanvas::cancelDrags() {
+    bool changed = false;
+    if (curveDrag_) {
+        curveDrag_->cancelled = true;
+        changed = true;
+    }
+    if (curveBoxDrag_) {
+        curveBoxDrag_.reset();
+        changed = true;
+    }
+    if (curveShapeDrag_) {
+        curveShapeDrag_->cancelled = true;
+        changed = true;
+    }
+    if (fadeDrag_) {
+        fadeDragCancelled_ = true;
+        fadeDragTargets_.clear();
+        clearFadeDragCount();
+        changed = true;
+    }
+    if (rangeDrag_) {
+        rangeDrag_->cancelled = true;
+        changed = true;
+    }
+    if (takeGesture_) {
+        takeGesture_.reset();
+        changed = true;
+    }
+    if (automationAddDrag_) {
+        cancelAutomationAddDrag();
+        changed = true;
+    }
+    if (automationTransformDrag_) {
+        automationTransformDrag_->cancelled = true;
+        changed = true;
+    }
+    if (automationCurveDrag_) {
+        automationCurveDrag_->cancelled = true;
+        changed = true;
+    }
+    if (pointDrag_) {
+        pointDrag_.reset();
+        chosenPoint_.reset();
+        contextMenuPress_ = true;
+        clearAutomationValueReadout();
+        changed = true;
+    }
+    if (automationDrag_) {
+        automationDrag_->cancelled = true;
+        changed = true;
+    }
+    if (automationStroke_) {
+        automationStroke_->cancelled = true;
+        changed = true;
+    }
+    if (moving_ != 0 || resizing_ != 0 || panning || lanePress_) {
+        moving_ = resizing_ = 0;
+        keyResize_ = false;
+        panning = false;
+        lanePress_ = false;
+        movingAcross_.clear();
+        movingToNewTrack_ = copying_ = selectOnUp_ = clipMoveStarted_ = false;
+        toggleOnUp_ = 0;
+        contextMenuPress_ = true;
+        changed = true;
+    }
+    if (changed)
+        repaint();
 }
 void ArrangementCanvas::cancelAutomationAddDrag() {
     if (!automationAddDrag_ || automationAddDrag_->cancelled)

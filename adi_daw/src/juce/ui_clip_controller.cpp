@@ -720,6 +720,7 @@ void ClipControllerEditor::mouseUp(const juce::MouseEvent& e) {
                                     point, head);
 }
 void ClipControllerEditor::cancelGesture() {
+    pressMoved_ = false;
     if (gesture_) {
         gesture_.reset();
         repaint();

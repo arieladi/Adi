@@ -3264,6 +3264,33 @@ void NoteEditor::updateDrag(const juce::MouseEvent &e, bool scroll) {
     }
     repaint();
 }
+void NoteEditor::cancelDrags() {
+    if (drag_ == Drag::None && stretchPart_ == StretchPart::None && rulerDrag_ == RulerPart::None &&
+        !loopPreview_ && !markerPreview_)
+        return;
+    const bool rulerCancelled = cancelRulerDrag();
+    const bool active = rulerCancelled || drag_ != Drag::None || stretchPart_ != StretchPart::None ||
+                        rulerDrag_ != RulerPart::None || loopPreview_ || markerPreview_;
+    drag_ = Drag::None;
+    pastSlop_ = false;
+    dragTicks_ = 0;
+    dragKeys_ = dragRows_ = 0;
+    copying_ = false;
+    stretchPart_ = StretchPart::None;
+    rulerDrag_ = RulerPart::None;
+    picked_ = RulerPart::None;
+    priorPicked_ = RulerPart::None;
+    loopPreview_.reset();
+    markerPreview_.reset();
+    melody_.clear();
+    shapePreview_.clear();
+    otherShapePreview_.clear();
+    trimPreview_.clear();
+    handle_ = LaneHandle::None;
+    releasePianoPreview();
+    if (active)
+        repaint();
+}
 void NoteEditor::mouseUp(const juce::MouseEvent &e) {
     releasePianoPreview();
     // Finish the marker at the release height. A plain click only selects it.
@@ -4795,6 +4822,17 @@ void SampleEditor::mouseDrag(const juce::MouseEvent &e) {
     last_ = e.getPosition();
     repaint();
 }
+void SampleEditor::cancelDrags() {
+    if (drag_ == Drag::None) return;
+    const bool markerCancelled = cancelMarkerDrag();
+    const bool active = markerCancelled || drag_ != Drag::None;
+    drag_ = Drag::None;
+    pressMoved_ = false;
+    gestureClip_ = 0;
+    sourceRange_.reset();
+    if (active)
+        repaint();
+}
 void SampleEditor::mouseUp(const juce::MouseEvent &e) {
     // The release can carry the final movement, even before the first preview.
     if (drag_ == Drag::SourceRange || e.getPosition() != last_)
@@ -5456,6 +5494,13 @@ const engine::ClipDetails* ClipViewPanel::details() const noexcept {
 }
 bool ClipViewPanel::hasToolPreview() const noexcept {
     return midiTools_ && midiTools_->image();
+}
+void ClipViewPanel::cancelDrags() {
+    cancelFieldDrag();
+    notes.cancelDrags();
+    sample.cancelDrags();
+    envelopes.cancelGesture();
+    audioEnvelopes.cancelDrag();
 }
 void ClipViewPanel::cancelTool() {
     if (midiTools_) midiTools_->cancel();
