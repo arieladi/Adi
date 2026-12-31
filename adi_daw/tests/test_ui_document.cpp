@@ -14175,7 +14175,43 @@ int crashMidiTakeChild(std::string_view mode, const std::filesystem::path &proje
     std::_Exit(37);
 }
 
+void recoveredUnnamedStaysOnClose(const std::filesystem::path &dir) {
+    namespace fs = std::filesystem;
+    const auto project = fs::canonical(dir) / "sc1733" / "Untitled" / "Untitled.adi";
+    fs::create_directories(project.parent_path());
+    std::string error;
+    engine::recording_recovery::LaunchTake take;
+    {
+        auto created = ui::ProjectDocument::open(project, true, {}, error);
+        if (!created) throw std::runtime_error(error);
+        check(created->mayDiscardUntitled(), "SC-1733: a fresh untouched song can still be discarded on close");
+        take.untitledSource = created->untitledAtOpen(true, nullptr);
+        take.projectUuid = created->store().projectUuid();
+        take.sourceProject = created->deviceCopyIdentity();
+        OpRequest arm;
+        arm.opType = "session.setTrackArm";
+        arm.payload = {{"id", 2}, {"armed", true}};
+        check(created->ops().submit(std::move(arm)).ok, "SC-1733: arm without a lasting song edit");
+    }
+    auto reopened = ui::ProjectDocument::open(project, false, {}, error);
+    if (!reopened) throw std::runtime_error(error);
+    const auto identity = reopened->untitledAtOpen(false, &take);
+    check(identity && identity == take.untitledSource, "SC-1733: reopen the unnamed source for recovery");
+    // Its recording volume is unavailable. Settling a failed recovery must not allow discard.
+    take.directory = dir / "unavailable" / "take";
+    check(reopened->startTakeRecovery(take) && reopened->settleRecording(),
+          "SC-1733: recovery settles with the recording offline");
+    const auto landed = reopened->takeLanded();
+    check(landed && !landed->ok, "SC-1733: the recording is still pending recovery");
+    const bool mayDiscard = reopened->settleRecording() && reopened->mayDiscardUntitled();
+    reopened.reset();
+    if (identity && mayDiscard)
+        (void)discardUntouchedProject(project, *identity);
+    check(fs::is_regular_file(project), "SC-1733: closing after refusal keeps the song for the next attempt");
+}
+
 void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::path &executable) {
+    recoveredUnnamedStaysOnClose(dir);
     namespace fs = std::filesystem;
     const auto exe = fs::canonical(executable);
     const auto findTakeIn = [](const fs::path &workFolder) -> std::optional<engine::recording_recovery::LaunchTake> {

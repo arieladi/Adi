@@ -116,6 +116,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     // document updates the daily version after committed history changes.
     using DailyHistoryClock = std::function<std::pair<std::int64_t, int>()>;
     void setDailyHistoryClock(DailyHistoryClock clock) { dailyHistoryClock_ = std::move(clock); }
+    // A reopened recovery source may still anchor a take on an unavailable drive.
+    [[nodiscard]] bool mayDiscardUntitled() const { return createdNew_ && pendingParameterGestures().empty(); }
     // Closing also keeps an Auto Select switch changed before or after the last song edit.
     void flushDailyHistory() {
         followRackAutoSelect(true);
@@ -774,6 +776,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     bool recording_ = false, landing_ = false;
     bool recordEdgeFades_ = false; // the take's Create Fades on Clip Edges, as Record started
     bool recordingRecoveryEnabled_ = false;
+    bool createdNew_ = false;
     std::unique_ptr<RecoveryWork> recoveryWork_;
     std::unique_ptr<MidiRecording> midiRecording_;
     std::optional<engine::AudioRecordingResult> audioTake_;

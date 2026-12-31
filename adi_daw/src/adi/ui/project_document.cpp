@@ -1434,6 +1434,7 @@ void ProjectDocument::OpenJob::prepare() {
     document_.reset(new ProjectDocument(std::move(store),
                                        std::string(reinterpret_cast<const char *>(stem.data()), stem.size())));
     auto &doc = *document_;
+    doc.createdNew_ = create_;
     if (!doc.recoverOpenPluginEditorStates()) {
         fail(doc.error_);
         return;

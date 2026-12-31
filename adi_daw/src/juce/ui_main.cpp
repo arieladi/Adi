@@ -2701,7 +2701,7 @@ class AdiApplication final : public juce::JUCEApplication,
         if (!document_)
             return;
         const auto path = document_->store().path();
-        const bool mayDiscard = takeSettled && document_->pendingParameterGestures().empty();
+        const bool mayDiscard = takeSettled && document_->mayDiscardUntitled();
         document_->flushDailyHistory();
         document_.reset();
         if (untitledIdentity_) {
@@ -2856,7 +2856,7 @@ class AdiApplication final : public juce::JUCEApplication,
             const auto &path = document_->store().path();
             untitledIdentity_ = unnamed;
             // Only an Untitled-specific folder, never the user's chosen projects folder.
-            if (file.getParentDirectory().getParentDirectory() == projectsFolder(*settings_))
+            if (create && file.getParentDirectory().getParentDirectory() == projectsFolder(*settings_))
                 untitledFolder_ = path.parent_path();
         } else if (!afterHistoryReload && !testLaunch()) {
             commands_->rememberProject(file);
