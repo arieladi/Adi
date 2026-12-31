@@ -32326,6 +32326,59 @@ void objectInfoText(AppCommands &commands, const std::filesystem::path &dir) {
               song.command(AppCommands::Undo) && clipText() == prior,
           "SC-367: a new draft supersedes the old Redo and stays undoable");
 
+    for (const auto &[hideCmd, note] : std::initializer_list<std::pair<int, const char *>>{
+             {AppCommands::ToggleMixView, "Mix note"},
+             {AppCommands::ToggleBrowser, "Browser note"},
+             {AppCommands::ToggleInfoView, "Info note"}}) {
+        type(note);
+        check(song.command(hideCmd) && !draft->isVisible() && clipText() == note,
+              "hiding or covering Info View commits and closes an active Info Text edit");
+        check(song.command(hideCmd), "restore Info View after hiding it");
+    }
+    {
+        type("Short window note");
+        const auto fullBounds = song.getBounds();
+        song.setSize(fullBounds.getWidth(), 60);
+        check(!draft->isVisible() && clipText() == "Short window note",
+              "shrinking the window until Info View disappears commits and closes the Info Text edit");
+        song.setBounds(fullBounds);
+    }
+    {
+        type("Other window note");
+        std::string infoErr;
+        check(local.setInfoView(false, infoErr), "another window hides Info View");
+        song.frame();
+        check(!draft->isVisible() && clipText() == "Other window note",
+              "hiding Info View from another window commits and closes an active Info Text edit");
+        check(local.setInfoView(true, infoErr), "restore Info View after another window hid it");
+        song.frame();
+    }
+    {
+        // SC-367: if committing fails when another window hides Info View, hide the editor
+        // cleanly without trapping focus, and restore the unsaved draft when Info View returns.
+        type("Unsaved cross-window draft");
+        db.exec("CREATE TEMP TRIGGER refuse_cross_info BEFORE UPDATE ON object_info "
+                "BEGIN SELECT RAISE(ABORT,'refuse cross info'); END;");
+        std::string infoErr;
+        check(local.setInfoView(false, infoErr), "another window hides Info View during a failed write");
+        song.frame();
+        check(!draft->isVisible() && clipText() == "Other window note",
+              "failed cross-window hide still closes the 0x0 editor without losing the stored note");
+        check(!song.commitInfoText() && draft->getText() == "Unsaved cross-window draft",
+              "a hidden draft still blocks leaving the song while the write fails");
+        db.exec("DROP TRIGGER refuse_cross_info");
+        check(local.setInfoView(true, infoErr), "reopen Info View to recover failed cross-window draft");
+        song.frame();
+        check(draft->isVisible() && draft->getText() == "Unsaved cross-window draft",
+              "reopening Info View restores the uncommitted draft");
+        draft->onFocusLost();
+        check(!draft->isVisible() && clipText() == "Unsaved cross-window draft",
+              "recovered cross-window draft commits cleanly once writes succeed");
+    }
+    for (int step = 0; step < 6; ++step)
+        check(song.command(AppCommands::Undo), "undo committed Info Text edit after hiding Info View");
+    check(clipText() == prior, "undoing the six committed Info Text edits restores the prior note");
+
     // A tap from a controller, or a latching key let go, takes back its own step and never the draft.
     const auto lastStep = [&] { return document->ops().nextUndo() ? document->ops().nextUndo()->txnId : 0; };
     const auto beforeTaps = lastStep();
