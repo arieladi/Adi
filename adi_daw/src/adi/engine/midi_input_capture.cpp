@@ -43,14 +43,19 @@ std::size_t MidiInputCapture::drain(std::span<MidiCapturePacket> out, RecordingP
     read_.store(first + count, std::memory_order_release);
     return count;
 }
-bool MidiInputCapture::overdubs(std::int64_t track) const noexcept {
-    if (!transport_ || !overdub_) return false;
+bool MidiInputCapture::captures(std::int64_t track) const noexcept {
+    if (!transport_) return false;
     // Debug vector iterators can take a lock on the audio thread.
     const auto* targets = tracks_.data();
     const auto count = tracks_.size();
     for (std::size_t index = 0; index < count; ++index)
         if (targets[index] == track) return true;
     return false;
+}
+std::span<const std::int64_t> MidiInputCapture::replacingTracks() const noexcept {
+    return sliceCaptured_ && !overdub_
+        ? std::span<const std::int64_t>(tracks_.data(), tracks_.size())
+        : std::span<const std::int64_t>{};
 }
 
 void MidiInputCapture::finish(MidiCaptureState state) noexcept {
@@ -63,6 +68,7 @@ void MidiInputCapture::finish(MidiCaptureState state) noexcept {
     extended_ = false;
     hasLastSpan_ = false;
     active_ = false;
+    sliceCaptured_ = false;
     transport_ = nullptr;
     state_.store(state, std::memory_order_release);
 }
@@ -77,6 +83,7 @@ void MidiInputCapture::deviceStopped() noexcept {
 void MidiInputCapture::beginSlice(const AudioIo& io, const Transport& transport,
                                   std::uint64_t inputEpoch, RecordingPunch punch,
                                   const RecordingPunchWindow& punchWindow) noexcept {
+    sliceCaptured_ = false;
     const auto current = epoch();
     if (driverEpoch_ != current) {
         driverEpoch_ = current;
@@ -218,6 +225,7 @@ void MidiInputCapture::endSlice() noexcept {
     if (!transport_) return;
     while (spanEnd_ < sliceFrames_)
         if (!nextSpan()) return;
+    sliceCaptured_ = true;
     expectedStream_ = sliceStream_ + sliceFrames_;
     transport_ = nullptr;
     extended_ = false;
