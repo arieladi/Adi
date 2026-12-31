@@ -596,7 +596,7 @@ void StackTab::refreshRows(const SnapshotReader &reader, stack::TimeMs time) {
         if (state_->publication)
             for (const auto &d : *state_->publication)
                 state_->chain.push_back({d.track, d.id, d.instance,
-                    d.plugin ? stack::ItemClass::Plugin : stack::ItemClass::View, d.name, d.available, d.enabledNow(),
+                    d.plugin ? stack::ItemClass::Plugin : stack::ItemClass::View, d.name, d.available || d.rack, d.enabledNow(),
                     containsMixFunction(d), d.plugin || folded.contains(d.id)});
         stack::tracksFromSnapshot(reader, root.arrangement.geometry, provider(), state_->chain, state_->input);
         effects(model().setRows(state_->input.input(generation, state_->revision), time), false);
@@ -1096,7 +1096,7 @@ void StackTab::mouseDown(const juce::MouseEvent &e) {
         }
         const auto activator = pillActivator(fx.hit.rect);
         if (button == stack::Button::Left && p.getDistanceFrom(activator.getCentre()) <= activator.getWidth() * .5f) {
-            if (const auto *data = device(target.device); data && data->available)
+            if (const auto *data = device(target.device); data && (data->available || data->rack))
                 root.devices.setEnabledExpected(*data, !data->enabledNow());
             if (alive) layoutRows();
             return;

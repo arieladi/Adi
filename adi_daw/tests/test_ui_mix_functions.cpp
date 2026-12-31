@@ -1378,6 +1378,106 @@ void stackEqSpectrum(AppCommands &commands, const std::filesystem::path &directo
     peer.removeFromDesktop();
 }
 
+void stackRackAvailabilityAndControls(AppCommands &commands, const std::filesystem::path &directory) {
+    std::string error;
+    auto document = ProjectDocument::open(directory / "stack-rack.adi", true, {}, error);
+    check(document && document->insertBuiltin("org.adidaw.rack.audio-effect", 2, {}),
+          "Mix View rack fixture opens with an Audio Effect Rack");
+    if (!document || !document->store().db().execAndGet("SELECT count(*) FROM devices WHERE is_rack=1").getInt()) return;
+    const auto rackId = document->store().db().execAndGet(
+        "SELECT id FROM devices WHERE is_rack=1 AND rack_kind='audio_effect'").getInt64();
+    {
+        OpRequest c1; c1.opType = "chain.create";
+        c1.payload = {{"id", 600}, {"device", rackId}, {"ord", 0}, {"name", "Dry"}};
+        OpRequest c2; c2.opType = "chain.create";
+        c2.payload = {{"id", 601}, {"device", rackId}, {"ord", 1}, {"name", "Wet"}};
+        check(document->ops().submit(std::vector<OpRequest>{c1, c2}).ok && document->synchronise(), "add two chains to the rack");
+    }
+    document->tick(0);
+
+    auto window = std::make_unique<AdiRootComponent>(document->view(), document->ops(), document->mailbox(), commands,
+                          document->views(), document->sessionState(), "stack-rack");
+    auto &root = *window;
+    root.setSize(1200, 720);
+    root.devices.publication = [&] { return document->parameterFeed().current(); };
+    root.devices.parameterDemand = [&](const void *owner, const auto &ids) { document->setParameterDemand(owner, ids); };
+    root.devices.targetCurrent = [&](std::int64_t id, const engine::DeviceRuntimeToken &token, std::uint64_t stamp) {
+        return document->deviceTargetCurrent(id, token, stamp);
+    };
+    root.devices.submit = [&](const std::string &op, Payload payload) {
+        return document->deviceAction(op, std::move(payload));
+    };
+    auto &stack = root.mixViewPanel.stack;
+    stack::TimeMs frameTime = 100;
+    stack.clock = [&] { return frameTime; };
+    root.arrangement.geometry.selection.track = 2;
+    UiPeerRoot peer;
+    peer.setBounds(0, 0, 1200, 720);
+    peer.setVisible(true); peer.addToDesktop(0);
+    peer.addAndMakeVisible(root);
+    root.chooseMixViewTab(static_cast<int>(MixViewPanel::Tab::Stack));
+    root.setMixView(true, false);
+    stack.model().setChannelScope(stack::ChannelScope::AllChannels, frameTime);
+    stack.model().setAutoZoom(false, frameTime);
+    stack.model().setBaseHeight(136, frameTime);
+    const auto refresh = [&] {
+        document->tick(frameTime += 20);
+        root.frame();
+        stack.frameAt(root.reader(), frameTime);
+    };
+
+    // Folded rack pill must report available=true and toggle enabled on activator click.
+    root.state().foldedDevices.insert(rackId);
+    refresh();
+    std::optional<stack::ItemGeo> rackPill;
+    stack.model().forEachVisibleRow([&](const auto &row) {
+        stack.model().forEachChainItem(row.shown, [&](const auto &item) {
+            if (item.ref.device == rackId) rackPill = item;
+        });
+    });
+    check(rackPill && rackPill->pill && rackPill->available && rackPill->enabled,
+          "The folded rack is available and enabled in Mix View");
+    if (rackPill) {
+        const auto at = stack.listArea().getPosition().toFloat() +
+            juce::Point<float>{static_cast<float>(rackPill->x + rackPill->width / 2),
+                               static_cast<float>(rackPill->top + look::border) +
+                                   look::radiusSmall + static_cast<float>(look::gap) * .5f};
+        const auto now = juce::Time::getCurrentTime();
+        const juce::MouseEvent event{juce::Desktop::getInstance().getMainMouseSource(), at,
+            juce::ModifierKeys::leftButtonModifier, 1.f, 0.f, 0.f, 0.f, 0.f,
+            &stack, &stack, now, at, now, 1, false};
+        stack.mouseDown(event); stack.mouseUp(event);
+    }
+    refresh();
+    const bool disabledAfterClick = document->store().db().execAndGet(
+        "SELECT enabled FROM devices WHERE id=" + std::to_string(rackId)).getInt() == 0;
+    check(disabledAfterClick, "clicking a Rack pill activator dot in Mix View toggles the Rack off");
+
+    // Unfolded Rack tile in Mix View must refresh chain Mute/Solo switches when chain state changes.
+    root.state().foldedDevices.erase(rackId);
+    refresh();
+    const auto findFirstChainRow = [&](const auto &walk, juce::Component &parent) -> RackMixerStrip * {
+        if (auto *list = dynamic_cast<juce::ListBox *>(&parent); list && list->getTitle() == "Rack Chains")
+            return dynamic_cast<RackMixerStrip *>(list->getComponentForRowNumber(0));
+        for (auto *child : parent.getChildren())
+            if (auto *found = walk(walk, *child)) return found;
+        return nullptr;
+    };
+    auto *chainOne = findFirstChainRow(findFirstChainRow, stack);
+    check(chainOne != nullptr && chainOne->active.getToggleState(),
+          "unfolded Rack tile in Mix View shows Chain 1 Activator on before muting");
+    check(document->deviceAction("chain.setMute", {{"id", 600}, {"muted", true}}),
+          "mute Chain 1 through the document");
+    refresh();
+    chainOne = findFirstChainRow(findFirstChainRow, stack);
+    check(chainOne != nullptr && !chainOne->active.getToggleState(),
+          "unfolded Rack tile in Mix View refreshes Chain 1 Activator after chain.setMute");
+    check(document->deviceAction("chain.setMute", {{"id", 600}, {"muted", false}}), "unmute Chain 1");
+    refresh();
+    chainOne = findFirstChainRow(findFirstChainRow, stack);
+    check(chainOne && chainOne->active.getToggleState(), "the rack tile also follows unmute");
+    peer.removeChildComponent(&root); peer.removeFromDesktop();
+}
 void stackLimiterReduction(AppCommands &commands, const std::filesystem::path &directory) {
     namespace l = mix::limiter;
     std::string error;
@@ -3338,6 +3438,7 @@ int main() {
     processingIssuePresentation(commands, temporary.path());
     parameterPages(commands, temporary.path());
     stackEqSpectrum(commands, temporary.path());
+    stackRackAvailabilityAndControls(commands, temporary.path());
     stackLimiterReduction(commands, temporary.path());
     focusWorkspace(commands, temporary.path());
     focusOneBarScope(commands, temporary.path());
