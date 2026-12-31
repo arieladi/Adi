@@ -291,6 +291,8 @@ media::FileIdentity decodeFileIdentity(const Json& id) {
         identity.scheme = media::FileIdentityScheme::WindowsLegacy64;
     else
         refuse("unsupported file identity namespace");
+    if (identity.scheme != media::FileIdentityScheme::Windows128 && identity.fileHigh != 0)
+        refuse("invalid high half of a recording file identity");
     return identity;
 }
 void validate(const TakePlan& plan) {

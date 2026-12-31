@@ -2670,6 +2670,28 @@ void recoverAfterProcessExit(const std::filesystem::path& executable) {
     check(candidate!=launched.end() && candidate->tracks==std::vector<std::int64_t>{21} &&
           !candidate->projectUuid.empty() && !candidate->recordingId.empty(),
           "startup finds the unclosed process's recording without being given its directory despite Unicode entries");
+    if(candidate!=launched.end()) {
+        const auto name="recording-"+candidate->recordingId+".json";
+        bool tried=false;
+        for(const auto& session:fs::directory_iterator(sessions)) {
+            const auto registration=session.path()/name;
+            if(!fs::is_regular_file(registration))continue;
+            const auto original=[&]{std::ifstream in(registration);return Payload::parse(in);}();
+            auto record=original;
+            record["schema"]=2;
+            for(const auto* scheme:{"posix","windows64","windows128"}) {
+                record["untitledSource"]={{"scheme",scheme},{"volume",1},{"file",2},{"fileHigh",3}};
+                std::ofstream(registration)<<record.dump();
+                const auto trial=recording_recovery::findLaunchTakes();
+                const bool found=std::ranges::any_of(trial,[&](const auto& t){return t.directory==known;});
+                check(found==(std::string_view(scheme)=="windows128"),
+                      "SC-1735: only a wide launch file identity has a high half");
+            }
+            std::ofstream(registration)<<original.dump();
+            tried=true;
+        }
+        check(tried,"SC-1735: exercised the interrupted process's launch registration");
+    }
     check(strays.size()>1 && std::ranges::all_of(strays,[](const auto& path){return fs::is_regular_file(path);}),
           "startup leaves unrelated Unicode entries in the registry and session alone");
     auto recovered=recording::recoverInterrupted(*fixture.store,root,directory);
