@@ -3971,3 +3971,7 @@ CLAIMED SC-1587, core-2, 31 December 2026. codex/control-day-review Keep concurr
 CLAIMED SC-1588, core-2, 31 December 2026. codex/control-day-review Protect marker instructions on deletion. changeset, planned +38/-0 plus register.
 CLAIMED SC-1589, core-2, 31 December 2026. codex/control-day-review Cache proposals and resolutions consistently. control_mcp, planned +10/-1 plus register.
 CLAIMED SC-1590, core-2, 31 December 2026. codex/control-day-review Honor agent tool deadlines. app_control, planned +31/-3 plus register.
+
+## Browser categories · l-builder-d · 31 December 2026
+
+CLAIMED SC-763, l-builder-d, 2026-12-31 · Same Browser work on codex/grooves-sidebar after SC-762. Show saved clips under Clips, put devices before files and include Grooves in All, keep effect presets out of Sounds and let the rename shortcut reach factory categories. Planned 75 source and 105 test lines.
