@@ -801,11 +801,16 @@ void testDeviceActivator() {
 void testOverrideAndReenable() {
     section("ADR-0162 for a plug-in's parameter -- an edit overrides its lane, re-enable chases");
     Project p("override", 48000.0, 512);
+    device::ParamDescriptor param;
+    param.id = "7";
+    param.automatable = true;
+    p.declared = {param};
     p.lane(3, {{0, 0.0}, {48000, 1.0}});
     p.load();
     p.play(4800);
     const std::size_t before = p.rec->seen.size();
     check(before > 0 && !p.session.automationOverridden(), "the lane plays, nothing overridden");
+    check(p.rec->paramIsAutomated(0), "the session marks the bound decimal parameter");
 
     // A knob moved: in the plug-in's window (ParamOps turns the gesture into
     // an op) or in ADI -- either way the stored value changes.
@@ -813,6 +818,7 @@ void testOverrideAndReenable() {
     p.refresh();
     check(p.session.automationOverridden() && p.session.overriddenLanes().count(3) == 1,
           "a stored value for the automated parameter overrides its lane: Re-Enable lights");
+    check(!p.rec->paramIsAutomated(0), "the overridden parameter accepts edits again");
     const std::size_t atOverride = p.rec->seen.size();
     p.play(9600);
     check(p.rec->seen.size() == atOverride, "and the lane sends nothing more: the value just set stands");
@@ -823,6 +829,7 @@ void testOverrideAndReenable() {
 
     const std::int64_t playhead = p.clock;
     check(p.session.reenableAutomation(3) && !p.session.automationOverridden(), "re-enabled");
+    check(p.rec->paramIsAutomated(0), "the parameter is protected again on re-enable");
     p.render(512);
     const auto* lane = p.session.deviceAutomation()->program->lane(3);
     check(p.rec->seen.size() > atOverride && p.rec->seen[atOverride].frame == 0 &&

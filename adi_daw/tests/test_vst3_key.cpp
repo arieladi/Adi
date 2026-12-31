@@ -286,6 +286,22 @@ void editorAndAutomationFollow(device::Vst3Host& host, const juce::PluginDescrip
     std::printf("controller Drive after the lane's value and a pump: %.4f\n", vst.getParam("4000").normalized);
     check(near(vst.getParam("4000").normalized, 0.45),
           "an automated parameter moves where it is shown: the controller follows the lane");
+    // SC-721: Drive is still marked automated at the start of the drag.
+    std::int32_t drive = -1;
+    for (std::int32_t i = 0; i < vst.paramCount(); ++i) {
+        const auto* param = vst.paramAt(i);
+        if (param && param->id == "4000") drive = i;
+    }
+    vst.setParamAutomated(drive, true);
+    check(vst.paramIsAutomated(drive), "Drive is marked as driven by a lane");
+    controller->setParamNormalized(4001, 1.0);
+    block();
+    check(near(processorDrive(), 0.7), "a native drag on an automated parameter reaches the processor");
+    const auto beforeEcho = vst.echoesFiltered();
+    controller->setParamNormalized(4002 /* deferred echo of 0.45 */, 1.0);
+    block();
+    check(vst.echoesFiltered() > beforeEcho && near(processorDrive(), 0.7),
+          "the delayed echo after endEdit cannot undo the drag");
     controller->release();
 }
 // SC-315: a mono plug-in on ADI's stereo channel is heard on both sides, and hears both sides folded.

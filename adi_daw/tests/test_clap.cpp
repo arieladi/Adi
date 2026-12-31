@@ -22,6 +22,7 @@
 #include "host_note_output.hpp"
 
 #include "juce/clap_host.hpp"
+#include "adi/blob.hpp"
 #include "adi/engine/project_view.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/gesture_presentation.hpp"
@@ -2793,6 +2794,7 @@ void testAnEchoDoesNotBecomeAnEdit() {
     section("ADR-0196 -- an echo of an automated value is not an edit");
 
     struct Indicating {
+        int sent = 0;
         clap_plugin_t plugin{};
         clap_plugin_params_t params{};
         clap_plugin_param_indication_t indication{};
@@ -2910,6 +2912,66 @@ void testAnEchoDoesNotBecomeAnEdit() {
     pluginBroadcasts(101, 0.9, CLAP_EVENT_PARAM_VALUE);
     check(d.echoesFiltered() == filteredBefore + 1,
           "with the lane released, its broadcasts are no longer filtered");
+
+    // SC-721: this time the session binds the lane, and the plug-in sends
+    // the incoming events straight back through its real process callback.
+    test::TempDirectory temp{"clap_echo", "project"};
+    StoreError error{};
+    const auto store = Store::createEmpty(temp.path() / "echo.adi", error);
+    check(store != nullptr, "create echo project");
+    if (!store) return;
+    store->db().exec(
+        "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'audio','A',0),(9,'master','Main',1);"
+        "INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(1,'clap','test.echo','Echo','effect');"
+        "INSERT INTO device_chains(id,track_id) VALUES(1,1);"
+        "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name,always_process) VALUES(1,1,0,1,'Echo',1);"
+        "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,time_base,value_domain) "
+        "VALUES(3,'device',1,'101',1,'normalized')");
+    AutomationPoint point{};
+    point.point_id = 1;
+    point.value = 0.75;
+    const std::vector<AutomationPoint> points{point};
+    check(store->putAutomationData(3, std::nullopt, writeStream<AutomationPoint>(
+              FourCC::Automation, points, 1, StreamFlags::SortedByTime | StreamFlags::TimeIsNanos)),
+          "save a lane with decimal ID 101");
+    Indicating echo;
+    echo.plugin.process = [](const clap_plugin_t* plugin, const clap_process_t* pd) -> clap_process_status {
+        for (std::uint32_t i = 0; i < pd->in_events->size(pd->in_events); ++i) {
+            const auto* ev = pd->in_events->get(pd->in_events, i);
+            if (ev->type == CLAP_EVENT_PARAM_VALUE && pd->out_events->try_push(pd->out_events, ev))
+                ++Indicating::self(plugin).sent;
+        }
+        return CLAP_PROCESS_CONTINUE;
+    };
+    engine::ParamEditCapture edits(64);
+    engine::Session session;
+    const bool loaded = session.load(*store, [&](const engine::DeviceRequest&, std::string&) {
+        return std::make_unique<ClapDevice>(&echo.plugin, id);
+    }, engine::SessionSpec{2, 48000, 128});
+    auto* live = loaded ? session.instanceFor(1) : nullptr;
+    check(live && live->loaded(), "load the echo plug-in in the session");
+    if (!live || !live->loaded()) return;
+    live->setParamSink(&edits, 1);
+    check(live->paramIsAutomated(0) && !live->paramIsAutomated(1) &&
+              echo.indications.size() == 1 && echo.indications.back().first == 101 &&
+              echo.indications.back().second == CLAP_PARAM_INDICATION_AUTOMATION_PRESENT,
+          "session marks only the bound CLAP parameter and tells the plug-in");
+    session.transport().play();
+    engine::AudioIo io;
+    io.frames = 128;
+    session.process(io);
+    check(echo.sent > 0, "the plug-in actually echoed lane events");
+    const auto immediate = edits.drain(0, out);
+    const auto later = edits.drain(1000, out);
+    check(live->echoesFiltered() == static_cast<std::uint64_t>(echo.sent) && immediate + later == 0,
+          "the lane echo leaves no edit to override the lane");
+    check(session.overrideDeviceAutomation(1, ClapDevice::paramIdToText(101)) &&
+              !live->paramIsAutomated(0) && !echo.indications.empty() &&
+              echo.indications.back().second == CLAP_PARAM_INDICATION_AUTOMATION_NONE,
+          "overriding releases the parameter and its indication");
+    check(session.reenableAutomation(3) && live->paramIsAutomated(0), "re-enable restores the echo filter");
+    store->db().exec("UPDATE automation_lanes SET enabled = 0 WHERE id = 3");
+    check(session.refresh(*store) && !live->paramIsAutomated(0), "disabling the last lane clears its mark");
 }
 
 void testPrepareReactivatesWhenTheLayoutMoves() {
