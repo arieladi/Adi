@@ -40,6 +40,9 @@ struct WarpRenderPlan {
     // separate domains. The numerator passed to R3 can exceed the shift
     // limit before division by the pitch ratio, e.g. 16 / 16 at +48 st.
     double formantPreservation = 1;
+    // Timing is checked separately against every marker and the active clock.
+    [[nodiscard]] bool allowsDirectPlayback(std::uint32_t sourceRate) const noexcept;
+    [[nodiscard]] bool identityAnchors(std::uint32_t sourceRate) const noexcept;
     bool validFormants() const noexcept {
         return formantScale > 0 && formantScale <= 8 &&
                formantPreservation >= 0 && formantPreservation <= 1;

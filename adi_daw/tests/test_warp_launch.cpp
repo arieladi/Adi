@@ -57,6 +57,43 @@ struct Source {
     }
 };
 
+void originalRateLaunch() {
+    const std::array<rows::TempoEvent, 1> events{{{0, 120, 0, 0}}};
+    const WarpArrangementClock clock(events, rate);
+    Source source(0.75);
+    for (std::size_t i = 0; i < source.pcm.size(); ++i)
+        source.pcm[i] = static_cast<float>(i % 31) / 32.f;
+    for (const auto mode : {audio::WarpMode::Texture, audio::WarpMode::RePitch}) {
+        audio::WarpRenderPlan plan;
+        plan.mode = mode;
+        plan.sourceFrames = sourceFrames;
+        WarpClipPlayer voice(clock, plan, {{0,0},{12000,beat/2},{sourceFrames,2*beat}},
+                             rate, 1, 0, 2*beat, 0, 2*beat);
+        const auto placement = voice.launchAt(3*beat, beat/2);
+        const auto start = placement.firstFrame;
+        const auto wrap = start + sourceFrames - 12000;
+        std::array<bool,2> pages{};
+        bool exact = true;
+        const auto ioBefore = audio::callbackFileIo.load();
+        {
+            audio::CallbackScope callback;
+            voice.sourceRanges(placement, wrap-4, wrap+4, [&](audio::WarpSourceRange range) {
+                if (range.first == sourceFrames-4 && range.last == sourceFrames) pages[0] = true;
+                if (range.first == 0 && range.last == 5) pages[1] = true;
+            });
+            for (int i = 0; i < sourceFrames; ++i) {
+                std::array<float,1> out{};
+                const auto index = static_cast<std::size_t>((i+12000) % sourceFrames);
+                if (!voice.renderFrame(placement, start+i, source.input(), out) || out[0] != source.pcm[index])
+                    exact = false;
+            }
+        }
+        require(exact && pages[0] && pages[1], "SC-777: Legato launch reads exact PCM and both sides of the wrap");
+        require(callbackAllocations == 0 && audio::callbackFileIo.load() == ioBefore,
+                "SC-777: original-rate launch allocates nothing and performs no I/O");
+    }
+}
+
 void sceneTempoHandover() {
     constexpr int start = rate / 2, handover = 2 * rate;
     const std::array<rows::TempoEvent, 2> events{{{0, 120, 0, 0}, {4 * beat, 140, 0, 0}}};
@@ -137,5 +174,6 @@ void sharedTempoIndex() {
 
 int main() {
     sharedTempoIndex();
+    originalRateLaunch();
     sceneTempoHandover();
 }

@@ -329,6 +329,24 @@ std::optional<WarpMode> parseWarpMode(std::string_view name)noexcept {
         if(name==warpModeName(mode))return mode;
     return std::nullopt;
 }
+bool WarpRenderPlan::allowsDirectPlayback(std::uint32_t sourceRate) const noexcept {
+    if (sourceRate != outputRate || transposeSemis != 0 || formantScale != 1) return false;
+    switch (mode) {
+        // Beats already copies unit-rate slices and applies its own envelope.
+        case WarpMode::Texture:
+            if (!(fluctuation >= 0 && fluctuation <= 1)) return false;
+            [[fallthrough]];
+        case WarpMode::Tones: return grainSeconds >= 0.001 && grainSeconds <= 1;
+        case WarpMode::RePitch: return true;
+        default: return false;
+    }
+}
+bool WarpRenderPlan::identityAnchors(std::uint32_t sourceRate) const noexcept {
+    return allowsDirectPlayback(sourceRate) && anchors.size() >= 2 &&
+           std::all_of(anchors.begin(), anchors.end(), [](const auto& anchor) {
+               return anchor.sourceFrame == anchor.outputFrame;
+           });
+}
 double pitchedSampleRate(double sampleRate,double semitones)noexcept {
     if (!(sampleRate>0.) || !(std::abs(semitones)<=48.)) return 0.;
     if (semitones==0.) return sampleRate;
@@ -350,6 +368,19 @@ PreparedWarp::~PreparedWarp() {
     }
 }
 namespace {
+void copyUnstretched(const WarpRenderPlan& plan,WavReader& reader,WavWriter& writer,std::stop_token stop) {
+    reader.seek(plan.sourceStart);
+    std::vector<float> pcm(static_cast<std::size_t>(blockFrames)*reader.channels());
+    for (auto left=plan.sourceFrames;left!=0;) {
+        cancelled(stop);
+        const auto frames=static_cast<std::uint32_t>(std::min<std::uint64_t>(blockFrames,left));
+        if (reader.read(pcm.data(),frames)!=frames) throw Failure{WarpError::Io,"short Warp source read"};
+        for (std::size_t i=0;i<static_cast<std::size_t>(frames)*reader.channels();++i)
+            if (!std::isfinite(pcm[i])) pcm[i]=0;
+        writer.write(pcm.data(),frames);
+        left-=frames;
+    }
+}
 WarpResult prepareWarpWithTiming(const WarpRenderPlan& plan,const WarpTimingAnalysis* timing,std::stop_token stop) {
     WarpResult result;
     if(onAudioThread){result.error=WarpError::Realtime;return result;}
@@ -391,7 +422,9 @@ WarpResult prepareWarpWithTiming(const WarpRenderPlan& plan,const WarpTimingAnal
         auto prepared=stage(working,reader->channels());
         {
             WavWriter writer(prepared->file,prepared->rate,prepared->channels,WavFormat::Float32);
-            switch(working.mode) {
+            if (!converted && plan.identityAnchors(reader->sampleRate()))
+                copyUnstretched(plan,*reader,writer,stop);
+            else switch(working.mode) {
                 case WarpMode::Beats:renderBeats(working,*reader,writer,stop);break;
                 case WarpMode::Texture:renderTexture(working,*reader,writer,stop);break;
                 case WarpMode::RePitch:renderRePitch(working,*reader,writer,stop);break;
@@ -421,7 +454,7 @@ std::vector<std::uint8_t> warpRecipe(const WarpRenderPlan& plan) {
     for (const auto& anchor : plan.anchors) anchors.push_back({anchor.sourceFrame, anchor.outputFrame});
     // Change the recipe version when the generated PCM can change.
     return nlohmann::json::to_cbor(nlohmann::json::array({
-        "adi-warp-v1", plan.sourceStart, plan.sourceFrames, plan.outputRate, plan.mode,
+        "adi-warp-v2", plan.sourceStart, plan.sourceFrames, plan.outputRate, plan.mode,
         plan.transposeSemis, plan.compensatedFormants(), plan.grainSeconds, plan.fluctuation,
         plan.transientEnvelope, plan.transientLoop, plan.seed, plan.transients, std::move(anchors)
     }));

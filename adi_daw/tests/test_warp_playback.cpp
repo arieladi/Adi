@@ -364,6 +364,76 @@ void clipWarpSettings() {
     check(hear("texture","texture_grain=12,fluctuation=80,seed=72")!=texture,
           "SC-211: a different Texture seed changes the grains");
 }
+void unstretchedWarp() {
+    // 120 BPM, half a beat at 48 kHz. Compare the complete two-lap render,
+    // including attack, wrap and the last sample, against the unwarped clip.
+    const auto play = [](const char* mode, bool reverse, bool warp, bool moveMiddle = false) {
+        Fixture f;
+        auto& db = f.store->db();
+        db.exec("UPDATE clips SET loop_enabled=1,loop_start_ticks=0,loop_len_ticks=2882880");
+        const auto map = audio::writeWarpMap(std::vector<WarpMarker>{{0,0},{6000,moveMiddle?q/8:q/4},{12000,q/2}},12000);
+        SQLite::Statement set(db,"UPDATE audio_clips SET warp_enabled=?,warp_mode=?,warp_markers=?,reverse=?");
+        set.bind(1,warp?1:0);
+        set.bind(2,mode);
+        set.bind(3,map.bytes.data(),static_cast<int>(map.bytes.size()));
+        set.bind(4,reverse?1:0);
+        set.exec();
+        f.load(Precision::Float64);
+        auto pcm = f.render(24000,Precision::Float64);
+        if(!f.session.problems().empty())throw std::runtime_error("unexpected source problem in neutral Warp");
+        if (warp && !reverse && !moveMiddle && std::string_view(mode) == "re-pitch") {
+            const auto retime = [&](int bpm, bool late = false) {
+                db.exec("DELETE FROM tempo_map");
+                SQLite::Statement tempo(db,"INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,?)");
+                tempo.bind(1,bpm);
+                tempo.exec();
+                if (late) db.exec("INSERT INTO tempo_map(pos_ticks,bpm) VALUES(2882880,90)");
+                if (!f.session.refresh(*f.store)) throw std::runtime_error(f.session.error());
+                f.session.transport().locate(0);
+                f.session.transport().play();
+                return f.render(24000,Precision::Float64);
+            };
+            check(retime(90) != pcm && retime(120) == pcm,
+                  "SC-777: changing tempo away and back restores the original samples");
+            const auto changed = retime(120,true);
+            check(!std::equal(changed.begin()+24000,changed.end(),pcm.begin()+24000),
+                  "SC-777: a different tempo on the second lap still changes the sound");
+        }
+        return pcm;
+    };
+    for (const bool reverse : {false,true}) {
+        const auto dry = play("beats",reverse,false);
+        check(std::ranges::any_of(dry,[](double v){return std::abs(v)>0.1;}),
+              "SC-777: the dry playback reference has signal");
+        for (const auto* mode : {"beats","tones","texture","re-pitch"}) {
+            const auto warped = play(mode,reverse,true);
+            check(warped == dry,(std::string("SC-777: unstretched ") + (reverse?"reverse ":"") + mode +
+                                " cancels against Warp off on both laps").c_str());
+        }
+        check(play("re-pitch",reverse,true,true) != dry,
+              "SC-777: a displaced interior marker is heard even with unchanged endpoints");
+    }
+    Fixture f;
+    audio::WarpRenderPlan plan;
+    plan.source = f.temporary.path() / "source.wav";
+    plan.workFolder = f.temporary.path() / "neutral";
+    plan.sourceStart = 173;
+    plan.sourceFrames = 10003;
+    plan.anchors = {{0,0},{4999,4999},{10003,10003}};
+    audio::WavReader input(plan.source);
+    std::vector<float> source(24000);
+    if (input.read(source.data(),12000) != 12000) throw std::runtime_error("read neutral reference");
+    for (const auto* mode : {"beats","tones","texture","re-pitch"}) {
+        plan.mode = *audio::parseWarpMode(mode);
+        const auto prepared = audio::prepareWarp(plan);
+        if (!prepared) throw std::runtime_error(prepared.detail);
+        audio::WavReader reader(prepared.prepared->file);
+        std::vector<float> actual(20006);
+        check(reader.read(actual.data(),10003) == 10003 &&
+                  std::equal(actual.begin(),actual.end(),source.begin()+346),
+              (std::string("SC-777: prepared ") + mode + " preserves every stereo sample of the trimmed source").c_str());
+    }
+}
 void modesAndLoops() {
     for(const auto width:{Precision::Float32,Precision::Float64})for(const auto* mode:{"beats","tones","texture","re-pitch","complex","complexPro"}) {
         Fixture f;
@@ -1011,6 +1081,7 @@ int main(int argc,char** argv) {
             groups.run("modes", "grooveAudio", grooveAudio);
             groups.run("long", "audioClipModulation", audioClipModulation);
             groups.run("long", "audioClipEnvelopeHistory", audioClipEnvelopeHistory);
+            groups.run("modes", "unstretchedWarp", unstretchedWarp);
             groups.run("modes", "modesAndLoops", modesAndLoops);
             groups.run("long", "longWarpResponse", longWarpResponse);
             groups.run("modes", "sharedBeatsOnsets", sharedBeatsOnsets);

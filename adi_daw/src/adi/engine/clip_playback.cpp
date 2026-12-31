@@ -1785,7 +1785,19 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
             }
             const bool r3 = r3Mode && audio::RealtimeWarpR3::supports(spec,clip->sourceRate,clip->channels) &&
                 supportsR3Ratios(map.markers,warpClock,static_cast<double>(sourceOrigin),r3EndTick);
-            const bool stream = (nativeWarp || r3) && (clip->reader || clip->progressive || nativePitchRePitch);
+            // SC-777. A later loop pass may see a different tempo. Check the
+            // whole placement before playing source pages on the original clock.
+            bool directWarp = false;
+            if (warpMode && !pitch && warpPlayback != WarpPlayback::NativePages &&
+                (clip->reader || clip->progressive) && spec.allowsDirectPlayback(clip->sourceRate) &&
+                (!clip->modulation || !clip->modulation->pitched())) {
+                const auto firstTick = static_cast<double>(sourceOrigin);
+                const auto lastTick = std::max(static_cast<double>(endTicks),
+                                               firstTick + static_cast<double>(map.markers.back().tick));
+                const auto [minRate,maxRate] = warpClock.framesPerTickRange(firstTick,lastTick);
+                directWarp = minRate == maxRate && WarpClipPlayer::unstretched(spec,clip->sourceRate,map.markers,minRate);
+            }
+            const bool stream = !directWarp && (nativeWarp || r3) && (clip->reader || clip->progressive || nativePitchRePitch);
             if (warpPlayback == WarpPlayback::NativePages && !stream)
                 throw std::runtime_error("raw Session Warp pages need a native mode and readable source");
             if (warpPlayback == WarpPlayback::NativePages && warpMode == audio::WarpMode::RePitch &&
@@ -1801,7 +1813,7 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
             auto sourceDuration=[&](std::int64_t ticks) {
                 return a->warpEnabled?warpSourceSamples(tempo,sourceOrigin,ticks,rate):duration(ticks);
             };
-            if(a->warpEnabled) {
+            if(a->warpEnabled && !directWarp) {
                 if (clip->reverse) {
                     // Persisted markers describe the forward file. Native PCM
                     // pages and the clip's musical clocks use reversed order.

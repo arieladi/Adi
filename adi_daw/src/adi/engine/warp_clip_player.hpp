@@ -18,6 +18,17 @@ namespace adi::engine {
 // This can be reused by a launcher or preview with a different placement.
 class WarpClipPlayer {
 public:
+    // A straight map at the original rate. Match all source positions on
+    // the sample grid, including interior edits that leave the ends fixed.
+    static bool unstretched(const audio::WarpRenderPlan& plan, std::uint32_t sourceRate,
+                            std::span<const WarpMarker> markers, double framesPerTick) noexcept {
+        return framesPerTick > 0 && plan.allowsDirectPlayback(sourceRate) && markers.size() >= 2 &&
+               std::all_of(markers.begin(), markers.end(), [framesPerTick](const auto& point) {
+                   return std::round(static_cast<double>(point.tick) * framesPerTick) ==
+                          static_cast<double>(point.sourceFrame);
+               });
+    }
+
     struct Placement {
         double sourceOrigin = 0;
         std::int64_t firstFrame = 0, endFrame = 0;
@@ -37,6 +48,11 @@ public:
           reverseEndTick_(reverseSynthesis && !markers_.empty() ? static_cast<double>(markers_.back().tick) : 0),
           reverseTexture_(reverseSynthesis && pendingPlan_.mode == audio::WarpMode::Texture),
           modulation_(modulation), offset_(modulation && modulation->displaced() && pendingPlan_.mode == audio::WarpMode::Beats) {
+        // Session launch voices can reuse this map at any origin only when
+        // the entire launch clock is constant. Keep all modulation active.
+        if ((!modulation || !modulation->pitched()) &&
+            unstretched(pendingPlan_, sourceRate_, markers_, framesPerTick_))
+            directFrames_ = markers_.back().sourceFrame;
         if (pendingPlan_.mode == audio::WarpMode::Beats && pendingPlan_.transients.empty())
             onsetJob_ = requestWarpOnsets(pendingPlan_.source, pendingPlan_.sourceStart,
                                          pendingPlan_.sourceFrames);
@@ -94,6 +110,7 @@ public:
         const auto* player = get();
         if (!player) return 0;
         const auto view = clockView(placement, lapAt(placement, frame));
+        if (directFrames_ > 0) return static_cast<double>(view.processorFrame(frame));
         const auto clock = view.clock();
         return player->sourceAtTick(clock.tickAtFrame(clock.context, static_cast<double>(view.processorFrame(frame))));
     }
@@ -107,7 +124,18 @@ public:
             return true;
         }
         const auto view = clockView(placement, lapAt(placement, frame));
-        return player->renderFrame(view.processorFrame(frame), input, view.clock(), output);
+        const auto source = view.processorFrame(frame);
+        if (directFrames_ > 0) {
+            std::fill(output.begin(), output.end(), 0.f);
+            if (source >= 0 && source < directFrames_ && input.sample) {
+                for (std::uint16_t ch = 0; ch < channels_ && ch < output.size(); ++ch) {
+                    const auto sample = input.sample(input.context, source, ch);
+                    if (std::isfinite(sample)) output[ch] = sample;
+                }
+            }
+            return true;
+        }
+        return player->renderFrame(source, input, view.clock(), output);
     }
 
     template<class Add>
@@ -144,7 +172,10 @@ private:
             const auto view = clockView(placement, lap);
             const auto fromFrame = view.processorFrame(from), toFrame = view.processorFrame(to);
             const auto [begin, end] = std::minmax(fromFrame,toFrame);
-            add(player->sourceRange(begin, end, view.clock()));
+            if (directFrames_ > 0) {
+                if (begin < directFrames_ && end >= 0)
+                    add(audio::WarpSourceRange{std::max<std::int64_t>(begin,0), std::min(end,directFrames_-1)+1});
+            } else add(player->sourceRange(begin, end, view.clock()));
         };
         if (firstLap == lastLap) {
             range(first, last, firstLap);
@@ -297,6 +328,7 @@ private:
     bool reverseTexture_;
     const ClipModulation* modulation_;
     bool offset_;
+    std::int64_t directFrames_ = 0;
     std::shared_ptr<const WarpOnsetJob> onsetJob_;
     std::unique_ptr<audio::StreamingWarp> player_;
     std::atomic<const audio::StreamingWarp*> compiled_{nullptr};
