@@ -2510,6 +2510,9 @@ void testRescanAllPreservesIndicesAndClearKeepsTheLane() {
         std::vector<std::pair<clap_id, std::string>> list{
             {10, "Alpha"}, {20, "Beta"}, {30, "Gamma"}};
         int paramEventsHeard = 0;
+        const clap_host_t* restartHost = nullptr;
+        bool active = false, scannedActive = false;
+        int listReads = 0;
         static Listy& self(const clap_plugin_t* p) {
             return *static_cast<Listy*>(p->plugin_data);
         }
@@ -2517,9 +2520,20 @@ void testRescanAllPreservesIndicesAndClearKeepsTheLane() {
             plugin.plugin_data = this;
             plugin.init = [](const clap_plugin_t*) { return true; };
             plugin.destroy = [](const clap_plugin_t*) {};
-            plugin.activate = [](const clap_plugin_t*, double, std::uint32_t,
-                                 std::uint32_t) { return true; };
-            plugin.deactivate = [](const clap_plugin_t*) {};
+            plugin.activate = [](const clap_plugin_t* p, double, std::uint32_t, std::uint32_t) {
+                self(p).active = true;
+                return true;
+            };
+            plugin.deactivate = [](const clap_plugin_t* p) {
+                auto& l = self(p);
+                l.active = false;
+                const auto* host = std::exchange(l.restartHost, nullptr);
+                if (!host) return;
+                const auto* api = static_cast<const clap_host_params_t*>(host->get_extension(host, CLAP_EXT_PARAMS));
+                l.list = {{50, "New"}, {40, "Delta"}, {20, "Restored"}, {10, "Alpha"}};
+                api->clear(host, 30, CLAP_PARAM_CLEAR_ALL);
+                api->rescan(host, CLAP_PARAM_RESCAN_ALL);
+            };
             plugin.start_processing = [](const clap_plugin_t*) { return true; };
             plugin.stop_processing = [](const clap_plugin_t*) {};
             plugin.reset = [](const clap_plugin_t*) {};
@@ -2543,6 +2557,8 @@ void testRescanAllPreservesIndicesAndClearKeepsTheLane() {
                 return nullptr;
             };
             params.count = [](const clap_plugin_t* p) -> std::uint32_t {
+                ++self(p).listReads;
+                if (self(p).active) self(p).scannedActive = true;
                 return static_cast<std::uint32_t>(self(p).list.size());
             };
             params.get_info = [](const clap_plugin_t* p, std::uint32_t i,
@@ -2651,6 +2667,32 @@ void testRescanAllPreservesIndicesAndClearKeepsTheLane() {
     sendOneValue(30);
     check(f.paramEventsHeard == heardAfter + 1,
           "while its neighbour, untouched, still plays");
+
+    // SC-723: a live restart goes directly from deactivate to activate,
+    // without a message-thread pump between them.
+    const int reads = f.listReads;
+    f.restartHost = h;
+    h->request_restart(h);
+    d.prepare(48000.0, 64);
+    check(f.active && !f.scannedActive && f.listReads == reads + 1,
+          "one list read in the inactive interval of the restart");
+    check(d.paramAt(1) && d.paramAt(1)->id == beta && !d.paramAt(1)->missing &&
+              d.paramAt(1)->name == "Restored",
+          "the returning control is available at its original automation index");
+    check(d.paramAt(2) && d.paramAt(2)->missing && d.paramCount() == 5 &&
+              d.paramAt(4) && d.paramAt(4)->id == ClapDevice::paramIdToText(50) &&
+              d.paramAt(4)->automatable && !d.paramAt(4)->missing,
+          "a missing slot stays reserved and a new automatable control is appended");
+    d.pumpMainThread();
+    const int heardOnRestart = f.paramEventsHeard;
+    sendOneValue(30);
+    check(f.paramEventsHeard == heardOnRestart, "the removed control is silent");
+    sendOneValue(20);
+    sendOneValue(50);
+    check(f.paramEventsHeard == heardOnRestart + 2, "both restored and new controls receive automation");
+    h->request_restart(h);
+    d.prepare(48000.0, 64);
+    check(!f.scannedActive && f.listReads == reads + 1, "an unrelated restart never repeats the rescan");
 }
 
 /// ADR-0196 (27a item 2): a device-addressed ParamValue is NORMALIZED on the
