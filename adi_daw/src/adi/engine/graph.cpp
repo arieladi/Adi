@@ -413,7 +413,7 @@ bool DelayLine::canApplyGraphTarget(std::int32_t d) const noexcept {
 void DelayLine::applyGraphTarget(std::int32_t d) noexcept {
     graphWarmTarget_=0;graphActiveTarget_=d;
     if(d!=target_.load(std::memory_order_relaxed)||gliding_.load(std::memory_order_relaxed)) {
-        target_.store(d,std::memory_order_relaxed);gliding_.store(true,std::memory_order_release);
+        target_.store(d,std::memory_order_release);gliding_.store(true,std::memory_order_release);
     }
 }
 void DelayLine::settle() noexcept {
@@ -1037,8 +1037,8 @@ void Graph::pinPhysicalPdc(std::uint64_t block) noexcept {
         if(!line.canApplyGraphTarget(pdcCandidate_[2*n+i]))ready=false;
     }
     if(!ready)return;
-    for(std::size_t i=0;i<pdcLines_.size();++i)pdcLines_[i]->applyGraphTarget(pdcCandidate_[2*n+i]);
     appliedLatencySequence_.fetch_add(1, std::memory_order_acq_rel);
+    for(std::size_t i=0;i<pdcLines_.size();++i)pdcLines_[i]->applyGraphTarget(pdcCandidate_[2*n+i]);
     const auto declarations = 2*n+pdcLines_.size();
     for(std::size_t i=0;i<n;++i) {
         pdcActiveLatency_[i]=pdcCandidate_[i];pdcActiveArrival_[i]=pdcCandidate_[n+i];

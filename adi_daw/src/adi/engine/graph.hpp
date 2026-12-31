@@ -732,7 +732,7 @@ public:
     /// Active target. A standalone glide/offer publishes it immediately;
     /// graph-managed requests become active with a complete physical PDC plan.
     [[nodiscard]] std::int32_t target() const noexcept {
-        return target_.load(std::memory_order_relaxed);
+        return target_.load(std::memory_order_acquire);
     }
 
     // --- growing the ring itself (ADR-0085) --------------------------------
@@ -1246,6 +1246,10 @@ public:
     /// publishing it (ADR-0019). No partial metadata or target change is exposed:
     /// the previous complete plan remains active until the new one is ready.
     bool retapLatency() noexcept;
+    /// Even for a complete physical PDC plan, odd during adoption.
+    [[nodiscard]] std::uint64_t appliedLatencySequence() const noexcept {
+        return appliedLatencySequence_.load(std::memory_order_acquire);
+    }
     /// Audio owner: admit one coherent metadata/delay plan at the physical
     /// callback boundary. Repeated logical slices with this ID retain that plan.
     /// Prepared storage only, bounded reads, no locks/allocation/refcounting.

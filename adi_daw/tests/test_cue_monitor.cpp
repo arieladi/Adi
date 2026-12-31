@@ -27,6 +27,8 @@
 #include <limits>
 #include <memory>
 #include <span>
+#include <stdexcept>
+#include <string>
 #include <vector>
 namespace {std::atomic<long> allocations{0};std::atomic<bool> countAllocations{false};}
 // Every form of operator new and delete is replaced, each new freed by its own delete: a suite that
@@ -52,12 +54,17 @@ struct Tone final:Node {
 };
 struct Effect final:device::DeviceInstance {
     device::DeviceIdentity identity_;double gain;int delay;std::int64_t& frames;
+    std::atomic<std::uint64_t> latency{0}, shape{0};
+    bool failPrepare = false;
     std::array<std::array<double,512>,2> history{};int head=0;
     Effect(double g,int d,std::int64_t& f):gain(g),delay(d),frames(f){}
     const device::DeviceIdentity& identity() const noexcept override{return identity_;}
     bool loaded() const noexcept override{return true;}
     bool processesDouble() const noexcept override{return true;}
+    void prepare(double, std::int32_t) override { if (failPrepare) throw std::runtime_error("dynamic prepare refused"); }
     std::int32_t latencySamples() const noexcept override{return delay;}
+    std::uint64_t latencyEpoch() const noexcept override{return latency.load(std::memory_order_acquire);}
+    std::uint64_t shapeEpoch() const noexcept override{return shape.load(std::memory_order_acquire);}
     void process(const NodeIo& io) noexcept override {
         for(int i=0;i<io.frames;++i){for(int c=0;c<io.channels;++c){
             const int at=io.blockOffset+i;const double x=io.wide()?(io.in64?io.in64[c][at]:0):(io.in?static_cast<double>(io.in[c][at]):0);
@@ -1107,6 +1114,123 @@ void inactiveBits() {
     check(std::bit_cast<std::uint32_t>(b.narrow[0][0])==0x80000000u && std::bit_cast<std::uint64_t>(b.wide[0][0])==0x8000000000000000ull,
           "inactive monitoring preserves negative-zero output bits");
 }
+void dynamicRebuildAndRetapSyncCueTapsAndProblems() {
+    // 1. In-place latency retap (no rebuild): ScopeTap latency and CueMonitor warmup update once audio applies pinPhysicalPdc.
+    {
+        Fixture f;
+        f.effects(40);
+        check(f.op("cue.setReference", {{"on", true}, {"id", 2}}),
+              "in-place retap configures cold reference before load");
+        check(f.load(), "in-place retap fixture loads");
+        auto tap = f.session.openScope(9, 1.0, ScopePoint::PostFader);
+        check(tap && tap->latency() == 40, "in-place retap scope starts at 40 latency");
+        auto* mainFx = dynamic_cast<Effect*>(f.session.instanceFor(9));
+        check(mainFx != nullptr, "in-place retap resolves Main FX");
+        if (mainFx && tap) {
+            const auto rebuildsBefore = f.session.devices().stats().rebuilds;
+            mainFx->delay = 100;
+            mainFx->latency.fetch_add(1, std::memory_order_release);
+            f.session.tick(0);
+            check(f.session.tick(100), "in-place latency change triggers a retap");
+            check(f.session.devices().stats().rebuilds == rebuildsBefore,
+                  "in-place latency change stays a retap without rebuilding the graph");
+            check(tap->latency() == 40, "a requested retap does not change scope timing before audio adoption");
+            Block tiny(16);
+            f.process(tiny); // audio thread applies pinPhysicalPdc and advances appliedLatencySequence before initial 40-sample warmup ends
+            f.session.tick(150);
+            check(tap->latency() == 100,
+                  "in-place retap updates ScopeTap latency after audio thread applies PDC plan");
+            Block after(512);
+            f.process(after);
+            check(after.wide[0][83] == 0.0 &&
+                  near(after.wide[0][84], 0.0125 * (239.0 / 240) + 1.0 / 240) &&
+                  near(after.wide[0][323], 1.0),
+                  "in-place retap republishes CueMonitor reference warmup delay without rebuilding");
+        }
+    }
+
+    // 2. Dynamic plug-in rebuild updates ScopeTap latency and CueMonitor warmup, and failed rebuilds surface.
+    {
+        Fixture f;
+        f.effects(0);
+        check(f.load(), "dynamic rebuild fixture loads");
+        auto tap = f.session.openScope(9, 1.0, ScopePoint::PostFader);
+        check(tap && tap->latency() == 0, "Main scope tap starts at 0 latency");
+        Block b;
+        f.process(b);
+        check(f.op("cue.setReference", {{"on", true}, {"id", 2}}), "engage cold reference at 0 initial latency");
+
+        auto* mainFx = dynamic_cast<Effect*>(f.session.instanceFor(9));
+        check(mainFx != nullptr, "live Main FX instance resolved");
+        if (mainFx && tap) {
+            mainFx->delay = 100;
+            mainFx->shape.fetch_add(1, std::memory_order_release);
+            f.session.tick(0);
+            f.session.tick(100);
+            check(tap->latency() == 100, "dynamic plug-in rebuild updates ScopeTap latency");
+            f.process(b);
+            check(std::all_of(b.wide[0].begin(), b.wide[0].begin() + 100, [](double v) { return near(v, 0.0125); }) &&
+                  near(b.wide[0][100], 0.0125 * (239.0 / 240) + 1.0 / 240),
+                  "dynamic plug-in rebuild republishes CueMonitor reference warmup delay");
+
+            mainFx->failPrepare = true;
+            mainFx->shape.fetch_add(1, std::memory_order_release);
+            f.session.tick(200);
+            f.session.tick(300);
+            const auto& probs = f.session.problems();
+            check(std::any_of(probs.begin(), probs.end(), [](const std::string& p) {
+                      return p.find("graph rebuild failed") != std::string::npos;
+                  }),
+                  "failed dynamic plug-in rebuild surfaces in Session::problems()");
+            mainFx->failPrepare = false;
+            mainFx->shape.fetch_add(1, std::memory_order_release);
+            f.session.tick(400);
+            f.session.tick(500);
+            const auto& repaired = f.session.problems();
+            check(std::none_of(repaired.begin(), repaired.end(), [](const std::string& p) {
+                      return p.find("graph rebuild failed") != std::string::npos;
+                  }),
+                  "a successful rebuild clears the earlier dynamic plug-in error");
+        }
+    }
+
+    // 3. Same-tick retap application + failed dynamic rebuild still refreshes Session::problems().
+    {
+        Fixture sameTick;
+        sameTick.effects(0);
+        check(sameTick.load(), "same-tick retap+failure fixture loads");
+        auto sameTap = sameTick.session.openScope(9, 1.0, ScopePoint::PostFader);
+        check(sameTap && sameTap->latency() == 0, "same-tick scope starts at 0 latency");
+        Block sb;
+        sameTick.process(sb);
+        auto* fx = dynamic_cast<Effect*>(sameTick.session.instanceFor(9));
+        check(fx != nullptr, "same-tick fixture resolves Main FX");
+        if (fx && sameTap) {
+            fx->delay = 40;
+            fx->latency.fetch_add(1, std::memory_order_release);
+            sameTick.session.tick(0);
+            check(sameTick.session.tick(100), "same-tick fixture schedules in-place retap");
+            fx->failPrepare = true;
+            fx->shape.fetch_add(1, std::memory_order_release);
+            sameTick.session.tick(200);
+            // The old zero-delay dry path had no stored history. One callback
+            // primes it and the next adopts the plan, both before the owner tick.
+            const auto* graph = sameTick.session.graph().currentGraph();
+            sameTick.process(sb);
+            check(graph && graph->latencySamples() == 0, "the first callback fills the zero-delay path");
+            sameTick.process(sb);
+            check(graph && graph->latencySamples() == 40, "audio applies the retap before the failing owner tick");
+            sameTick.session.tick(300);
+            check(sameTap->latency() == 40,
+                  "same-tick retap+failure still syncs ScopeTap latency for the applied retap");
+            const auto& sameProbs = sameTick.session.problems();
+            check(std::any_of(sameProbs.begin(), sameProbs.end(), [](const std::string& p) {
+                      return p.find("graph rebuild failed") != std::string::npos;
+                  }),
+                  "same-tick retap+failure surfaces failed dynamic rebuild in Session::problems()");
+        }
+    }
+}
 void coldReference() {
     Fixture f;f.effects(100);check(f.load(),"cold reference with delayed Main loads");Block b;f.process(b);
     check(f.op("cue.setReference",{{"on",true},{"id",2}}),"select and engage a new reference while the project plays");f.process(b);
@@ -1132,5 +1256,5 @@ void allocation() {
 }
 
 }
-int main(){try{settings();for (const bool mono : {false,true}) {trackExternalOutput(Precision::Float32, mono);trackExternalOutput(Precision::Float64, mono);}referenceSwap(Precision::Float32);referenceSwap(Precision::Float64);soloAndCue();compensatedAndClick();metronomeLevel();samplePreview();sparseCueOutput();metronomeOptions();automationOnlyRecordingClick();compensatedPunchClick();locateOutsideMidiPunchSilencesClick();formatChangeClearsPendingRecordingClick();offline();offlineCueModeIgnoresHiddenSolo();selectionAndRole();defaultRole();for(auto precision:{Precision::Float32,Precision::Float64}) { mainListening(precision,false); mainListening(precision,true); }filterListenLifecycle();automationLifetime();automationPlays();monitorDestinations();hardwareMainOut();inactiveBits();coldReference();allocation();}
+int main(){try{settings();for (const bool mono : {false,true}) {trackExternalOutput(Precision::Float32, mono);trackExternalOutput(Precision::Float64, mono);}referenceSwap(Precision::Float32);referenceSwap(Precision::Float64);soloAndCue();compensatedAndClick();metronomeLevel();samplePreview();sparseCueOutput();metronomeOptions();automationOnlyRecordingClick();compensatedPunchClick();locateOutsideMidiPunchSilencesClick();formatChangeClearsPendingRecordingClick();offline();offlineCueModeIgnoresHiddenSolo();selectionAndRole();defaultRole();for(auto precision:{Precision::Float32,Precision::Float64}) { mainListening(precision,false); mainListening(precision,true); }filterListenLifecycle();automationLifetime();automationPlays();monitorDestinations();hardwareMainOut();inactiveBits();coldReference();dynamicRebuildAndRetapSyncCueTapsAndProblems();allocation();}
     catch(const std::exception& e){check(false,e.what());}std::printf("%s -- %d checks, %d failure(s)\n",failures?"FAIL":"PASS",checks,failures);return failures?1:0;}

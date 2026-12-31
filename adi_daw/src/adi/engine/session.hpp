@@ -1014,6 +1014,7 @@ private:
     AppliedSource appliedSource_;
     void observeEngineEdits();
     [[nodiscard]] bool refreshRackControls(const Store&);
+    void syncGraphPresentation();
     void refreshProblems();
     [[nodiscard]] std::vector<std::string> collectProblems(bool includeUnavailable);
     std::uint64_t appliedSequence_ = 0;
@@ -1049,7 +1050,8 @@ private:
     std::unique_ptr<PendingLoad> pendingLoad_;
     std::atomic<bool> playbackRunning_{false}; // driver sample; owner never reads Transport
     bool loaded_ = false;
-    bool presentationPending_=false; ///< graph already published; owner tick retries auxiliary Cue scene
+    bool presentationPending_=false; ///< owner retries Cue, scope taps and diagnostics
+    std::uint64_t presentedGeneration_=0, presentedLatencySequence_=0;
     bool live_ = false;      ///< a graph is prepared and published for a device
 };
 
