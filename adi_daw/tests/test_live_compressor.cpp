@@ -91,6 +91,10 @@ void staticCurve() {
         near((c.staticGainDb(-14) - c.staticGainDb(-14.001)) / 0.001, -0.75, 1e-3, "smooth into the 4:1 line");
         near((c.staticGainDb(-26) - c.staticGainDb(-26.001)) / 0.001, 0, 1e-3, "smooth out of unity");
     }
+}
+
+// Keep each test's fixed lookahead buffers within a 1 MiB thread stack (MSVC Debug skips NRVO on made()).
+void staticCurveExpand() {
     // Expand, 4:1 below -20: -30 dB in, -20 + (-10) * 4 = -60 dB out.
     {
         auto c = made(-20, 4, 0, C::Expand);
@@ -284,6 +288,7 @@ void robustness() {
 
 int main() {
     staticCurve();
+    staticCurveExpand();
     ballistics();
     modeSwitches();
     lookahead();
