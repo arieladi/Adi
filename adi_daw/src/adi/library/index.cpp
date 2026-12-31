@@ -201,7 +201,7 @@ bool vanished(const std::error_code& ec, const char* operation, const fs::path& 
 // True when a child entry vanished or refuses access during traversal.
 bool skippable(const std::error_code& ec, const char* operation, const fs::path& path) {
     if (!ec) return false;
-    if (ec == std::errc::no_such_file_or_directory || ec == std::errc::permission_denied) return true;
+    if (ec == std::errc::no_such_file_or_directory || detail::isScanAccessDenied(ec)) return true;
     throw fs::filesystem_error(operation, path, ec);
 }
 // Empty when the file was deleted or renamed (or unreadable during scan).

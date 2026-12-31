@@ -9,6 +9,7 @@
 #include "adi/media/media_ops.hpp"
 #include "adi/store.hpp"
 #include "adi/engine/session.hpp"
+#include "decode_test_cache.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
@@ -579,4 +580,4 @@ void nativeAac() {
     session(movie,"aac_session");
 }
 }
-int main(){try{prefix();savedHashesOnSessionOpen();changedSavedSourceDimensions();damagedSavedCacheDimensions();headerBounds();cancellationAndFailure();poolBounds();publication();conversionAndLoop();session(fixture(ADI_PCM_EXTRA_FIXTURES,"long.ogg"),"ogg_session");nativeAac();}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{test::TempDirectory home{"progressive","home"};test::useDecodeTestHome(home.path());check(defaultDecodeCache().folder()==home.path()/"cache"/"decoded","progressive decode suite isolates defaultDecodeCache under TempDirectory");prefix();savedHashesOnSessionOpen();changedSavedSourceDimensions();damagedSavedCacheDimensions();headerBounds();cancellationAndFailure();poolBounds();publication();conversionAndLoop();session(fixture(ADI_PCM_EXTRA_FIXTURES,"long.ogg"),"ogg_session");nativeAac();}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

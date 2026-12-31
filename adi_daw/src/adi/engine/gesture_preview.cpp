@@ -1118,6 +1118,32 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
             // the same host configuration and node revisions as its preview.
             const auto structural = !active.empty() && active.front()->strategy == gesture::Strategy::Structural
                 ? active.front() : nullptr;
+            if (frozen && deviceChanged) {
+                refreshing = true;
+                bool rebuilt = false;
+                try { rebuilt = owner->rebuild(); } catch (...) { refreshing = false; throw; }
+                refreshing = false;
+                if (!rebuilt) return false;
+                if (owner->clipProject_ != committed->clips) {
+                    auto image = std::make_shared<Image>(*committed);
+                    image->clips = owner->clipProject_;
+                    committed = std::move(image);
+                }
+                renderedGeneration.reset();
+                if (!structural) {
+                    auto value = compose(active);
+                    value.first->generation = owner->gestureAudio_->currentGeneration();
+                    std::static_pointer_cast<Audio>(owner->gestureAudio_)->publish(value.first);
+                } else {
+                    for (auto& entry : active) {
+                        entry->current = false;
+                        entry->previewGeneration.reset();
+                        entry->restoreGeneration.reset();
+                    }
+                    if (auto* target = project()) target->showCommitted();
+                }
+                return true;
+            }
             const bool preview = structural && structural->current &&
                 (!structural->trackDelay || owner->spec_.delayCompensation);
             auto grooveExclusions=owner->overridden_;
@@ -1145,6 +1171,7 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
                 std::static_pointer_cast<Audio>(owner->gestureAudio_)->publish(value.first);
             }
             if (!owner->graph_.publish(*staged->ready)) { owner->error_=owner->graph_.error(); return false; }
+            owner->live_ = true;
             owner->gestureAudio_->publishedGeneration(staged->tag);
             owner->stripAutomation_=staged->strips;owner->deviceAutomation_=staged->devices;
             committed=std::move(nextCommitted);
@@ -1161,6 +1188,8 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
                     catch (const std::exception&) {}
                 }
             }
+            if (deviceChanged)
+                (void)owner->mainLoudness_.prepare(owner->spec_.sampleRate, owner->spec_.channels);
             try {
                 owner->presentationPending_ = !owner->cueMonitor_.publish(owner->cueSettings_, owner->spec_.sampleRate,
                     owner->spec_.maxFrames, owner->spec_.channels, owner->spec_.performanceState, owner->graph_.currentGraph());

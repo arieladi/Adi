@@ -2926,6 +2926,24 @@ void loopedMidiSplitWrapsStartMarker() {
           "left-trimming a looped MIDI clip via Delete Range wraps Start and raises End");
     check(History(*p.store).undo().ok && digestProject(*p.store).text == before,
           "Undo restores the looped clip after Delete Range");
+    const auto trim = edit_plan::prepareTrim(
+        *p.store,
+        edit_plan::materialScope(std::array<std::int64_t, 1>{22}, edit_plan::PlacementClock::Ticks, {0, 16 * q}),
+        {8, {0, 6 * q}}, edit_plan::Options{48000.0, {}});
+    check(trim.ok && clip_edit::commitPrepared(*p.store, trim).ok &&
+              db.execAndGet("SELECT content_offset_ticks FROM clips WHERE id=8").getInt64() == 2 * q &&
+              db.execAndGet("SELECT end_marker_ticks FROM clip_properties WHERE clip_id=8").getInt64() == 4 * q,
+          "left-trimming a looped MIDI clip via prepareTrim wraps Start and raises End");
+    OpRequest unloopTrim;
+    unloopTrim.opType = "clip.setLoop";
+    unloopTrim.payload = {{"id", 8}, {"on", false}};
+    unloopTrim.label = "Deactivate Loop";
+    check(OpJournal(*p.store).commit(unloopTrim).ok, "turning Loop off after left-edge trim succeeds");
+    const auto afterTrim = engine::MidiClips(rows::readModel(*p.store), transport, 48000, engine::makeMidiClipState());
+    check(afterTrim.problems().empty() && !afterTrim.clipUnavailable(8),
+          "turning Loop off after left-edge trim leaves the looped MIDI clip valid and audible");
+    check(History(*p.store).undo().ok && History(*p.store).undo().ok && digestProject(*p.store).text == before,
+          "Undo restores the looped clip after left-edge trim");
 }
 } // namespace
 

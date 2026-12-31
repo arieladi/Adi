@@ -295,26 +295,34 @@ void compressed() {
     check(await([&] { return static_cast<bool>(preview.status().waveform); }) &&
               preview.status().waveform->frames > 0 && preview.status().waveform->frames < frames,
           "SC-391: truncated FLAC builds its Browser preview waveform");
-    preview.play(truncated);
     Block cutBlock;
+    const auto drainCut = [&](bool &heardAny) {
+        return await([&] {
+            for (int i = 0; i < 128; ++i) {
+                const auto before = preview.status();
+                if (before.phase == Phase::Finished || before.phase == Phase::Failed)
+                    return true;
+                cutBlock.render(preview, 48000.);
+                for (const float v : cutBlock.pcm[0])
+                    if (v != 0.f)
+                        heardAny = true;
+                const auto after = preview.status();
+                if (after.phase == Phase::Finished || after.phase == Phase::Failed)
+                    return true;
+                if (after.position <= before.position)
+                    break;
+            }
+            const auto phase = preview.status().phase;
+            return phase == Phase::Finished || phase == Phase::Failed;
+        });
+    };
+    preview.play(truncated);
     bool heardCut = false;
-    check(await([&] {
-        cutBlock.render(preview, 48000.);
-        for (const float v : cutBlock.pcm[0])
-            if (v != 0.f)
-                heardCut = true;
-        return preview.status().phase == Phase::Finished || preview.status().phase == Phase::Failed;
-    }) && heardCut && preview.status().phase == Phase::Finished && preview.status().error.empty(),
+    check(drainCut(heardCut) && heardCut && preview.status().phase == Phase::Finished && preview.status().error.empty(),
           "SC-391: truncated FLAC plays through Browser preview and finishes cleanly");
     preview.play(truncated, .5);
     bool heardSeek = false;
-    check(await([&] {
-        cutBlock.render(preview, 48000.);
-        for (const float v : cutBlock.pcm[0])
-            if (v != 0.f)
-                heardSeek = true;
-        return preview.status().phase == Phase::Finished || preview.status().phase == Phase::Failed;
-    }) && heardSeek && preview.status().phase == Phase::Finished && preview.status().error.empty(),
+    check(drainCut(heardSeek) && heardSeek && preview.status().phase == Phase::Finished && preview.status().error.empty(),
           "SC-391: seeking a truncated FLAC preview uses the decoded waveform length");
     const auto cache = appdata::pathsFor(appdata::App::Daw).cache;
     check(!std::filesystem::exists(cache / "decoded"), "compressed sample preview creates no decoded cache");
