@@ -173,6 +173,7 @@ struct ParamOps::Runtime final : SessionRuntimeClient, std::enable_shared_from_t
     struct Attached;
     struct Gesture;
     bool presentationReady(const AppliedSource&,std::uint64_t) const noexcept override;
+    bool refreshSameInstanceToken(std::int64_t, Attached&);
     bool capturePending(std::int64_t, bool finishOpen = false);
     void advanceGestures(std::int64_t);
     std::size_t offerOne(std::vector<OpRequest>&);
@@ -2327,6 +2328,7 @@ std::optional<ParamOps::DevicePresetState> ParamOps::Runtime::readDeviceState(st
         if (found == devices_.end())
             return refuse("The device is not available for state capture.");
         auto& attached = found->second;
+        (void)refreshSameInstanceToken(id, attached);
         const auto token = attached.runtimeToken;
         auto* instance = attached.inst;
         const auto fence = attached.stateFence;
@@ -2674,7 +2676,7 @@ void ParamOps::followOutsideEdits(const Store& store, std::int64_t nowMs, const 
         if (found == owner.devices_.end()) continue;
         auto* attachedPtr = &found->second;
         if (!attachedPtr->active || !attachedPtr->inst || attachedPtr->sessionLife.expired() ||
-            attachedPtr->session->resolveDevice(attachedPtr->runtimeToken) != attachedPtr->inst) continue;
+            !owner.refreshSameInstanceToken(id, *attachedPtr)) continue;
         owner.settleStateAcknowledgement(*attachedPtr);
         const auto params = parameterRows(store, id);
         auto saved = Runtime::Recorded::fromRows(stateRows(store, id), params);
@@ -3018,6 +3020,35 @@ std::shared_ptr<ParamOps::Runtime::Gesture> ParamOps::Runtime::beginGesture(std:
     return task;
 }
 
+bool ParamOps::Runtime::refreshSameInstanceToken(std::int64_t id, Attached& attached) {
+    if (!attached.session || attached.sessionLife.expired() || !attached.inst) return false;
+    if (attached.session->resolveDevice(attached.runtimeToken) == attached.inst) return true;
+    const auto current = attached.session->deviceRuntimeToken(id);
+    const auto state = attached.stateFence ? attached.stateFence->watermarks()
+                                           : gesture::detail::StateProducerFence::Watermarks{};
+    const bool uiOwned = std::any_of(gestures_.begin(), gestures_.end(), [deviceId = id](const auto& task) {
+        return !task->terminal() && task->deviceId == deviceId && task->ui;
+    });
+    if (!current.sameInstance(attached.runtimeToken) || attached.session->resolveDevice(current) != attached.inst ||
+        uiOwned || state.fault)
+        return false;
+    // Same live instance across a format or port-shape change: refresh the
+    // runtime token so pending plug-in callbacks, state signals, plug-in-window
+    // gestures, copy/preset reads, and outside-edit reconciliation settle.
+    // Explicit UI surface drags still wait for their stale surface to cancel.
+    attached.runtimeToken = current;
+    attached.committed.token = current;
+    if (attached.editor && attached.editor->opening.token.sameInstance(current))
+        attached.editor->opening.token = current;
+    for (auto& task : gestures_) {
+        if (task->deviceId != id || (!task->terminal() && task->ui)) continue;
+        if (task->input.token.sameInstance(current)) task->input.token = current;
+        if (task->presentation && task->presentation->committed.token.sameInstance(current))
+            task->presentation->committed.token = current;
+    }
+    return true;
+}
+
 bool ParamOps::Runtime::capturePending(std::int64_t nowMs, bool finishOpen) {
     ownerNow_=nowMs;
     if(!coordinator_ || replay_->blocked)return !replay_->blocked;
@@ -3043,27 +3074,8 @@ bool ParamOps::Runtime::capturePending(std::int64_t nowMs, bool finishOpen) {
                     continue;
                 }
             }
-            if(attached.session->resolveDevice(attached.runtimeToken)!=attached.inst) {
-                const auto current=attached.session->deviceRuntimeToken(id);
-                const auto state=attached.stateFence?attached.stateFence->watermarks():gesture::detail::StateProducerFence::Watermarks{};
-                const bool uiOwned=std::any_of(gestures_.begin(),gestures_.end(),[deviceId=id](const auto& task){return !task->terminal() && task->deviceId==deviceId && task->ui;});
-                if(!current.sameInstance(attached.runtimeToken) || attached.session->resolveDevice(current)!=attached.inst ||
-                   uiOwned || state.fault) {
-                    attached.captureBlocked=true;ready=false;continue;
-                }
-                // Same live instance across a format or port-shape change: refresh the
-                // runtime token so pending plug-in callbacks, state signals, and
-                // plug-in-window gestures settle instead of deadlocking capture.
-                // Explicit UI surface drags still wait for their stale surface to cancel.
-                attached.runtimeToken=current;attached.committed.token=current;
-                if(attached.editor && attached.editor->opening.token.sameInstance(current))
-                    attached.editor->opening.token=current;
-                for(auto& task:gestures_) {
-                    if(task->deviceId!=id || (!task->terminal() && task->ui))continue;
-                    if(task->input.token.sameInstance(current))task->input.token=current;
-                    if(task->presentation && task->presentation->committed.token.sameInstance(current))
-                        task->presentation->committed.token=current;
-                }
+            if(!refreshSameInstanceToken(id,attached)) {
+                attached.captureBlocked=true;ready=false;continue;
             }
             settleStateAcknowledgement(attached);
             const auto epoch=attached.inst->stateEpoch();

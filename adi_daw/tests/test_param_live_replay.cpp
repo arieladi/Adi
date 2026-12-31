@@ -1872,7 +1872,7 @@ void sessionAndCaptureLifetimes() {
           "Session then ParamOps destruction is safe without an intervening drain or explicit detach");
 }
 
-enum class PendingInput { Callback, Preset, EditorDrag };
+enum class PendingInput { Callback, Preset, EditorDrag, CopyAndOutsideBeforeTick };
 
 void pendingInputAcrossFormatChange(PendingInput kind) {
     test::TempDirectory directory("param_live_replay", "format_callback");
@@ -1887,7 +1887,7 @@ void pendingInputAcrossFormatChange(PendingInput kind) {
     auto document = ui::ProjectDocument::open(directory.path() / "format_callback.adi", false,
         [&](const DeviceRequest&, std::string&) -> std::unique_ptr<device::DeviceInstance> {
             auto instance = std::make_unique<RuntimeDevice>(fmtProbe);
-            fmtDevice = instance.get();
+            if (!fmtDevice) fmtDevice = instance.get();
             return instance;
         }, fmtError);
     require(document && fmtDevice, "open format-callback fixture: " + fmtError);
@@ -1908,7 +1908,7 @@ void pendingInputAcrossFormatChange(PendingInput kind) {
         check(stateRows(document->store()) == 1 && document->capturePluginState() &&
               document->ops().undo().ok && document->synchronise(),
               "state signal pending during format change commits and leaves Save/Undo live");
-    } else {
+    } else if (kind == PendingInput::EditorDrag) {
         fmtDevice->beginOwnGesture(0, 0.875);
         document->tick(nowMs());
         document->prepare(96000, 256);
@@ -1917,6 +1917,19 @@ void pendingInputAcrossFormatChange(PendingInput kind) {
         check(parameterRows(document->store()) > 0 && std::abs(storedGain(document->store()) - 0.875) < 1e-9 &&
               document->capturePluginState(),
               "open plug-in-window drag across format change finishes without deadlocking capture");
+    } else {
+        document->prepare(96000, 128);
+        DeviceCopy copied;
+        check(document->copyDevice(7, copied),
+              "copyDevice succeeds immediately after format change before tick: " + document->error());
+        document->prepare(48000, 256);
+        StoreError outsideErr{};
+        auto outside = Store::open(directory.path() / "format_callback.adi", outsideErr);
+        require(static_cast<bool>(outside), "open second store before tick after format change");
+        check(OpJournal(*outside).commit(parameter(0.375)).ok, "outside edit commits after format change");
+        document->tick(nowMs());
+        check(document->capturePluginState() && std::abs(fmtDevice->getParam("gain").normalized - 0.375) < 1e-9,
+              "owner tick reconciles an outside edit after a second format change: " + document->error());
     }
 }
 
@@ -2089,6 +2102,7 @@ int main() {
         pendingInputAcrossFormatChange(PendingInput::Callback);
         pendingInputAcrossFormatChange(PendingInput::Preset);
         pendingInputAcrossFormatChange(PendingInput::EditorDrag);
+        pendingInputAcrossFormatChange(PendingInput::CopyAndOutsideBeforeTick);
         newerPluginVersionDroppedParameter();
     } catch (const std::exception& exception) {
         check(false, std::string("unexpected fixture exception: ") + exception.what());
