@@ -16091,15 +16091,18 @@ void outsideFirstUndo(const std::filesystem::path &dir) {
               "state loads before the subsequent parameter refusal");
         pair.instance(*pair.first)->refuseParam.clear();
         pair.turn(*pair.other, "cutoff", 0.7);
+        pair.turn(*pair.other, "gain", 0.8);
         pair.first->tick(200);
-        check(pair.instance(*pair.first)->patch == 9 && pair.follows("cutoff", 0.7) && pair.savesCleanly(),
+        check(pair.instance(*pair.first)->patch == 9 && pair.follows("cutoff", 0.7) &&
+                  pair.follows("gain", 0.8) && pair.savesCleanly(),
               "retry after state-then-knob refusal completes recall");
         check(pair.other->ops().restoreHistoryHead(start, 300).ok && pair.other->synchronise(),
               "undo state and knob after partial refusal");
         pair.first->tick(400);
-        // This device keeps cutoff out of its state bytes, so only the patch can come back with them.
-        check(pair.instance(*pair.first)->patch == 1 && pair.savesCleanly(),
-              "outside Undo restores the original opening state after partial refusal");
+        check(pair.instance(*pair.first)->patch == 1 && pair.follows("gain", 0.25) && pair.savesCleanly(),
+              "outside Undo restores the original state and its gain after partial refusal");
+        check(pair.follows("cutoff", 0.5),
+              "outside Undo restores a knob kept outside the state bytes after partial refusal");
     }
 }
 
@@ -16462,6 +16465,90 @@ int crashMidiTakeChild(std::string_view mode, const std::filesystem::path &proje
     std::_Exit(37);
 }
 
+// Recovering a mixed audio+MIDI take whose audio cannot be placed keeps the MIDI and the private
+// WAV, and must still record the receipt so later launches do not re-offer and duplicate the MIDI.
+void mixedMidiOnlyRecoveryReceipt(const std::filesystem::path &dir, const std::filesystem::path &executable) {
+    namespace fs = std::filesystem;
+    const auto exe = fs::canonical(executable);
+    const auto findTakeIn = [](const fs::path &workFolder) -> std::optional<engine::recording_recovery::LaunchTake> {
+        if (!fs::is_directory(workFolder))
+            return std::nullopt;
+        const auto root = fs::canonical(workFolder);
+        for (const auto &take : recording::discoverInterrupted()) {
+            std::error_code ec;
+            if (fs::canonical(take.directory.parent_path(), ec) == root && !ec)
+                return take;
+        }
+        return std::nullopt;
+    };
+    std::string error;
+    const auto project = dir / "sc1404" / "mixed-midi-only-receipt.adi";
+    fs::create_directories(project.parent_path());
+    const auto workFolder = dir / "sc680-mixed-midi-only-receipt-work";
+    {
+        auto init = ui::ProjectDocument::open(project, true, {}, error);
+        check(init != nullptr, "mixed receipt: create project");
+        if (!init)
+            return;
+    }
+    const auto child = scan::runProcess(exe, {"--crash-midi-take", "mixed-linear", media::pathUtf8(project), media::pathUtf8(workFolder)});
+    check(child.status == scan::ProcessStatus::Exited && child.exitCode == 37,
+          "mixed receipt: child crashed mid-take");
+    const auto found = child.status == scan::ProcessStatus::Exited && child.exitCode == 37
+                           ? findTakeIn(workFolder)
+                           : std::nullopt;
+    check(found.has_value(), "mixed receipt: launch discovery finds interrupted mixed take");
+    if (!found)
+        return;
+    auto doc = ui::ProjectDocument::open(project, false, {}, error);
+    check(doc != nullptr, "mixed receipt: reopen project");
+    if (!doc)
+        return;
+    const auto samples = media::projectFolder(doc->store()) / "Samples";
+    fs::create_directories(samples);
+    {
+        std::ofstream block(samples / "Recorded");
+        block << "obstruct audio placement";
+        check(block.good(), "mixed receipt: Recorded is blocked by a regular file");
+    }
+    const auto clipsBefore = doc->store().db().execAndGet("SELECT count(*) FROM clips").getInt();
+    check(doc->startTakeRecovery(*found) && doc->settleRecording(),
+          "mixed receipt: recovery runs and settles");
+    const auto landed = doc->takeLanded();
+    const auto clipsAfter = doc->store().db().execAndGet("SELECT count(*) FROM clips").getInt();
+    check(landed && landed->ok && clipsAfter == clipsBefore + 1 &&
+              fs::is_regular_file(found->directory / "take-0.wav"),
+          "mixed receipt: MIDI lands while unplaced audio stays in the private recording folder");
+    check(findTakeIn(workFolder).has_value(),
+          "mixed receipt: unplaced audio remains discoverable until Samples/Recorded is writable");
+    const bool blockedRetry = doc->startTakeRecovery(*found) && doc->settleRecording();
+    const auto blockedLanded = doc->takeLanded();
+    const auto clipsWhileBlocked = doc->store().db().execAndGet("SELECT count(*) FROM clips").getInt();
+    check(clipsWhileBlocked == clipsBefore + 1 && (!blockedRetry || (blockedLanded && !blockedLanded->ok)),
+          "mixed receipt: retrying while Recorded is blocked refuses audio without duplicating MIDI");
+    const auto wave = found->directory / "take-0.wav";
+    const auto startFile = found->directory / "start.json";
+    const auto parked = workFolder / "start.parked";
+    fs::rename(startFile, parked);
+    check(!findTakeIn(workFolder), "mixed receipt: a journal alone does not offer already placed MIDI");
+    fs::rename(parked, startFile);
+    fs::remove(samples / "Recorded");
+    const bool audioRetry = doc->startTakeRecovery(*found) && doc->settleRecording();
+    const auto audioLanded = doc->takeLanded();
+    const auto clipsAfterAudio = doc->store().db().execAndGet("SELECT count(*) FROM clips").getInt();
+    check(audioRetry && audioLanded && audioLanded->ok && clipsAfterAudio == clipsBefore + 2 &&
+              fs::is_regular_file(wave) &&
+              doc->store().db().execAndGet("SELECT count(*) FROM clips WHERE track_id = 2 AND kind = 'midi'").getInt() == 1 &&
+              doc->store().db().execAndGet("SELECT count(*) FROM clips WHERE track_id = 4 AND kind = 'audio'").getInt() == 1,
+          "mixed receipt: fixing Recorded recovers the unplaced audio without duplicating MIDI");
+    check(!findTakeIn(workFolder).has_value(),
+          "mixed receipt: launch discovery retires the take once its audio is placed");
+    const bool finalRetry = doc->startTakeRecovery(*found) && doc->settleRecording();
+    const auto finalLanded = doc->takeLanded();
+    check(!finalRetry || (finalLanded && !finalLanded->ok && finalLanded->message.find("already") != std::string::npos),
+          "mixed receipt: retrying after full recovery refuses cleanly");
+}
+
 void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::path &executable) {
     namespace fs = std::filesystem;
     const auto exe = fs::canonical(executable);
@@ -16477,7 +16564,7 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
         return std::nullopt;
     };
     const auto runCase = [&](const char *mode, const char *slug, bool mixed, bool loop, bool corruptTail,
-                             bool emptyAudio = false) {
+                             bool emptyAudio = false, bool heldLoopExpr = false) {
         std::string error;
         const auto project = dir / (std::string(slug) + ".adi");
         const auto workFolder = dir / (std::string(slug) + "-work");
@@ -16492,6 +16579,72 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
               "SC-680: recording child crashed mid-take before Stop");
         if (child.status != scan::ProcessStatus::Exited || child.exitCode != 37)
             return;
+        if (corruptTail && !loop) {
+            const auto live = findTakeIn(workFolder);
+            check(live.has_value(), "SC-1403: the flushed take is discoverable");
+            if (!live) return;
+            const auto parsed = engine::recording_recovery::readMidiJournal(live->directory, live->recordingId);
+            using Kind = engine::recording_recovery::MidiJournalRecord::Kind;
+            std::int64_t start = 0, end = 0;
+            bool covered = true;
+            for (const auto &rec : parsed.records) {
+                if (rec.kind == Kind::Span && !rec.span.starts.empty()) {
+                    start = rec.span.starts.front();
+                    end = rec.span.capturedEnd;
+                } else if (rec.kind == Kind::NoteOn) {
+                    covered = covered && start + rec.note.startTicks < end;
+                } else if (rec.kind == Kind::Controller) {
+                    covered = covered && start + rec.cc.timeTicks < end;
+                }
+            }
+            check(covered, "SC-1403: a span covers each event before that event reaches disk");
+
+            // Recreate an older journal that lost the last write. Only the first
+            // block's span survived with the events from the following blocks.
+            const auto journal = live->directory / "midi.jsonl";
+            std::ifstream in(journal, std::ios::binary);
+            std::string payload;
+            std::size_t spans = 0;
+            for (std::string line; std::getline(in, line);) {
+                if (line.find("\"kind\":\"span\"") != std::string::npos && ++spans > 1) continue;
+                payload += line + '\n';
+            }
+            in.close();
+            check(spans > 1, "SC-1403: truncated fixture removes the later spans");
+            std::ofstream out(journal, std::ios::binary | std::ios::trunc);
+            out << payload;
+            out.close();
+            check(out.good(), "SC-1403: the earlier span and recorded events are on disk");
+        }
+        if (heldLoopExpr && loop) {
+            const auto live = findTakeIn(workFolder);
+            check(live.has_value(), "SC-1403: loop take with held pass-0 note is discoverable");
+            if (!live) return;
+            const auto journal = live->directory / "midi.jsonl";
+            std::ifstream in(journal, std::ios::binary);
+            std::string payload;
+            bool sawWrap = false, keptPassOneSpan = false;
+            for (std::string line; std::getline(in, line);) {
+                if (!sawWrap) {
+                    payload += line + '\n';
+                    if (line.find("\"kind\":\"wrap\"") != std::string::npos) sawWrap = true;
+                } else if (!keptPassOneSpan && line.find("\"kind\":\"span\"") != std::string::npos) {
+                    payload += line + '\n';
+                    keptPassOneSpan = true;
+                    break;
+                }
+            }
+            in.close();
+            check(sawWrap && keptPassOneSpan, "SC-1403: truncated loop fixture keeps wrap and initial pass-1 span");
+            const auto exprTick = textproj::kPPQ + textproj::kPPQ / 4;
+            payload += "{\"schema\":1,\"recordingId\":\"" + live->recordingId +
+                       "\",\"kind\":\"expr\",\"track\":0,\"pass\":0,\"index\":1,\"dim\":1,\"time\":" +
+                       std::to_string(exprTick) + ",\"val\":0.75}\n";
+            std::ofstream out(journal, std::ios::binary | std::ios::trunc);
+            out << payload;
+            out.close();
+            check(out.good(), "SC-1403: pass-1 expression on held pass-0 note written after stale pass-1 span");
+        }
         if (corruptTail && fs::is_directory(workFolder)) {
             for (const auto &entry : fs::directory_iterator(workFolder)) {
                 const auto journal = entry.path() / "midi.jsonl";
@@ -16561,10 +16714,22 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
         const bool has67 = details.clip && std::ranges::any_of(details.clip->notes, [](const auto &n) {
             return n.key == 67 && n.velocity > 0 && n.durationTicks >= 1;
         });
-        const bool has72 = !loop || (details.clip && std::ranges::any_of(details.clip->notes, [](const auto &n) {
+        const bool has72 = !loop || heldLoopExpr ||
+                           (details.clip && std::ranges::any_of(details.clip->notes, [](const auto &n) {
             return n.key == 72 && n.velocity > 0;
         }));
         const bool hasExpr = details.clip && !details.clip->noteExpressions.curves.empty();
+        if (heldLoopExpr) {
+            const auto held67 = details.clip
+                ? std::ranges::find_if(details.clip->notes, [](const auto &n) { return n.key == 67; })
+                : std::vector<engine::ClipNote>::const_iterator{};
+            const bool hasHeld67Expr = details.clip && held67 != details.clip->notes.end() &&
+                std::ranges::any_of(details.clip->noteExpressions.curves, [&](const auto &curve) {
+                    return curve.noteId == held67->id && !curve.points.empty() &&
+                           curve.points.back().time_ticks == textproj::kPPQ + textproj::kPPQ / 4;
+                });
+            check(hasHeld67Expr, "SC-1403: pass-1 expression on a note held across loop wrap survives stale span");
+        }
         bool hasCc = false;
         if (midiClipId != 0) {
             const auto controls = controllers::readLanes(doc->store(), midiClipId);
@@ -16632,10 +16797,12 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
               "SC-680: launch discovery no longer offers an already-recovered MIDI take");
     };
     runCase("midi-linear", "sc680-midi-linear", false, false, false);
+    runCase("midi-linear", "sc1403-stale-span", false, false, true);
     runCase("midi-drop", "sc680-midi-drop", false, false, false);
     runCase("mixed-linear", "sc680-mixed-linear", true, false, false);
     runCase("mixed-linear", "sc680-mixed-empty-audio", true, false, false, true);
     runCase("midi-loop", "sc680-midi-loop", false, true, true);
+    runCase("midi-loop", "sc1403-held-loop-expr", false, true, false, false, true);
     runCase("midi-loop-quantized", "sc680-quantized", false, true, false);
 }
 
@@ -16685,6 +16852,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--midi-recovery-only") {
         test::TempDirectory dir("ui_document", "midi-recovery");
         midiCrashRecovery(dir.path(), media::pathFromUtf8(argv[0]));
+        mixedMidiOnlyRecoveryReceipt(dir.path(), media::pathFromUtf8(argv[0]));
         std::printf("%d checks, %d failures\n", checks, failures);
         return failures != 0;
     }
@@ -17267,6 +17435,9 @@ int main(int argc, char **argv) {
     groups.run("large", "manyDeviceTickSpeed", [&] { manyDeviceTickSpeed(temp.path()); });
     groups.run("takes", "midiCrashRecovery", [&] {
         midiCrashRecovery(temp.path(), media::pathFromUtf8(argv[0]));
+    });
+    groups.run("takes", "mixedMidiOnlyRecoveryReceipt", [&] {
+        mixedMidiOnlyRecoveryReceipt(temp.path(), media::pathFromUtf8(argv[0]));
     });
     if (!groups.complete()) return 2;
     std::printf("%d checks, %d failures\n", checks, failures);

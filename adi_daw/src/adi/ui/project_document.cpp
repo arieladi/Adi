@@ -166,7 +166,14 @@ struct ProjectDocument::MidiRecording {
             rec.span.starts.push_back(take.start);
             rec.span.ends.push_back(take.end);
         }
-        pendingJournal.push_back(std::move(rec));
+        // A crash can leave any prefix on disk. Put this pass's covering
+        // span ahead of its events, including when the pass ends at a wrap.
+        using Kind = engine::recording_recovery::MidiJournalRecord::Kind;
+        auto first = pendingJournal.end();
+        while (first != pendingJournal.begin() && (first - 1)->kind != Kind::Wrap &&
+               (first - 1)->kind != Kind::Span)
+            --first;
+        pendingJournal.insert(first, std::move(rec));
         journaledEnd = capturedEnd;
     }
     void flushJournal() {
@@ -580,6 +587,59 @@ struct ProjectDocument::MidiRecording {
                     }
                 }
                 break;
+            }
+        }
+        // Older journals wrote events before the span covering them. Recover
+        // the shortest interval that still includes all surviving material.
+        if (midi->started) {
+            auto requiredEnd = midi->capturedEnd;
+            for (std::size_t i = 0; i < midi->tracks.size(); ++i) {
+                const auto &material = midi->tracks[i].capture;
+                const auto start = midi->preview[i].start;
+                const auto cover = [&](std::int64_t offset, std::int64_t length) {
+                    constexpr auto limit = (std::numeric_limits<std::int64_t>::max)();
+                    if (offset > limit - start || start + offset > limit - length) return;
+                    requiredEnd = std::max(requiredEnd, start + offset + length);
+                };
+                for (const auto &note : material.notes)
+                    cover(note.start, note.duration);
+                for (const auto &[key, points] : material.expression) {
+                    if (points.empty() || key.first == 0 || key.first > material.notes.size()) continue;
+                    const auto &note = material.notes[static_cast<std::size_t>(key.first - 1)];
+                    cover(note.start, points.back().time_ticks);
+                }
+                for (const auto &lane : material.controllerPoints)
+                    for (const auto &point : lane.second)
+                        cover(point.timeTicks, 1);
+                if (midi->loop && midi->loopEndTick > midi->loopBeginTick) {
+                    const auto lapTicks = midi->loopEndTick - midi->loopBeginTick;
+                    for (const auto &[heldId, held] : midi->tracks[i].held) {
+                        (void)heldId;
+                        if (held.pass >= midi->tracks[i].completed.size()) continue;
+                        const auto &earlier = midi->tracks[i].completed[held.pass];
+                        if (held.index >= earlier.notes.size()) continue;
+                        const auto &note = earlier.notes[held.index];
+                        const auto laps = static_cast<std::int64_t>(midi->tracks[i].completed.size() - held.pass);
+                        if (laps > (std::numeric_limits<std::int64_t>::max)() / lapTicks) continue;
+                        const auto wrapped = laps * lapTicks;
+                        for (const auto &[key, points] : earlier.expression) {
+                            if (points.empty() || key.first != note.id) continue;
+                            const auto tail = points.back().time_ticks - wrapped;
+                            // closeHeldNotes measures from the recorded onset, even when
+                            // quantizePass has already moved the note in its completed pass.
+                            const auto onset = midi->preview[i].notes[shownIndex(midi->tracks[i], held)].start;
+                            if (tail <= 0 || onset <= (std::numeric_limits<std::int64_t>::max)() - tail)
+                                requiredEnd = std::max(requiredEnd, onset + tail);
+                        }
+                    }
+                }
+            }
+            if (midi->loop)
+                requiredEnd = std::min(requiredEnd, midi->loopEndTick);
+            if (requiredEnd > midi->capturedEnd) {
+                midi->capturedEnd = requiredEnd;
+                for (auto &take : midi->preview)
+                    take.end = midi->loop ? midi->loopEndTick : std::max(take.end, requiredEnd);
             }
         }
         midi->closeHeldNotes();
@@ -7249,7 +7309,7 @@ void ProjectDocument::finishMidiTake(const MidiRecording &midi, const recording:
 }
 ProjectDocument::TakeLanded ProjectDocument::commitMidiTake(MidiRecording &midi, const std::string &audioProblem,
                                                             const std::string &audioLocation,
-                                                            std::string *midiRefusal) {
+                                                            std::string *midiRefusal, bool retainAudioRecovery) {
     const auto fail = [&](const std::string &why) -> TakeLanded {
         if (midiRefusal)
             *midiRefusal = why;
@@ -7281,10 +7341,17 @@ ProjectDocument::TakeLanded ProjectDocument::commitMidiTake(MidiRecording &midi,
                 outcome.message += " MIDI recording ended: " + problem + ".";
             return outcome;
         }
-        if (midi.ownsRecoveryDir && !midi.recoveryId.empty()) {
-            edit.attachMidiRecovery(midi.recoveryId, midi.recoveryProjectUuid, midi.recoveryDir,
-                                    std::move(midi.recoveryOwnership), midi.recoveredTake);
-            midi.ownsRecoveryDir = false;
+        if (!midi.recoveryId.empty()) {
+            if (midi.ownsRecoveryDir) {
+                edit.attachMidiRecovery(midi.recoveryId, midi.recoveryProjectUuid, midi.recoveryDir,
+                                        std::move(midi.recoveryOwnership), midi.recoveredTake);
+                midi.ownsRecoveryDir = false;
+            } else {
+                // When audio failed temporarily, keep it recoverable with a MIDI-only receipt
+                // so retries never duplicate MIDI; unplaceable audio retires the take.
+                edit.attachMidiRecovery(midi.recoveryId, midi.recoveryProjectUuid, {}, {},
+                                        midi.recoveredTake, retainAudioRecovery);
+            }
         }
         outcome.clips.reserve(edit.midiLandings.size());
         outcome.message = midi.recoveredTake
@@ -7312,7 +7379,7 @@ ProjectDocument::TakeLanded ProjectDocument::keepMidiWithoutAudio(MidiRecording 
                                                                   const std::string &reason, bool outsideRange) {
     const auto location = retainedCaptureLocation(recorded);
     std::string midiRefusal;
-    auto outcome = commitMidiTake(midi, {}, location, &midiRefusal);
+    auto outcome = commitMidiTake(midi, {}, location, &midiRefusal, !outsideRange);
     if (!outcome.ok) {
         outcome.message = attachmentFailure(recorded, reason);
         if (!midiRefusal.empty()) {

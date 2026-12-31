@@ -1197,7 +1197,7 @@ std::string backupTimestamp(std::int64_t createdUtc) {
     using namespace std::chrono;
     const sys_time<microseconds> instant{microseconds{createdUtc}};
     const auto midnight = floor<days>(instant);
-    if (midnight < sys_days{year{1970}/January/1} || midnight > sys_days{year{9999}/December/31})
+    if (midnight < sys_days{year{1}/January/1} || midnight > sys_days{year{9999}/December/31})
         throw std::runtime_error("backup time is outside the supported range");
     const year_month_day date{midnight};
     const hh_mm_ss clock{instant - midnight};

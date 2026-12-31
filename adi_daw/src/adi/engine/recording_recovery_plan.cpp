@@ -559,8 +559,10 @@ LaunchSession& launchSession() {
 #else
         const auto pid=static_cast<std::uint64_t>(::getpid());
 #endif
-        const auto started=std::chrono::duration_cast<std::chrono::seconds>(
+        // Older readers require a nonnegative start time.
+        const auto seconds=std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
+        const auto started=std::max<std::int64_t>(0,static_cast<std::int64_t>(seconds));
         (void)publish(directory,"session.json",{{"schema",1},{"pid",pid},{"started",started}});
         return LaunchSession{directory,marker};
     }();
@@ -616,7 +618,8 @@ std::vector<LaunchTake> findLaunchTakes() {
             fields(header,{"schema","pid","started"});
             if(unsignedInteger(header.at("schema"))!=1 || unsignedInteger(header.at("pid"))==0)
                 continue;
-            (void)unsignedInteger(header.at("started"));
+            // Sessions written before a clock correction can predate the epoch.
+            (void)offsetInteger(header.at("started"));
             for(const auto& registration:fs::directory_iterator(directory)) {
                 try {
                     const auto leaf=media::pathUtf8(registration.path().filename());
@@ -646,6 +649,7 @@ std::vector<LaunchTake> findLaunchTakes() {
                     const bool hasMidi=take.plan.midi.has_value() && hasRecoverableMidi(target,id);
                     if(!hasAudio && !hasMidi)continue;
                     auto& item=result.emplace_back(LaunchTake{target,take.plan.sourceProject,take.plan.projectUuid,id,{}});
+                    item.hasAudio=hasAudio;
                     for(const auto& track:take.plan.targets)item.tracks.push_back(track.trackId);
                     if(hasMidi) {
                         for(const auto& mt:take.plan.midi->tracks)

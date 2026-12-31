@@ -97,6 +97,7 @@ struct RecordingEdit::Files {
     fs::path midiDirectory;
     std::shared_ptr<media::ProjectFileLease> midiOwnership;
     bool midiRecovered = false;
+    bool midiOnlyReceipt = false;
     fs::path publicationDirectory;
     std::shared_ptr<const StagedTake::Data> stagedTake;
     std::shared_ptr<media::detail::PublishedRollback> publications;
@@ -122,9 +123,17 @@ std::string projectUuid(const SQLite::Database& db) {
 std::string receiptKey(const std::string& id) {
     return "recording.placed."+id;
 }
+std::string midiReceiptKey(const std::string& id) {
+    return "recording.placed."+id+".midi";
+}
 bool hasReceipt(const SQLite::Database& db,const std::string& id) {
     SQLite::Statement query(db,"SELECT 1 FROM adi_meta WHERE key=?");
     query.bind(1,receiptKey(id));
+    return query.executeStep();
+}
+bool hasMidiReceipt(const SQLite::Database& db,const std::string& id) {
+    SQLite::Statement query(db,"SELECT 1 FROM adi_meta WHERE key=?");
+    query.bind(1,midiReceiptKey(id));
     return query.executeStep();
 }
 bool isRecordingDestination(const SQLite::Database& db,std::int64_t id) {
@@ -1063,7 +1072,8 @@ RecoveryTake prepareInterrupted(Store& store,const fs::path& recordingRoot,const
             if(!isRecordingDestination(store.db(),target.trackId))
                 throw std::runtime_error("recording track "+std::to_string(target.trackId)+" no longer accepts a take");
         }
-        if(owned.plan.midi) {
+        const bool midiAlreadyPlaced = hasMidiReceipt(store.db(), owned.plan.recordingId);
+        if(owned.plan.midi && !midiAlreadyPlaced) {
             for(const auto& mt:owned.plan.midi->tracks) {
                 if(!isRecordingDestination(store.db(),mt.trackId))
                     throw std::runtime_error("recording track "+std::to_string(mt.trackId)+" no longer accepts a take");
@@ -1071,7 +1081,7 @@ RecoveryTake prepareInterrupted(Store& store,const fs::path& recordingRoot,const
         }
         bool hasAudioStart = !owned.plan.targets.empty() && fs::exists(ownedDirectory / "start.json");
         std::optional<RecoveredMidi> midiRecovered;
-        if(owned.plan.midi) {
+        if(owned.plan.midi && !midiAlreadyPlaced) {
             auto journal = engine::recording_recovery::readMidiJournal(ownedDirectory, owned.plan.recordingId);
             const bool hasEvents = std::any_of(journal.records.begin(), journal.records.end(), [](const auto& rec) {
                 return rec.kind == engine::recording_recovery::MidiJournalRecord::Kind::NoteOn ||
@@ -1101,6 +1111,9 @@ RecoveryTake prepareInterrupted(Store& store,const fs::path& recordingRoot,const
             midiRecovered->audioMissing = !owned.plan.targets.empty();
             midiRecovered->ownership = std::move(owned.ownership);
             result.midi = std::move(midiRecovered);
+        } else if(midiAlreadyPlaced) {
+            result.status=RecoveryStatus::AlreadyPlaced;
+            return result;
         } else {
             throw std::runtime_error("interrupted take contains no recoverable audio or MIDI");
         }
@@ -1119,7 +1132,8 @@ std::vector<engine::recording_recovery::LaunchTake> discoverInterrupted() {
             const auto project=Store::open(media::pathFromUtf8(candidate.sourceProject),error,true);
             if (!project || candidate.sourceProject!=identity(*project) ||
                 candidate.projectUuid!=projectUuid(project->db()) ||
-                hasReceipt(project->db(),candidate.recordingId)) continue;
+                hasReceipt(project->db(),candidate.recordingId) ||
+                (!candidate.hasAudio && hasMidiReceipt(project->db(),candidate.recordingId))) continue;
             auto &db = project->db();
             SQLite::Statement title(db, "SELECT name FROM project WHERE id=1");
             if (title.executeStep()) candidate.projectName = title.getColumn(0).getString();
@@ -1869,6 +1883,8 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
             if(!midi.empty()) {
                 auto midiOnly=prepareMidiLoopOverdub(store,midi,recorded.sampleRate);
                 if(!midiOnly.ok || !midiOnly.requests.empty()) {
+                    if(midiOnly.ok && !recorded.recordingId().empty())
+                        midiOnly.attachMidiRecovery(recorded.recordingId(),recorded.recoveryProjectUuid(),{},{},recorded.recovered());
                     midiOnly.audioOutsidePunch=true;
                     return midiOnly;
                 }
@@ -2323,7 +2339,7 @@ notes::PreparedDiff prepareRecordQuantize(Store& store, std::span<const MidiReco
 void RecordingEdit::attachMidiRecovery(std::string recordingId, std::string projectUuid,
                                        std::filesystem::path directory,
                                        std::shared_ptr<media::ProjectFileLease> ownership,
-                                       bool recovered) {
+                                       bool recovered, bool midiOnlyReceipt) {
     if (!files_)
         files_ = std::make_shared<RecordingEdit::Files>();
     files_->midiRecordingId = std::move(recordingId);
@@ -2331,6 +2347,7 @@ void RecordingEdit::attachMidiRecovery(std::string recordingId, std::string proj
     files_->midiDirectory = std::move(directory);
     files_->midiOwnership = std::move(ownership);
     files_->midiRecovered = recovered;
+    files_->midiOnlyReceipt = midiOnlyReceipt;
 }
 
 CommitResult commit(Store& store,RecordingEdit& edit,Actor actor) {
@@ -2350,6 +2367,7 @@ CommitResult commit(Store& store,RecordingEdit& edit,Actor actor) {
     options.beforeCommit=[&store,files,previous,rollback,hooks](SQLite::Database& db,std::int64_t transaction,std::string& error) {
         if(previous && !previous(db,transaction,error))return false;
         if(!files->assets.empty() && store.projectFileMoved()){error=kProjectMoved;return false;}
+        const bool midiOnly = files->source.recordingId().empty() && files->midiOnlyReceipt;
         const auto& receiptId = !files->source.recordingId().empty() ? files->source.recordingId() : files->midiRecordingId;
         const auto& receiptUuid = !files->source.recordingId().empty() ? files->source.recoveryProjectUuid() : files->midiProjectUuid;
         if(!receiptId.empty()) {
@@ -2357,8 +2375,12 @@ CommitResult commit(Store& store,RecordingEdit& edit,Actor actor) {
                 error="recording project identity changed";
                 return false;
             }
+            if(midiOnly && hasReceipt(db,receiptId)) {
+                error="recording is already placed";
+                return false;
+            }
             SQLite::Statement receipt(db,"INSERT OR IGNORE INTO adi_meta(key,value) VALUES(?,?)");
-            receipt.bind(1,receiptKey(receiptId));
+            receipt.bind(1,midiOnly ? midiReceiptKey(receiptId) : receiptKey(receiptId));
             receipt.bind(2,std::to_string(transaction));
             if(receipt.exec()!=1) {
                 error="recording is already placed";
@@ -2417,8 +2439,12 @@ CommitResult commit(Store& store,RecordingEdit& edit,Actor actor) {
         rollback->committed=true;
         files->committed=true;
         try{if(!files->stagedTake && !files->keepPrivate)files->source.discard();}catch(...){/* committed assets remain authoritative */}
-        if(!files->midiRecordingId.empty() && !files->midiDirectory.empty())
-            (void)engine::recording_recovery::discardMidiTake(files->midiRecordingId,files->midiDirectory,files->midiOwnership);
+        if(!files->midiRecordingId.empty()) {
+            if(!files->midiDirectory.empty())
+                (void)engine::recording_recovery::discardMidiTake(files->midiRecordingId,files->midiDirectory,files->midiOwnership);
+            else if(!files->midiOnlyReceipt)
+                engine::recording_recovery::forgetLaunchTake(files->midiRecordingId);
+        }
     } else if(auto warning=rollback->rollback();!warning.empty()) {
         if(!result.error.empty())result.error+='\n';
         result.error+=warning;

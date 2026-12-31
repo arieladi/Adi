@@ -27,6 +27,7 @@
 #include <unistd.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include "adi/appdata.hpp"
 #if defined(__APPLE__)
 #include <stdio.h> // renameatx_np, RENAME_EXCL; no CRT stream operations
 #include <sys/mount.h>
@@ -280,8 +281,17 @@ std::optional<FileIdentity> identityAt(const fs::path& path,std::error_code& err
 #endif
 }
 #if !defined(_WIN32)
+fs::path leaseDirectory() {
+    const auto data = appdata::pathsFor(appdata::App::Daw).data;
+    if (!data.empty() && data.is_absolute()) return data / "project-leases";
+    return fs::path("/tmp") / ("adi-project-leases-" + std::to_string(static_cast<std::uint64_t>(::getuid())));
+}
 NativeFile openLeaseInode(const FileIdentity& identity,std::error_code& error) {
-    const fs::path directory=fs::path("/tmp")/("adi-project-leases-"+std::to_string(static_cast<std::uint64_t>(::getuid())));
+    const fs::path directory=leaseDirectory();
+    // Keep the lock inode across temporary-folder cleanup. On a write error
+    // every opener must fail on the same path to preserve mutual exclusion.
+    fs::create_directories(directory.parent_path(),error);
+    if(error)return invalidFile;
     if(::mkdir(directory.c_str(),0700)!=0 && errno!=EEXIST){error=nativeError();return invalidFile;}
     struct stat info{};
     if(::lstat(directory.c_str(),&info)!=0){error=nativeError();return invalidFile;}
@@ -858,7 +868,7 @@ std::shared_ptr<ProjectFileLease> ProjectFileLease::open(const fs::path& path,bo
 #endif
         if(value->file==invalidFile){
             // No lease can be made: the lease folder is unusable (wrong owner or
-            // mode, /tmp full or read-only), or there are no descriptors left.
+            // mode, storage full or read-only), or there are no descriptors left.
             // Nobody has adopted the empty file we just created -- no lease was ever possible -- so take it
             // back while the name still names it; otherwise a retry at this
             // path would fail as AlreadyExists. A lock refused later is

@@ -32,6 +32,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <map>
 #include <numbers>
 #include <limits>
@@ -2765,8 +2766,13 @@ bool Session::rebuild() {
         error_ = sourceFailure ? sourceFailure : devices_.lastRebuildError();
         return false;
     }
-    if (!ok) error_ = devices_.lastRebuildError();
-    else {
+    if (!ok) {
+        error_ = devices_.lastRebuildError();
+        try {
+            attachTaps();
+            refreshProblems();
+        } catch (const std::exception&) { return false; }
+    } else {
         live_ = true; // durable audio publication; later auxiliary work cannot undo it
         if (driverFormatMatchesSpec_)
             formatPlayable_ = true;
@@ -2782,19 +2788,32 @@ bool Session::rebuild() {
             }
         }
         gestureAudio_->publishedGeneration(gestureGeneration);
-        presentationPending_=!cueMonitor_.publish(cueSettings_,spec_.sampleRate,spec_.maxFrames,spec_.channels,spec_.performanceState,graph_.currentGraph());
-    }
-    try {
-    attachTaps();   // ADR-0175: the new graph's latencies
-
-    refreshProblems();
-    } catch(const std::exception&) {
-        // The graph may already be audible. Preserve that fact and let the
-        // presentation owner retry; never report an untouched failed preview.
-        if(!ok)return false;
-        presentationPending_=true;
+        syncGraphPresentation();
     }
     return ok;
+}
+
+void Session::syncGraphPresentation() {
+    // The graph may already be audible. Retry on the owner tick if the
+    // presentation fails or the audio callback adopts a plan mid-refresh.
+    const Graph* current = graph_.currentGraph();
+    const auto sequence = current ? current->appliedLatencySequence() : 0;
+    presentationPending_ = true;
+    try {
+        if ((sequence & 1u) != 0) {
+            refreshProblems();
+            return;
+        }
+        const bool published = cueMonitor_.publish(cueSettings_, spec_.sampleRate, spec_.maxFrames,
+                                                   spec_.channels, spec_.performanceState, current);
+        attachTaps();
+        refreshProblems();
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (!published || (current && current->appliedLatencySequence() != sequence)) return;
+        presentedGeneration_ = graph_.currentGeneration();
+        presentedLatencySequence_ = sequence;
+        presentationPending_ = false;
+    } catch (const std::exception&) { /* retry on tick */ }
 }
 
 void Session::refreshProblems() {
@@ -2851,6 +2870,8 @@ std::vector<std::string> Session::collectProblems(bool includeUnavailable) {
     append(deviceSourceProblems_);
     if (includeUnavailable) append(placeholderAutomationProblems_);
     append(graph_.problems());
+    if (!devices_.lastRebuildError().empty())
+        problems.push_back("graph rebuild failed: " + devices_.lastRebuildError());
     return problems;
 }
 
@@ -3217,14 +3238,7 @@ std::optional<bool> Session::refreshDeviceKeys(const Store& store, const std::sh
             model_.routing.swap(next.routing);
             playbackModel_.routing.swap(playbackRoutes);
             ++stats_.rebuilds;
-            try {
-                presentationPending_ = !cueMonitor_.publish(cueSettings_, spec_.sampleRate, spec_.maxFrames,
-                                                            spec_.channels, spec_.performanceState, graph_.currentGraph());
-                attachTaps();
-                refreshProblems();
-            } catch (const std::exception&) {
-                presentationPending_ = true;
-            }
+            syncGraphPresentation();
         }
     } catch (const std::exception& failure) {
         rollback();
@@ -3630,12 +3644,7 @@ std::optional<bool> Session::refreshLocalEdit(const Store& store, const ProjectV
         ++stats_.rebuilds;
         error_.clear();
     } catch (const std::exception&) { return {}; }
-    try {
-        presentationPending_ = !cueMonitor_.publish(cueSettings_, spec_.sampleRate, spec_.maxFrames, spec_.channels,
-                                                    spec_.performanceState, graph_.currentGraph());
-        attachTaps();
-        refreshProblems();
-    } catch (const std::exception&) { presentationPending_ = true; }
+    syncGraphPresentation();
     return true;
 }
 
@@ -4733,10 +4742,7 @@ bool Session::overrideDeviceAutomation(std::int64_t deviceId, const std::string&
 
 bool Session::tick(std::int64_t nowMs) {
     retryReaderSwap();
-    if(presentationPending_ && cueMonitor_.publish(cueSettings_,spec_.sampleRate,spec_.maxFrames,spec_.channels,spec_.performanceState,graph_.currentGraph())) {
-        presentationPending_=false;error_.clear();
-    }
-    collectScopeTaps();
+    if (!presentationPending_) collectScopeTaps();
     if (launchAudioDriver_) launchAudioDriver_->collectSourceEdit();
     (void)applyLaunchedClipAutomationOverrides(true);
     if(gestureAudio_)gestureAudio_->collect();
@@ -4749,7 +4755,22 @@ bool Session::tick(std::int64_t nowMs) {
     pumpGestureCoordinator(*this,nowMs);
     if (auto* playback = clips(); playback && playback->pollDecodeProblems())
         refreshProblems();
-    return devices_.tick(nowMs);
+    const auto failures = devices_.stats().rebuildsFailed;
+    const bool retapped = devices_.tick(nowMs);
+    // A retap request can precede adoption by several callbacks. Compare
+    // against the active plan even on ticks that saw no device report.
+    const Graph* current = graph_.currentGraph();
+    const auto sequence = current ? current->appliedLatencySequence() : 0;
+    const bool retry = presentationPending_;
+    if (retry || graph_.currentGeneration() != presentedGeneration_ ||
+        ((sequence & 1u) == 0 && sequence != presentedLatencySequence_)) {
+        syncGraphPresentation();
+        if (retry && !presentationPending_) error_.clear();
+    } else if (devices_.stats().rebuildsFailed != failures) {
+        try { refreshProblems(); }
+        catch (const std::exception&) { presentationPending_ = true; }
+    }
+    return retapped;
 }
 
 // ---------------------------------------------------------------------------
