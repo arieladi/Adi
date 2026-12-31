@@ -6513,7 +6513,7 @@ void AdiRootComponent::selectClip(std::int64_t clip) {
     for (const auto &t : now->tracks)
         if (t)
             for (const auto &c : t->takeClips)
-                if (c && c->id == clip && c->laneId != 0) {
+                if (c && c->id == clip && c->laneId && *c->laneId != 0) {
                     auto &geo = arrangement.geometry;
                     auto &sel = geo.selection;
                     sel.track = t->id;
@@ -6533,10 +6533,10 @@ void AdiRootComponent::selectClip(std::int64_t clip) {
                     }
                     arrangement.takeHeaderTarget.reset();
                     const auto lanes = geo.takeLanes(*t);
-                    const auto lane = std::ranges::find(lanes, c->laneId, &engine::TakeLaneNode::id);
+                    const auto lane = std::ranges::find(lanes, *c->laneId, &engine::TakeLaneNode::id);
                     if (supported && lane != lanes.end() && !(state_.mixView && !state_.mixViewDetached)) {
                         arrangement.takeSelection = ArrangementView::TakeSelection{
-                            t->id, c->laneId, c->posTicks, c->posTicks + c->lengthTicks};
+                            t->id, *c->laneId, c->posTicks, c->posTicks + c->lengthTicks};
                         if (geo.lanesHeight > 0) {
                             const SnapshotReader next(now);
                             geo.reveal(next, t->id);
@@ -6569,7 +6569,7 @@ void AdiRootComponent::selectLandedClips(std::span<const std::int64_t> clips) {
             if (!ArrangementView::supportsTakeLanes(t.get()))
                 continue;
             if (!std::ranges::any_of(t->takeClips, [others](const auto &c) {
-                    return c && c->laneId != 0 && std::ranges::find(others, c->id) != others.end();
+                    return c && c->laneId && *c->laneId != 0 && std::ranges::find(others, c->id) != others.end();
                 }))
                 continue;
             if (geo.shownTakeLanes.insert(t->id).second)

@@ -48786,7 +48786,7 @@ void midiTakePreview(AppCommands &commands, const std::filesystem::path &dir) {
                           geo.selection.start == takeClip->posTicks &&
                           geo.selection.end == takeClip->posTicks + takeClip->lengthTicks &&
                           root.arrangement.takeSelection && root.arrangement.takeSelection->track == 2 &&
-                          root.arrangement.takeSelection->lane == takeClip->laneId &&
+                          takeClip->laneId && root.arrangement.takeSelection->lane == *takeClip->laneId &&
                           root.arrangement.takeSelection->start == takeClip->posTicks &&
                           root.arrangement.takeSelection->end == takeClip->posTicks + takeClip->lengthTicks,
                       "selectClip unfolds the track, opens take lanes and selects the landed MIDI overdub take");
