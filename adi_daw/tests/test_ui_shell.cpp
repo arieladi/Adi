@@ -58130,6 +58130,62 @@ void midiInputFeedCases() {
     audio.join();
     owner.join();
     check(sawAttack && !publishedEarly, "SC-276: a reopened input waits for events already read from the retired opening");
+    // A burst that overflows a physical Track port ring can drop NoteOff or sustain-up:
+    // reset live voices and the port parser so notes never stick.
+    {
+        auto burst = std::make_unique<MidiInputFeed::Ring>();
+        auto remoteBurst = std::make_unique<MidiInputFeed::Ring>();
+        check(sizeof(burst) + sizeof(remoteBurst) < sizeof(MidiInputFeed::Ring),
+              "SC-1020: the overflow test keeps the large rings off the stack");
+        const std::array<MidiInputFeed::Source, 2> pair{
+            MidiInputFeed::Source{burst.get(), 0, true, false, false, 8, keyPort},
+            MidiInputFeed::Source{remoteBurst.get(), 1, false, true, false, 9, padPort}};
+        feed.publish(pair);
+        got.clear();
+        int resets = 0;
+        const auto resetCb = [&resets]() noexcept { ++resets; };
+        burst->push(msg(300, 0x90, 60, 100));
+        feed.pump(3000, 480, 48000, 301, take, resetCb);
+        check(got.size() == 1 && resets == 0, "physical note-on enters live input without reset");
+        // Overflowing a Remote-only port must not silence Track voices.
+        for (int i = 0; i < 1100; ++i)
+            remoteBurst->push(msg(305, 0xb0, 7, static_cast<std::uint8_t>(i % 128)));
+        feed.pump(3480, 480, 48000, 306, take, resetCb);
+        check(remoteBurst->dropped() > 0 && resets == 0, "Remote-only ring overflow does not reset Track voices");
+        // Overflowing the Track port drops its trailing NoteOff; pump must reset live input and parser.
+        for (int i = 0; i < 1100; ++i)
+            burst->push(msg(310, 0xb0, 1, static_cast<std::uint8_t>(i % 128)));
+        burst->push(msg(311, 0x80, 60, 0));
+        got.clear();
+        feed.pump(3960, 480, 48000, 312, take, resetCb);
+        check(burst->dropped() > 0 && resets == 1 && got.empty(),
+              "Track port ring overflow resets live MIDI input and discards the truncated burst");
+        // An orphaned release after the reset produces nothing; a fresh note plays cleanly.
+        burst->push(msg(320, 0x80, 60, 0));
+        burst->push(msg(321, 0x90, 64, 90));
+        feed.pump(4440, 480, 48000, 322, take, resetCb);
+        check(got.size() == 1 && got[0].event.type == engine::EventType::NoteOn && got[0].event.dim == 64,
+              "after Track ring overflow reset, orphaned NoteOff is ignored and new notes play normally");
+        // A newly opened port can fill before the very first callback.
+        auto early = std::make_unique<MidiInputFeed::Ring>();
+        const std::array<MidiInputFeed::Source, 1> opening{{{early.get(), 0, true, false, false, 10, keyPort}}};
+        feed.publish(opening);
+        early->push(msg(330, 0x90, 61, 100));
+        for (int i = 0; i < 1100; ++i)
+            early->push(msg(331, 0xb0, 1, static_cast<std::uint8_t>(i % 128)));
+        early->push(msg(332, 0x80, 61, 0));
+        got.clear();
+        feed.pump(4920, 480, 48000, 333, take, resetCb);
+        check(early->dropped() > 0 && got.empty(),
+              "SC-1020: a dropped release before the first pump cannot leave a new attack sounding");
+        feed.restart();
+        early->push(msg(340, 0x90, 65, 100));
+        got.clear();
+        feed.pump(0, 480, 48000, 341, take, resetCb);
+        check(got.size() == 1 && got.front().event.type == engine::EventType::NoteOn && got.front().event.dim == 65,
+              "SC-1020: restarting the sample clock keeps new notes after a handled overflow");
+        feed.publish({});
+    }
 }
 } // namespace
 // WTS-02's paint checks: the window painted whole and painted in 37-pixel strips agree within 4 per
