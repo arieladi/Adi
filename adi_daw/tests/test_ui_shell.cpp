@@ -19300,6 +19300,54 @@ void midiLearnModes(const std::filesystem::path &dir) {
               document->ops().redo().ok && mode(33) == static_cast<int>(ControllerMode::Absolute),
           "SC-1022: reverting Learn back to Absolute stays one Undo step");
     {
+        auto prevLanding = std::move(root.landingRecording);
+        root.landingRecording = [] { return true; };
+        check(root.armMidiMap(panTarget(40)), "SC-2004: arm pan for a relative encoder while recording holds Undo history");
+        input(34, 1);
+        input(34, 1);
+        check(mode(34) == static_cast<int>(ControllerMode::Relative),
+              "SC-2004: learning a relative encoder while recording still switches from provisional Absolute to Relative");
+        input(34, 40);
+        check(mode(34) == static_cast<int>(ControllerMode::Absolute),
+              "SC-2004: reverting provisional Relative back to Absolute still works while recording holds Undo history");
+        root.landingRecording = std::move(prevLanding);
+    }
+    {
+        const auto bar = textproj::kWhole, beat = textproj::kPPQ;
+        const bool madeClip =
+            root.submitEdit("track.create", {{"id", 41}, {"kind", "midi"}, {"name", "ToolKeys"}}, "Create Track") &&
+            root.submitEdit("clip.create", {{"id", 42}, {"track", 41}, {"kind", "midi"}, {"name", "Tune"},
+                                            {"pos", bar}, {"length", 2 * bar}}, "Create Clip") &&
+            root.submitEdit("note.insert", {{"clip", 42}, {"note", 1}, {"start", 0}, {"dur", beat}, {"key", 60}}, "Add Note");
+        root.arrangement.geometry.scale = 48;
+        root.arrangement.geometry.resizeTrack(41, 48);
+        root.mark(DirtySet::All);
+        root.frame();
+        auto &canvas = root.arrangement.canvas;
+        canvas.mouseDoubleClick(pressAt(canvas, {static_cast<float>(root.arrangement.geometry.x(bar)) + 20.f,
+                                                 static_cast<float>(laneTop(root, 41) + 30)}));
+        root.frame();
+        const auto tab3 = root.clipView.tabBox(3);
+        root.clipView.mouseDown(pressAt(root.clipView, tab3.getCentre().toFloat()));
+        root.clipView.mouseUp(pressAt(root.clipView, tab3.getCentre().toFloat()));
+        auto *tools = root.clipView.midiTools();
+        if (tools != nullptr)
+            tools->high.setValue(61, juce::sendNotificationSync);
+        check(madeClip && tools != nullptr && root.clipView.hasToolPreview(),
+              "SC-2004: open a live MIDI tool preview before learning a relative encoder");
+        const auto beforePreviewLearn = History(store).head();
+        check(root.armMidiMap(panTarget(40)), "SC-2004: arm pan with a MIDI tool preview open");
+        input(35, 1);
+        input(35, 1);
+        check(mode(35) == static_cast<int>(ControllerMode::Relative) && root.clipView.hasToolPreview(),
+              "SC-2004: learning a relative encoder with a MIDI tool preview open switches to Relative without cancelling the preview");
+        root.clipView.cancelTool();
+        check(document->ops().undo().ok && History(store).head() == beforePreviewLearn && mode(35) == -1,
+              "SC-2004: relative Learn with a MIDI tool preview open stays one Undo step");
+        root.command(AppCommands::ToggleClipView);
+        root.frame();
+    }
+    {
         ControllerMove fresh;
         const auto up = fresh.update(66, ControllerMode::Relative, ControllerTakeover::Jump, 0., 1., .5, 0, false, false);
         const auto down = fresh.update(62, ControllerMode::Relative, ControllerTakeover::Jump, 0., 1., .5, 0, false, false);
@@ -24574,6 +24622,28 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
                   "SC-774: a click close in time but far in velocity adds a distinct Shaper point");
             tools->mouseDown(pressAt(*tools, nearX, juce::ModifierKeys::rightButtonModifier));
             check(shape == original, "SC-774: a right-click removes only the point under the cursor");
+            tools->cancel();
+            tools->reset.onClick();
+            const auto pointAt = [&](const auto &pt) {
+                return juce::Point<float>{
+                    static_cast<float>(plot.getX()) + static_cast<float>(pt.time) * static_cast<float>(plot.getWidth()),
+                    static_cast<float>(plot.getBottom()) - static_cast<float>(pt.value) * static_cast<float>(plot.getHeight())};
+            };
+            const auto p1 = pointAt(original.points[1]);
+            const auto p2 = pointAt(original.points[2]);
+            tools->mouseDown(pressAt(*tools, p2));
+            tools->mouseUp(dragAt(*tools, p2, left));
+            const auto leftGap = juce::Point<float>{(left.x + p1.x) * .5f, bottom.y};
+            tools->mouseDown(pressAt(*tools, leftGap));
+            tools->mouseUp(dragAt(*tools, leftGap, bottom.withX(static_cast<float>(plot.getRight()))));
+            const auto raised = p1.translated(4.f, 0.f).withY(static_cast<float>(plot.getCentreY()));
+            tools->mouseDown(pressAt(*tools, p1));
+            tools->mouseUp(dragAt(*tools, p1, raised));
+            check(shape.points.size() == original.points.size() + 1 &&
+                      shape.points[1].time < shape.points[2].time && shape.points[2].time < shape.points[3].time &&
+                      shape.points[2].time == original.points[1].time && std::abs(shape.points[2].value - .5) < .05 &&
+                      tools->image() != nullptr,
+                  "SC-2000: dragging a breakpoint sandwiched at minimum spacing updates its velocity without invalid clamp bounds");
             tools->cancel();
             tools->reset.onClick();
             tools->mouseDown(pressAt(*tools, left));
@@ -53720,6 +53790,22 @@ void songTempoEnvelope(AppCommands &commands, const std::filesystem::path &dir) 
               root.current()->tempo->events.front().curve == 2 && root.current()->tempo->events.front().tension != 0. &&
               root.current()->automationLanes.size() == count,
           "SC-547: a fitted freehand bend uses the map's own curve and tension with no automation row");
+    const auto tempoLaneId = root.current()->songTempo->id;
+    std::vector<std::uint64_t> clearTempo;
+    for (const auto &existing : root.current()->songTempo->envelopes.front()->points)
+        if (existing.id)
+            clearTempo.push_back(existing.id);
+    check(root.editSongTempo({{0, 2 * beat, 100.}, {0, 4 * beat, 140.}, {0, 6 * beat, 120.}}, clearTempo, "Seed Tempo") &&
+              root.transformAutomationRange(tempoLaneId, {4 * beat, 6 * beat, 3 * beat, 6 * beat, {}, true},
+                                            "Stretch Automation") &&
+              pointAt(beat) && !pointAt(2 * beat) && root.current()->tempo->bpmAt(beat) == 100. &&
+              root.current()->tempo->bpmAt(3 * beat) == 140. && undoTempo(),
+          "SC-1996: Song Tempo left-handle Shift stretch shifts preceding tempo points earlier");
+    check(root.transformAutomationRange(tempoLaneId, {4 * beat, 6 * beat, 5 * beat, 6 * beat, {}, true},
+                                        "Stretch Automation") &&
+              pointAt(3 * beat) && !pointAt(2 * beat) && root.current()->tempo->bpmAt(3 * beat) == 100. &&
+              root.current()->tempo->bpmAt(5 * beat) == 140. && undoTempo(),
+          "SC-1996: Song Tempo left-handle Shift stretch shifts preceding tempo points later");
 }
 void automationChooserControls(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
@@ -54912,6 +54998,51 @@ void automationBreakpointDrags(AppCommands &commands, const std::filesystem::pat
               shiftedPair[1].value > original[1].value, "SC-772: a segment can move along both axes in one gesture");
     if (!undoGesture("SC-772: one Undo restores segment values and times"))
         return;
+    // Horizontal drag of a square-step top segment must overwrite the crossed coincident step point.
+    const auto panLane = envelopeOf(*root.current(), pan).lane->id;
+    const std::array<automation::NativeSpliceKnot, 2> plateau{{
+        {{bar, .5, 0.f, 1, 0, 0, 0}, {}},
+        {{2 * bar, .5, 0.f, 1, 0, 0, 0}, {}},
+    }};
+    if (root.replaceAutomationRange(panLane, bar, 2 * bar, plateau, "Seed Step")) {
+        root.frame();
+        const auto seededStep = readPoints();
+        const auto seededUndo = undoStep();
+        const auto topMid = pointAt(engine::AutomationPointNode{0, 3 * bar / 2, .5}).translated(0.f, 6.f);
+        const auto rightEnd = topMid.translated(x(bar / 4) - x(0), 0.f);
+        press(topMid);
+        drag(topMid, rightEnd);
+        release(topMid, rightEnd);
+        const auto afterRight = readPoints();
+        const bool notchAtTwo = std::ranges::any_of(afterRight, [&](const auto &p) {
+            return p.time == 2 * bar && p.value < .49;
+        });
+        check(!notchAtTwo && undoStep() != seededUndo,
+              "SC-1998: dragging a stepped segment right overwrites the crossed coincident step point");
+        if (undoStep() != seededUndo) {
+            check(root.command(AppCommands::Undo) && readPoints() == seededStep,
+                  "SC-1998: Undo restores the stepped segment after right drag");
+            root.frame();
+        }
+        const auto leftEnd = topMid.translated(x(0) - x(bar / 4), 0.f);
+        press(topMid);
+        drag(topMid, leftEnd);
+        release(topMid, leftEnd);
+        const auto afterLeft = readPoints();
+        const bool notchAtOne = std::ranges::any_of(afterLeft, [&](const auto &p) {
+            return p.time == bar && p.value < .49;
+        });
+        check(!notchAtOne && undoStep() != seededUndo,
+              "SC-1998: dragging a stepped segment left overwrites the crossed coincident step point");
+        if (undoStep() != seededUndo) {
+            check(root.command(AppCommands::Undo) && readPoints() == seededStep,
+                  "SC-1998: Undo restores the stepped segment after left drag");
+            root.frame();
+        }
+        check(root.command(AppCommands::Undo) && readPoints() == original,
+              "SC-1998: restore original fixture after stepped-segment drag test");
+        root.frame();
+    }
     constexpr auto begin = 5 * bar / 4, end = 7 * bar / 4;
     const juce::Point<float> sliceStart{x(begin), background}, sliceEnd{x(end), background};
     press(sliceStart);
@@ -54953,6 +55084,42 @@ void automationBreakpointDrags(AppCommands &commands, const std::filesystem::pat
           "dragging the selected segment raises both boundaries without changing the envelope outside");
     if (!undoGesture("one Undo removes the inserted boundaries and restores the original Pan envelope"))
         return;
+
+    // Horizontal drag of a selected range containing an interior breakpoint must vacate [begin, end].
+    if (root.addAutomationPoint(track, pan, 3 * bar / 2, .75, true)) {
+        root.frame();
+        const auto peaked = readPoints();
+        const auto peakStep = undoStep();
+        const auto peakStart = pointAt(engine::AutomationPointNode{0, 5 * bar / 4, .1875}).translated(0.f, 6.f);
+        const auto peakMove = peakStart.translated(x(bar / 2) - x(0), 0.f);
+        const juce::Point<float> rangeFrom{x(bar), background}, rangeTo{x(2 * bar), background};
+        press(rangeFrom);
+        drag(rangeFrom, rangeTo);
+        release(rangeFrom, rangeTo);
+        press(peakStart);
+        drag(peakStart, peakMove);
+        release(peakStart, peakMove);
+        const auto movedRange = readPoints();
+        const auto movedPeak = std::ranges::count_if(movedRange, [](const auto &p) {
+            return p.value > .7;
+        });
+        const bool peakAtTwo = std::ranges::any_of(movedRange, [&](const auto &p) {
+            return p.time == 2 * bar && std::abs(p.value - .75) < 1.e-6;
+        });
+        const bool vacatedOld = std::ranges::none_of(movedRange, [&](const auto &p) {
+            return p.time == 3 * bar / 2 && p.value > .7;
+        });
+        check(movedPeak == 1 && peakAtTwo && vacatedOld && undoStep() != peakStep,
+              "SC-1995: dragging a selected automation segment horizontally moves its shape instead of duplicating it");
+        if (undoStep() != peakStep) {
+            check(root.command(AppCommands::Undo) && readPoints() == peaked,
+                  "SC-1995: one Undo restores the envelope after horizontal selected-segment move");
+            root.frame();
+        }
+        check(root.command(AppCommands::Undo) && readPoints() == original,
+              "SC-1995: restore original two-point fixture after selected-segment move test");
+        root.frame();
+    }
 
     select();
     constexpr auto expandedEnd = 7 * bar / 2;
@@ -56330,6 +56497,28 @@ void automationCurveGestures(AppCommands &commands, const std::filesystem::path 
     if (!resetTo(beforeInsert))
         return;
 
+    // Double-clicking the held extension before the first point or after the last keeps the single point.
+    for (const auto &[extTick, extValue] : {std::pair{bar / 2, stored.front().value},
+                                            std::pair{3 * bar, stored.back().value}}) {
+        const juce::Point<float> extAt{static_cast<float>(geometry.x(extTick)), position(extValue).y};
+        canvas.mouseDown(pressAt(canvas, extAt, button));
+        canvas.mouseUp(pressAt(canvas, extAt, button));
+        root.frame();
+        const auto onFirstExt = points();
+        const auto extStep = undoStep();
+        const auto extTwice = juce::Time::getCurrentTime();
+        const juce::MouseEvent extDoubled{juce::Desktop::getInstance().getMainMouseSource(), extAt, button, 1.f, 0.f,
+            0.f, 0.f, 0.f, &canvas, &canvas, extTwice, extAt, extTwice, 2, false};
+        canvas.mouseDown(extDoubled);
+        canvas.mouseUp(extDoubled);
+        canvas.mouseDoubleClick(extDoubled);
+        root.frame();
+        check(onFirstExt.size() == 3 && extStep != beforeInsert && points() == onFirstExt && undoStep() == extStep,
+              "SC-1999: double-clicking an automation extension keeps the single breakpoint placed by click 1");
+        if (!resetTo(beforeInsert))
+            return;
+    }
+
     canvas.mouseDown(pressAt(canvas, curved, bend));
     canvas.mouseUp(pressAt(canvas, curved, bend));
     const auto now = juce::Time::getCurrentTime();
@@ -57125,11 +57314,34 @@ void automationShiftStretch(AppCommands &commands, const std::filesystem::path &
     root.frame();
     const auto earlierPoints = readPoints();
     automationPicture(canvas, "adi-auto-stretch.png");
-    check(knotAt(earlierPoints, bar / 2, -.5) && knotAt(earlierPoints, 3 * bar / 2, .5) &&
+    check(std::ranges::count(earlierPoints, bar / 2, &engine::AutomationPointNode::time) == 1 &&
+              knotAt(earlierPoints, bar / 2, -.5) && knotAt(earlierPoints, 3 * bar / 2, .5) &&
               knotAt(earlierPoints, 3 * bar, .25) && !knotAt(earlierPoints, bar, -.5),
-          "SC-772: Shift with the left handle pushes the earlier breakpoint by the same time");
+          "SC-1997: Shift with the left handle pushes the earlier breakpoint as a single editable knot");
     if (undoStep() != baseline)
         check(undone(), "SC-772: Undo restores the span and its earlier points");
+    const auto panLaneId = envelopeOf(*root.current(), pan).lane->id;
+    check(root.transformAutomationRange(panLaneId, {2 * bar, 3 * bar, bar / 2, 3 * bar, {}, true},
+                                        "Stretch Automation"),
+          "SC-1997: Shift left handle past song zero cuts at zero");
+    root.frame();
+    const auto clipped = readPoints();
+    check(std::ranges::count(clipped, 0, &engine::AutomationPointNode::time) == 1 &&
+              knotAt(clipped, 0, 0.) && !knotAt(clipped, 0, -.5),
+          "SC-1997: cutting past song zero leaves no pre-cut guard cliff at tick 0");
+    if (undoStep() != baseline)
+        check(undone(), "SC-1997: Undo restores envelope after song-zero cut");
+    check(root.transformAutomationRange(panLaneId, {2 * bar, 3 * bar, 5 * bar / 2, 3 * bar, {}, true},
+                                        "Stretch Automation"),
+          "SC-1997: Shift left handle right pushes earlier breakpoint later");
+    root.frame();
+    const auto pushedRight = readPoints();
+    check(std::ranges::count(pushedRight, bar, &engine::AutomationPointNode::time) == 0 &&
+              std::ranges::count(pushedRight, 3 * bar / 2, &engine::AutomationPointNode::time) == 1 &&
+              knotAt(pushedRight, 3 * bar / 2, -.5),
+          "SC-1997: shifting the left handle right leaves no ghost breakpoints at the old start");
+    if (undoStep() != baseline)
+        check(undone(), "SC-1997: Undo restores envelope after right Shift stretch");
 
     check(select(), "a time selection over bars 1 to 2");
     stretchTo(5 * bar / 2, shifted);
@@ -62291,6 +62503,41 @@ void audioRestoreDefaults(const std::filesystem::path &dir) {
               listedDriver && listedDriver->getText() == "Listed Audio" &&
               listedInput && listedInput->getSelectedId() == 1,
           "engine-off Audio Restore Defaults switches back to the default driver and refreshes the page without reopening audio");
+    // A newer-schema settings file is read-only: Restore Defaults must not switch the driver or reopen audio.
+    const auto newerPath = dir / "audio-newer-schema.json";
+    {
+        std::ofstream out(newerPath, std::ios::binary | std::ios::trunc);
+        out << R"({"schema": 2, "app": "ADI", "values": {"audio.driverType": "ASIO", "audio.inputDevice": "ASIO Interface", "audio.bufferSize": 256}})";
+    }
+    settings::AppSettings newerStore(appdata::App::Daw, newerPath);
+    check(newerStore.status() == settings::LoadStatus::NewerSchema &&
+              selectAudioDriver(listedManager, "ASIO"),
+          "SC-2003: load read-only newer-schema Audio settings on ASIO");
+    listedManager.closeAudioDevice();
+    AudioDevicePage *newerPage = nullptr;
+    SettingsPanel newerAudio(newerStore, [&] {
+        auto head = std::make_unique<AudioDevicePage>(listedManager, newerStore);
+        newerPage = head.get();
+        return head;
+    });
+    newerAudio.setSize(560, 680);
+    newerAudio.showPage("Audio");
+    int newerRestored = 0;
+    newerAudio.onRestoreAudioDefaults = [&] {
+        ++newerRestored;
+        (void)selectDefaultAudioDriver(listedManager);
+    };
+    juce::ComboBox *newerDriver = nullptr;
+    if (newerPage != nullptr)
+        for (auto *child : newerPage->getChildren())
+            if (auto *box = dynamic_cast<juce::ComboBox *>(child); box && box->getTitle() == "Driver Type")
+                newerDriver = box;
+    newerAudio.restoreDefaults();
+    check(newerRestored == 0 && listedManager.getCurrentAudioDeviceType() == "ASIO" &&
+              newerDriver && newerDriver->getText() == "ASIO" &&
+              newerStore.get("audio.driverType") == "ASIO" &&
+              newerAudio.help().contains("read-only"),
+          "SC-2003: Audio Restore Defaults leaves the driver and page unchanged when settings come from a newer schema");
 }
 void linuxBackendChooser(const std::filesystem::path &dir) {
     settings::AppSettings saved(appdata::App::Daw, dir / "linux-backend.json");

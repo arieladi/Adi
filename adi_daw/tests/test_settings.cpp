@@ -39,6 +39,15 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 #ifndef ADI_DOCS_DIR
 #error "ADI_DOCS_DIR must name adi_daw/docs"
@@ -1672,6 +1681,27 @@ void testConcurrentInstancesMergeAndRetry() {
               both.set("window.zoom", zoom, kUser, why) && both.save(why) &&
               both.get("window.zoom") == Value{{"main@c", 1.1}},
           "SC-1024: adding one display after a concurrent reset does not resurrect stale zoom levels");
+    {
+        AppSettings winA(appdata::App::Daw, file);
+        AppSettings winB(appdata::App::Daw, file);
+        check(winA.set("window.places", Value{{"settings", {{"rect", Value::array({10, 20, 560, 680})}}}}, kUser, why) &&
+                  winA.set(kBrowserFavoriteMarksKey, Value{{"sample:alpha", 1}}, kUser, why) &&
+                  winA.set(kBrowserLabelsKey, Value{{"label:red", {{"name", "Drums"}, {"hidden", false}}}}, kUser, why) &&
+                  winA.save(why),
+              "SC-2001: first instance saves window placement, browser favorite mark and label");
+        check(winB.set("window.places", Value{{"mixView", {{"rect", Value::array({40, 50, 900, 600})}}}}, kUser, why) &&
+                  winB.set(kBrowserFavoriteMarksKey, Value{{"sample:beta", 2}}, kUser, why) &&
+                  winB.set(kBrowserLabelsKey, Value{{"label:blue", {{"name", "Synths"}, {"hidden", true}}}}, kUser, why) &&
+                  winB.save(why),
+              "SC-2001: second instance saves sibling window placement, browser favorite mark and label");
+        AppSettings mergedMaps(appdata::App::Daw, file);
+        check(mergedMaps.get("window.places").contains("settings") &&
+                  mergedMaps.get("window.places").contains("mixView") &&
+                  mergedMaps.get(kBrowserFavoriteMarksKey) == Value{{"sample:alpha", 1}, {"sample:beta", 2}} &&
+                  mergedMaps.get(kBrowserLabelsKey).contains("label:red") &&
+                  mergedMaps.get(kBrowserLabelsKey).contains("label:blue"),
+              "SC-2001: concurrent saves merge window.places, browser.favoriteMarks and browser.labels without clobbering");
+    }
     // A one-shot concurrent write during backup/publish retries and merges both edits.
     static fs::path raceTarget;
     static int raceHits = 0;
@@ -1710,6 +1740,30 @@ void testConcurrentInstancesMergeAndRetry() {
     AppSettings afterLease(appdata::App::Daw, file);
     check(afterLease.get("audio.bufferSize") == 512,
           "settings save writes its updated value once the concurrent lease releases");
+#if defined(_WIN32)
+    // A transient non-shared reader/writer (Windows ERROR_SHARING_VIOLATION) retries with backoff.
+    static int sharingWaits = 0;
+    static HANDLE heldSharing = INVALID_HANDLE_VALUE;
+    sharingWaits = 0;
+    heldSharing = CreateFileW(file.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const bool acquiredContention = heldSharing != INVALID_HANDLE_VALUE;
+    const auto releaseSharing = [](unsigned) {
+        ++sharingWaits;
+        if (heldSharing != INVALID_HANDLE_VALUE) {
+            CloseHandle(heldSharing);
+            heldSharing = INVALID_HANDLE_VALUE;
+        }
+    };
+    const bool savedAfterSharing = acquiredContention &&
+        copyA.set("audio.bufferSize", 1024, kUser, why) && copyA.save(why, nullptr, releaseSharing);
+    if (heldSharing != INVALID_HANDLE_VALUE) {
+        CloseHandle(heldSharing);
+        heldSharing = INVALID_HANDLE_VALUE;
+    }
+    AppSettings afterSharing(appdata::App::Daw, file);
+    check(savedAfterSharing && sharingWaits == 1 && afterSharing.get("audio.bufferSize") == 1024,
+          "SC-2002: settings save backs off and succeeds past transient Windows sharing contention");
+#endif
 }
 
 void exportLoudnessPreferences() {
