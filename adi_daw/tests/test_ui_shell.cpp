@@ -52741,6 +52741,12 @@ void songTempoEnvelope(AppCommands &commands, const std::filesystem::path &dir) 
         if (item.text == "Global Groove Amount" && item.isEnabled)
             chooseGroove = item.action;
     }
+    const auto mainHeaderMenu = root.arrangement.headerMenu(1);
+    bool headerHasAmount = false;
+    for (juce::PopupMenu::MenuItemIterator it(mainHeaderMenu, true); it.next();)
+        if (it.getItem().text == "Global Groove Amount" && it.getItem().isEnabled && it.getItem().action)
+            headerHasAmount = true;
+    check(headerHasAmount, "DF-W83: Main header offers the active groove lane with Groove Pool tables");
     const auto ordinary = root.automationChoices(2);
     check(chooseTempo && std::none_of(ordinary.begin(), ordinary.end(), [](const auto &target) {
               return target.paramName == "Song Tempo";
