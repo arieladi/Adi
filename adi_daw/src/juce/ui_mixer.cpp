@@ -2233,8 +2233,14 @@ void MixerStrip::fileDragEnter(const juce::StringArray &files, int, int) {
 void MixerStrip::fileDragExit(const juce::StringArray &) { setDropPreview(false); }
 void MixerStrip::filesDropped(const juce::StringArray &files, int, int) {
     setDropPreview(false);
-    if (track_ != 0)
-        panel_.root.dropAudioPaths(files, track_, panel_.root.arrangement.geometry.selection.insert);
+    if (track_ == 0 || files.isEmpty())
+        return;
+    auto &lanes = panel_.root.arrangement;
+    if (lanes.canvas.isShowing())
+        focusIfShowing(lanes.canvas);
+    else
+        focusIfShowing(*this);
+    panel_.root.dropAudioPaths(files, track_, lanes.geometry.selection.insert);
 }
 std::optional<bool> MixerStrip::splitLine(const juce::MouseEvent &e) const noexcept {
     if (panel_.vertical() || track_ == 0 || e.eventComponent != this) return {};

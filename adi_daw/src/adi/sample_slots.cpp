@@ -137,7 +137,7 @@ void oneShotDefaults(SQLite::Database& db, PreparedSampleAssignment& prepared, b
 }
 PreparedSampleAssignment prepare(Store& store,std::int64_t deviceId,std::int32_t slot,const std::filesystem::path* file,
     double rate,std::int64_t utc,audio::DecodeCache* cache,std::string_view expectedHash={},std::string_view stagedUid={},
-    RowIds* batchIds=nullptr) {
+    RowIds* batchIds=nullptr, bool copyIn=true, std::set<std::string>* batchHashes=nullptr) {
     PreparedSampleAssignment result;result.deviceId=deviceId;
     try {
         if(audio::onAudioThread)throw std::runtime_error("sample assignment belongs off the audio thread");
@@ -160,7 +160,6 @@ PreparedSampleAssignment prepare(Store& store,std::int64_t deviceId,std::int32_t
                 result.sourceChanged=true;
                 throw std::runtime_error("The selected sample has changed since it was indexed.");
             }
-            if(!import.opType.empty())result.requests.push_back(std::move(import));
             const auto source=file->is_absolute()?*file:media::projectFolder(store)/ *file;
             const auto playable=cache?cache->playable(source):source;
             try {state=device::captureBuiltinSample(uid,slot,source,playable,rate,options);}
@@ -171,6 +170,11 @@ PreparedSampleAssignment prepare(Store& store,std::int64_t deviceId,std::int32_t
             if(state.at("mediaHash")!=hash) {
                 result.sourceChanged=true;
                 throw std::runtime_error("sample media changed during preparation");
+            }
+            if (!batchHashes || batchHashes->insert(hash).second) {
+                if (copyIn)
+                    result.imports.push_back(clip_edit::stageImportCopy(store, result.mediaId, import, source, hash));
+                if (!import.opType.empty()) result.requests.push_back(std::move(import));
             }
         }
         if (stagedUid.empty()) {
@@ -193,8 +197,8 @@ PreparedSampleAssignment prepare(Store& store,std::int64_t deviceId,std::int32_t
 }
 }
 PreparedSampleAssignment prepareSampleAssignment(Store& store,std::int64_t device,std::int32_t slot,
-    const std::filesystem::path& path,double rate,std::int64_t utc,audio::DecodeCache* cache,std::string_view expectedHash) {
-    return prepare(store,device,slot,&path,rate,utc,cache,expectedHash);
+    const std::filesystem::path& path,double rate,std::int64_t utc,audio::DecodeCache* cache,std::string_view expectedHash,bool copyIn) {
+    return prepare(store,device,slot,&path,rate,utc,cache,expectedHash,{},nullptr,copyIn);
 }
 PreparedSampleAssignment prepareSampleClear(Store& store,std::int64_t device,std::int32_t slot){return prepare(store,device,slot,nullptr,48000,0,nullptr);}
 PreparedSampleAssignment prepareColorCabDesign(Store& store,std::int64_t deviceId,dsp::ColorCabOptions options,double rate) {
@@ -226,7 +230,7 @@ PreparedSampleAssignment prepareColorCabDesign(Store& store,std::int64_t deviceI
 }
 PreparedSampleAssignment prepareDrumSamples(Store& store, std::int64_t track, std::int64_t rack,
     int firstKey, std::span<const std::filesystem::path> files, double rate, std::int64_t utc,
-    audio::DecodeCache* cache, std::int64_t retainedDeviceId, bool layer) {
+    audio::DecodeCache* cache, std::int64_t retainedDeviceId, bool layer, bool copyIn) {
     try {
         if (audio::onAudioThread) throw std::runtime_error("Drum samples must be prepared off the audio thread.");
         if (files.empty() || firstKey<0 || firstKey>127) throw std::runtime_error("Choose samples and a drum pad.");
@@ -292,7 +296,8 @@ PreparedSampleAssignment prepareDrumSamples(Store& store, std::int64_t track, st
             auto insertion = detail::preparePadBuiltin(store, oneShotUid, track, chain, retainedDeviceId);
             if (!insertion.ok) throw std::runtime_error(insertion.error);
             retainedDeviceId = insertion.deviceId;
-            auto sample = prepare(store, insertion.deviceId, sampleInstrumentSlot, &files[i], rate, utc, cache, {}, oneShotUid, &ids);
+            auto sample = prepare(store, insertion.deviceId, sampleInstrumentSlot, &files[i], rate, utc, cache, {}, oneShotUid, &ids,
+                                  copyIn, &mediaHashes);
             if (!sample.ok) return sample;
             if (i==0) {
                 batch.sourceFile = sample.sourceFile;
@@ -309,11 +314,8 @@ PreparedSampleAssignment prepareDrumSamples(Store& store, std::int64_t track, st
                 }
                 batch.requests.push_back(std::move(request));
             }
-            for (auto& request : sample.requests) {
-                if (request.opType=="media.import" &&
-                    !mediaHashes.insert(request.payload.at("row").at("hash_blake3").get<std::string>()).second) continue;
-                batch.requests.push_back(std::move(request));
-            }
+            for (auto& request : sample.requests) batch.requests.push_back(std::move(request));
+            for (auto& file : sample.imports) batch.imports.push_back(std::move(file));
             batch.blobs.insert(batch.blobs.end(),std::make_move_iterator(sample.blobs.begin()),std::make_move_iterator(sample.blobs.end()));
         }
         for (auto& request : batch.requests)
@@ -329,7 +331,7 @@ PreparedSampleAssignment prepareDrumSamples(Store& store, std::int64_t track, st
 
 PreparedSampleAssignment prepareSampleInstrument(Store& store, std::int64_t track,
     const std::filesystem::path& file, double rate, std::int64_t utc,
-    audio::DecodeCache* cache, std::int64_t retainedDeviceId, std::string_view sampleInstrumentUid) {
+    audio::DecodeCache* cache, std::int64_t retainedDeviceId, std::string_view sampleInstrumentUid, bool copyIn) {
     try {
         if (audio::onAudioThread) throw std::runtime_error("sample assignment belongs off the audio thread");
         auto& db = store.db();
@@ -339,7 +341,7 @@ PreparedSampleAssignment prepareSampleInstrument(Store& store, std::int64_t trac
         requireEditableInstrumentTrack(db, track);
         auto insertion = prepareBuiltinInsert(store, sampleInstrumentUid, track, {}, retainedDeviceId);
         if (!insertion.ok) throw std::runtime_error(insertion.error);
-        auto prepared = prepare(store, insertion.deviceId, sampleInstrumentSlot, &file, rate, utc, cache, {}, sampleInstrumentUid);
+        auto prepared = prepare(store, insertion.deviceId, sampleInstrumentSlot, &file, rate, utc, cache, {}, sampleInstrumentUid, nullptr, copyIn);
         if (!prepared.ok) return prepared;
         prepared.requests.insert(prepared.requests.begin(), std::make_move_iterator(insertion.requests.begin()),
                                   std::make_move_iterator(insertion.requests.end()));
@@ -372,7 +374,9 @@ CommitResult commitSampleAssignment(Store& store,const PreparedSampleAssignment&
         }
         content.commit();
         auto requests=prepared.requests;for(auto& request:requests)request.actor=actor;
-        return OpJournal(store).commit(requests,prepared.options);
+        return clip_edit::commitWithImports(store, prepared.imports, prepared.options, [&](const CommitOptions& options) {
+            return OpJournal(store).commit(requests, options);
+        });
     }catch(const std::exception& exception){result.error=exception.what();return result;}
 }
 }

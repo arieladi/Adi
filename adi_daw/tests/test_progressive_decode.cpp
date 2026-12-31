@@ -190,6 +190,7 @@ void changedSavedSourceDimensions() {
     if (!store) throw std::runtime_error("cannot create changed-source project");
     store->db().exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'audio','Audio',0),(9,'master','Main',1)");
     clip_edit::ImportOptions options;
+    options.copyIn = false; // this fixture changes the file in place
     options.source = source; options.track = 1; options.clipId = 1; options.mediaId = 1; options.importedUtc = 123;
     auto imported = clip_edit::prepareImportAudio(*store, options, 48000);
     if (!imported.edit.ok || !clip_edit::commitMaterial(*store, imported).ok)
@@ -370,7 +371,7 @@ void session(const fs::path& source,const char* label) {
         test::TempDirectory temp{"progressive",label};DecodeCache cache(temp.path()/"cache",{1ULL<<30,0},cacheHooks());Pause pause;ProgressiveDecoder decoder(cache,pause.hooks());
         StoreError error{};auto store=Store::createEmpty(temp.path()/"project.adi",error);if(!store)throw std::runtime_error("create progressive project");
         store->db().exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'audio','Audio',0),(9,'master','Master',1)");
-        clip_edit::ImportOptions options;options.source=source;options.track=1;options.clipId=1;options.mediaId=1;options.importedUtc=123;
+        clip_edit::ImportOptions options;options.copyIn=false;options.source=source;options.track=1;options.clipId=1;options.mediaId=1;options.importedUtc=123;
         const auto cacheBefore=defaultDecodeCache().stats();
         auto material=clip_edit::prepareImportAudio(*store,options,48000);const auto cacheAfter=defaultDecodeCache().stats();check(cacheBefore.decodes==cacheAfter.decodes && cacheBefore.hits==cacheAfter.hits && material.edit.ok,"unwarped material import captures dimensions without preparing a complete PCM cache");
         const auto committed=clip_edit::commitMaterial(*store,material);check(committed.ok,"compressed media and playing clip commit through the native material transaction");

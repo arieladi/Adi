@@ -274,6 +274,9 @@ class AppCommands final : public juce::ApplicationCommandTarget {
     settings::Value userKeys() const;
     bool storeUserKeys(std::string &why);
     bool key(const juce::KeyPress &, AdiRootComponent &, bool allowComputerMidi = true);
+    static bool clipboardOrTimeCommand(int id) noexcept {
+        return (id >= Cut && id <= Duplicate) || (id >= CutTime && id <= InsertSilence);
+    }
     void activate(AdiRootComponent &);
     void detach(AdiRootComponent &);
     juce::ApplicationCommandTarget *getNextCommandTarget() override { return nullptr; }
@@ -704,7 +707,7 @@ class AdiRootComponent final : public juce::Component,
     bool canUndo(bool redo) const {
         if (recordingHoldsHistory())
             return false;
-        const bool held = clipView.hasToolPreview() || editHeld() || infoTextChanged();
+        const bool held = clipView.hasMarkerDrag() || clipView.hasToolPreview() || editHeld() || infoTextChanged();
         return redo ? submitter_.canRedo() && !held
                     : submitter_.canUndo() || held || (pluginEditorStateHeld && pluginEditorStateHeld());
     }
@@ -1374,6 +1377,7 @@ class AdiRootComponent final : public juce::Component,
     bool setLocatorInfo(std::int64_t id, const std::string &text);
     bool loopToNextLocator(std::int64_t id);
     // Where the arrangement ends: the latest clip's end or locator, whichever is later.
+    ExportRange arrangementRange() const;
     std::int64_t arrangementEnd() const;
     // `editing.linkLoopToSelection` (REAPER's, off by default): with it on, a time selection made
     // in the lanes moves the brace to it, the loop's switch as it is. Nothing when it is off.
@@ -1542,7 +1546,7 @@ class AdiRootComponent final : public juce::Component,
     void refreshHoveredInfo();
     struct HistoryControlState {
         std::uint64_t committedGeneration;
-        bool recording, held, pluginEditorHeld;
+        bool recording, held, pluginEditorHeld, markerDrag;
         bool operator==(const HistoryControlState &) const = default;
     };
     std::optional<HistoryControlState> historyControlState_;

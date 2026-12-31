@@ -101,6 +101,17 @@ struct Fixture {
     }
     PreparedSeparation prepare(){return prepareSeparatedStems(*store,result,options);}
 };
+void separationAfterMove() {
+#if !defined(_WIN32)
+    Fixture f;
+    const auto folder = f.project.parent_path();
+    fs::rename(folder, f.temp.path() / "Moved");
+    fs::create_directory(folder);
+    const auto capture = f.prepare();
+    check(!capture.ready() && capture.error() == kProjectMoved && fs::is_empty(folder),
+          "separated audio cannot be staged in the replacement folder");
+#endif
+}
 std::vector<float> samples(const fs::path& path) {
     audio::WavReader reader(path);std::vector<float> result(static_cast<std::size_t>(reader.frames())*reader.channels());
     if(reader.read(result.data(),static_cast<std::uint32_t>(reader.frames()))!=reader.frames())throw std::runtime_error("read comparison wave");
@@ -463,6 +474,19 @@ void boundaries() {
         "read-only Store refuses both preparation and a foreign writable owner's result");
     Fixture occupied;occupied.options.group=1;
     check(!occupied.prepare().ready(),"occupied allocated group identity refuses before capture");
+    {
+        Fixture song;
+        const auto folder = song.project.parent_path() / "audio";
+        fs::create_directories(folder);
+        const auto original = folder / "kept.wav";
+        fs::copy_file(song.result.folder / song.result.stems.front().file, original);
+        if (!importMedia(*song.store, original, 51, 123).ok) throw std::runtime_error("owned stem fixture");
+        auto batch = song.prepare();
+        check(commitSeparatedStems(*song.store, batch, 7).ok &&
+                  song.store->db().execAndGet("SELECT rel_path FROM media_files WHERE id=51").getString() == "audio/kept.wav" &&
+                  std::distance(fs::directory_iterator(folder), fs::directory_iterator{}) == 4,
+              "PD-17: separated stems keep an existing owned sample without duplicating it");
+    }
     Fixture reuse;const auto before=digestProject(*reuse.store).text;
     for(auto& stem:reuse.result.stems){fs::copy_file(reuse.project.parent_path()/"source.wav",reuse.result.folder/stem.file,fs::copy_options::overwrite_existing);stem.hash=reuse.result.sourceHash;}
     auto existing=reuse.prepare();const auto reused=commitSeparatedStems(*reuse.store,existing,7);
@@ -480,6 +504,6 @@ void boundaries() {
     if(!ec){linked.result.stems.front().file="linked.wav";check(!linked.prepare().ready(),"result file symlink refuses without following outside the result boundary");}
 }
 } // namespace
-int main(){try{jobReadSet();stemProposalReview();stemJobAdmission();nativeLifecycle();failuresAndRetry();shapesAndValidation();cancellationAndCallbacks();boundaries();}
+int main(){try{separationAfterMove();jobReadSet();stemProposalReview();stemJobAdmission();nativeLifecycle();failuresAndRetry();shapesAndValidation();cancellationAndCallbacks();boundaries();}
     catch(const std::exception& error){++failures;std::printf("EXCEPTION: %s\n",error.what());}
     std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

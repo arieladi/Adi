@@ -1310,8 +1310,10 @@ public:
             // and source span stay inside one admitted page. Bit-identical to the general loop.
             if (!compare && !clip->streamingWarp && !clip->r3Warp && clip->loopLength == 0 &&
                 firstFrames > 0 && firstFrames == audibleFrames &&
-                firstSample >= clip->start && firstSample + firstFrames <= clip->end &&
-                clip->mode == 0 && clip->channels >= static_cast<std::uint16_t>(io.channels) &&
+                firstSample >= clip->start && firstSample <= std::numeric_limits<std::int64_t>::max() - firstFrames &&
+                firstSample + firstFrames <= clip->end &&
+                clip->mode == 0 &&
+                (clip->channels == 1 || clip->channels >= static_cast<std::uint16_t>(io.channels)) &&
                 !clip->fadeClock[0] && clip->fadeIn == 0 && !clip->fadeClock[2] && clip->fadeOut == 0 &&
                 clip->volumeEnvelope.empty() && !clip->modulation &&
                 clip->automaticIn.begin >= clip->automaticIn.end &&
@@ -1324,6 +1326,10 @@ public:
                             const float* src = fastPage->data.get() +
                                                static_cast<std::size_t>(srcStart % clip->pageFrames) * clip->channels;
                             const auto stride = static_cast<std::size_t>(clip->channels);
+                            // As in valueOf(), mono supplies the same sample to every output.
+                            const auto channelStart = [src, stride](std::int32_t c) noexcept {
+                                return stride == 1 ? src : src + c;
+                            };
                             const auto base = offset;
                             if constexpr (std::is_same_v<T, float>) {
                                 const float g = clip->constantVolumeGain != 1
@@ -1332,14 +1338,14 @@ public:
                                 if (sum) {
                                     for (std::int32_t c = 0; c < io.channels; ++c) {
                                         double* dst = wide.data() + static_cast<std::size_t>(c) * static_cast<std::size_t>(maxFrames) + base;
-                                        const float* s = src + c;
+                                        const float* s = channelStart(c);
                                         for (std::int32_t k = 0; k < firstFrames; ++k)
                                             dst[k] += g * s[static_cast<std::size_t>(k) * stride];
                                     }
                                 } else {
                                     for (std::int32_t c = 0; c < io.channels; ++c) {
                                         float* dst = out[c] + base;
-                                        const float* s = src + c;
+                                        const float* s = channelStart(c);
                                         for (std::int32_t k = 0; k < firstFrames; ++k)
                                             dst[k] += g * s[static_cast<std::size_t>(k) * stride];
                                     }
@@ -1350,7 +1356,7 @@ public:
                                                      : clip->gainWide;
                                 for (std::int32_t c = 0; c < io.channels; ++c) {
                                     double* dst = out[c] + base;
-                                    const float* s = src + c;
+                                    const float* s = channelStart(c);
                                     for (std::int32_t k = 0; k < firstFrames; ++k)
                                         dst[k] += g * static_cast<double>(s[static_cast<std::size_t>(k) * stride]);
                                 }
