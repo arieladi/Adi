@@ -3,10 +3,12 @@
 #include "ui_clipview.hpp"
 #include "ui_controls.hpp"
 #include "ui_shell.hpp"
+#include <algorithm>
 #include <cmath>
 
 namespace adi::ui {
 namespace {
+constexpr double kPointSpacing = .0001;
 const std::array voiceColours{look::meterLevel, look::record, look::value, look::lock};
 
 void valueBox(juce::Slider& slider, const juce::String& title, int minimum, int maximum) {
@@ -105,7 +107,8 @@ MidiToolPanel::MidiToolPanel(ClipViewPanel& owner)
     };
     accept.onClick = [this] { apply(); };
     reset.onClick = [this] {
-        // Reset only changes the controls. It must not transform the notes.
+        // Otherwise finish() can regenerate a pending preview from the reset controls.
+        cancel();
         if (generate_) rhythm_ = {};
         else shaper_ = {};
         sync();
@@ -421,14 +424,28 @@ void MidiToolPanel::paint(juce::Graphics& g) {
 
 void MidiToolPanel::mouseDown(const juce::MouseEvent& event) {
     const auto area = graph();
-    if (generate_ || !area.expanded(4).contains(event.getPosition())) return;
-    const double x = std::clamp(static_cast<double>(event.x - area.getX()) / area.getWidth(), 0., 1.);
+    if (generate_ || area.isEmpty() || !area.expanded(4).contains(event.getPosition())) return;
     auto& points = shaper_.points;
-    auto it = std::lower_bound(points.begin(), points.end(), x, [](auto point, double value) { return point.time < value; });
-    if (it != points.begin() && (it == points.end() || x - (it - 1)->time < it->time - x)) --it;
-    if (std::abs(it->time - x) * area.getWidth() > 5.) {
+    if (points.size() < 2) return;
+    // Near-vertical segments can have two points in the same pixel column.
+    auto it = points.end();
+    double nearest = 25.; // five pixels, squared
+    for (auto candidate = points.begin(); candidate != points.end(); ++candidate) {
+        const double dx = event.x - area.getX() - candidate->time * area.getWidth();
+        const double dy = area.getBottom() - event.y - candidate->value * area.getHeight();
+        const double distance = dx * dx + dy * dy;
+        if (distance <= nearest) {
+            nearest = distance;
+            it = candidate;
+        }
+    }
+    if (it == points.end()) {
         if (event.mods.isPopupMenu()) return;
-        it = points.insert(it->time < x ? it + 1 : it, {x, 0.});
+        const double x = std::clamp(static_cast<double>(event.x - area.getX()) / area.getWidth(), 0., 1.);
+        const auto next = std::upper_bound(points.begin() + 1, points.end() - 1, x,
+                                           [](double at, const auto& point) { return at < point.time; });
+        if ((next - 1)->time + kPointSpacing > next->time - kPointSpacing) return;
+        it = points.insert(next, {x, 0.});
     }
     if (event.mods.isPopupMenu()) {
         if (it != points.begin() && it + 1 != points.end()) { points.erase(it); change(); }
@@ -450,7 +467,7 @@ void MidiToolPanel::movePoint(juce::Point<int> p) {
     auto& points = shaper_.points;
     if (i != 0 && i + 1 < points.size())
         points[i].time = std::clamp(static_cast<double>(p.x - area.getX()) / area.getWidth(),
-                                    points[i - 1].time + .0001, points[i + 1].time - .0001);
+                                    points[i - 1].time + kPointSpacing, points[i + 1].time - kPointSpacing);
     points[i].value = std::clamp(static_cast<double>(area.getBottom() - p.y) / area.getHeight(), 0., 1.);
     change();
 }

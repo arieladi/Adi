@@ -6035,10 +6035,9 @@ bool AdiRootComponent::canQuantizeArrangement() const noexcept {
                (std::ranges::any_of(track->clips, selectedMidi) || std::ranges::any_of(track->takeClips, selectedMidi));
     });
 }
-bool AdiRootComponent::quantizeArrangement() {
+bool AdiRootComponent::quantizeArrangement(QuantizeSettings settings) {
     if (!canQuantizeArrangement())
         return fail("Select a MIDI clip or its notes to use Quantize.");
-    const auto settings = clipView.quantizeSettings();
     const auto grid = clipView.quantizeGrid(true);
     std::vector<OpRequest> batch;
     for (const auto id : arrangement.geometry.selectedClips()) {
@@ -9060,12 +9059,12 @@ bool AdiRootComponent::command(int id) {
         clipView.envelopes.hasKeyboardFocus(true) && id == AppCommands::DeleteTrack)
         return clipView.envelopes.deleteSelectedBreakpoint();
     if (id == AppCommands::Quantize)
-        return quantizeArrangement();
+        return quantizeArrangement(clipView.quantizeSettings());
     if (id == AppCommands::QuantizeSettings) {
         if (!canQuantizeArrangement())
             return fail("Select a MIDI clip or its notes to use Quantize.");
-        return clipView.showQuantizeSettings([safe = SafePointer<AdiRootComponent>(this)] {
-            return safe != nullptr && safe->quantizeArrangement();
+        return clipView.showQuantizeSettings([safe = SafePointer<AdiRootComponent>(this)](QuantizeSettings settings) {
+            return safe != nullptr && safe->quantizeArrangement(settings);
         });
     }
     // The editor's switches, from a menu, whenever it is on screen; the Clip View's full height
