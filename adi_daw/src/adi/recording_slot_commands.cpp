@@ -134,9 +134,9 @@ RecordingEdit prepareSlotCommit(Store& store, const engine::launch::SlotRecordin
             throw std::runtime_error("slot commit needs the performed tempo from take origin");
         std::int64_t previous = -1;
         for (const auto& point : clock.events) {
-            if (point.posTicks <= previous || point.curve != 0 || !std::isfinite(point.bpm) ||
-                point.bpm < 20 || point.bpm > 999)
-                throw std::runtime_error("slot recording needs a valid performed step-tempo map");
+            if (point.posTicks <= previous || point.curve < 0 || point.curve > 2 || !std::isfinite(point.tension) ||
+                !std::isfinite(point.bpm) || point.bpm < 20 || point.bpm > 999)
+                throw std::runtime_error("slot recording needs a valid performed tempo map");
             previous = point.posTicks;
         }
         const auto tickAt = [&](std::int64_t sample) { return RecordingEdit::slotTickAt(clock, sample, capture.sampleRate); };

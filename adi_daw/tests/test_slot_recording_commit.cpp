@@ -254,6 +254,29 @@ void staleStage() {
     require(recording::cleanupStagedTake(retry).empty(), "remove finalized private staging after retry");
 }
 
+void slotTempoRamps() {
+    for (const int curve : {1, 2}) {
+        Project project;
+        const auto take = project.capture(false, {});
+        const auto midiIds = std::span(ids).subspan(1);
+        const TempoMap ramp{{{0, 90., curve, curve == 2 ? .75 : 0.}, {18000, 210., 0}}};
+        auto bad = ramp;
+        bad.events.front().curve = 3;
+        require(!recording::prepareSlotCommit(*project.store, take, midiIds, bad).ok,
+                "SC-756: an unknown tempo curve still fails before writing");
+        auto edit = recording::prepareSlotCommit(*project.store, take, midiIds, ramp);
+        if (!edit.ok) throw std::runtime_error("SC-756: " + edit.error);
+        require(recording::commit(*project.store, edit).ok, "SC-756: commit a slot across a tempo ramp");
+        const auto frame = [&](std::int64_t pos) { return std::llround(ramp.ticksToSeconds(pos) * 48000); };
+        const auto notes = stream<NoteRecord>(project,
+            "SELECT data FROM event_streams WHERE clip_id=42 AND stream_kind='notes'", FourCC::Notes);
+        require(frame(project.scalar("SELECT length_ticks FROM clips WHERE id=42")) == 80 &&
+                    notes.size() == 3 && frame(notes[0].start_ticks) == 2 &&
+                    frame(notes[0].start_ticks + notes[0].dur_ticks) == 17,
+                "SC-756: slot duration and recorded MIDI edges project to the performed samples");
+    }
+}
+
 void midiOnly() {
     Project project;
     auto take = project.capture(false, {});
@@ -371,6 +394,7 @@ int main() {
         mixedCommit();
         staleStage();
         midiOnly();
+        slotTempoRamps();
         routedMidiSlots();
         std::printf("Session slot commit preserves 80 PCM frames, exact MIDI and one Undo.\n");
     } catch (const std::exception& error) {
