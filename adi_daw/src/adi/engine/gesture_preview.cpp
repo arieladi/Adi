@@ -714,6 +714,8 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
         else if (previousTiming->readerSwap == out->clips) {
             timing->readerSwap = previousTiming->readerSwap;
             timing->checkReplacement = true;
+            timing->primedPlaying = previousTiming->primedPlaying;
+            timing->primedRevision = previousTiming->primedRevision;
         }
         out->timing=timing;
         RealizeOptions options;options.channels=owner->spec_.channels;

@@ -5104,8 +5104,11 @@ void Session::TimingView::collectRetiredSources() const noexcept {
 bool Session::TimingView::readyToAdopt(const GraphTransportState* before) const noexcept {
     const auto* previous = dynamic_cast<const TimingView*>(before);
     if (!previous || previous->session != session) return true;
-    if (readerSwap && readerSwap->awaitingPrime()) return false;
     const auto playing = session->transport_.playing();
+    // A queued read for the previous transport position cannot establish
+    // readiness after a jump. Ordinary edits still wait on the active reader.
+    const bool relocated = playing && primedPlaying && session->transport_.revision() != primedRevision;
+    if (!relocated && readerSwap && readerSwap->awaitingPrime()) return false;
     const auto position = session->transport_.position();
     const auto protectExternal = playing && protectExternalSessionAudio;
     // Compare with the graph that actually played. The owner's prior publication
@@ -5120,8 +5123,9 @@ bool Session::TimingView::readyToAdopt(const GraphTransportState* before) const 
             position,protectExternal,protectPinned);
     if (dropped && (playing || preparedPinnedRestart || samePausedTempo(*previous))) return false;
     // The playhead may have moved since the owner's last prime. Ask the
-    // worker for the actual next block before relinquishing the old graph.
-    if (playing && checkReplacement && compatibleFormat && previous->spec.precision == spec.precision) {
+    // worker for the actual next block before relinquishing the old graph,
+    // unless an explicit Locate/Play jump invalidated the pre-jump prime.
+    if (playing && checkReplacement && !relocated && compatibleFormat && previous->spec.precision == spec.precision) {
         auto requested = session->transport_;
         (void)projectLoop(requested);
         if (!sourceReadiness(requested, spec.maxFrames, true)) return false;
@@ -5215,6 +5219,8 @@ void Session::primeWhilePlaying(const std::shared_ptr<ClipPlayback>& clips, Timi
         !timing.spec.synchronousClipReads;
     DriverClock clock;
     if (readDriverClock(clock)) {
+        timing.primedPlaying = clock.playing;
+        timing.primedRevision = clock.revision;
         const bool primed = primePlayingPages(*clips, timing, clock, 100ms, false);
         if (!clock.playing || !timing.checkReplacement ||
             (primed && primePlayingPages(*clips, timing, clock, 0ms, true))) return;

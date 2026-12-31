@@ -339,6 +339,7 @@ struct Fixture {
     }
     void notes(const std::vector<std::int64_t>& expected, const std::string& label) {
         session.transport().locate(0); clock = 0; probe->notes = 0;
+        if (auto* clips = session.clips()) require(clips->prime(), label + ": prime clip readers");
         for (int n = 0; n < 10; ++n) block(0, 0, false, label);
         bool same = probe->notes == expected.size();
         for (std::size_t n = 0; n < std::min(probe->notes, expected.size()); ++n) same = same && probe->noteOns[n] == expected[n];
@@ -1658,6 +1659,56 @@ void frozenForeignAdoption(Precision precision) {
         check(committed.status.ok() && committed.durable && committed.durable->ok,
               "commit volume drag after adopting unfrozen clip loop");
         f.notes({100, 300, 500}, "looped unfrozen MIDI clip is audible after gesture ends");
+
+        // Switch immediately on Locate even if the frozen reader was
+        // primed for the old position. Check the first block without waiting.
+        OpRequest unloopEdit;
+        unloopEdit.opType = "clip.setLoop";
+        unloopEdit.payload = {{"id", 4}, {"on", false}};
+        require(OpJournal(*f.store).commit(unloopEdit).ok && f.session.refresh(*f.store),
+                "reset clip 4 to unlooped for deterministic adoption checks");
+        f.view.refresh(*f.store);
+        f.notes({100}, "prime driver clock at sample 640 before stalled locate adoption");
+        auto stalledDrag = f.begin(g::scalarProducer({g::ScalarKind::TrackVolume, 1}));
+        f.update(*stalledDrag, std::make_unique<g::ScalarInput>(-3.0), "open drag before stalled locate");
+        require(OpJournal(*f.store).commit(loopEdit).ok, "commit clip loop before stalled locate");
+        ClipPlayback::stallNewReadersForTest = true;
+        const auto drained = f.coordinator->drain(802);
+        ClipPlayback::stallNewReadersForTest = false;
+        check(drained.status.ok(), "drain stalled frozen-peer loop edit");
+        f.session.transport().locate(0);
+        f.clock = 0;
+        f.probe->notes = 0;
+        f.block(0, 0, false, "block 0 adopts looped graph immediately after locate(0)");
+        check(f.session.graph().adoptedTransportState() == f.session.graph().currentTransportState(),
+              "live locate does not hold back the new graph on cold pre-locate frozen pages");
+        if (auto* clips = f.session.clips()) {
+            clips->stallForTest(false);
+            require(clips->prime(), "unstall frozen readers after locate adoption check");
+        }
+        for (int n = 1; n < 10; ++n) f.block(0, 0, false, "remaining blocks after locate adoption");
+        check(f.probe->notes == 3 && f.probe->noteOns[0] == 100 && f.probe->noteOns[1] == 300 &&
+                  f.probe->noteOns[2] == 500 && !f.probe->overflow,
+              "stalled locate adoption emits exact looped onsets without double-strike");
+        f.cancel(*stalledDrag, "cancel drag after stalled locate adoption");
+
+        require(OpJournal(*f.store).commit(unloopEdit).ok && f.session.refresh(*f.store),
+                "reset clip 4 to unlooped for direct mid-note loop toggle check");
+        f.session.transport().locate(0);
+        f.clock = 0;
+        f.probe->notes = 0;
+        if (auto* clips = f.session.clips()) require(clips->prime(), "prime before mid-note loop toggle");
+        f.block(0, 0, false, "mid-note loop toggle block 0");
+        f.block(0, 0, false, "mid-note loop toggle block 1 (note 0 sounding at 100)");
+        require(OpJournal(*f.store).commit(loopEdit).ok && f.session.refresh(*f.store),
+                "enable clip loop while note [100, 150) is sounding at sample 128");
+        f.block(0, 0, false, "adopt a loop while its first note is sounding");
+        check(f.session.graph().adoptedTransportState() == f.session.graph().currentTransportState(),
+              "the loop is adopted at sample 128, before the note ends");
+        for (int n = 3; n < 10; ++n) f.block(0, 0, false, "mid-note loop toggle remaining blocks");
+        check(f.probe->notes == 3 && f.probe->noteOns[0] == 100 && f.probe->noteOns[1] == 300 &&
+                  f.probe->noteOns[2] == 500 && !f.probe->overflow,
+              "enabling clip loop while a MIDI note is sounding adopts the voice without re-striking at sample 128");
     }
     // 2. A first-time non-zero mixer.setInputGain committed during a live gesture must refresh
     // to create the InputGainNode instead of throwing during controls() staging.

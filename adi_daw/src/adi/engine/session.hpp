@@ -840,6 +840,8 @@ private:
         // its previous graph until this generation can be adopted.
         std::shared_ptr<ClipPlayback> readerSwap;
         bool checkReplacement = false;
+        bool primedPlaying = false;
+        std::uint64_t primedRevision = 0;
         ClipPlayback::Readiness delayedSourceReadiness;
         std::uint64_t tempoRevision=0;
         bool authoredPerformanceTempo=false;
