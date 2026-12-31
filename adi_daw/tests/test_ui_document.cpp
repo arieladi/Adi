@@ -14066,7 +14066,7 @@ int crashMidiTakeChild(std::string_view mode, const std::filesystem::path &proje
     doc->enableRecordingRecovery();
     const auto unnamed = doc->untitledAtOpen(create, nullptr);
     if (unnamed.has_value() != create)
-        return 5;
+        return 9;
     const bool mixed = mode == "mixed-linear" || mode == "new-mixed";
     const bool loop = mode == "midi-loop";
     const bool lateRelease = mode == "midi-drop";
@@ -14255,6 +14255,13 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
         check(doc != nullptr, "SC-680: reopen project for recovery");
         if (!doc)
             return;
+        if (unnamed) {
+            const auto alias = project.parent_path() / "." / project.filename();
+            auto aliasDoc = ui::ProjectDocument::open(alias, false, {}, error);
+            check(aliasDoc && found->untitledSource &&
+                      aliasDoc->untitledAtOpen(false, &*found) == found->untitledSource,
+                  "SC-1730: an alias of the same SQLite project keeps first Save");
+        }
         const auto firstSave = doc->untitledAtOpen(false, &*found);
         std::error_code identityError;
         check(unnamed ? firstSave && firstSave == media::readFileIdentity(project, identityError) : !firstSave,

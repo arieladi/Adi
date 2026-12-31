@@ -6541,7 +6541,7 @@ std::optional<media::FileIdentity> ProjectDocument::untitledAtOpen(
     if (!startupTake || !startupTake->untitledSource || store_->readOnly() || !store_->fileLease_ ||
         store_->fileLease_->identity() != *startupTake->untitledSource || store_->projectFileMoved() ||
         startupTake->projectUuid.empty() || store_->projectUuid() != startupTake->projectUuid ||
-        store_->path() != media::pathFromUtf8(startupTake->sourceProject))
+        deviceCopyIdentity() != startupTake->sourceProject)
         return std::nullopt;
     return startupTake->untitledSource;
 }
