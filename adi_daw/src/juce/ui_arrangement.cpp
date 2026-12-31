@@ -113,7 +113,7 @@ class ColourChooser final : public juce::PopupMenu::CustomComponent {
             g.setColour(look::paletteColour(i));
             g.fillRect(r);
             if (i == current_ || i == hover_) {
-                g.setColour(i == current_ ? look::textBright : look::textBright.withAlpha(.6f));
+                g.setColour(i == current_ ? look::menuBack.contrasting() : look::menuBack.contrasting().withAlpha(.6f));
                 g.drawRect(r.toFloat().expanded(1.5f), 1.5f);
             }
         }
@@ -3975,7 +3975,7 @@ void FadeEditorPanel::paint(juce::Graphics &g) {
             const bool end = i == 0 || i + 1 == curve.size();
             const float radius = end ? 5.f : 6.5f;
             const auto dot = juce::Rectangle<float>(radius * 2.f, radius * 2.f).withCentre(at(curve[i]));
-            g.setColour(end ? look::textBright : colour);
+            g.setColour(end ? look::display.contrasting() : colour);
             g.fillEllipse(dot);
             g.setColour(look::ink);
             g.drawEllipse(dot, 1.5f);
@@ -5497,17 +5497,20 @@ void TrackHeaderList::paint(juce::Graphics &g) {
     // White, edged in black, to read on every title's colour and on the rule between rows.
     if (moving_) {
         const int x = nameLeft(drop_.depth);
+        // Keep the theme's bright line unless its text has the same polarity as the edge.
+        const auto dropColour = std::abs(look::textBright.getPerceivedBrightness() - look::ink.getPerceivedBrightness()) >= .5f
+                                    ? look::textBright : look::ink.contrasting();
         if (drop_.into != 0) {
             const juce::Rectangle<int> box(x, view.geometry.rowTop(view.reader(), drop_.into), getWidth() - x,
                                            view.geometry.heightFor(drop_.into) - 2);
             g.setColour(look::ink);
             g.drawRect(box, 4);
-            g.setColour(look::textBright);
+            g.setColour(dropColour);
             g.drawRect(box.reduced(1), 2);
         } else {
             g.setColour(look::ink);
             g.fillRect(x, drop_.y - 2, getWidth() - x, 4);
-            g.setColour(look::textBright);
+            g.setColour(dropColour);
             g.fillRect(x, drop_.y - 1, getWidth() - x, 2);
         }
     }
@@ -8963,7 +8966,7 @@ void ArrangementCanvas::paintFadeDragChooser(juce::Graphics &g) const {
     };
     frameBox(shown->tag);
     g.setFont(look::font(look::fontSmall));
-    g.setColour(look::text);
+    g.setColour(look::display.contrasting(.85f));
     g.drawText(shown->text, shown->tag.withTrimmedLeft(8.f), juce::Justification::centredLeft, false);
     if (shown->list.isEmpty())
         return;
@@ -8975,14 +8978,14 @@ void ArrangementCanvas::paintFadeDragChooser(juce::Graphics &g) const {
         const bool inUse = kFadeSharing[i].first == shown->relation;
         // A ring for each, filled in the accent for the one in use, as the sheet's relations are marked.
         const auto ring = juce::Rectangle<float>(8.f, 8.f).withCentre({rowArea.getX() + 12.f, rowArea.getCentreY()});
-        g.setColour(inUse ? look::accent : look::textDim);
+        g.setColour(inUse ? look::accent : look::display.contrasting(.6f));
         g.drawEllipse(ring, 1.4f);
         if (inUse)
             g.fillEllipse(ring.reduced(2.f));
-        g.setColour(inUse ? look::textBright : look::text);
+        g.setColour(inUse ? look::display.contrasting() : look::display.contrasting(.85f));
         g.drawText(kFadeSharing[i].second, rowArea.withTrimmedLeft(22.f).withTrimmedRight(44.f), juce::Justification::centredLeft, true);
         // Its key, and Shift beside the one Shift gives.
-        g.setColour(look::textDim);
+        g.setColour(look::display.contrasting(.6f));
         auto keyText = juce::String(static_cast<int>(i) + 1);
         if (kFadeSharing[i].first == shiftGives)
             keyText = "Shift  " + keyText;

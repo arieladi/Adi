@@ -4032,7 +4032,7 @@ void NoteEditor::paint(juce::Graphics &g) {
         // The loop brace (manual 8.2.2): over the loop's window, lit while the clip loops.
         juce::Graphics::ScopedSaveState state(g);
         g.reduceClipRegion(ruler);
-        const auto lit = picked_ == RulerPart::Loop ? look::textBright : look::textOnBand;
+        const auto lit = picked_ == RulerPart::Loop ? look::band.contrasting() : look::textOnBand;
         g.setColour(clip->loopEnabled ? lit : lit.withAlpha(0.35f));
         g.fillRect(brace->getStart(), ruler.getY() + 1, std::max(1, brace->getLength()), 3);
         g.fillRect(brace->getStart(), ruler.getY() + 1, 2, 6);
@@ -4047,7 +4047,7 @@ void NoteEditor::paint(juce::Graphics &g) {
             const auto x = static_cast<float>(markerX(end));
             juce::Path flag;
             flag.addTriangle(x, foot - 8.f, x + (end ? -6.f : 6.f), foot - 4.f, x, foot);
-            g.setColour(picked_ == (end ? RulerPart::EndMarker : RulerPart::StartMarker) ? look::textBright : look::textOnBand);
+            g.setColour(picked_ == (end ? RulerPart::EndMarker : RulerPart::StartMarker) ? look::band.contrasting() : look::textOnBand);
             g.fillPath(flag);
         }
     }
@@ -5212,7 +5212,7 @@ void SampleEditor::paint(juce::Graphics &g) {
             if (const auto onsets = waveforms->transients(audio)) {
                 juce::Graphics::ScopedSaveState marks(g);
                 g.reduceClipRegion(band);
-                g.setColour(look::text.withAlpha(.55f));
+                g.setColour(look::textOnBand.withAlpha(.55f));
                 const auto first = static_cast<std::uint64_t>(audio.sourceStartFrames);
                 const auto frames = static_cast<std::uint64_t>(audio.sourceLengthFrames);
                 for (auto onset = std::ranges::lower_bound(*onsets, first); onset != onsets->end() && *onset - first < frames; ++onset) {
@@ -5235,7 +5235,7 @@ void SampleEditor::paint(juce::Graphics &g) {
             const auto x = static_cast<float>(time.x(at));
             if (x < -4.f || x > static_cast<float>(getWidth()) + 4.f)
                 continue;
-            g.setColour(selected ? look::textBright : look::accent);
+            g.setColour(selected ? look::band.contrasting() : look::accent);
             g.fillRect(x - 2.f, static_cast<float>(band.getY() + 1), 5.f, static_cast<float>(band.getHeight() - 2));
         }
     }
@@ -8739,7 +8739,7 @@ void ClipViewPanel::paint(juce::Graphics &g) {
         if (toolsTab_ == 0) {
             const auto range = rangeBox();
             look::box(g, range.toFloat(), look::display);
-            text(r.range, range.reduced(4, 0), juce::Justification::centred, look::textBright, look::fontLabel);
+            text(r.range, range.reduced(4, 0), juce::Justification::centred, look::display.contrasting(), look::fontLabel);
             const auto semitones = fieldBox(Field::Transpose);
             controls::valueBox(g, semitones.toFloat(), r.transpose, std::nullopt, look::fontLabel);
             labels_.push_back(semitones);

@@ -60001,6 +60001,14 @@ void highContrastAppearance(settings::AppSettings &settings, AppCommands &comman
                   ratio(look::textFaint, look::inputBack) >= 4.5 && ratio(look::textOnBand, look::band) >= 7 &&
                   ratio(look::text, look::selection) >= 7 && ratio(look::text, look::laneSelected) >= 7,
               "SC-370: labels, fields, hints, rulers and selected rows remain legible");
+        check(ratio(look::textBright, look::panel) >= 7 && ratio(look::textBright, look::lane) >= 7 &&
+                  ratio(look::textBright, look::noteWhiteRow) >= 7 && ratio(look::textBright, look::inputBack) >= 7 &&
+                  ratio(look::band.contrasting(), look::band) >= 7 &&
+                  ratio(look::display.contrasting(), look::display) >= 7 &&
+                  ratio(look::display.contrasting(.85f), look::display) >= 7 &&
+                  ratio(look::menuBack.contrasting(), look::menuBack) >= 7 &&
+                  ratio(look::ink.contrasting(), look::ink) >= 7,
+              "SC-370: bright highlights remain legible on panels, lanes, note rows, inputs, bands, displays, menus and ink frames");
         check(ratio(look::ink, look::accent) >= 7 && ratio(look::menuText, look::menuRowHover) >= 7 &&
                   ratio(look::menuTextCurrent, look::menuRowCurrent) >= 7 &&
                   ratio(look::focus, look::panel) >= 3 && ratio(look::buttonEdge, look::buttonRest) >= 3 &&
