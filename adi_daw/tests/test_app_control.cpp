@@ -461,6 +461,13 @@ void testAppControl(const std::filesystem::path& executable) {
             OpJournal(document->store()).headSeq() == beforeShutdown, "the abandoned owner task did not run");
 }
 
+void configureLocalConnection(Client& client) {
+    // The listener binds only IPv4. Use the same family even when the
+    // local host name resolves to IPv6 first.
+    client.set_address_family(AF_INET);
+    client.set_connection_timeout(2s);
+}
+
 void testLiveDragAndSyncGuard() {
     test::TempDirectory temp("app_control", "drag_sync");
     useTestHome(temp.path() / "home");
@@ -486,7 +493,7 @@ void testLiveDragAndSyncGuard() {
     require(session.has_value(), "drag guard listener started");
     Client client("ws://localhost:" + std::to_string(session->port) + "/mcp");
     client.set_bearer_token_auth(session->token);
-    client.set_connection_timeout(2s);
+    configureLocalConnection(client);
     client.set_read_timeout(3s);
     require(owner.roundTrip([&] { return static_cast<bool>(client.connect()); }), "connect drag guard client");
     const auto call = [&](const Json& frame) { return owner.roundTrip([&] { return exchange(client, frame); }); };
@@ -821,7 +828,7 @@ void testResponseFrameLimits() {
     require(session.has_value(), "frame limits listener started");
     Client client("ws://localhost:" + std::to_string(session->port) + "/mcp");
     client.set_bearer_token_auth(session->token);
-    client.set_connection_timeout(2s);
+    configureLocalConnection(client);
     client.set_read_timeout(5s);
     require(owner.roundTrip([&] { return static_cast<bool>(client.connect()); }), "connect frame limits client");
     const auto call = [&](const Json& frame) { return owner.roundTrip([&] { return exchange(client, frame); }); };
@@ -903,7 +910,7 @@ void testLoopbackStandingConsentSurvivesReconnect() {
     {
         Client once("ws://localhost:" + std::to_string(session->port) + "/mcp");
         once.set_bearer_token_auth(session->token);
-        once.set_connection_timeout(2s);
+        configureLocalConnection(once);
         once.set_read_timeout(3s);
         require(owner.roundTrip([&] { return static_cast<bool>(once.connect()); }), "connect one-time client");
         const auto call = [&](const Json& frame) { return owner.roundTrip([&] { return exchange(once, frame); }); };
@@ -915,7 +922,7 @@ void testLoopbackStandingConsentSurvivesReconnect() {
     {
         Client first("ws://localhost:" + std::to_string(session->port) + "/mcp");
         first.set_bearer_token_auth(session->token);
-        first.set_connection_timeout(2s);
+        configureLocalConnection(first);
         first.set_read_timeout(3s);
         require(owner.roundTrip([&] { return static_cast<bool>(first.connect()); }), "connect first client");
         const auto call = [&](const Json& frame) { return owner.roundTrip([&] { return exchange(first, frame); }); };
@@ -939,7 +946,7 @@ void testLoopbackStandingConsentSurvivesReconnect() {
     {
         Client second("ws://localhost:" + std::to_string(session->port) + "/mcp");
         second.set_bearer_token_auth(session->token);
-        second.set_connection_timeout(2s);
+        configureLocalConnection(second);
         second.set_read_timeout(3s);
         require(owner.roundTrip([&] { return static_cast<bool>(second.connect()); }), "connect second client");
         const auto call = [&](const Json& frame) { return owner.roundTrip([&] { return exchange(second, frame); }); };
@@ -963,7 +970,7 @@ void testLoopbackStandingConsentSurvivesReconnect() {
     require(next.has_value(), "new listener started");
     Client fresh("ws://localhost:" + std::to_string(next->port) + "/mcp");
     fresh.set_bearer_token_auth(next->token);
-    fresh.set_connection_timeout(2s);
+    configureLocalConnection(fresh);
     fresh.set_read_timeout(3s);
     require(owner.roundTrip([&] { return static_cast<bool>(fresh.connect()); }), "connect new pairing");
     const auto freshCall = [&](const Json& frame) { return owner.roundTrip([&] { return exchange(fresh, frame); }); };
@@ -999,7 +1006,7 @@ void testLivePolicyReconfigure() {
 
     Client client("ws://localhost:" + std::to_string(beforeSession->port) + "/mcp");
     client.set_bearer_token_auth(beforeSession->token);
-    client.set_connection_timeout(2s);
+    configureLocalConnection(client);
     client.set_read_timeout(3s);
     require(owner.roundTrip([&] { return static_cast<bool>(client.connect()); }), "connect policy client");
     const auto call = [&](const Json& frame) { return owner.roundTrip([&] { return exchange(client, frame); }); };
