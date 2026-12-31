@@ -327,14 +327,16 @@ struct ParamOps::Runtime final : SessionRuntimeClient, std::enable_shared_from_t
     std::pair<ParameterImage, bool> rebaseEditorOpening(const Attached::Editor&, const ParameterImage&,
                                                        const ParameterImage&, const SessionSpec&, const EditorClone&) const;
     bool sameControls(const ParameterImage& live, const ParameterImage& committed) const {
-        return live.parameters.size() == committed.parameters.size() &&
-            std::ranges::all_of(live.parameters, [&](const auto& entry) {
-                const auto prior = committed.parameters.find(entry.first);
-                if (prior == committed.parameters.end()) return false;
-                if (live.listeningOnly.contains(entry.first) || committed.listeningOnly.contains(entry.first))
-                    return true;
-                return std::fabs(entry.second - prior->second) <= tolerance_;
-            });
+        for (const auto& [key, value] : live.parameters) {
+            const auto prior = committed.parameters.find(key);
+            if (prior == committed.parameters.end()) return false;
+            if (live.listeningOnly.contains(key) || committed.listeningOnly.contains(key)) continue;
+            if (!(std::fabs(value - prior->second) <= tolerance_)) return false;
+        }
+        return std::ranges::all_of(committed.parameters, [&](const auto& entry) {
+            return live.parameters.contains(entry.first) ||
+                   (!live.declarations.contains(entry.first) && !committed.declarations.contains(entry.first));
+        });
     }
     using ControlEdits = std::vector<std::pair<std::string, double>>;
     std::pair<ParameterImage, bool> replayControls(ParameterImage, const ParameterImage&, const SessionSpec&,
@@ -2701,7 +2703,9 @@ void ParamOps::followOutsideEdits(const Store& store, std::int64_t nowMs, const 
                 // distinguish that from an uncommitted silent opaque edit.
                 Runtime::ControlEdits controls;
                 for (const auto& entry : attachedPtr->committed.parameters)
-                    if (attachedPtr->recorded.parameters.contains(entry.first)) controls.push_back(entry);
+                    if (attachedPtr->recorded.parameters.contains(entry.first) &&
+                        owner.indexOf(*attachedPtr->inst, entry.first) >= 0)
+                        controls.push_back(entry);
                 const auto source = owner.replay_->source;
                 const auto sequence = source.sequence();
                 const auto token = attachedPtr->runtimeToken;
@@ -2798,6 +2802,8 @@ void ParamOps::followOutsideEdits(const Store& store, std::int64_t nowMs, const 
         // automated knobs are not disturbed during playback.
         for (const auto& row : params) {
             const auto paramId = row.at("param_id").get<std::string>();
+            if (!attached.committed.declarations.contains(paramId) &&
+                owner.indexOf(*attached.inst, paramId) < 0) continue;
             const auto norm = row.at("normalized_value").get<double>();
             if (!stateLoaded) {
                 const auto prior = attached.recorded.parameters.find(paramId);

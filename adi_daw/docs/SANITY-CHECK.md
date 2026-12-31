@@ -1120,6 +1120,7 @@ Faults and small gaps found by checking ADI against the Live 12 public manual (c
 | SC-1576 | After Escape on a send the song refused, the next send drag on that strip works. | B | Fixed · landing 40 | `src/juce/ui_mixer.cpp` | window | 1 | New cases in `adi_ui_shell_tests`. |
 | SC-1577 | A setting that only affects listening does not count as a change of a device's controls. | B | Fixed · landing 40 | `src/adi/engine/param_ops.cpp` | engine | 1 | New cases in `adi_mix_document_tests`. |
 | SC-1610 | When a mixed take can only place MIDI, retrying after the recording folder is writable recovers the audio without duplicating the MIDI. | A | **Done on branch** | `mixedMidiOnlyRecoveryReceipt`, `recording::commit`, `prepareInterrupted` and `discoverInterrupted` | recording | 1 | beside SC-1404 |
+| SC-1611 | A newer plug-in without an old knob can still follow another window's edits and save after a local turn. | B | **Done on branch** | `newerPluginVersionDroppedParameter` and `ParamOps::followOutsideEdits` | plugins | 2 | beside SC-1203 |
 
 ### MIDI clips and Note Editor, 30 December 2026
 

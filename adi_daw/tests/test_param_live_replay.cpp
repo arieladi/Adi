@@ -2028,7 +2028,7 @@ void newerPluginVersionDroppedParameter() {
     auto document = ui::ProjectDocument::open(directory.path() / "dropped_param.adi", false,
         [&](const DeviceRequest&, std::string&) -> std::unique_ptr<device::DeviceInstance> {
             auto instance = std::make_unique<RuntimeDevice>(probe);
-            device = instance.get();
+            if (!device) device = instance.get();
             return instance;
         }, error);
     require(document && device, "open dropped-param fixture: " + error);
@@ -2053,6 +2053,25 @@ void newerPluginVersionDroppedParameter() {
     check(std::abs(device->getParam("gain").normalized - 0.625) < 1e-9 && document->error().empty(),
           "redo restores editor patch without refusing obsolete stored row");
     check(document->capturePluginState(), "capturePluginState succeeds: " + document->error());
+    {
+        StoreError outsideStatus{};
+        auto outsideStore = Store::open(directory.path() / "dropped_param.adi", outsideStatus);
+        require(static_cast<bool>(outsideStore), "open second connection for outside edit");
+        device->ownGesture(0, 0.875);
+        document->tick(nowMs());
+        check(std::abs(storedGain(document->store()) - 0.875) < 1e-9,
+              "a local scalar edit changes the live chunk before replay of an outside edit");
+        check(OpJournal(*outsideStore).commit(parameter(0.375)).ok, "outside scalar edit commits");
+        document->tick(nowMs());
+        check(std::abs(device->getParam("gain").normalized - 0.375) < 1e-9 && document->requirePluginState(),
+              "outside scalar edit reconciles cleanly with obsolete stored parameter row: " + document->error());
+        check(OpJournal(*outsideStore).commit(state(*outsideStore, {0.25, 0.125, 8})).ok,
+              "outside state edit commits");
+        document->tick(nowMs());
+        check(device->patch().number == 8 && std::abs(device->getParam("gain").normalized - 0.375) < 1e-9 &&
+                  std::abs(device->getParam("bias").normalized - 0.125) < 1e-9 && document->requirePluginState(),
+              "outside state edit reconciles cleanly with obsolete stored parameter row: " + document->error());
+    }
     check(document->store().db().execAndGet(
               "SELECT normalized_value FROM plugin_params WHERE device_id=7 AND param_id='legacy_v1_param'").getDouble() == 0.4,
           "state replay preserves the older version's stored value");
