@@ -2138,6 +2138,7 @@ bool ArrangementView::command(int id) {
         const auto at = root.timelineTick();
         releaseTakeSelection();
         geometry.selection.insert = geometry.selection.start = geometry.selection.end = at;
+        follow(at, true);
         geometry.selection.clip = 0;
         geometry.selection.pickedClips.clear();
         geometry.selection.marked = true;
@@ -5063,10 +5064,32 @@ void TimelineRuler::paintTempos(juce::Graphics &g) const {
 }
 std::int64_t TimelineRuler::tempoPosition(const juce::MouseEvent &e) const {
     const auto &geometry = view.geometry;
-    if (e.getPosition().y >= getHeight() - kTempoRowHeight)
-        if (const auto *tempo = view.reader().tempo())
-            for (const auto &event : tempo->events)
-                if (std::abs(geometry.x(event.posTicks) - e.position.x) <= 3.) return event.posTicks;
+    if (const auto *tempo = view.reader().tempo();
+        tempo && tempo->events.size() >= 2 && getWidth() > 0 &&
+        e.position.y >= static_cast<float>(getHeight() - kTempoRowHeight)) {
+        // Use the same visible ticks and pixel positions as paintTempos. Hit areas can overlap.
+        const auto from = geometry.tick(0.), to = geometry.tick(getWidth());
+        const int click = static_cast<int>(std::floor(e.position.x));
+        std::optional<std::int64_t> nearest;
+        float best = 4.f;
+        int bestX = -1;
+        for (const auto &event : tempo->events) {
+            if (event.posTicks < from) continue;
+            if (event.posTicks > to) break;
+            const int x = juce::roundToInt(std::clamp(geometry.x(event.posTicks), 0., static_cast<double>(getWidth())));
+            if (x >= getWidth()) break;
+            if (std::abs(x - click) > 3) continue;
+            // A bar owns its whole column. Between bars use the actual pointer, and on
+            // coincident bars take the last painted event, the one with the label.
+            const float distance = x == click ? 0.f : std::abs(static_cast<float>(x) + .5f - e.position.x);
+            if (distance < best || (distance == best && x == bestX)) {
+                nearest = event.posTicks;
+                best = distance;
+                bestX = x;
+            }
+        }
+        if (nearest) return *nearest;
+    }
     const auto at = geometry.tick(e.position.x);
     return std::max<std::int64_t>(0, view.snaps(e.mods) ? geometry.snap(at, false) : at);
 }
@@ -5909,6 +5932,7 @@ void TrackHeaderList::mouseDown(const juce::MouseEvent &e) {
     }
     if (popup) {
         resizeId = moveId_ = 0;
+        focusIfShowing(*this);
         view.contextMenu(e.getScreenPosition(), true);
     }
 }
@@ -12559,11 +12583,13 @@ bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
         if (mods.isShiftDown()) {
             const auto begin = sel.start == sel.end ? sel.insert : sel.start;
             const auto end = geo.nextGridLine(sel.start == sel.end ? sel.insert : sel.end, forward);
+            view.follow(end, true);
             selectAutomationSpan(begin, end);
         } else {
             const auto at = sel.start == sel.end
                 ? geo.nextGridLine(sel.insert, forward)
                 : (forward ? std::max(sel.start, sel.end) : std::min(sel.start, sel.end));
+            view.follow(at, true);
             selectAutomationSpan(at, at);
             view.locate();
         }
@@ -12577,6 +12603,7 @@ bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
         if (sel.start == sel.end)
             sel.start = sel.end = sel.insert;
         sel.end = edgeKey ? clipEdge(sel.end, forward) : geo.nextGridLine(sel.end, forward);
+        view.follow(sel.end, true);
         sel.clip = 0;
         sel.pickedClips.clear();
         sel.marked = true;
@@ -12596,6 +12623,7 @@ bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
                           : forward            ? std::max(sel.start, sel.end)
                                                : std::min(sel.start, sel.end);
         sel.insert = sel.start = sel.end = clipEdge(from, forward);
+        view.follow(sel.insert, true);
         sel.clip = 0;
         sel.pickedClips.clear();
         sel.marked = true;
@@ -12608,6 +12636,7 @@ bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
         // Move Clips with Arrow Keys off (§41.1.1): left collapses the selection to its start,
         // right to its end.
         sel.insert = sel.start = sel.end = forward ? std::max(sel.start, sel.end) : std::min(sel.start, sel.end);
+        view.follow(sel.insert, true);
         sel.clip = 0;
         sel.pickedClips.clear();
         view.locate();
@@ -12685,6 +12714,7 @@ bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
     }
     // The insert marker moves by the grid.
     sel.insert = sel.start = sel.end = geo.nextGridLine(sel.marked ? sel.insert : 0, forward);
+    view.follow(sel.insert, true);
     sel.marked = true;
     view.locate();
     view.changed();
@@ -12884,11 +12914,11 @@ void ArrangementCanvas::itemDropped(const SourceDetails &details) {
         const auto* target = view.geometry.trackAt(view.reader(), details.localPosition.y);
         if (!target) return;
         const auto tick = view.geometry.tick(details.localPosition.x);
-        if (const auto* clip = view.geometry.hit(*target, tick)) {
-            view.root.clipView.pickGroove(clip->id, key, grooveFile);
-        } else {
-            view.root.grooves.makeClip(key, target->id, std::max<std::int64_t>(0, tick), grooveFile);
-        }
+        const auto *clip = view.geometry.hit(*target, tick);
+        const bool placed = clip ? view.root.clipView.pickGroove(clip->id, key, grooveFile)
+                                 : view.root.grooves.makeClip(key, target->id, std::max<std::int64_t>(0, tick), grooveFile);
+        if (placed)
+            focusIfShowing(*this);
         return;
     }
     if (details.description.toString() == DevicePanelView::kDeviceMoveDrag) {

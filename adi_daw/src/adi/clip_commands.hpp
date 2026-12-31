@@ -2,6 +2,7 @@
 #pragma once
 #include "adi/ops.hpp"
 #include <memory>
+#include <filesystem>
 #include <utility>
 
 namespace adi::edit {class TimeMap;}
@@ -26,7 +27,8 @@ struct PreparedEdit {
     std::string notice{};
 };
 [[nodiscard]] PreparedEdit prepareSetSource(Store&,std::int64_t clipId,std::int64_t mediaId,
-                                            std::int64_t frames,std::int64_t sampleRate,OpRequest capturedMedia={});
+                                            std::int64_t frames,std::int64_t sampleRate,OpRequest capturedMedia={},
+                                            bool copyIn=true,const std::filesystem::path& droppedFile={});
 struct ClipCopy {
     bool ok=false;
     std::string error,sourceFile;

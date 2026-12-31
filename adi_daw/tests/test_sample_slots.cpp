@@ -61,7 +61,8 @@ void drumPadSample() {
     db.exec("INSERT INTO tracks(id,kind,name) VALUES(1,'midi','Kit'),(2,'audio','Audio'),(9,'master','Main');"
             "INSERT INTO device_chains(id,track_id) VALUES(5,1);"
             "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(6,5,'Kit',1,'drum');");
-    const std::array files{directory.path()/"kick.wav"};
+    test::TempDirectory library{"sample_slots", "drum-library"};
+    const std::array files{library.path()/"kick.wav"};
     writeSample(files.front());
     const auto drop = [&](int key) { return prepareDrumSamples(*store,1,6,key,files,48000,7,nullptr,40); };
     check(!drop(36).ok && !db.tableExists("rack_drum_chains"), "sample drop cannot upgrade the song format");
@@ -93,6 +94,9 @@ void drumPadSample() {
     const auto inserted = commitSampleAssignment(*store,ready);
     if (!inserted.ok) std::printf("commit pad: %s\n",inserted.error.c_str());
     check(inserted.ok && loaded(), "SC-295: pad drop binds the note, sample and instrument to the new chain");
+    check(db.execAndGet("SELECT count(*) FROM media_files WHERE rel_path LIKE 'audio/%' AND abs_path_hint IS NULL").getInt() == 1 &&
+              std::filesystem::exists(files.front()),
+          "PD-17: the drum pad owns a copy and leaves the library sample in place");
     if (!inserted.ok) return;
     History history(*store);
     check(!commitSampleAssignment(*store,ready).ok && history.undo().ok && empty() && history.redo().ok && loaded(),
@@ -271,6 +275,8 @@ void oneShotLoadDefaults() {
     const auto insert = prepareSampleInstrument(*store, 2, hit, 48000, 1);
     if (!insert.ok) throw std::runtime_error(insert.error);
     check(commitSampleAssignment(*store, insert).ok, "SC-609: drop a drum hit onto a MIDI track");
+    check(store->db().execAndGet("SELECT count(*) FROM media_files WHERE rel_path LIKE 'audio/%'").getInt() == 1,
+          "PD-17: a new sample instrument keeps a local copy");
     const auto id = insert.deviceId;
     auto value = [&](const char* param, double fallback) {
         SQLite::Statement read(db, "SELECT normalized_value FROM plugin_params WHERE device_id=? AND param_id=?");
@@ -318,7 +324,7 @@ void assignmentAndPlayback() {
     const auto file=directory.path()/"sample.wav";writeSample(file);
     auto instance=load();instance->prepare(48000,64);ParamOps glue;check(glue.attach(insert.deviceId,*instance),"existing parameter/state glue attaches sample roles");
     check(std::abs(render(*instance)-0.25f)<1e-6f,"empty slot is identity before assignment");
-    const auto oldHead=OpJournal(*store).headSeq();const auto prepared=prepareSampleAssignment(*store,insert.deviceId,1,file,48000,7);
+    const auto oldHead=OpJournal(*store).headSeq();const auto prepared=prepareSampleAssignment(*store,insert.deviceId,1,file,48000,7,nullptr,{},false);
     if(!prepared.ok)std::printf("prepare: %s\n",prepared.error.c_str());
     check(prepared.ok && prepared.blobs.size()==2 && prepared.requests.size()==3 && OpJournal(*store).headSeq()==oldHead &&
         db.execAndGet("SELECT count(*) FROM media_files").getInt()==0 && db.execAndGet("SELECT count(*) FROM state_blobs").getInt()==0,
@@ -352,7 +358,7 @@ void assignmentAndPlayback() {
     check(History(*store).redo().ok,"sample assignment redo restores content-addressed references");
     for(const auto& request:prepared.requests)if(request.opType=="device.loadState")glue.appliedState(*store,request.payload,2);
     check(std::abs(render(*instance))<1e-6f,"redo restores the sample without file access");
-    writeSample(file);const auto again=prepareSampleAssignment(*store,insert.deviceId,1,file,48000,8);
+    writeSample(file);const auto again=prepareSampleAssignment(*store,insert.deviceId,1,file,48000,8,nullptr,{},false);
     check(again.ok && again.mediaId==prepared.mediaId && again.requests.size()==1,"same media content deduplicates and existing baseline is not repeated");
     auto poolChanged=SnapshotBuilder::fromStore(*store,*first);
     db.exec("UPDATE media_files SET missing=1");auto flagged=SnapshotBuilder::fromStore(*store,*poolChanged);
