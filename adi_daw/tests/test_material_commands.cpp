@@ -1348,7 +1348,70 @@ void bounceInPlaceAndStale() {
           p.store->db().execAndGet("SELECT count(*) FROM clips").getInt()==1,"a project edit during render refuses its captured result before publication");
 }
 
+void dryQuietAudio() {
+    Project p;
+    auto& store = *p.store;
+    auto& db = store.db();
+    auto options = p.options();
+    constexpr std::uint32_t frames = 512;
+    const float quiet = static_cast<float>(std::pow(10.0, -135.0 / 20.0));
+    std::vector<float> samples(static_cast<std::size_t>(frames) * 2, quiet);
+    {
+        audio::WavWriter writer(options.source, 48000, 2, audio::WavFormat::Float32);
+        writer.write(samples.data(), frames);
+        writer.close();
+    }
+    auto add = clip_edit::prepareImportAudio(store, options, 48000);
+    check(clip_edit::commitMaterial(store, add).ok, "quiet audio fixture imports");
+    const auto before = digestProject(store).text;
+    const clip_edit::RangeSelection range{{21}, {1, 0}, {1, std::llround(static_cast<double>(frames) * 1.e9 / 48000.)}};
+    auto dry = clip_edit::prepareAudioConsolidation(store, range, 48000);
+    const auto committed = clip_edit::commitMaterial(store, dry);
+    if (!committed.ok) std::printf("quiet consolidate: %s\n", committed.error.c_str());
+    check(committed.ok, "consolidating audio below -120 dBFS commits cleanly");
+    if (!committed.ok) return;
+
+    const auto clipId = db.execAndGet("SELECT id FROM clips WHERE track_id=21").getInt64();
+    const auto gainDb = db.execAndGet("SELECT gain_db FROM clips WHERE id=" + std::to_string(clipId)).getDouble();
+    check(std::abs(gainDb - (-120.0)) < 1e-9, "quiet consolidation clamps clip gain at -120 dB");
+
+    engine::Transport transport;
+    const auto model = rows::readModel(store);
+    engine::ClipPlayback playback(engine::readClipProject(store, model, false, 48000), transport, 48000, 2, 512, nullptr, true);
+    check(playback.fatalProblems().empty() && !playback.clipUnavailable(clipId),
+          "consolidated quiet clip stays playable and exportable");
+    const auto nodes = playback.sourcesFor(21);
+    check(nodes.size() == 1, "consolidated quiet track has a playback source");
+    if (nodes.size() == 1) {
+        transport.locate(0);
+        transport.play();
+        check(playback.prime(), "prime consolidated quiet clip");
+        std::array<float, 2 * frames> planar{};
+        float* out[]{planar.data(), planar.data() + frames};
+        engine::NodeIo io;
+        io.frames = static_cast<int>(frames);
+        io.channels = 2;
+        io.sampleRate = 48000;
+        io.out = out;
+        nodes.front()->process(io);
+        check(std::abs(out[0][256] - quiet) < quiet * 0.01f,
+              "consolidated quiet clip reproduces its original -135 dBFS signal");
+    }
+
+    check(History(store).undo().ok && digestProject(store).text == before,
+          "one Undo restores the quiet audio source");
+    check(History(store).redo().ok, "Redo makes the quiet consolidation playable again");
+    const auto restored = digestProject(store).text;
+    for (const double gain : {-135., 135.}) {
+        OpRequest invalidGain;
+        invalidGain.opType = "clip.setGain";
+        invalidGain.payload = {{"id", clipId}, {"gain", gain}};
+        check(!OpJournal(store).commit(invalidGain).ok && digestProject(store).text == restored,
+              "clip.setGain rejects gains outside -120..120 dB without editing the song");
+    }
+}
+
 }
 int main(){test::TempDirectory home{"material_commands","home"};
     test::useDecodeTestHome(home.path());
-    try{importAfterMove();dryTempoRegions();dryTracks();dryConsolidation();pasteDeviceEnvelope();pasteBetweenProjects();pasteBeatOriginIntoPlainProject();duplicateAndDeleteWarpRows();pasteStagedTablesIntoPlainProject();imports();importFailure();defaultImport();reuseRecordedTake();importOwnership();cropAudioPublication();cropAudioBatch();cropAudioReleasesDecodePin(false);cropAudioReleasesDecodePin(true);cropAudioModulation();refusalAndRollback();externalCopyOwnership();writeFadesIntoAudio();writeFadesRefusals();writeFadesIntoLoopingAudio();writeFadesIntoWarpedAudio();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+    try{importAfterMove();dryQuietAudio();dryTempoRegions();dryTracks();dryConsolidation();pasteDeviceEnvelope();pasteBetweenProjects();pasteBeatOriginIntoPlainProject();duplicateAndDeleteWarpRows();pasteStagedTablesIntoPlainProject();imports();importFailure();defaultImport();reuseRecordedTake();importOwnership();cropAudioPublication();cropAudioBatch();cropAudioReleasesDecodePin(false);cropAudioReleasesDecodePin(true);cropAudioModulation();refusalAndRollback();externalCopyOwnership();writeFadesIntoAudio();writeFadesRefusals();writeFadesIntoLoopingAudio();writeFadesIntoWarpedAudio();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

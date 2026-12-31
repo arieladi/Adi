@@ -697,6 +697,8 @@ bool reuseDry(DryTrack& track, std::stop_token stop) {
     auto hint = json_reader::parseOrDiscard(json_reader::readAll(stream));
     if (!hint.is_object() || !hint["gain"].is_number() || !hint["file"].is_string() ||
         !hint["hash"].is_string() || !hint["check"].is_string()) return false;
+    const auto hintedGain = hint["gain"].get<double>();
+    if (!std::isfinite(hintedGain) || std::abs(hintedGain) > 120.) return false;
     const auto check = hint.at("check");
     hint.erase("check");
     if (hint["key"] != track.key || check != recipeHash(hint)) return false;
@@ -711,7 +713,7 @@ bool reuseDry(DryTrack& track, std::stop_token stop) {
         fs::remove(track.wav,ec);
         return false;
     }
-    track.gain = hint["gain"].get<double>();
+    track.gain = hintedGain;
     return true;
 }
 
@@ -856,6 +858,7 @@ MaterialEdit prepareAudioConsolidation(Store& store, const RangeSelection& selec
             if (!reuseDry(track,control.stop)) {
                 render::Normalization settings;
                 settings.mode = render::NormalizeMode::Peak;
+                settings.maxAbsGainDb = 120.0;
                 track.capture = std::make_unique<render::NormalizationCapture>(track.scratch->directory/"raw",rate,2,settings);
             }
         }

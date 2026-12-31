@@ -285,6 +285,11 @@ bool scalarApply(OpContext& c, const Payload& p, std::string& err) {
                     throw std::runtime_error("track already has an enabled main output");
             }
         }
+        if constexpr (std::string_view(S.op) == "clip.setGain") {
+            const auto gain = p.at("gain").get<double>();
+            if (!c.replay && (!std::isfinite(gain) || std::abs(gain) > 120.))
+                throw std::runtime_error("clip gain must be between -120 and 120 dB");
+        }
         if constexpr (std::string_view(S.op) == "audioClip.setTranspose") {
             if (!c.replay && !(std::abs(p.at("semitones").get<double>()) <= 48.))
                 throw std::runtime_error("clip pitch must be between -48 and 48 semitones");

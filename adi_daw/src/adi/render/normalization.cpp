@@ -44,6 +44,8 @@ void validateNormalization(const Normalization& options,std::uint32_t rate,int c
     if(options.mode==NormalizeMode::Loudness && (!std::isfinite(options.targetLufs) || options.targetLufs<-36 || options.targetLufs>0 ||
        !std::isfinite(options.truePeakCeilingDb) || options.truePeakCeilingDb<-12 || options.truePeakCeilingDb>0))
         throw std::invalid_argument("Loudness target must be -36..0 LUFS and ceiling -12..0 dBTP");
+    if(options.maxAbsGainDb && (!std::isfinite(*options.maxAbsGainDb) || *options.maxAbsGainDb<0))
+        throw std::invalid_argument("Invalid normalization gain limit");
     if(!options.channelWeights.empty()) {
         if(options.channelWeights.size()!=static_cast<std::size_t>(channels))throw std::invalid_argument("Normalization needs one weight per channel");
         for(const double weight:options.channelWeights)if(!std::isfinite(weight) || weight<0 || weight>2)throw std::invalid_argument("Invalid normalization channel weight");
@@ -96,8 +98,14 @@ NormalizationReport NormalizationCapture::finish(const std::filesystem::path& ou
     report.sourceLufs=source.first;report.sourceTruePeakDb=source.second;
     if(state.samplePeak>0)report.sourceSamplePeakDb=20*std::log10(state.samplePeak);
     double gainDb=0;
-    if(state.options.mode==NormalizeMode::Peak)gainDb=report.sourceSamplePeakDb?-*report.sourceSamplePeakDb:0;
-    else {
+    bool peakClamped=false;
+    if(state.options.mode==NormalizeMode::Peak) {
+        gainDb=report.sourceSamplePeakDb?-*report.sourceSamplePeakDb:0;
+        if(state.options.maxAbsGainDb && std::abs(gainDb)>*state.options.maxAbsGainDb) {
+            gainDb=std::clamp(gainDb,-*state.options.maxAbsGainDb,*state.options.maxAbsGainDb);
+            peakClamped=true;
+        }
+    } else {
         if(state.frames<static_cast<std::uint64_t>(std::llround(state.rate*0.4)) || !source.first || !source.second)
             throw std::runtime_error("LUFS target requires at least 400 ms of measurable gated audio; choose Peak or Off");
         gainDb=state.options.targetLufs-*source.first;
@@ -111,14 +119,16 @@ NormalizationReport NormalizationCapture::finish(const std::filesystem::path& ou
         {
             std::ifstream sourceFile(state.spool,std::ios::binary);if(!sourceFile)throw std::runtime_error("Cannot reopen normalization capture");
             audio::WavWriter writer(output,state.rate,static_cast<std::uint16_t>(state.channels),format,nullptr,std::uint64_t{1}<<32,dither,seed);
-            const double gain=state.options.mode==NormalizeMode::Loudness?std::pow(10,gainDb/20):1;
+            const double gain=(state.options.mode==NormalizeMode::Loudness || peakClamped)?std::pow(10,gainDb/20):1;
             for(std::uint64_t first=0;first<state.frames;) {
                 service(callback);const auto count=static_cast<std::uint32_t>(std::min<std::uint64_t>(blockFrames,state.frames-first));
                 const auto samples=static_cast<std::size_t>(count)*static_cast<std::size_t>(state.channels);
                 const auto bytes=static_cast<std::streamsize>(samples*sizeof(double));sourceFile.read(reinterpret_cast<char*>(values.data()),bytes);
                 if(sourceFile.gcount()!=bytes)throw std::runtime_error("Incomplete normalization capture");
                 for(std::size_t sample=0;sample<samples;++sample) {
-                    const auto value=state.options.mode==NormalizeMode::Peak?(state.samplePeak>0?values[sample]/state.samplePeak:values[sample]):values[sample]*gain;
+                    const auto value=(state.options.mode==NormalizeMode::Peak && !peakClamped)
+                        ?(state.samplePeak>0?values[sample]/state.samplePeak:values[sample])
+                        :values[sample]*gain;
                     if(!std::isfinite(value) || (format==audio::WavFormat::Float32 && std::abs(value)>std::numeric_limits<float>::max()))throw std::runtime_error("Normalized audio exceeds the output format");
                     values[sample]=value;
                 }

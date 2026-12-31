@@ -14,6 +14,8 @@ struct Normalization {
     NormalizeMode mode=NormalizeMode::Off;
     double targetLufs=-14,truePeakCeilingDb=-1;
     std::vector<double> channelWeights{};
+    // Only for peak normalization with a compensating clip gain.
+    std::optional<double> maxAbsGainDb{};
 };
 struct NormalizationReport {
     std::optional<double> sourceLufs{},sourceSamplePeakDb{},sourceTruePeakDb{};
