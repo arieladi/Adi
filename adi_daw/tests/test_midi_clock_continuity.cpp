@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include "test_groups.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/blob.hpp"
 #include "adi/controller_lanes.hpp"
@@ -988,4 +989,49 @@ void audioRackNotes(Precision width) {
           "an audio effect rack passes a single compensated note pair");
 }
 }
-int main(){try{for(auto width:{Precision::Float32,Precision::Float64}){heldClock(width);identities(width);transportAndLegacy(width);pedalEdit(width);rejection(width);skippedControllers(width);exactBoundary(width);queuedEvents(width);queuedNoteAtSwap(width);delayedCurve(width);acquiredLocate(width);multiHopLocate(width);destinationIdentity(width);fanoutReleases(width);rackNotesAtSwap(width);audioRackNotes(width);rackInput(width);rackAdmission(width);drumAdmission(width);drumChoke(width);for(bool reverse:{false,true}){for(int delay:{0,128})drumChokeTail(width,reverse,delay,true);for(int delay:{37,128,256})drumChokeTail(width,reverse,delay,false);simultaneousDrums(width,reverse,false);simultaneousDrums(width,reverse,true);}drumReturns(width);rackVelocity(width);}check(allocations.load()==0 && frees.load()==0 && audio::callbackFileIo.load()==0,"every tested callback, queued handover, retry and acquired transport edit has zero allocation/free/file I/O");}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(int argc, char **argv) {
+    try {
+        test::Groups groups(argc, argv, checks);
+        for (auto width : {Precision::Float32, Precision::Float64}) {
+            const std::string part = width == Precision::Float32 ? "f32" : "f64";
+            if (groups.begin(part, "heldClock-" + part)) heldClock(width);
+            if (groups.begin(part, "identities-" + part)) identities(width);
+            if (groups.begin(part, "transportAndLegacy-" + part)) transportAndLegacy(width);
+            if (groups.begin(part, "pedalEdit-" + part)) pedalEdit(width);
+            if (groups.begin(part, "rejection-" + part)) rejection(width);
+            if (groups.begin(part, "skippedControllers-" + part)) skippedControllers(width);
+            if (groups.begin(part, "exactBoundary-" + part)) exactBoundary(width);
+            if (groups.begin(part, "queuedEvents-" + part)) queuedEvents(width);
+            if (groups.begin(part, "queuedNoteAtSwap-" + part)) queuedNoteAtSwap(width);
+            if (groups.begin(part, "delayedCurve-" + part)) delayedCurve(width);
+            if (groups.begin(part, "acquiredLocate-" + part)) acquiredLocate(width);
+            if (groups.begin(part, "multiHopLocate-" + part)) multiHopLocate(width);
+            if (groups.begin(part, "destinationIdentity-" + part)) destinationIdentity(width);
+            if (groups.begin(part, "fanoutReleases-" + part)) fanoutReleases(width);
+            if (groups.begin(part, "rackNotesAtSwap-" + part)) rackNotesAtSwap(width);
+            if (groups.begin(part, "audioRackNotes-" + part)) audioRackNotes(width);
+            if (groups.begin(part, "rackInput-" + part)) rackInput(width);
+            if (groups.begin(part, "rackAdmission-" + part)) rackAdmission(width);
+            if (groups.begin(part, "drumAdmission-" + part)) drumAdmission(width);
+            if (groups.begin(part, "drumChoke-" + part)) drumChoke(width);
+            if (groups.begin(part, "choke-and-simultaneous-" + part)) {
+                for (bool reverse : {false, true}) {
+                    for (int delay : {0, 128}) drumChokeTail(width, reverse, delay, true);
+                    for (int delay : {37, 128, 256}) drumChokeTail(width, reverse, delay, false);
+                    simultaneousDrums(width, reverse, false);
+                    simultaneousDrums(width, reverse, true);
+                }
+            }
+            if (groups.begin(part, "drumReturns-" + part)) drumReturns(width);
+            if (groups.begin(part, "rackVelocity-" + part)) rackVelocity(width);
+        }
+        if (!groups.complete()) return 2;
+        check(allocations.load() == 0 && frees.load() == 0 && audio::callbackFileIo.load() == 0,
+              "every tested callback, queued handover, retry and acquired transport edit has zero allocation/free/file I/O");
+    } catch (const std::exception &e) {
+        ++failures;
+        std::printf("EXCEPTION: %s\n", e.what());
+    }
+    std::printf("%d checks, %d failures\n", checks, failures);
+    return failures ? 1 : 0;
+}

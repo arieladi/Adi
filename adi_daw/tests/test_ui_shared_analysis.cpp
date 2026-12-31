@@ -715,6 +715,18 @@ void permanentMainMeter() {
     meter.frame(f.broker, 1, source);
     check(meter.subscribed() && !meter.reading() && calls.size() == 7,
           "returning to view acquires fresh data without restoring audition");
+    calls.clear();
+    meter.weightingBox.setSelectedId(2, juce::sendNotificationSync);
+    meter.listenBox.setSelectedId(6, juce::sendNotificationSync);
+    meter.scaleBox.setSelectedId(2, juce::sendNotificationSync);
+    meter.listenBox.setSelectedId(1, juce::sendNotificationSync);
+    meter.listenBox.setSelectedId(6, juce::sendNotificationSync);
+    meter.scaleBox.setSelectedId(1, juce::sendNotificationSync);
+    check(calls == std::vector{MixOutputMeter::Audition::FilterA, MixOutputMeter::Audition::FilterFlat,
+                               MixOutputMeter::Audition::Stereo, MixOutputMeter::Audition::FilterFlat,
+                               MixOutputMeter::Audition::FilterA} &&
+              meter.listenBox.getSelectedId() == 6,
+          "Filter Listen switches to Flat on K-scales and restores the selected weighting on dBFS");
     meter.setTopLeftPosition(root.getWidth(), 0);
     check(!meter.subscribed() && f.broker->stats().consumers == 0,
           "moving the meter itself out of view also releases its lease immediately");

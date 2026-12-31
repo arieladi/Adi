@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/audio/aac_codec.hpp"
+#include "adi/audio/io_audit.hpp"
 #include "adi/audio/stem_manifest.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/history.hpp"
@@ -87,6 +88,29 @@ bool clean(const fs::path &parent) {
         if (item.path().filename().string().starts_with(".adi-ni-"))
             return false;
     return true;
+}
+void stemCaptureAfterMove() {
+#if !defined(_WIN32)
+    test::TempDirectory temp("ni_stems", "moved");
+    const auto folder = temp.path() / "Open";
+    fs::create_directory(folder);
+    StoreError error{};
+    auto store = Store::createNewProject(folder / "Song.adi", error);
+    if (!store) throw std::runtime_error("stem project fixture");
+    const auto input = temp.path() / "source.stem.mp4";
+    std::ofstream(input, std::ios::binary) << "capture precedes decoding";
+    fs::rename(folder, temp.path() / "Moved");
+    fs::create_directory(folder);
+    media::StemImportOptions options;
+    options.group = 20;
+    options.containerMedia = 21;
+    options.stems.push_back({22, 23, 24, {}});
+    bool staged = false;
+    options.service = [&] { staged = staged || !fs::is_empty(folder); };
+    const auto capture = media::prepareStemImport(*store, input, options);
+    check(!staged && !capture.ready() && capture.error() == kProjectMoved,
+          "stem capture refuses the old folder before staging and before the codec runs");
+#endif
 }
 void normalizationRefusal() {
     test::TempDirectory dir{"ni_stems", "normalization-refusal"};
@@ -311,6 +335,18 @@ void deliveryMediaVerification() {
           "unchanged inputs complete the same checked exclusive delivery path");
 }
 
+void callbackRefusal() {
+    test::TempDirectory dir{"ni_stems", "callback"};
+    auto song = target(dir.path() / "song.adi");
+    const auto source = dir.path() / "sample.bin";
+    std::ofstream(source) << "unread";
+    bool serviced = false;
+    auto guarded = allocation();
+    guarded.service = [&] { serviced = true; };
+    audio::CallbackScope callback;
+    const auto refused = media::prepareStemImport(*song, source, guarded);
+    check(!serviced && !refused.ready(), "PD-17: refuse a stem import before work on the sound thread");
+}
 void integration() {
     if (!audio::aacEncoderAvailable()) {
         std::puts("NI Stems native codec unavailable; metadata tests still run");
@@ -458,6 +494,38 @@ void integration() {
     auto allowedMastering = media::prepareStemImport(*rawTarget, masteringFile, rawOptions);
     check(allowedMastering.ready() && allowedMastering.manifest().masteringEnabled,
           "explicit raw import exposes unapplied mastering while retaining original metadata");
+    {
+        const auto root = dir.path() / "copy-test";
+        fs::create_directories(root / "audio");
+        auto song = target(root / "project.adi");
+        const auto existing = root / "audio" / "sample.wav";
+        fs::copy_file(stemWave, existing);
+        if (!media::importMedia(*song, existing, 80, 1).ok) throw std::runtime_error("existing stem fixture");
+        auto batch = media::prepareStemImport(*song, result.output, allocation());
+        const auto committed = media::commitStemImport(*song, batch, 42);
+        check(committed.ok && song->db().execAndGet("SELECT rel_path FROM media_files WHERE id=80").getString() ==
+                                    "audio/sample.wav" &&
+                  std::distance(fs::directory_iterator(root / "audio"), fs::directory_iterator{}) == 3,
+              "PD-17: a stem container reuses its already owned decoded sample");
+    }
+    {
+        const auto root = dir.path() / "replacement-test";
+        fs::create_directory(root);
+        auto song = target(root / "project.adi");
+        auto batch = media::prepareStemImport(*song, result.output, allocation());
+        fs::path replaced;
+        CommitOptions abort;
+        abort.beforeCommit = [&](SQLite::Database&, std::int64_t, std::string& error) {
+            replaced = fs::directory_iterator(root / "audio")->path();
+            fs::rename(replaced, root / "aside");
+            std::ofstream(replaced, std::ios::binary) << "user";
+            error = "late failure after external replacement";
+            return false;
+        };
+        check(!media::commitStemImport(*song, batch, 42, Actor::Import, abort).ok &&
+                  !replaced.empty() && fs::exists(replaced) && fs::file_size(replaced) == 4,
+              "PD-17: a failed stem import never removes another writer's replacement");
+    }
     auto dest = target(dir.path() / "target.adi");
     const auto options = allocation();
     auto prepared = media::prepareStemImport(*dest, result.output, options);
@@ -620,9 +688,11 @@ void integration() {
 int main() {
     try {
         metadata();
+        stemCaptureAfterMove();
         normalizationRefusal();
         collisionPublication();
         deliveryMediaVerification();
+        callbackRefusal();
         integration();
     } catch (const std::exception &error) {
         check(false, error.what());

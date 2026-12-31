@@ -6,6 +6,15 @@
 if(ADI_ACCEPTANCE AND ADI_WITH_PD)
     add_executable(adi_builtin_realtime_tests tests/test_builtin_realtime.cpp)
     target_link_libraries(adi_builtin_realtime_tests PRIVATE adi_core adi_settings adi_warnings)
-    add_test(NAME adi_builtin_realtime_tests COMMAND adi_builtin_realtime_tests)
-    set_tests_properties(adi_builtin_realtime_tests PROPERTIES LABELS "acceptance;performance" TIMEOUT 1800)
+    set(_adi_builtin_realtime_parts 64 128)
+    foreach(_part IN LISTS _adi_builtin_realtime_parts)
+        add_test(NAME adi_builtin_realtime_tests_${_part}
+            COMMAND adi_builtin_realtime_tests --part ${_part} ${_adi_builtin_realtime_parts})
+        set_tests_properties(adi_builtin_realtime_tests_${_part} PROPERTIES COST 105 TIMEOUT 1800
+            LABELS "acceptance;performance")
+        # The optimised legs check deadlines. Do not measure one half under the other's load.
+        if(NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
+            set_property(TEST adi_builtin_realtime_tests_${_part} PROPERTY RESOURCE_LOCK adi_realtime_measurement)
+        endif()
+    endforeach()
 endif()

@@ -6,6 +6,10 @@ namespace adi::capture {
 // The physical input parser sends a channel wheel as an unowned pitch event.
 // Unlike per-note expression, it can create a controller-only MIDI clip.
 bool isChannelPitchWheel(const engine::Event&) noexcept;
+inline bool canStartCapture(const engine::Event& event) noexcept {
+    return event.type == engine::EventType::NoteOn || event.type == engine::EventType::Controller ||
+           isChannelPitchWheel(event);
+}
 double channelPitchWheelValue(double semitones) noexcept;
 
 struct MidiSpec {

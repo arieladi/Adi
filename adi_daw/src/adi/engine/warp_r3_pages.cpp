@@ -80,13 +80,14 @@ WarpR3Pages::WarpR3Pages(const audio::WarpRenderPlan& plan, std::uint32_t source
                          std::uint16_t channels, std::span<const WarpMarker> markers,
                          const WarpArrangementClock& tempo, double sourceOriginTick,
                          double endTick, double loopStartTick, double loopLengthTicks,
-                         std::optional<std::int64_t> placementEndFrame,const ClipModulation* modulation, InputClock inputClock)
-    : tempo_(tempo), markers_(markers.begin(), markers.end()), sourceStart_(plan.sourceStart),
+                         std::optional<std::int64_t> placementEndFrame,const ClipModulation* modulation, InputClock inputClock,
+                         WarpLaps lapMaps)
+    : tempo_(tempo), markers_(markers.begin(), markers.end()), laps_(std::move(lapMaps)), sourceStart_(plan.sourceStart),
       sourceRate_(sourceRate), channels_(channels), originTick_(sourceOriginTick), loopStartTick_(loopStartTick),
       loopLengthTicks_(loopLengthTicks), modulation_(modulation && modulation->pitched()?modulation:nullptr),
       inputClock_(inputClock),
       // An unlinked envelope can differ on every lap even at fixed tempo.
-      steadyFramesPerTick_(modulation_?0.:tempo.constantFramesPerTick()) {
+      steadyFramesPerTick_(modulation_ || !laps_.empty() ? 0. : tempo.constantFramesPerTick()) {
     if (!audio::RealtimeWarpR3::supports(plan, sourceRate_, channels_) ||
         (inputClock_ == InputClock::Source && (markers_.size() < 2 || markers_.front() != WarpMarker{} ||
          markers_.back().sourceFrame != static_cast<std::int64_t>(plan.sourceFrames))) ||
@@ -99,9 +100,23 @@ WarpR3Pages::WarpR3Pages(const audio::WarpRenderPlan& plan, std::uint32_t source
         !std::isfinite(loopLengthTicks_) || loopLengthTicks_ < 0) {
         throw std::invalid_argument("invalid R3 Warp source window or placement");
     }
+    const auto validateMarkers = [&](const std::vector<WarpMarker>& map) {
+        if (map.size() < 2 || map.front() != WarpMarker{} ||
+            map.back().sourceFrame != static_cast<std::int64_t>(plan.sourceFrames))
+            throw std::invalid_argument("invalid R3 Warp lap marker map");
+        for (std::size_t i = 1; i < map.size(); ++i)
+            if (map[i].sourceFrame <= map[i-1].sourceFrame || map[i].tick <= map[i-1].tick)
+                throw std::invalid_argument("R3 Warp source clocks must increase");
+    };
     for (std::size_t i = 1; i < markers_.size(); ++i) {
         if (markers_[i].sourceFrame <= markers_[i-1].sourceFrame || markers_[i].tick <= markers_[i-1].tick)
             throw std::invalid_argument("R3 Warp source clocks must increase");
+    }
+    for (std::size_t i = 0; i < laps_.size(); ++i) {
+        if (!std::isfinite(laps_[i].first) || laps_[i].first < 1. ||
+            (i > 0 && laps_[i].first <= laps_[i-1].first))
+            throw std::invalid_argument("invalid R3 Warp lap change order");
+        if (inputClock_ == InputClock::Source) validateMarkers(laps_[i].second);
     }
 
     const auto exactOriginFrame = tempo_.frameAtTick(originTick_);
@@ -109,12 +124,30 @@ WarpR3Pages::WarpR3Pages(const audio::WarpRenderPlan& plan, std::uint32_t source
     originRounding_ = exactOriginFrame - static_cast<double>(firstOutputFrame_);
     endOutputFrame_ = checkedFrame(tempo_.frameAtTick(originTick_ + endTick) - originRounding_);
     endFileFrame_ = static_cast<double>(plan.sourceFrames);
-    if (steadyFramesPerTick_ == 0) endFileFrame_ = std::min(endFileFrame_, sourceAtTick(endTick));
+    if (steadyFramesPerTick_ == 0) {
+        double maxEnd = sourceAtTick(endTick, 0);
+        for (const auto& change : laps_) maxEnd = std::max(maxEnd, sourceAtTick(endTick, change.first));
+        endFileFrame_ = std::min(endFileFrame_, maxEnd);
+    }
     if (loopLengthTicks_ > 0) {
         loopStartFileFrame_ = sourceAtTick(loopStartTick_);
         loopLengthFileFrames_ = sourceAtTick(loopStartTick_+loopLengthTicks_) - loopStartFileFrame_;
         if (!std::isfinite(loopLengthFileFrames_) || loopLengthFileFrames_ <= 0)
             throw std::invalid_argument("invalid R3 Warp loop range");
+        if (!laps_.empty() && inputClock_ == InputClock::Source) {
+            unrolledLaps_.reserve(laps_.size() + 1);
+            unrolledLaps_.push_back({0., loopStartFileFrame_, loopStartFileFrame_, loopLengthFileFrames_});
+            for (const auto& change : laps_) {
+                const auto lap = change.first;
+                const auto& prev = unrolledLaps_.back();
+                const auto startAt = prev.unrolledStart + (lap - prev.firstLap) * prev.fileLength;
+                const auto fileStart = sourceAtTick(loopStartTick_, lap);
+                const auto fileLen = sourceAtTick(loopStartTick_ + loopLengthTicks_, lap) - fileStart;
+                if (!std::isfinite(fileLen) || fileLen <= 0)
+                    throw std::invalid_argument("invalid R3 Warp lap loop range");
+                unrolledLaps_.push_back({lap, startAt, fileStart, fileLen});
+            }
+        }
         if (steadyFramesPerTick_ != 0) {
             steadyLoopStart_ = checkedFrame(loopStartTick_ * steadyFramesPerTick_);
             steadyLoopLength_ = checkedFrame((loopStartTick_ + loopLengthTicks_) * steadyFramesPerTick_) - steadyLoopStart_;
@@ -137,7 +170,7 @@ WarpR3Pages::WarpR3Pages(const audio::WarpRenderPlan& plan, std::uint32_t source
                 // The frame-to-tick inverse can otherwise include the first
                 // source sample of a lap that starts at the rounded cutoff.
                 if (laps >= 1 && std::abs(edgeFrame - static_cast<double>(endOutputFrame_)) <= 0.5)
-                    terminalInputFrame_ = loopStartFileFrame_ + laps * loopLengthFileFrames_;
+                    terminalInputFrame_ = unrolledLapStart(laps);
             }
         }
     }
@@ -165,7 +198,8 @@ double WarpR3Pages::sourceFrameAt(std::int64_t arrangementFrame) const noexcept 
     if (steadyFramesPerTick_ != 0)
         return sourceAtTick(static_cast<double>(steadyLocalFrameAt(arrangementFrame)) / steadyFramesPerTick_);
     const auto tick = relativeTickAt(arrangementFrame);
-    return sourceAtTick(tick - loopLapAt(tick) * loopLengthTicks_);
+    const auto lap = loopLapAt(tick);
+    return sourceAtTick(tick - lap * loopLengthTicks_,lap);
 }
 
 void WarpR3Pages::releaseIdle() noexcept {
@@ -173,11 +207,12 @@ void WarpR3Pages::releaseIdle() noexcept {
     for (auto& page : inputPages_) page = {};
 }
 
-double WarpR3Pages::sourceAtTick(double tick) const noexcept {
+double WarpR3Pages::sourceAtTick(double tick, double lap) const noexcept {
     if (inputClock_ == InputClock::Prepared)
         return tempo_.frameAtTick(originTick_ + tick) - tempo_.frameAtTick(originTick_);
-    const auto* first = markers_.data();
-    const auto* endMarkers = first + markers_.size();
+    const auto& markers = forLap(laps_,lap,markers_);
+    const auto* first = markers.data();
+    const auto* endMarkers = first + markers.size();
     const auto* next = std::upper_bound(first + 1, endMarkers, tick,
         [](double value, const WarpMarker& marker) { return value < static_cast<double>(marker.tick); });
     const auto* rightMarker = std::min(next, endMarkers - 1);
@@ -196,30 +231,64 @@ double WarpR3Pages::loopLapAt(double tick) const noexcept {
     return std::floor((tick-loopStartTick_) / loopLengthTicks_);
 }
 
+const WarpR3Pages::UnrolledLapSpan* WarpR3Pages::unrolledSpanForLap(double lap) const noexcept {
+    if (unrolledLaps_.empty()) return nullptr;
+    const auto* begin = unrolledLaps_.data();
+    const auto* next = std::upper_bound(begin, begin + unrolledLaps_.size(), lap,
+        [](double value, const UnrolledLapSpan& span) { return value < span.firstLap; });
+    return next == begin ? begin : next - 1;
+}
+
+const WarpR3Pages::UnrolledLapSpan* WarpR3Pages::unrolledSpanForFrame(double frame) const noexcept {
+    if (unrolledLaps_.empty()) return nullptr;
+    const auto* begin = unrolledLaps_.data();
+    const auto* next = std::upper_bound(begin, begin + unrolledLaps_.size(), frame,
+        [](double value, const UnrolledLapSpan& span) { return value < span.unrolledStart; });
+    return next == begin ? begin : next - 1;
+}
+
+double WarpR3Pages::unrolledLapStart(double lap) const noexcept {
+    if (const auto* span = unrolledSpanForLap(lap))
+        return span->unrolledStart + (lap - span->firstLap) * span->fileLength;
+    return loopStartFileFrame_ + lap * loopLengthFileFrames_;
+}
+
 double WarpR3Pages::unrolledSourceAt(std::int64_t arrangementFrame) const noexcept {
     if (inputClock_ == InputClock::Prepared) return static_cast<double>(arrangementFrame - firstOutputFrame_);
     const auto tick = relativeTickAt(arrangementFrame);
     const auto lap = loopLapAt(tick);
-    return sourceAtTick(tick-lap*loopLengthTicks_) + lap*loopLengthFileFrames_;
+    const auto local = sourceAtTick(tick - lap * loopLengthTicks_, lap);
+    if (lap > 0.) {
+        if (const auto* span = unrolledSpanForLap(lap))
+            return span->unrolledStart + (lap - span->firstLap) * span->fileLength + (local - span->fileStart);
+    }
+    return local + lap * loopLengthFileFrames_;
 }
 
 double WarpR3Pages::foldSource(double frame) const noexcept {
-    if (loopLengthFileFrames_ == 0 || frame < loopStartFileFrame_+loopLengthFileFrames_) return frame;
-    const auto lap = std::floor((frame-loopStartFileFrame_) / loopLengthFileFrames_);
-    return frame-lap*loopLengthFileFrames_;
+    if (loopLengthFileFrames_ == 0 || frame < loopStartFileFrame_ + loopLengthFileFrames_) return frame;
+    if (const auto* span = unrolledSpanForFrame(frame)) {
+        const auto offset = frame - span->unrolledStart;
+        const auto lap = std::floor(offset / span->fileLength);
+        return span->fileStart + (offset - lap * span->fileLength);
+    }
+    const auto lap = std::floor((frame - loopStartFileFrame_) / loopLengthFileFrames_);
+    return frame - lap * loopLengthFileFrames_;
 }
 
 double WarpR3Pages::timeRatioAt(std::int64_t arrangementFrame) const noexcept {
     if (inputClock_ == InputClock::Prepared) return 1.;
     const auto tick = relativeTickAt(arrangementFrame);
-    const auto localTick = tick-loopLapAt(tick)*loopLengthTicks_;
-    return ticksPerSourceFrameAt(localTick) * tempo_.framesPerTickAt(originTick_+tick);
+    const auto lap = loopLapAt(tick);
+    const auto localTick = tick-lap*loopLengthTicks_;
+    return ticksPerSourceFrameAt(localTick,lap) * tempo_.framesPerTickAt(originTick_+tick);
 }
 
-double WarpR3Pages::ticksPerSourceFrameAt(double localTick) const noexcept {
-    const auto next = std::upper_bound(markers_.begin(), markers_.end(), localTick,
+double WarpR3Pages::ticksPerSourceFrameAt(double localTick, double lap) const noexcept {
+    const auto& markers = forLap(laps_,lap,markers_);
+    const auto next = std::upper_bound(markers.begin(), markers.end(), localTick,
         [](double value, const WarpMarker& marker) { return value < static_cast<double>(marker.tick); });
-    const auto last = std::clamp(next, markers_.begin()+1, markers_.end()-1);
+    const auto last = std::clamp(next, markers.begin()+1, markers.end()-1);
     const auto& left = *(last-1);
     const auto& right = *last;
     return static_cast<double>(right.tick-left.tick) /
@@ -260,8 +329,17 @@ bool WarpR3Pages::readFrame(std::int64_t frame, std::span<float> pcm, const Warp
     if (fraction == 0) return true;
 
     auto second = first+1;
-    if (loopLengthFileFrames_ > 0 && static_cast<double>(second) >= loopStartFileFrame_+loopLengthFileFrames_)
-        second = static_cast<std::int64_t>(std::floor(loopStartFileFrame_));
+    if (loopLengthFileFrames_ > 0) {
+        double loopStart = loopStartFileFrame_, loopLen = loopLengthFileFrames_;
+        if (unrolled >= loopStartFileFrame_ + loopLengthFileFrames_) {
+            if (const auto* span = unrolledSpanForFrame(unrolled)) {
+                loopStart = span->fileStart;
+                loopLen = span->fileLength;
+            }
+        }
+        if (static_cast<double>(second) >= loopStart + loopLen)
+            second = static_cast<std::int64_t>(std::floor(loopStart));
+    }
     const bool retainNext = !terminalInputFrame_ || unrolled + (1.0 - fraction) < *terminalInputFrame_;
     const auto* b = retainNext ? sourceFrame(second, reader) : nullptr;
     for (std::size_t channel = 0; channel < channels_; ++channel)

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/store.hpp"
 #include "adi/project_backup.hpp"
+#include "adi/render/queue.hpp"
+#include "adi/library_transfer.hpp"
 #include "adi/ops.hpp"
 #include "adi/history.hpp"
 #include "adi/history_compaction.hpp"
@@ -43,9 +45,9 @@ struct Fixture {
     test::TempDirectory temp{"project_files","source"};
     std::unique_ptr<Store> store;
     fs::path source,folder;
-    explicit Fixture(const fs::path& sample = "audio/tone.wav") {
+    explicit Fixture(const fs::path& sample = "audio/tone.wav", bool untitled = false) {
         folder=temp.path()/"original";fs::create_directories((folder/sample).parent_path());
-        source=folder/"Source.adi";StoreError error{};store=Store::createEmpty(source,error);
+        source=folder/(untitled ? "original.adi" : "Source.adi");StoreError error{};store=Store::createEmpty(source,error);
         if(!store)throw std::runtime_error("create fixture");
         store->db().exec("INSERT INTO project(id,name) VALUES(1,'Original');"
             "INSERT INTO tracks(id,kind,name) VALUES(1,'audio','Audio'),(9,'master','Main');");
@@ -90,6 +92,23 @@ void projectTemplates() {
     check(source->createFromTemplate(f.target("New"), song).ok && song && !flagged(*song) &&
           uuid(*song) != uuid(*source) && song->db().execAndGet("SELECT name FROM project").getString() == "Untitled" &&
           !History(*song).canUndo() && resolves(*song), "SC-161: the new song owns its identity and Undo origin");
+}
+void untitledTemplateMedia() {
+    for (const auto* sample : {"Samples/Recorded/Take.wav", "freeze-cache.wav"}) {
+        Fixture f(sample, true);
+        const auto path = f.target("Templates", "Default Set.adi");
+        const auto saved = f.store->saveCopy(path, StoreFileCollision::Fail, StoreCopyPolicy::projectTemplate);
+        check(saved.ok && resolves(*f.store), "saving a template leaves the original audio in place");
+        const auto first = f.store->saveUntitledAs(f.target("Songs", "Song.adi"));
+        f.store->finishUntitledSave();
+        check(first.ok && resolves(*f.store) && !fs::exists(f.folder), "first save retires the temporary project");
+        StoreError error{};
+        auto source = Store::open(path, error, true);
+        check(source && resolves(*source), "the template retains audio after the first save");
+        std::unique_ptr<Store> song;
+        check(source && source->createFromTemplate(f.target("Fresh"), song).ok && song && resolves(*song),
+              "starting a song from that template still plays its audio");
+    }
 }
 void exportFileOperations() {
     Fixture fixture;
@@ -290,6 +309,41 @@ void projectBackups() {
     check(Store::projectBackups(fixture.source).empty() &&
               !Store::restoreProjectBackup(fixture.source, backups.front().path, refusedRecovery).ok,
           "SC-157: a same-name replacement cannot select or rotate the previous song's backups");
+}
+
+// The regular suite uses its normal scratch folder. To exercise the Windows mapping,
+// set TEMP and TMP to an empty mapped folder and run with --mapped-backup-only.
+void backupWithProjectAudio(bool requireMapping) {
+    Fixture fixture;
+    const auto song = fixture.source;
+    const auto sample = fixture.folder / "audio" / "tone.wav";
+    if (requireMapping && (!media::isProjectNetworkLocation(fixture.folder) ||
+                           fixture.folder.root_name().native().size() != 2))
+        throw std::runtime_error("SC-1106 needs a mapped drive for the temporary folder");
+    fixture.store.reset();
+    fs::path written;
+    const auto result = Store::writeProjectBackup(song, 1'800'000'000'000'000, {}, &written);
+    check(result.ok, "SC-1106: write a backup with a project-local recording");
+    if (!result.ok) {
+        std::printf("Backup refused: %s\n", result.error.c_str());
+        return;
+    }
+    const auto listed = Store::projectBackups(song);
+    check(listed.size() == 1 && fs::equivalent(written, listed.front().path),
+          "SC-1106: the backup offered by Restore is the one just written");
+    if (listed.size() != 1) return;
+    StoreError error{};
+    const auto usesRecording = [&](const fs::path& file) {
+        auto opened = Store::open(file, error, true);
+        if (!opened) return false;
+        std::string why;
+        const auto path = media::resolveMedia(media::projectFolder(*opened), media::mediaRow(opened->db(), 10), why);
+        return !path.empty() && fs::equivalent(path, sample);
+    };
+    check(usesRecording(listed.front().path), "SC-1106: the listed backup reaches the same recording");
+    fs::path recovered;
+    check(Store::restoreProjectBackup(song, listed.front().path, recovered).ok && usesRecording(recovered),
+          "SC-1106: restoring beside the song keeps the original audio reachable");
 }
 
 void backupFolderSpelling() {
@@ -970,6 +1024,59 @@ void sharedCopyPrivacy() {
           "sharing leaves the source request, authorization, and undo history intact");
 }
 
+void writesAfterFolderReplacement() {
+#if !defined(_WIN32)
+    Fixture f;
+    const auto path = f.target("Open");
+    if (!f.store->saveAs(path).ok) throw std::runtime_error("save moved project fixture");
+    fs::rename(path.parent_path(), f.temp.path() / "Moved");
+    fs::create_directory(path.parent_path());
+    StoreError error{};
+    auto replacement = Store::createNewProject(path, error);
+    if (!replacement || !replacement->close()) throw std::runtime_error("replacement project fixture");
+    const auto item = library::capture(*f.store, 1, std::nullopt);
+    const auto target = path.parent_path() / "Track.adi";
+    const auto saved = library::save(item, target);
+    check(!saved.ok && saved.error == kProjectMoved && !fs::exists(target),
+          "saving a track into Current Project must not write into a replacement folder");
+    // The chosen destination can name the song's folder through a link, as
+    // /var does for /private/var on a Mac.
+    const auto alias = f.temp.path() / "Link";
+    fs::create_directory_symlink(f.temp.path(), alias);
+    const auto linked = alias / "Open" / "Linked track.adi";
+    const auto throughLink = library::save(item, linked);
+    check(!throughLink.ok && throughLink.error == kProjectMoved && !fs::exists(linked),
+          "a replacement folder named through a link is refused too");
+    const auto elsewhere = alias / "Moved" / "Kept track.adi";
+    check(library::save(item, elsewhere).ok && fs::exists(elsewhere),
+          "a folder outside the open song still takes the track");
+    bool refused = false;
+    try {
+        (void)render::PinnedProject::capture(*f.store);
+    } catch (const std::exception &e) {
+        refused = std::string(e.what()) == kProjectMoved;
+    }
+    check(refused, "a render cannot create a pinned copy in a replacement project folder");
+    backup::Job job;
+    const auto prepared = backup::prepare(*f.store, 1700000000000000LL, job);
+    check(!prepared.ok && prepared.error == kProjectMoved && !fs::exists(path.parent_path() / "Backup"),
+          "backup preparation refuses the replaced project before creating a backup directory");
+#endif
+}
+void collectAfterFolderMove() {
+#if !defined(_WIN32)
+    Fixture f;
+    const auto path = f.target("Copy");
+    if (!f.store->saveAs(path).ok) throw std::runtime_error("save collection fixture");
+    const auto moved = f.temp.path() / "Moved";
+    fs::rename(path.parent_path(), moved);
+    const auto collected = f.store->collectAllAndSave();
+    check(!collected.ok, "Collect cannot commit a link into the old folder after a move");
+    check(!fs::exists(path.parent_path()),
+          "Collect refuses a moved project without recreating its old folder");
+    if (!fs::exists(path.parent_path())) fs::rename(moved, path.parent_path());
+#endif
+}
 void namedSaveAsKeepsMediaReferences() {
     const fs::path recording = "Samples/Recorded/Audio.wav";
     Fixture f(recording);
@@ -977,6 +1084,8 @@ void namedSaveAsKeepsMediaReferences() {
     const auto originalTake = f.folder / recording;
     const auto saved = f.store->saveAs(target);
     check(saved.ok, "Save As switches an already named song to a new project folder");
+    check(saved.warning.find("Audio.wav") != std::string::npos,
+          "PD-17: Save As names a sample that still depends on the original project");
     if (!saved.ok) return;
 
     const auto resolvedTake = [&] {
@@ -1470,9 +1579,14 @@ void firstSaveRetryKeepsPublishedAudio() {
 
 int main(int argc, char** argv) {
     try {
-        exportFileOperations();
-        if (argc != 2 || std::string_view(argv[1]) != "--export-file-gate-only") {
+        const bool mappedOnly = argc == 2 && std::string_view(argv[1]) == "--mapped-backup-only";
+        if (!mappedOnly) exportFileOperations();
+        if (mappedOnly) {
+            backupWithProjectAudio(true);
+        } else if (argc != 2 || std::string_view(argv[1]) != "--export-file-gate-only") {
+            backupWithProjectAudio(false);
             projectTemplates();
+            untitledTemplateMedia();
             projectBackups();
             backupFolderSpelling();
             automaticProjectBackups();
@@ -1487,6 +1601,8 @@ int main(int argc, char** argv) {
             sessionCopies();
             sharedCopyPrivacy();
             namedSaveAsKeepsMediaReferences();
+            collectAfterFolderMove();
+            writesAfterFolderReplacement();
             refusalsAndMissingMedia();
             readOnlySource();
             writeProtectedSource();

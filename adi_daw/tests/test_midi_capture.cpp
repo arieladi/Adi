@@ -353,6 +353,22 @@ void liveHistoryConsumption() {
               pitch.lanes[1].channel == 15 && pitch.lanes[1].points.size() == 1 &&
               pitch.lanes[1].points.front().value == .75,
           "session Capture retains zero-based physical channels, neutral and the normalized bend");
+    session.consumeMidiHistories(more);
+    const auto input = [&](std::int64_t at, const Event& event) {
+        check(session.enqueueMidiInput(at + 1, event), "SC-58: enqueue a live history event");
+        audio::CallbackScope callback;
+        session.process({output, nullptr, 2, 0, 64, at});
+    };
+    input(192, {0, EventType::NoteOff, 0, 60, 3, 0, 0});
+    check(!session.midiHistoryAvailable(1), "SC-58: a release alone cannot start a capture");
+    auto perNote = legacy;
+    perNote.noteId = 3;
+    input(256, perNote);
+    check(!session.midiHistoryAvailable() && session.readMidiHistories(more, error) &&
+              more.size() == 1 && more[0].events.size() == 2,
+          "SC-58: release and per-note pitch remain readable without offering Capture MIDI");
+    input(320, legacy);
+    check(session.midiHistoryAvailable(1), "SC-58: a channel wheel alone can start a capture");
 }
 void clocksAndSourceConventions() {
     bool all=true;

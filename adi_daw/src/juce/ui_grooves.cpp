@@ -7,6 +7,7 @@
 #include "adi/audio/warp_map.hpp"
 #include "adi/groove_edit.hpp"
 #include "adi/row_ids.hpp"
+#include "adi/ui/automation_mode.hpp"
 #include "adi/ui/clip_edits.hpp"
 #include "adi/ui/waveform.hpp"
 #include <algorithm>
@@ -48,33 +49,63 @@ void GroovePoolView::enable() {
         slider->setTextValueSuffix("%");
         setSliderRange(*slider, 0, 130, .1);
         slider->setValue(100,juce::dontSendNotification);
-        slider->setChangeNotificationOnlyOnRelease(true);
-        slider->onValueChange = [this,slider] { setAmount(slider->getValue()); };
+        slider->commitOnRelease([this,slider] { setAmount(slider->getValue()); });
     }
 }
 void GroovePoolView::frame() {
-    if (!available || seen_ == root_.generation()) return;
-    seen_ = root_.generation();
-    try {
-        pool_ = groove::read(root_.editStore().db());
-        if (!pool_.patterns.contains(table_.selected))
-            table_.selected = pool_.patterns.empty() ? 0 : pool_.patterns.begin()->first;
-        if (swapId_ && !pool_.patterns.contains(swapId_)) swapId_ = 0;
-        swap_.setEnabled(table_.selected != 0);
-        auto& bar = root_.transport;
-        amount.setValue(pool_.amount,juce::dontSendNotification);
-        bar.grooveAmount.setValue(pool_.amount,juce::dontSendNotification);
-        if (bar.hasGroove != !pool_.assignments.empty()) {
-            bar.hasGroove = !pool_.assignments.empty();
-            bar.resized();
+    if (!available) return;
+    auto& bar = root_.transport;
+    if (seen_ != root_.generation()) {
+        seen_ = root_.generation();
+        try {
+            pool_ = groove::read(root_.editStore().db());
+            if (!pool_.patterns.contains(table_.selected))
+                table_.selected = pool_.patterns.empty() ? 0 : pool_.patterns.begin()->first;
+            if (swapId_ && !pool_.patterns.contains(swapId_)) swapId_ = 0;
+            swap_.setEnabled(table_.selected != 0);
+            if (bar.hasGroove != !pool_.assignments.empty()) {
+                bar.hasGroove = !pool_.assignments.empty();
+                bar.resized();
+            }
+            if (!swapping()) root_.browser.refreshGrooves();
+            resized();
+            table_.repaint();
+        } catch (const std::exception& ex) { root_.say(ex.what()); }
+    }
+    double shown = pool_.amount;
+    if (const auto* snapshot = root_.reader().get()) {
+        for (const auto& track : snapshot->tracks) {
+            if (!track || track->kind != "master") continue;
+            const auto lane = followedLane(*snapshot, "track", track->id, "grooveAmount", root_.timelineTick());
+            if (lane.value) shown = std::clamp(*lane.value, 0., 130.);
+            break;
         }
-        if (!swapping()) root_.browser.refreshGrooves();
-        resized();
-        table_.repaint();
-    } catch (const std::exception& ex) { root_.say(ex.what()); }
+    }
+    const auto editing = [](const ValueSlider& slider) {
+        return slider.isMouseButtonDown(true) || slider.isValueDragging() ||
+               (slider.hasKeyboardFocus(true) && !slider.hasKeyboardFocus(false));
+    };
+    if (!editing(amount) && amount.getValue() != shown)
+        amount.setValue(shown, juce::dontSendNotification);
+    if (!editing(bar.grooveAmount) && bar.grooveAmount.getValue() != shown)
+        bar.grooveAmount.setValue(shown, juce::dontSendNotification);
 }
 bool GroovePoolView::setAmount(double value) {
-    return root_.submitEdit("groove.setAmount",{{"amount",value}},"Global Groove Amount");
+    if (value != pool_.amount)
+        return root_.submitEdit("groove.setAmount",{{"amount",value}},"Global Groove Amount");
+    // Returning to the stored value is an override only when a lane plays.
+    // An empty lane cannot drive the control and there is no edit to undo.
+    if (const auto snapshot = root_.current()) {
+        for (const auto& track : snapshot->tracks) {
+            if (!track || track->kind != "master") continue;
+            if (followedLane(*snapshot, "track", track->id, "grooveAmount", root_.timelineTick()).value) {
+                const auto* lane = laneOf(*snapshot, "track", track->id, "grooveAmount");
+                return lane && root_.overrideLane && root_.overrideLane(lane->id);
+            }
+            break;
+        }
+    }
+    return true;
 }
 bool GroovePoolView::write(Id id, const groove::Pattern& p) {
     try { return root_.submitEdit("groove.set",groove::edit(id,p),"Edit Groove"); }
@@ -91,8 +122,14 @@ std::optional<groove::Pattern> GroovePoolView::patternFor(Id key) const {
         return found->second;
     return std::nullopt;
 }
-void GroovePoolView::remove(Id id) {
-    if (id) root_.submitEdit("groove.set",{{"id",id},{"pattern",Payload::object()}},"Remove Groove");
+bool GroovePoolView::tableSelected() const {
+    return table_.hasKeyboardFocus(true) && table_.selected != 0;
+}
+bool GroovePoolView::removeSelected() {
+    return tableSelected() && remove(table_.selected);
+}
+bool GroovePoolView::remove(Id id) {
+    return id != 0 && root_.submitEdit("groove.set",{{"id",id},{"pattern",Payload::object()}},"Remove Groove");
 }
 bool GroovePoolView::swap(Id id, Id clip) {
     if (swapping()) {
@@ -215,6 +252,11 @@ void GroovePoolView::Table::mouseUp(const juce::MouseEvent& e) {
         panel.write(selected,preview);
 }
 bool GroovePoolView::Table::keyPressed(const juce::KeyPress& key) {
+    if (key == juce::KeyPress::escapeKey && field > 0 && field < columns) {
+        field = -1;
+        repaint();
+        return true;
+    }
     if (key != juce::KeyPress::deleteKey && key != juce::KeyPress::backspaceKey) return false;
     panel.remove(selected);
     return true;

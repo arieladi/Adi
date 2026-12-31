@@ -104,6 +104,7 @@ class ProjectDocument final : public engine::BlockProcessor {
         std::unique_ptr<ProjectDocument> document;
         std::string error;
         bool replayBaseChanged = false;
+        void closeAfterFailure(std::unique_ptr<ProjectDocument> previous);
     };
     // The caller must stop audio before calling and replace this document if the replay base changes.
     // If the target cannot be opened, try to restore and open the previous head.
@@ -116,6 +117,13 @@ class ProjectDocument final : public engine::BlockProcessor {
     // document updates the daily version after committed history changes.
     using DailyHistoryClock = std::function<std::pair<std::int64_t, int>()>;
     void setDailyHistoryClock(DailyHistoryClock clock) { dailyHistoryClock_ = std::move(clock); }
+    // A replacement document on the same file still owns its open journal.
+    [[nodiscard]] bool reopeningSameFile(const ProjectDocument &next) const noexcept {
+        std::error_code error;
+        return std::filesystem::equivalent(store_->path(), next.store_->path(), error) && !error;
+    }
+    // Release document workers and readers before the final checkpoint.
+    [[nodiscard]] static std::string close(std::unique_ptr<ProjectDocument>);
     // Closing also keeps an Auto Select switch changed before or after the last song edit.
     void flushDailyHistory() {
         followRackAutoSelect(true);
@@ -219,6 +227,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     // (The 44.1 kHz floor is ruled, ADR-0157.) Any thread; the device's start calls prepare.
     std::optional<std::string> takeFormatProblem();
     void release() override;
+    // Stops playback and discards queued transport commands after the audio callback is detached.
+    void stopDetachedTransport() noexcept;
     void process(const engine::AudioIo &) noexcept override;
     void processDropout(std::int64_t streamStart, std::int32_t frames) noexcept override;
     Store &store() noexcept { return *store_; }
@@ -429,6 +439,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     std::function<std::optional<rows::PluginRef>(const preset::Identity &, bool midi)> resolvePresetPlugin;
     // The current User Library, read when a new device is loaded. An empty path has no defaults.
     std::function<std::filesystem::path()> devicePresetLibrary;
+    // Read the preference on the owner thread, including for a hot-swap.
+    std::function<bool()> copyImportedMedia = [] { return true; };
     // The audio device's dropout count (its driver's own under- and overruns only), read on this thread
     // when a take starts and when it lands; negative when the device cannot count them. A dropout while a
     // take records is input that never reached ADI, so the landed take says so (SC-447, ADR-0271
@@ -493,6 +505,7 @@ class ProjectDocument final : public engine::BlockProcessor {
         double rate = 48000.0;
         std::optional<std::int64_t> head;
         std::optional<dsp::ColorCabOptions> colorCabOptions;
+        bool copyIn = true;
     };
     [[nodiscard]] SampleEditJob sampleEditJob(std::int64_t device, std::int32_t slot,
                                              const std::filesystem::path &file, std::int64_t nowUtc) const;
@@ -648,9 +661,14 @@ class ProjectDocument final : public engine::BlockProcessor {
         std::optional<std::int64_t> suspendedLane;
         std::optional<engine::DeviceRuntimeToken> device;
         std::shared_ptr<const gesture::OwnerToken> owner;
-        std::vector<std::vector<AutomationPoint>> spans;
+        struct AutomationSpan {
+            double sampleRate = 0;
+            std::vector<AutomationPoint> points;
+        };
+        std::vector<AutomationSpan> spans;
         engine::Session::DriverClock last;
-        bool touched = false, nativeReleased = false, stepped = false, movedSinceTick = false;
+        bool touched = false, nativeReleased = false, stepped = false, movedSinceTick = false,
+             wasOverridden = false;
         void append(std::int64_t sample,double nextValue);
         void hold(std::int64_t sample,double held);
         void advance(const engine::Session::DriverClock &,bool fromTick = false);
@@ -661,8 +679,11 @@ class ProjectDocument final : public engine::BlockProcessor {
     struct MixerDrag {
         std::unique_ptr<gesture::Session> session;
         std::vector<AutomationPass> writes;
+        gesture::RelativeScalarSelection selection{};
+        bool moved = false;
     };
-    void recordMixerValues(std::vector<AutomationPass> &, std::span<const OpRequest>);
+    void recordMixerValues(std::vector<AutomationPass> &, std::span<const OpRequest>,
+                           const gesture::RelativeScalarSelection &, double coordinate);
     bool endMixerDrags();
     // Puts each open mixer drag's preview back after a commit that published the committed values.
     void republishMixerDrags();
@@ -686,6 +707,11 @@ class ProjectDocument final : public engine::BlockProcessor {
         std::string first, second;
     };
     std::vector<StoppedPair> stoppedPairs_;
+    struct PairAutomation {
+        std::weak_ptr<const gesture::OwnerToken> owner;
+        std::optional<std::int64_t> firstLane, secondLane;
+    };
+    std::vector<PairAutomation> pairAutomation_;
     [[nodiscard]] device::DeviceInstance* limiterReductionTarget(
         std::int64_t id, const engine::DeviceRuntimeToken& expected);
     void refreshLimiterReductionSources();
@@ -710,7 +736,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     void pollUntitledCleanup(bool synced);
     struct SaveJob;
     struct UntitledCleanupJob;
-    std::unique_ptr<Store> store_;
+    // close() retains the Store just beyond destruction of the last reader.
+    std::shared_ptr<Store> store_;
     std::mutex formatMutex_;                 // SC-384
     std::string formatProblem_;              // the last one said
     std::optional<std::string> formatPending_; // for the window
@@ -724,7 +751,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     struct WindowHistory;
     std::shared_ptr<WindowHistory> windowHistory_;
     void watchProjectWrites();
-    void pollProjectWrites();
+    bool pollProjectWrites();
     ViewStateStore views_;
     // Take Snapshot and the song-edit follow each keep their own head, so a
     // switch changed after the last edit still reaches the next Take Snapshot.
@@ -742,6 +769,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     struct SurfaceGesture {
         std::uint64_t instance = 0;
         std::shared_ptr<const gesture::OwnerToken> owner;
+        std::optional<std::int64_t> unoverriddenLane;
     };
     std::map<std::pair<std::int64_t, std::string>, SurfaceGesture> surfaceGestures_;
     std::function<std::uint32_t(std::int32_t)> graphWorkerCount_;
@@ -754,11 +782,13 @@ class ProjectDocument final : public engine::BlockProcessor {
     struct MidiRecording;
     void pollRecording(bool deviceStopped);
     void landTake();
-    TakeLanded commitMidiTake(MidiRecording &, const std::string &audioProblem, const std::string &audioLocation);
+    TakeLanded commitMidiTake(MidiRecording &, const std::string &audioProblem, const std::string &audioLocation,
+                              std::string *midiRefusal = nullptr);
     // SC-679: the audio of a mixed take cannot be added; the MIDI still is, and the message says why and
     // where the audio stayed. A plain take with no notes adds an empty MIDI clip, as a take whose audio is
-    // added does. When the MIDI is refused too, or a loop take has no notes, the audio's refusal as before.
-    TakeLanded keepMidiWithoutAudio(MidiRecording &, const engine::AudioRecordingResult &, const std::string &reason);
+    // added does. Keep both reasons if MIDI also fails. An empty loop has only the audio refusal.
+    TakeLanded keepMidiWithoutAudio(MidiRecording &, const engine::AudioRecordingResult &, const std::string &reason,
+                                    bool outsideRange = false);
     void finishMidiTake(const MidiRecording &, const recording::RecordingEdit &, const SubmitResult &, TakeLanded &);
     void pollTakePublication();
     bool waitForTake(bool forceDetached);
@@ -789,6 +819,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     std::map<std::optional<std::int64_t>, MixerDrag> mixerDrags_;
     struct DeviceBanks;
     std::shared_ptr<DeviceBanks> banks_;
+    bool validateNoSidechainCycle(std::string &error);
     void refreshBanks();
     ParameterFeed feed_{parameterOps_};
     // Owner-only. Refresh the pointer even when latency fields still match so

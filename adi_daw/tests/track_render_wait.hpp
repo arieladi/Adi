@@ -70,6 +70,10 @@ TrackRenderWait waitWhileAdvancing(Running running, Tick tick, std::chrono::stea
     TrackRenderWait result;
     while (running()) {
         tick();
+        // The owner may have published completion inside this tick, even
+        // when it resumed after the guard expired. Only a live job can stall.
+        if (!running())
+            break;
         const auto at = Clock::now();
         const auto current = mark();
         if (current != last) {
@@ -83,8 +87,7 @@ TrackRenderWait waitWhileAdvancing(Running running, Tick tick, std::chrono::stea
             result.state = heavyJobState();
             return result;
         }
-        if (running())
-            std::this_thread::sleep_for(interval);
+        std::this_thread::sleep_for(interval);
     }
     result.finished = true;
     result.seconds = std::chrono::duration<double>(Clock::now() - began).count();

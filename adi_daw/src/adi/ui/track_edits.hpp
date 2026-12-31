@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -110,7 +111,9 @@ inline bool canGroup(const SnapshotTracks &tracks, std::int64_t id) noexcept {
 // Live's Track Activator and its keys (Live 12 manual 18.1; §42.19 "Deactivate Selected Track", 0, and
 // "Activate/Deactivate Track 1…8", F1…F8): the clicked track's switch thrown; with several tracks
 // selected and the clicked one among them, all of them to its new state. Main has none. One batch.
-inline TrackEdit activateTracks(const SnapshotTracks &tracks, std::int64_t clicked, const std::vector<std::int64_t> &selected) {
+inline TrackEdit activateTracks(const SnapshotTracks &tracks, std::int64_t clicked,
+                                const std::vector<std::int64_t> &selected,
+                                std::optional<bool> clickedMuted = std::nullopt) {
     using namespace track_edits_detail;
     TrackEdit edit;
     const auto *t = find(tracks, clicked);
@@ -118,7 +121,7 @@ inline TrackEdit activateTracks(const SnapshotTracks &tracks, std::int64_t click
         edit.refusal = t == nullptr ? "Select a track to deactivate." : "Main has no Track Activator.";
         return edit;
     }
-    const bool mute = !t->muted;
+    const bool mute = !clickedMuted.value_or(t->muted);
     const char *label = mute ? "Deactivate Track" : "Activate Track";
     const bool together =
         selected.size() > 1 && std::find(selected.begin(), selected.end(), clicked) != selected.end();

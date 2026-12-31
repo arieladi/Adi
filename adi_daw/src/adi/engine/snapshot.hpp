@@ -281,6 +281,8 @@ struct Snapshot : Sequenced {
     // All routing kinds, including disabled rows. Zero if no positive id.
     // Observation only: caller must guard INT64_MAX and reserve pending ids.
     std::int64_t maxRoutingId = 0;
+    // All clips, including Session View slot clips omitted from TrackNode::clips.
+    std::int64_t maxClipId = 0;
     std::vector<std::shared_ptr<const SampleSlotNode>> sampleSlots;
     int sampleRate = 44100;
     struct ScaleMode {

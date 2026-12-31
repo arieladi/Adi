@@ -141,6 +141,9 @@ struct SessionSpec {
     /// Owner-prepared fixed-tempo Session audio. Each Session owns its driver
     /// state. Isolated renders bypass this optional performance input.
     std::shared_ptr<const LaunchAudioProject> launchAudio = {};
+    /// Immutable snapshot taken when a render starts. A by-value set can allocate
+    /// even when empty on Windows, before load can reject a callback thread.
+    std::shared_ptr<const std::set<std::int64_t>> overriddenAutomationLanes{};
 };
 
 /// What a loader is asked for: the row, the identity it names, and the format
@@ -331,6 +334,7 @@ public:
     struct DriverClock {
         std::int64_t sample = 0, streamedFrames = 0, loopBegin = 0, loopEnd = 0;
         std::uint64_t revision = 0;
+        double sampleRate = 0;
         bool playing = false;
         bool selectionPlayback = false;
     };
@@ -437,6 +441,9 @@ public:
         LaunchCaptureBuffer* launchCapture_ = nullptr;
     };
     [[nodiscard]] RenderBlock beginRender() noexcept { return RenderBlock(*this); }
+    /// Owner only. Convert a sample position to musical ticks using the current
+    /// published timing map without entering the driver's render scope.
+    [[nodiscard]] std::int64_t tickAtSample(std::int64_t sample) const noexcept;
 
     /// Owner only. Rebuild a performance clock without changing authored tempo
     /// or replacing device instances. Null restores authored project timing.
@@ -504,7 +511,8 @@ public:
     // With the audio callback detached, finish without waiting for another slice.
     void finishMidiInputCapture() noexcept;
 
-    [[nodiscard]] bool midiHistoryAvailable() const noexcept;
+    // Zero asks about all inputs. A refused take can ask about its own track.
+    [[nodiscard]] bool midiHistoryAvailable(std::int64_t track = 0) const noexcept;
     bool readMidiHistories(std::vector<MidiMemorySnapshot>&, std::string& error) const;
     void consumeMidiHistories(std::span<const MidiMemorySnapshot>) noexcept;
 
@@ -534,8 +542,9 @@ public:
     // --- inspection (message thread) ---------------------------------------
 
     [[nodiscard]] bool loaded() const noexcept { return loaded_; }
+    [[nodiscard]] bool deviceFormatReady() const noexcept { return formatPlayable_; }
     [[nodiscard]] const rows::Model& model() const noexcept { return model_; }
-    bool validateRouting(const rows::Model& candidate,std::string& error); // owner, no SDK prepare
+    bool validateRouting(const rows::Model& candidate,std::string& error, bool keyCyclesOnly = false); // owner, no SDK prepare
     /// Owner-side runtime notifications for this loaded Store connection.
     /// No Store/SQLite pointer survives in the revocable source token.
     [[nodiscard]] const AppliedSource& appliedNotifications() const noexcept { return appliedSource_; }
@@ -545,6 +554,12 @@ public:
     /// ParamOps may outlive the Session without dereferencing an old instance.
     [[nodiscard]] std::weak_ptr<const void> lifetimeToken() const noexcept { return lifetime_; }
     [[nodiscard]] const SessionSpec& spec() const noexcept { return spec_; }
+    void copyRenderSettingsTo(SessionSpec& target) const {
+        target.precision = graph_.precision();
+        target.delayCompensation = graph_.delayCompensation();
+        target.overriddenAutomationLanes = overridden_.empty() ? nullptr
+            : std::make_shared<const std::set<std::int64_t>>(overridden_);
+    }
     [[nodiscard]] const Stats& stats() const noexcept { return stats_; }
     [[nodiscard]] const std::string& error() const noexcept { return error_; }
 
@@ -642,6 +657,7 @@ public:
     /// override or insert marker, like RenderBlock::startPlayback.
     [[nodiscard]] bool recordingStartsAfterLoop(std::int64_t insertTick,
                                                 std::optional<std::int64_t> playingSample) const noexcept;
+    [[nodiscard]] bool live() const noexcept { return live_; }
     bool startRecording(const AudioRecordingSpec&,std::string& error);
     [[nodiscard]] AudioInputRecorder& recording() noexcept;
     // Owner-only track focus. Wake the affected instruments without changing
@@ -783,6 +799,7 @@ private:
     // Borrowed from the recorder for one rendered slice. Graph workers join
     // before the driver clears it or acquires the next recorder snapshot.
     std::span<const std::int64_t> recordingAudioTracks_;
+    std::span<const std::int64_t> recordingMidiReplaceTracks_;
     std::string recordingProject_;
     struct MetronomeVoice {
         MetronomeSound sound = MetronomeSound::Classic;
@@ -855,7 +872,7 @@ private:
     };
     void prepareSourceReadiness(TimingView&, const ClipPlayback&);
     void prepareMidiHardware(TimingView&, const rows::Model&, const TimingView* previous);
-    void prepareMidiInput(TimingView&, const rows::Model&, const MidiClips&);
+    void prepareMidiInput(TimingView&, const rows::Model&, MidiClips&);
     void prepareMidiPreview(TimingView&, const rows::Model&);
     [[nodiscard]] const LiveMidiInput::PreviewRoute* midiPreviewRoute(std::int64_t track) const noexcept;
     void clearMidiPreviewDevice() noexcept;
@@ -915,6 +932,7 @@ private:
     void retryReaderSwap();
     std::atomic<std::uint64_t> driverClockSequence_{0}, driverRevision_{0};
     std::atomic<std::int64_t> driverSample_{0}, driverStreamed_{0}, driverLoopBegin_{0}, driverLoopEnd_{0};
+    std::atomic<double> driverSampleRate_{0};
     std::atomic<bool> driverPlaying_{false}, driverSelectionPlayback_{false};
     std::atomic<bool> recordingForDevices_{false}; // SC-333
     bool loopApplied_=false,loopOn_=false;
@@ -1036,6 +1054,10 @@ private:
     std::string error_;
     std::unique_ptr<PendingLoad> pendingLoad_;
     std::atomic<bool> playbackRunning_{false}; // driver sample; owner never reads Transport
+    // Written only by prepare, before the stream starts. Publishing edits at the last
+    // good rate cannot make the driver's rejected format usable.
+    bool formatPlayable_ = true;
+    bool driverFormatMatchesSpec_ = true;
     bool loaded_ = false;
     bool presentationPending_=false; ///< graph already published; owner tick retries auxiliary Cue scene
     bool live_ = false;      ///< a graph is prepared and published for a device

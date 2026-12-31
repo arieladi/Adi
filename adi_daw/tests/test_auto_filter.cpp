@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "test_groups.hpp"
 #include "adi/dsp/auto_filter.hpp"
 #include "high_rate_tone.hpp"
 #include <algorithm>
@@ -149,7 +150,7 @@ void liveControls() {
     check(sweep(.01,32)==sweep(.1,32) && sweep(40,32)!=sweep(60,32), "engine LFO rate spans 0.1 to 60 Hz");
     check(sweep(1,1)==sweep(1,2) && sweep(1,32)!=sweep(1,64), "engine Steps spans 2 to 64");
 }
-void measurements() {
+void response() {
     auto x = tone(1000, .2);
     C dry;
     dry.set(C::Mix, 0);
@@ -236,6 +237,10 @@ void measurements() {
     env.prepare(48000);
     env.process(x.data(), x.data(), left.data(), right.data(), x.size(), side.data(), side.data());
     check(bin(left, 250) < .03, "sidechain filter shapes trigger/listen bus");
+}
+
+void blockSizes() {
+    const auto x = tone(1000, .2);
     for (int type = 0; type < 10; ++type) {
         C base;
         base.set(C::Type, type);
@@ -251,6 +256,9 @@ void measurements() {
             check(render(other, x, block) == expected, "type output identical for all block sizes");
         }
     }
+}
+
+void silentTails() {
     // Into a silent tail: the vendored states settle at the same samples
     // whatever the host's blocks (a found defect: they settled at block ends,
     // so a 32-frame render and a 4,096-frame one parted in the tail).
@@ -274,6 +282,10 @@ void measurements() {
             }
         }
     }
+}
+
+void drivenCircuits() {
+    const auto x = tone(1000, .2);
     for (int circuit = 0; circuit < 4; ++circuit)
         for (int type = 0; type < 5; ++type) {
             C c;
@@ -287,6 +299,11 @@ void measurements() {
                 std::all_of(result.begin(), result.end(), [](float v) { return std::isfinite(v); }),
                 "all circuit/type combinations finite under drive/resonance");
         }
+}
+
+void modulation() {
+    const auto x = tone(1000, .2);
+    std::vector<float> key(x.size(), 1), left(x.size()), right(x.size());
     for (int wave = 0; wave < 8; ++wave) {
         C a;
         a.set(C::LfoWave, wave);
@@ -449,7 +466,7 @@ void liveDefaultParity() {
 }
 } // namespace
 #include "control_sweep.hpp"
-int main() {
+void controlSweep() {
     adi::test::sweepControls<C>("AutoFilter.pd", [](C& d, C::Param p, std::size_t&, std::size_t&) {
         if (p != C::Frequency) d.set(C::Frequency, 300);
         if (p == C::Circuit || p == C::Clip) d.set(C::Drive, 80);
@@ -465,10 +482,9 @@ int main() {
         if (p >= C::SCType) d.set(C::SCFilter, 1);
         if (p >= C::LfoRate && p <= C::LfoSH) d.set(C::LfoAmount, 20);
     }, check);
-    lowHigh();
-    liveControls();
-    measurements();
-    liveDefaultParity();
+}
+
+static void highSampleRate() {
     {
         // Switch from dry input to a silent external sidechain. The control
         // crossfade must last five milliseconds even above 384 kHz.
@@ -495,6 +511,21 @@ int main() {
         const double ref = 0.25 / std::sqrt(2.0);
         check(at2k < ref * 0.2, "Auto Filter 768 kHz 1 kHz 24 dB LP cuts 2 kHz cleanly instead of shifting cutoff to 2 kHz");
     }
+}
+
+int main(int argc, char **argv) {
+    adi::test::Groups groups(argc, argv, checks);
+    groups.run("controls", "controlSweep", controlSweep);
+    groups.run("controls", "lowHigh", lowHigh);
+    groups.run("controls", "liveControls", liveControls);
+    groups.run("response", "response", response);
+    groups.run("blocks", "blockSizes", blockSizes);
+    groups.run("tails", "silentTails", silentTails);
+    groups.run("tails", "drivenCircuits", drivenCircuits);
+    groups.run("response", "modulation", modulation);
+    groups.run("response", "liveDefaultParity", liveDefaultParity);
+    groups.run("response", "highSampleRate", highSampleRate);
+    if (!groups.complete()) return 2;
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }
