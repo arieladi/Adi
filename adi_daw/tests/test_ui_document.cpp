@@ -10330,6 +10330,108 @@ void lateMonitoredMidi(const std::filesystem::path &path) {
               delay != 0 ? "SC-761: monitored clip keeps both late attacks and durations"
                          : "SC-761: Monitor Off records both physical attacks and durations");
     }
+    // Pre-start late monitored releases and CCs whose monitored time precedes recording start are dropped.
+    {
+        std::string preError;
+        auto preDoc = ui::ProjectDocument::open(path.parent_path() / "late-monitored-prestart.adi", true,
+            [](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
+                if (request.ref->uid == "record.test.keys")
+                    return std::make_unique<SurfaceKnobs>(0, engine::EventFlow::Consume);
+                return nullptr;
+            }, preError);
+        if (!preDoc) throw std::runtime_error(preError);
+        const auto preSet = [&](const char *type, Payload payload) {
+            OpRequest request;
+            request.opType = type;
+            request.payload = std::move(payload);
+            return preDoc->ops().submit(request).ok;
+        };
+        preDoc->store().db().exec("INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES"
+                                  "(31,'clap','record.test.keys','Keys','instrument')");
+        check(preSet("chain.create", {{"id", 20}, {"track", 2}, {"ord", 0}, {"name", "Devices"}}) &&
+                  preSet("device.insert", {{"id", 21}, {"chain", 20}, {"ord", 0}, {"ref", 31}, {"name", "Keys"}, {"latency", 0}}) &&
+                  preSet("track.setArm", {{"id", 2}, {"armed", true}}) &&
+                  preSet("track.setArm", {{"id", 3}, {"armed", true}}) &&
+                  preSet("track.setRecordQuantize", {{"id", 2}, {"on", false}}) &&
+                  preSet("track.setRecordQuantize", {{"id", 3}, {"on", false}}) &&
+                  preSet("track.setMonitorMode", {{"id", 2}, {"mode", 1}}) &&
+                  preSet("track.setMonitorMode", {{"id", 3}, {"mode", 0}}) && preDoc->synchronise(),
+              "SC-2007: open tracks for pre-start late monitored MIDI");
+        preDoc->prepare(48000, 100);
+        std::array<float, 100> preLeft{}, preRight{};
+        float *preOutputs[]{preLeft.data(), preRight.data()};
+        engine::AudioIo preIo{preOutputs, nullptr, 2, 0, 100, 0};
+        const auto preBlock = [&] {
+            preDoc->process(preIo);
+            preIo.streamTimeSamples += preIo.frames;
+            preDoc->tick(preIo.streamTimeSamples);
+        };
+        auto preFeed = std::make_unique<ui::MidiInputFeed>();
+        ui::MidiInputFeed::Ring prePort;
+        const std::array preSources{ui::MidiInputFeed::Source{&prePort, 0, true, false, false, 1}};
+        preFeed->publish(preSources);
+        const auto pushBytes = [&](int sample, std::array<std::uint8_t, 3> bytes) {
+            ui::MidiPortEvent event;
+            event.timeMs = 1000. + sample / 48.;
+            event.size = 3;
+            event.bytes = bytes;
+            return prePort.push(event);
+        };
+        const auto pumpAt = [&](int blockSample) {
+            return preFeed->pump(preIo.streamTimeSamples, preIo.frames, 48000, 1000. + blockSample / 48.,
+                                 [&](std::int64_t sample, const engine::Event &event, std::int64_t input,
+                                     std::uint64_t key, std::int64_t lateFrames) noexcept {
+                                     return preDoc->session().enqueueMidiInput(sample, event, input, key, lateFrames);
+                                 });
+        };
+        // Hold key 60 before recording starts at stream sample 300.
+        check(pushBytes(0, {0x90, 60, 90}) && pumpAt(0) == 1, "SC-2007: hold key 60 before Record");
+        preBlock();
+        preBlock();
+        preBlock();
+        if (!preDoc->startRecording(0, 0, false)) throw std::runtime_error(preDoc->error());
+        // Deliver late pre-start events at block [300, 400):
+        // - key 60 (held before Record) released at intended 250 (< 300): dropped on both tracks
+        // - key 62 played 175..275 (< 300): dropped on both tracks
+        // - CC 64 at intended 275 (< 300): ignored on both tracks
+        // - key 64 pressed at intended 250 (< 300) and released at intended 350 (>= 300): kept on Monitor In
+        check(pushBytes(75, {0x90, 62, 90}) && pushBytes(150, {0x80, 60, 0}) &&
+                  pushBytes(150, {0x90, 64, 90}) && pushBytes(175, {0x80, 62, 0}) &&
+                  pushBytes(175, {0xb0, 64, 127}) && pushBytes(250, {0x80, 64, 0}) &&
+                  pumpAt(300) == 6,
+              "SC-2007: deliver late pre-start notes and CC at Record start");
+        preBlock();
+        // One on-time note in [400, 500) so Monitor Off also lands a clip.
+        check(pushBytes(325, {0x90, 67, 90}) && pushBytes(375, {0x80, 67, 0}) && pumpAt(400) == 2,
+              "SC-2007: deliver an on-time note after Record start");
+        preBlock();
+        preDoc->stopRecording();
+        preBlock();
+        preDoc->release();
+        check(preDoc->settleRecording(), "SC-2007: pre-start late monitored recording settles");
+        const auto preLanded = preDoc->takeLanded();
+        check(preLanded && preLanded->ok && preLanded->clips.size() == 2,
+              "SC-2007: both tracks land without spurious pre-start events");
+        if (preLanded && preLanded->ok) {
+            for (const auto id : preLanded->clips) {
+                const auto clip = engine::readClipDetails(preDoc->store(), id, true, true).clip;
+                const auto lanes = controllers::readLanes(preDoc->store(), id);
+                if (!clip) throw std::runtime_error("read pre-start late MIDI clip");
+                check(lanes.ok && lanes.lanes.empty(),
+                      "SC-2007: late CC before Record start is ignored on both monitored and unmonitored tracks");
+                if (clip->trackId == 2)
+                    check(clip->notes.size() == 2 && clip->notes[0].key == 64 &&
+                              clip->notes[0].startTicks == 0 && clip->notes[0].durationTicks == ticks(50) &&
+                              clip->notes[1].key == 67 && clip->notes[1].startTicks == ticks(125) &&
+                              clip->notes[1].durationTicks == ticks(50),
+                          "SC-2007: Monitor In drops notes finished before Record and keeps notes held across it");
+                else
+                    check(clip->notes.size() == 1 && clip->notes[0].key == 67 &&
+                              clip->notes[0].startTicks == ticks(25) && clip->notes[0].durationTicks == ticks(50),
+                          "SC-2007: Monitor Off drops every note released before Record");
+            }
+        }
+    }
 }
 void arrangementMidiReleaseTiming(const std::filesystem::path &path) {
     std::string error;
@@ -10421,6 +10523,79 @@ void arrangementMidiReleaseTiming(const std::filesystem::path &path) {
               }),
               monitored ? "SC-239: monitored expression keeps its heard offset across the wrap"
                         : "SC-239: bend, pressure and slide stay where played before the wrap");
+    }
+}
+void lateMonitoredMidiAcrossDropout(const std::filesystem::path &path) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(path, true,
+        [](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
+            if (request.ref->uid == "record.test.keys")
+                return std::make_unique<SurfaceKnobs>(0, engine::EventFlow::Consume);
+            return nullptr;
+        }, error);
+    if (!doc) throw std::runtime_error(error);
+    const auto set = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        return doc->ops().submit(request).ok;
+    };
+    doc->store().db().exec("INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES"
+                           "(31,'clap','record.test.keys','Keys','instrument')");
+    check(set("chain.create", {{"id", 20}, {"track", 2}, {"ord", 0}, {"name", "Devices"}}) &&
+              set("device.insert", {{"id", 21}, {"chain", 20}, {"ord", 0}, {"ref", 31}, {"name", "Keys"}, {"latency", 0}}) &&
+              set("track.setArm", {{"id", 2}, {"armed", true}}) &&
+              set("track.setArm", {{"id", 3}, {"armed", true}}) &&
+              set("track.setRecordQuantize", {{"id", 2}, {"on", false}}) &&
+              set("track.setRecordQuantize", {{"id", 3}, {"on", false}}) &&
+              set("track.setMonitorMode", {{"id", 2}, {"mode", 1}}) &&
+              set("track.setMonitorMode", {{"id", 3}, {"mode", 0}}) && doc->synchronise(),
+          "SC-2008: arm Monitor In and Monitor Off tracks across a dropout");
+    doc->prepare(48000, 100);
+    if (!doc->startRecording(0, 0, false)) throw std::runtime_error(doc->error());
+    std::array<float, 100> left{}, right{};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io{outputs, nullptr, 2, 0, 100, 0};
+    const auto block = [&] {
+        doc->process(io);
+        io.streamTimeSamples += io.frames;
+        doc->tick(io.streamTimeSamples);
+    };
+    block();
+    block();
+    using engine::EventType;
+    check(doc->session().enqueueMidiInput(225, {0, EventType::NoteOn, 0, 60, 1, 0, 90 / 127.0}, 125) &&
+              doc->session().enqueueMidiInput(275, {0, EventType::NoteOff, 0, 60, 1, 0, 0.}, 175),
+          "SC-2008: queue a monitored note scheduled inside the dropped block");
+    doc->processDropout(io.streamTimeSamples, io.frames);
+    io.streamTimeSamples += io.frames;
+    doc->tick(io.streamTimeSamples);
+    block();
+    const auto ticks = [](int sample) { return sample * textproj::kPPQ / 24000; };
+    const auto preview = doc->liveMidiTakes();
+    check(preview.size() == 2, "SC-2008: both takes stay visible after the dropout");
+    for (const auto &take : preview) {
+        const int delay = take.track == 2 ? 100 : 0;
+        check(take.notes.size() == 1 && take.notes[0].start == ticks(125 + delay) &&
+                  take.notes[0].end == ticks(175 + delay),
+              take.track == 2 ? "SC-2008: monitored preview keeps scheduled timing when render clamps after a dropout"
+                              : "SC-2008: unmonitored preview keeps played timing across a dropout");
+    }
+    doc->stopRecording();
+    block();
+    doc->release();
+    check(doc->settleRecording(), "SC-2008: post-dropout monitored take settles");
+    const auto landed = doc->takeLanded();
+    check(landed && landed->ok && landed->clips.size() == 2, "SC-2008: both tracks land across a dropout");
+    if (!landed || !landed->ok) return;
+    for (const auto id : landed->clips) {
+        const auto clip = engine::readClipDetails(doc->store(), id, true, true).clip;
+        if (!clip) throw std::runtime_error("read post-dropout MIDI clip");
+        const int delay = clip->trackId == 2 ? 100 : 0;
+        check(clip->notes.size() == 1 && clip->notes[0].startTicks == ticks(125 + delay) &&
+                  clip->notes[0].durationTicks == ticks(50),
+              delay != 0 ? "SC-2008: monitored clip preserves scheduled start and duration across a dropout"
+                         : "SC-2008: unmonitored clip preserves played start and duration across a dropout");
     }
 }
 void arrangementMidiLoopRecord(const std::filesystem::path &path, bool mixed) {
@@ -17364,6 +17539,7 @@ int main(int argc, char **argv) {
         arrangementMidiLoopRecord(midiLoopDir.path() / "mixed.adi", true);
         arrangementMidiReleaseTiming(midiLoopDir.path() / "late-release.adi");
         lateMonitoredMidi(midiLoopDir.path() / "late-monitored.adi");
+        lateMonitoredMidiAcrossDropout(midiLoopDir.path() / "late-monitored-dropout.adi");
         test::TempDirectory tripletDir("ui_document", "record-quantize-triplets");
         arrangementMidiRecordTriplets(tripletDir.path(), false);
         arrangementMidiRecordTriplets(tripletDir.path(), true);
