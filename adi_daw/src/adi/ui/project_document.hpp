@@ -342,6 +342,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     int phaseNudge() const noexcept { return phaseNudgeDirection_; }
     bool capturingAudioTake() const noexcept { return recording_ && recordingAudio_; }
     bool landingTake() const noexcept { return landing_; }
+    // SC-684: the engine keeps the frozen tracks it plays until Stop.
+    bool playbackHoldsFreeze() const noexcept;
     std::span<const LiveMidiTake> liveMidiTakes() const noexcept;
     // What the last take did, once: the clips it added (one undo step for all of them), or nothing and
     // the reason in `error()`. Empty until a take lands.
@@ -601,8 +603,6 @@ class ProjectDocument final : public engine::BlockProcessor {
     void pollTrackRender();
     void stopTrackRender();
     bool refuseDuringExport();
-    // SC-684: the engine keeps the frozen tracks it plays until Stop.
-    bool playbackHoldsFreeze() const noexcept;
     bool freezeStepAllowed(bool redo, std::string &reason) const;
     bool freezeHistoryJumpAllowed(std::optional<std::int64_t> targetSeq,
                                   std::optional<std::int64_t> snapshotId, std::string &reason) const;

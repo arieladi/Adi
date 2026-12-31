@@ -2385,7 +2385,7 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
         };
         undoHistory.restoreKeptRedo = [this](std::int64_t id) {
             return restoreHistory([this, id] {
-                return History(submitter_.store()).restoreKeptRedo(id);
+                return submitter_.restoreKeptRedo(id);
             }, [this, id] {
                 return restoreStoredHistory && restoreStoredHistory(HistoryKeptRedoTarget{id});
             });

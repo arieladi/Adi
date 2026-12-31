@@ -339,6 +339,18 @@ public:
         return finish(last);
     }
 
+    void prepareProjectKeptRedo(std::function<bool(std::string&)> prepare) { prepareKeptRedo_ = std::move(prepare); }
+
+    History::Result restoreKeptRedo(std::int64_t branchId) {
+        if (store_.exportInProgress()) return exportRefusal<History::Result>();
+        History::Result refused;
+        if (prepareKeptRedo_ && !prepareKeptRedo_(refused.error)) return refused;
+        auto result = History(store_).restoreKeptRedo(branchId);
+        if (result.ok && result.opsApplied != 0)
+            view_.refresh(store_, overrides());
+        return result;
+    }
+
     /// The session's overridden lanes (ADR-0162), handed to every refresh this
     /// submitter makes, a commit, an undo or a redo, so the snapshot's
     /// `automationOverridden` and each lane's `overridden` read the session's
@@ -577,7 +589,7 @@ private:
     Actor actor_;
     std::string actorDetail_;
     std::string root_;
-    std::function<bool(std::string&)> prepareUndo_, prepareRedo_;
+    std::function<bool(std::string&)> prepareUndo_, prepareRedo_, prepareKeptRedo_;
     std::function<bool(std::string&)> landHeld_;
     std::function<bool(std::string&)> validateRouting_;
     std::function<bool(std::optional<std::int64_t>, std::optional<std::int64_t>, std::string&)> prepareHistoryJump_;
