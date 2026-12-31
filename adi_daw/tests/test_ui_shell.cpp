@@ -2,6 +2,7 @@
 #include "test_groups.hpp"
 #include "wait_for_event.hpp"
 #include "../src/juce/app_audio_page.hpp"
+#include "adi/engine/sample_preview.hpp"
 #include "../src/juce/app_midi_ports.hpp"
 #include "../src/juce/builtin_host.hpp"
 #include "../src/juce/builtin_samples.hpp"
@@ -4640,46 +4641,6 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
         root.frame();
         check(buttonFill(reverb->active) == look::accent && buttonFill(delay->active) == look::buttonRest,
               "returnHeardDuringSolo ignores a stored non-return cyclic send dropped by planGraph");
-        auto *fourth = rowOf(root.mixer, 4);
-        check(fourth != nullptr && fourth->sendKnobs().size() == 2, "4 Audio has Send A and Send B");
-        if (fourth != nullptr && fourth->sendKnobs().size() == 2) {
-            int started = 0;
-            root.beginMixerDrag = [&](const gesture::RelativeScalarSelection &, std::optional<double>,
-                                      const std::string &) {
-                ++started;
-                return true;
-            };
-            root.mixerDrag = [](double) { return true; };
-            root.endMixerDrag = [] { return true; };
-            root.cancelMixerDrag = [] {};
-            auto &blocked = *fourth->sendKnobs()[1];
-            auto &fresh = *fourth->sendKnobs()[0];
-            const auto left = juce::ModifierKeys::leftButtonModifier;
-            const auto blockedStart = blocked.getLocalBounds().getCentre().toFloat();
-            const auto blockedDrag = blockedStart.translated(0.f, -36.f);
-            blocked.mouseDown(pressAt(blocked, blockedStart, left));
-            blocked.mouseDrag(dragAt(blocked, blockedStart, blockedDrag, left));
-            check(started == 0 && fourth->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)),
-                  "Escape cancels a drag on an unplanned send rejected by checkSendPaths");
-            blocked.mouseUp(dragAt(blocked, blockedStart, blockedDrag, left));
-            const auto prior = History(*store).head();
-            const auto freshStart = fresh.getLocalBounds().getCentre().toFloat();
-            const auto freshDrag = freshStart.translated(0.f, -36.f);
-            fresh.mouseDown(pressAt(fresh, freshStart, left));
-            fresh.mouseDrag(dragAt(fresh, freshStart, freshDrag, left));
-            fresh.mouseUp(dragAt(fresh, freshStart, freshDrag, left));
-            root.frame();
-            check(findSend(root.reader().sends(), 4, 5) != nullptr && History(*store).head() != prior,
-                  "a new send still commits after cancelling an unplanned send with Escape");
-            if (History(*store).head() != prior) {
-                check(root.command(AppCommands::Undo), "undo the new send on 4 Audio");
-                root.frame();
-            }
-            root.beginMixerDrag = {};
-            root.mixerDrag = {};
-            root.endMixerDrag = {};
-            root.cancelMixerDrag = {};
-        }
         check(root.command(AppCommands::Undo), "undo non-return cyclic send seed");
         root.frame();
     }
@@ -19508,6 +19469,7 @@ void midiLearnModes(const std::filesystem::path &dir) {
                   !document->session().overriddenLanes().contains(91) && std::abs(control.getValue() - savedPan) < 1.e-8,
               "mouse release and MIDI settle leave the original pan, lane, song and history");
     }
+    const auto acceptBoundDrag = root.beginBoundDrag;
     int refused = 0;
     root.beginBoundDrag = [&](std::int64_t, const gesture::RelativeScalarSelection &, const std::string &) {
         ++refused;
@@ -19517,6 +19479,220 @@ void midiLearnModes(const std::filesystem::path &dir) {
     root.settleRemoteMidi();
     check(refused == 1 && !document->session().overriddenLanes().contains(91),
           "refusing the bound drag does not override the mapped mixer lane");
+    root.beginBoundDrag = acceptBoundDrag;
+    const auto beforeTurn = History(store).head();
+    input(32, pan() < 0 ? 110 : 17);
+    const auto heldPreview = document->view().current();
+    check(document->mixerDragging() && heldPreview && heldPreview->findAutomationLane(91) &&
+              heldPreview->findAutomationLane(91)->overridden && !document->session().overriddenLanes().contains(91),
+          "SC-1608: an accepted turn on a newly created pan lane suspends only the preview");
+    root.settleRemoteMidi();
+    check(!document->mixerDragging() && document->session().overriddenLanes().contains(91),
+          "SC-1608: the new pan lane is overridden when the mapped turn settles");
+    check(document->ops().undo().ok && document->synchronise() && History(store).head() == beforeTurn,
+          "SC-1608: one undo restores the pan before the accepted turn");
+    check(document->ops().undo().ok && document->synchronise() && !document->view().current()->findAutomationLane(91),
+          "remove the refused-turn pan lane before testing pickup");
+    root.frame();
+    {
+        auto inactive = automationLaneSpec(panTarget(40), pan(), 92);
+        inactive.enabled = false;
+        check(document->ops().submit(automation::createLane(inactive)).ok && document->synchronise(),
+              "SC-1608: a mapped pan with a disabled lane");
+        root.frame();
+        const auto beforeDisabled = History(store).head();
+        const auto savedPan = pan();
+        input(32, savedPan < 0 ? 110 : 17);
+        check(document->mixerDragging() && std::abs(pan() - savedPan) > .01 && document->error().empty() &&
+                  !document->session().overriddenLanes().contains(92),
+              "SC-1608: a mapped mixer preview does not try to override an unavailable lane");
+        root.settleRemoteMidi();
+        check(document->ops().undo().ok && document->synchronise() && History(store).head() == beforeDisabled &&
+                  document->ops().undo().ok && document->synchronise() && !document->view().current()->findAutomationLane(92),
+              "SC-1608: undo the accepted mixer move and remove the disabled test lane");
+        root.frame();
+    }
+    // MIDI-mapped controls follow playing automation for before-value comparison and takeover.
+    {
+        root.overrideLane = [&](std::int64_t id) { return document->overrideAutomationLane(id); };
+        const auto seedLane = [&](std::int64_t id, const char *ownerKind, std::int64_t ownerId, const char *paramRef,
+                                  const char *paramName, const char *domain, double value) {
+            automation::LaneSpec spec;
+            spec.id = id;
+            spec.ownerKind = ownerKind;
+            spec.ownerId = ownerId;
+            spec.paramRef = paramRef;
+            spec.paramName = paramName;
+            spec.valueDomain = domain;
+            std::vector<OpRequest> ops;
+            ops.push_back(automation::createLane(spec));
+            ops.push_back(automation::writePoints(
+                id, id, nullptr,
+                Payload::array({Payload{{"id", 1}, {"time", 0}, {"value", value}, {"curve", 0}, {"tension", 0.0}}})));
+            return document->ops().submit(std::move(ops)).ok && document->synchronise();
+        };
+        // 1. Automated-OFF Track Activator (saved Active, automated Muted): MIDI ON overrides instead of being dropped.
+        check(seedLane(951, "track", 40, "mute", "Track Activator", "enum", 1.0),
+              "MIDI map: seed automated-off Track Activator lane");
+        root.frame();
+        check(root.automationCurrent(activatorTarget(40)) == 0.0 && root.automationPlaying(activatorTarget(40)) == 1.0,
+              "MIDI map: automationPlaying reports automated Track Activator state");
+        check(root.armMidiMap(activatorTarget(40)), "MIDI map: arm Track Activator");
+        input(33, 0);
+        root.toggleMidiMap();
+        const auto opsBeforeMute = store.db().execAndGet("SELECT count(*) FROM ops").getInt();
+        input(33, 127);
+        root.frame();
+        check(document->session().overriddenLanes().contains(951) && !root.current()->findTrack(40)->muted &&
+                  store.db().execAndGet("SELECT count(*) FROM ops").getInt() == opsBeforeMute,
+              "MIDI map: sending ON to an automated-off Track Activator overrides its lane and restores Active");
+
+        // 2. Automated Pan (+1.0 while saved is -1.0): MIDI message returning to saved -1.0 overrides instead of being dropped.
+        check(root.submitEdit("mixer.setPan", {{"id", 40}, {"pan", -1.0}}, "Set Pan") &&
+                  seedLane(952, "track", 40, "pan", "Pan", "real", 1.0),
+              "MIDI map: seed automated +1.0 pan with saved -1.0 baseline");
+        root.frame();
+        check(root.armMidiMap(panTarget(40)), "MIDI map: arm pan for saved-value return");
+        input(34, 64);
+        root.toggleMidiMap();
+        input(34, 0);
+        const auto openTurn = document->view().current();
+        check(document->mixerDragging() && openTurn->findAutomationLane(952) &&
+                  openTurn->findAutomationLane(952)->overridden &&
+                  !document->session().overriddenLanes().contains(952),
+              "SC-1608: a mapped pan turn suspends automation only in the preview until it settles");
+        root.settleRemoteMidi();
+        root.frame();
+        check(!document->mixerDragging() && document->session().overriddenLanes().contains(952) && std::abs(pan() + 1.0) < 1e-6,
+              "MIDI map: restoring an automated pan to its saved value via MIDI overrides the lane");
+
+        // 3. Pickup takeover tracks sounding automated value (-1.0), not static saved value (0.0).
+        check(root.submitEdit("mixer.setPan", {{"id", 40}, {"pan", 0.0}}, "Center Pan") &&
+                  document->ops().submit(automation::writePoints(
+                      952, 952, nullptr,
+                      Payload::array({Payload{{"id", 2}, {"time", 0}, {"value", -1.0}, {"curve", 0}, {"tension", 0.0}}}))).ok &&
+                  document->synchronise() && document->reenableAutomation(),
+              "MIDI map: automate pan to -1.0 while saved pan is 0.0");
+        root.frame();
+        check(prefs.set("midi.takeoverMode", "pickup", {}, error), "MIDI map: switch to Pickup takeover");
+        check(root.armMidiMap(panTarget(40)), "MIDI map: arm pan with Pickup takeover");
+        input(35, 64);
+        root.toggleMidiMap();
+        input(35, 0);
+        input(35, 10);
+        root.settleRemoteMidi();
+        root.frame();
+        check(document->session().overriddenLanes().contains(952) && std::abs(pan() - (10. / 127. * 2. - 1.)) < .02,
+              "MIDI map: Pickup takeover catches the sounding automated value (-1.0) instead of static 0.0");
+        check(prefs.set("midi.takeoverMode", "none", {}, error), "MIDI map: restore jump takeover");
+
+        // 4. Automated-OFF Device Activator (saved enabled=true, playingEnabled=false):
+        // MIDI ON overrides and immediately publishes cleared playingEnabled so a same-frame MIDI OFF works without tick().
+        {
+            auto devDoc = ProjectDocument::open(dir / "midi-learn-dev-activator.adi", true,
+                                                test::knobsLoader("7", "vst3"), error);
+            check(devDoc != nullptr, "MIDI map: open project with loaded VST3 device");
+            if (devDoc) {
+                devDoc->store().db().exec(
+                    std::string("INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(77,'vst3','") +
+                    test::kKnobsUid + "','Filter','effect')");
+                std::vector<OpRequest> addDev(2);
+                addDev[0].opType = "chain.create";
+                addDev[0].payload = {{"id", 77}, {"track", 4}, {"ord", 0}, {"name", "Devices"}};
+                addDev[1].opType = "device.insert";
+                addDev[1].payload = {
+                    {"id", 77}, {"chain", 77}, {"ord", 0}, {"ref", 77}, {"name", "Filter"}, {"latency", 0}};
+                check(devDoc->ops().submit(std::move(addDev)).ok && devDoc->synchronise(),
+                      "MIDI map: insert loaded VST3 device 77 on track 4");
+                {
+                    AdiRootComponent devRoot(devDoc->view(), devDoc->ops(), devDoc->mailbox(), commands, devDoc->views(),
+                                             devDoc->sessionState(), "midi-learn-dev-activator");
+                    devRoot.afterEdit = [&] { devDoc->synchronise(); };
+                    devRoot.devices.publication = [&] { return devDoc->parameterFeed().current(); };
+                    devRoot.overrideLane = [&](std::int64_t id) { return devDoc->overrideAutomationLane(id); };
+                    devRoot.setSize(1480, 920);
+                    devRoot.frame();
+                    automation::LaneSpec devSpec;
+                    devSpec.id = 953;
+                    devSpec.ownerKind = "device";
+                    devSpec.ownerId = 77;
+                    devSpec.paramRef = std::string(kDeviceActivatorParamRef);
+                    devSpec.paramName = "Device Activator";
+                    devSpec.valueDomain = "enum";
+                    auto earlierLane = devSpec;
+                    earlierLane.id = 950;
+                    earlierLane.enabled = false;
+                    std::vector<OpRequest> devOps;
+                    devOps.push_back(automation::createLane(earlierLane));
+                    devOps.push_back(automation::createLane(devSpec));
+                    devOps.push_back(automation::writePoints(
+                        953, 953, nullptr,
+                        Payload::array({Payload{{"id", 1}, {"time", 0}, {"value", 0.0}, {"curve", 0}, {"tension", 0.0}}})));
+                    check(devDoc->ops().submit(std::move(devOps)).ok && devDoc->synchronise(),
+                          "MIDI map: seed automated-off Device Activator lane");
+                    devDoc->prepare(48000, 64);
+                    devDoc->tick(0);
+                    devRoot.frame();
+                    const auto beforeBlock = devDoc->parameterFeed().current();
+                    const auto *earlyDevice = beforeBlock ? publishedDevice(*beforeBlock, 77) : nullptr;
+                    check(earlyDevice && earlyDevice->enabled && !earlyDevice->playingEnabled.has_value(),
+                          "SC-1607: saved Device Activator is on with no audio block yet");
+                    if (earlyDevice) {
+                        const auto earlyTarget = deviceActivatorTarget(*earlyDevice);
+                        const auto earlySnapshot = devRoot.current();
+                        const auto *earlyLane = envelopeOf(*earlySnapshot, earlyTarget).lane;
+                        check(earlyLane && earlyLane->id == 953,
+                              "SC-1607: a disabled earlier Activator lane cannot hide the active lane");
+                        check(devRoot.automationPlaying(earlyTarget) == 0.0,
+                              "SC-1608: mapped Device Activator follows its lane before the first block");
+                    }
+                    engine::AudioIo devIo;
+                    devIo.frames = 64;
+                    devIo.numOut = 2;
+                    devIo.out = outputs;
+                    devDoc->process(devIo);
+                    devDoc->tick(1);
+                    devDoc->process(devIo);
+                    devDoc->tick(2);
+                    devRoot.frame();
+                    const auto pub = devDoc->parameterFeed().current();
+                    const auto *dev = pub ? publishedDevice(*pub, 77) : nullptr;
+                    check(dev != nullptr && dev->enabled && dev->playingEnabled == false,
+                          "MIDI map: live publication carries automated-off Device Activator beside saved enabled=true");
+                    if (dev) {
+                        const auto devTarget = deviceActivatorTarget(*dev);
+                        check(devRoot.automationCurrent(devTarget) == 1.0 && devRoot.automationPlaying(devTarget) == 0.0,
+                              "MIDI map: automationPlaying reports automated Device Activator state");
+                        check(devRoot.armMidiMap(devTarget), "MIDI map: arm Device Activator");
+                        const auto sendDev = [&](int raw) {
+                            devRoot.remoteMidi("Keys", 2, 36, raw, false, juce::Time::getMillisecondCounterHiRes());
+                        };
+                        sendDev(127);
+                        devRoot.toggleMidiMap();
+                        const auto opsBeforeDev = devDoc->store().db().execAndGet("SELECT count(*) FROM ops").getInt();
+                        sendDev(127);
+                        const auto afterOn = devDoc->parameterFeed().current();
+                        const auto *devAfterOn = afterOn ? publishedDevice(*afterOn, 77) : nullptr;
+                        check(devDoc->session().overriddenLanes().contains(953) &&
+                                  devDoc->store().db().execAndGet("SELECT count(*) FROM ops").getInt() == opsBeforeDev &&
+                                  devAfterOn && !devAfterOn->playingEnabled.has_value() && devAfterOn->enabledNow() &&
+                                  devRoot.automationPlaying(devTarget) == 1.0,
+                              "MIDI map: MIDI ON overrides automated-off Device Activator and publishes enabledNow immediately");
+                        sendDev(0);
+                        check(devDoc->store().db().execAndGet("SELECT enabled FROM devices WHERE id=77").getInt() == 0,
+                              "MIDI map: immediate same-frame MIDI OFF after override turns the Device Activator off without tick()");
+                        devDoc->tick(3);
+                        const auto afterOff = devDoc->parameterFeed().current();
+                        const auto *devAfterOff = afterOff ? publishedDevice(*afterOff, 77) : nullptr;
+                        check(devAfterOff && !devAfterOff->enabledNow(),
+                              "MIDI map: publication reflects Device Activator turned off after same-frame MIDI OFF");
+                    }
+                }
+                devDoc->release();
+            }
+        }
+        root.overrideLane = {};
+    }
     root.beginMixerDrag = {};
     root.mixerDrag = {};
     root.endMixerDrag = {};
@@ -23697,6 +23873,12 @@ class ClipFieldGesture {
 };
 void escapeClipField(AdiRootComponent &root, OpSubmitter &ops, ClipViewPanel::Field field, float delta = -8.f) {
     auto &panel = root.clipView;
+    // On a low screen the column scrolls, and its lowest fields must be brought into view first.
+    const int scrolled = panel.columnScroll();
+    if (const auto view = panel.columnArea(), box = panel.fieldBox(field);
+        !view.isEmpty() && box.getRight() <= view.getRight() && !view.contains(box))
+        panel.scrollColumn(scrolled + (box.getY() < view.getY() ? box.getY() - view.getY() - 2
+                                                                : box.getBottom() - view.getBottom() + 2));
     const auto point = panel.fieldBox(field).getCentre().toFloat();
     const ClipFieldGesture gesture(panel, point);
     auto *slider = gesture.slider();
@@ -23722,6 +23904,7 @@ void escapeClipField(AdiRootComponent &root, OpSubmitter &ops, ClipViewPanel::Fi
         root.command(AppCommands::Undo);
         root.frame();
     }
+    panel.scrollColumn(scrolled);
 }
 void clipViewFields(AppCommands &commands, const std::filesystem::path &dir) {
     StoreError err{};
@@ -43040,7 +43223,44 @@ void pluginEditorsDuringExport(AppCommands &commands, const std::filesystem::pat
 // at its own size, never scaled, and a second closes it; one window at a time unless Ctrl/Cmd or
 // Multiple Plug-In Windows; Ctrl/Cmd+Alt+P hides and shows them all; Auto-Hide shows only the
 // selected track's; the opener's error and the editor's reach the Status Bar.
+// SC-428: first opening, before a position is saved. Use the whole frame in logical units.
+void firstPluginFits() {
+    juce::DocumentWindow frame("Editor", juce::Colours::black, juce::DocumentWindow::closeButton, false);
+    const auto open = [&](int w, int h, const std::vector<MonitorArea> &screens) {
+        frame.setSize(w, h);
+        frame.setTopLeftPosition(firstPluginPosition(frame, screens, {}));
+        return frame.getBounds();
+    };
+    const MonitorArea desk{"desk", {0, 0, 1280, 672}, {0, 0, 1280, 720}, 144, true};
+    // Both VST3 and CLAP measured 1902 x 981 at 150%. At (66, 66) that loses 48 right and 39 below.
+    check(open(1268, 654, {desk}) == juce::Rectangle<int>(12, 18, 1268, 654),
+          "SC-428: the first editor fits a 1920 by 1008 work area at 150 percent without resizing");
+    check(open(420, 280, {desk}) == juce::Rectangle<int>(44, 44, 420, 280),
+          "SC-428: the usual first offset stays when there is room");
+    const MonitorArea other{"other", {0, 0, 1920, 1040}, {0, 0, 1920, 1080}, 96, false};
+    for (const int dpi : {96, 120, 144, 168, 192}) {
+        const int width = 1920 * 96 / dpi, height = 1080 * 96 / dpi;
+        const MonitorArea main{"left", {-width, 32, width, height - 32}, {-width, 0, width, height}, dpi, true};
+        const auto room = main.usable;
+        check(open(width - 8, room.getHeight() - 7, {other, main}) == room.withTrimmedLeft(8).withTrimmedTop(7),
+              "SC-428: on two displays stay on the chosen one and clear its top task bar");
+        for (const bool left : {false, true}) {
+            frame.setTitleBarButtonsRequired(juce::DocumentWindow::closeButton, left);
+            const auto bounds = open(width + 200, height + 90, {other, main});
+            const auto *close = frame.getCloseButton();
+            check(bounds.getWidth() == width + 200 && bounds.getHeight() == height + 90 &&
+                      bounds.getY() == room.getY() && close && !close->getBounds().isEmpty() &&
+                      room.contains(close->getBounds().translated(bounds.getX(), bounds.getY())),
+                  "SC-428: even an oversized editor keeps its title bar and close button in reach");
+            const auto reopened = fitPluginPosition(frame, bounds, {other, main});
+            check(reopened.y == room.getY() && close &&
+                      room.contains(close->getBounds().translated(reopened.x, reopened.y)),
+                  "SC-428: reopening an oversized editor keeps its close button in reach");
+        }
+    }
+}
 void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const std::filesystem::path &dir) {
+    firstPluginFits();
     std::string error;
     auto document = ProjectDocument::open(dir / "plugin-windows.adi", true, test::knobsLoader(), error);
     check(document != nullptr, "a project for the plug-in windows");
@@ -46840,6 +47060,47 @@ void cyclicSendRefused(AppCommands &commands, const std::filesystem::path &dir) 
                       strip10->sendKnobs()[sendIndex]->getValue() == kSendFloorDb &&
                       engine::planGraph(rows::readModel(document->store())).problems.empty(),
                   "turning up a send that would loop back from a Return's Audio To is refused and reverts");
+            std::size_t otherIndex = strip10->sendKnobs().size();
+            for (std::size_t i = 0; i < strip10->sendKnobs().size(); ++i)
+                if (strip10->sendsTo(i) != topReturn) {
+                    otherIndex = i;
+                    break;
+                }
+            check(otherIndex < strip10->sendKnobs().size(), "Track 10 exposes a second valid Return send knob");
+            if (otherIndex < strip10->sendKnobs().size()) {
+                const auto otherReturn = strip10->sendsTo(otherIndex);
+                document->store().db().exec(
+                    "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,gain_db,enabled) "
+                    "VALUES(501,'track',10,'track'," + std::to_string(topReturn) + ",'send',-12.0,1)");
+                check(document->session().refresh(document->store()), "refresh session with blocked send row");
+                document->view().refresh(document->store(), document->session().overriddenLanes());
+                root.frame();
+                root.beginMixerDrag = [](const gesture::RelativeScalarSelection &, std::optional<double>,
+                                         const std::string &) { return true; };
+                root.mixerDrag = [](double) { return true; };
+                root.endMixerDrag = [] { return true; };
+                root.cancelMixerDrag = [] {};
+                auto &blockedKnob = *strip10->sendKnobs()[sendIndex];
+                auto &validKnob = *strip10->sendKnobs()[otherIndex];
+                const auto leftButton = juce::ModifierKeys::leftButtonModifier;
+                const auto p0 = blockedKnob.getLocalBounds().getCentre().toFloat();
+                blockedKnob.mouseDown(pressAt(blockedKnob, p0, leftButton));
+                blockedKnob.mouseDrag(dragAt(blockedKnob, p0, p0.translated(0.f, -35.f), leftButton));
+                check(strip10->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)),
+                      "Escape cancels a send drag whose path check already failed");
+                blockedKnob.mouseUp(dragAt(blockedKnob, p0, p0.translated(0.f, -35.f), leftButton));
+                const auto p1 = validKnob.getLocalBounds().getCentre().toFloat();
+                validKnob.mouseDown(pressAt(validKnob, p1, leftButton));
+                validKnob.mouseDrag(dragAt(validKnob, p1, p1.translated(0.f, -35.f), leftButton));
+                validKnob.mouseUp(dragAt(validKnob, p1, p1.translated(0.f, -35.f), leftButton));
+                root.frame();
+                check(findSend(root.current()->sends, 10, otherReturn) != nullptr,
+                      "cancelling a refused send drag with Escape does not swallow the next new send drag");
+                root.beginMixerDrag = {};
+                root.mixerDrag = {};
+                root.endMixerDrag = {};
+                root.cancelMixerDrag = {};
+            }
         }
     }
     document->release();
@@ -50201,6 +50462,84 @@ void mixerDragLive(AppCommands &commands, const std::filesystem::path &dir) {
     three->volume.onDragEnd();
     root.frame();
     check(std::abs(volumeOf(4) + 12) < 1e-6, "without the live gesture the release commits the value");
+    // Discrete edits (double-click, typing, Delete) onto an automated control's saved value override its lane.
+    {
+        root.overrideLane = [&](std::int64_t id) { return document->overrideAutomationLane(id); };
+        OpRequest resetVol; resetVol.opType = "mixer.setVolume"; resetVol.payload = {{"id", 4}, {"db", 0.0}};
+        OpRequest resetPan; resetPan.opType = "mixer.setPan"; resetPan.payload = {{"id", 4}, {"pan", 0.0}};
+        check(document->ops().submit(std::vector<OpRequest>{resetVol, resetPan}).ok && document->synchronise(),
+              "reset track 4 saved volume and pan to defaults");
+        root.frame();
+        std::vector<std::int64_t> rets;
+        returnsFor(root.current()->tracks, 4, rets);
+        const auto *sendRoute = !rets.empty() ? findSend(root.current()->sends, 4, rets.front()) : nullptr;
+        check(sendRoute != nullptr && !three->sendKnobs().empty(), "track 4 has an existing Send A row at silence");
+        if (sendRoute && !three->sendKnobs().empty()) {
+            const auto automatedSendId = sendRoute->id;
+            const auto addConst = [&](std::int64_t id, const char *ownerKind, std::int64_t ownerId,
+                                      const char *paramRef, const char *name, double value) {
+                automation::LaneSpec spec;
+                spec.id = id;
+                spec.ownerKind = ownerKind;
+                spec.ownerId = ownerId;
+                spec.paramRef = paramRef;
+                spec.paramName = name;
+                spec.valueDomain = "real";
+                std::vector<OpRequest> ops;
+                ops.push_back(automation::createLane(spec));
+                ops.push_back(automation::writePoints(
+                    id, id, nullptr,
+                    Payload::array({Payload{{"id", 1}, {"time", 0}, {"value", value}, {"curve", 0}, {"tension", 0.0}}})));
+                return document->ops().submit(std::move(ops)).ok && document->synchronise();
+            };
+            check(addConst(911, "track", 4, "volume", "Volume", -18.0) &&
+                      addConst(912, "track", 4, "pan", "Pan", 0.5) &&
+                      addConst(913, "routing", automatedSendId, "gain_db", "Send A", -6.0),
+                  "seed active automation on track 4 volume, pan and send");
+            root.frame();
+            check(std::abs(three->volume.getValue() + 18.0) < 1e-6 && std::abs(three->pan.getValue() - 0.5) < 1e-6 &&
+                      std::abs(three->sendKnobs().front()->getValue() + 6.0) < 1e-6,
+                  "strip controls follow their active automation before discrete reset");
+            const auto opsBefore = opCount();
+            three->volume.mouseDoubleClick(pressAt(three->volume, {3.f, 3.f}, juce::ModifierKeys::leftButtonModifier));
+            three->pan.mouseDoubleClick(pressAt(three->pan, {3.f, 3.f}, juce::ModifierKeys::leftButtonModifier));
+            auto &send = *three->sendKnobs().front();
+            send.mouseDoubleClick(pressAt(send, {3.f, 3.f}, juce::ModifierKeys::leftButtonModifier));
+            root.frame();
+            check(document->session().overriddenLanes().contains(911) &&
+                      document->session().overriddenLanes().contains(912) &&
+                      document->session().overriddenLanes().contains(913) &&
+                      std::abs(three->volume.getValue()) < 1e-6 && std::abs(three->pan.getValue()) < 1e-6 &&
+                      send.getValue() == kSendFloorDb && opCount() == opsBefore,
+                  "double-clicking automated Volume, Pan and Send back to their saved values overrides each lane without snapping back");
+            OpRequest savedVol;
+            savedVol.opType = "mixer.setVolume";
+            savedVol.payload = {{"id", 4}, {"db", -6.1}};
+            check(document->ops().submit(savedVol).ok && document->synchronise() && document->reenableAutomation(),
+                  "set saved volume to -6.1 dB and re-enable track 4 automation");
+            root.frame();
+            check(std::abs(three->volume.getValue() + 18.0) < 1e-6 && std::abs(three->pan.getValue() - 0.5) < 1e-6,
+                  "re-enabled automation follows -18 dB volume and +0.5 pan before residual edit check");
+            const auto opsBeforeResidual = opCount();
+            three->volume.setValue(-6.1, juce::sendNotificationSync);
+            three->pan.setValue(-1e-14, juce::sendNotificationSync);
+            root.frame();
+            check(document->session().overriddenLanes().contains(911) &&
+                      document->session().overriddenLanes().contains(912) &&
+                      opCount() == opsBeforeResidual,
+                  "discrete Volume/Pan edits with float or 1e-14 FMA residuals override without a redundant Undo op");
+            savedVol.payload["db"] = -64.3;
+            check(document->ops().submit(savedVol).ok && document->synchronise() && document->reenableAutomation(),
+                  "SC-825: re-enable automation above a quiet saved volume");
+            root.frame();
+            const auto beforeQuietReset = opCount();
+            three->volume.setValue(-64.3, juce::sendNotificationSync);
+            root.frame();
+            check(document->session().overriddenLanes().contains(911) &&
+                      std::abs(three->volume.getValue() + 64.3) < 1e-5 && opCount() == beforeQuietReset,
+                  "SC-825: typing the saved -64.3 dB overrides automation without writing a rounding change");
+        }
+    }
     document->release();
 }
 void multiTrackSendDrag(AppCommands &commands, const std::filesystem::path &dir) {
@@ -51247,6 +51586,39 @@ void mixerAutomationReset(AppCommands &commands, const std::filesystem::path &di
     check(reset(row->volumeMenuItems(), volume, 1) && root.automationCurrent(volume) == 0. &&
               root.command(AppCommands::Undo) && root.automationCurrent(volume) == -6.,
           "SC-555: a changed saved value resets in exactly one undoable edit");
+    // Return to Default on a statically muted track that is automated ON must return to Active, not toggle to Muted.
+    check(root.submitEdit("track.setMute", {{"id", 4}, {"muted", true}}, "Deactivate Track"),
+          "mute track 4 statically before testing Return to Default on automated-ON activator");
+    const auto *muteLane = envelopeOf(*root.current(), active).lane;
+    check(muteLane != nullptr && !muteLane->envelopes.empty(), "track 4 has an authored mute lane");
+    if (muteLane && !muteLane->envelopes.empty()) {
+        check(doc->ops().submit(automation::writePoints(
+                  muteLane->envelopes.front()->id, muteLane->id, nullptr,
+                  Payload::array({Payload{{"id", 10}, {"time", 0}, {"value", 0.0}, {"curve", 0}, {"tension", 0.0}}}))).ok &&
+                  doc->synchronise() && doc->reenableAutomation(),
+              "automate statically muted track 4 to Active (0.0)");
+        play();
+        check(row->active.getToggleState(), "track activator follows automated ON even when saved muted");
+        check(reset(row->activatorMenuItems(), active, 1) && row->active.getToggleState() &&
+                  !root.current()->findTrack(4)->muted,
+              "Return to Default on an automated-ON muted track sets Active and overrides instead of muting");
+        const auto *restored = envelopeOf(*root.current(), active).lane;
+        check(restored && !restored->envelopes.empty() &&
+                  doc->ops().submit(automation::writePoints(
+                      restored->envelopes.front()->id, restored->id, nullptr,
+                      Payload::array({Payload{{"id", 11}, {"time", 0}, {"value", 1.0}, {"curve", 0}, {"tension", 0.0}}}))).ok &&
+                  doc->synchronise() && doc->reenableAutomation(),
+              "SC-826: automate a saved active track to muted");
+        play();
+        check(!row->active.getToggleState(), "SC-826: the activator shows the automated mute");
+        const auto beforeToggle = OpJournal(doc->store()).headSeq();
+        check(root.activateTrack(4, false), "SC-826: activate the automated muted track");
+        play();
+        const auto *clicked = envelopeOf(*root.current(), active).lane;
+        check(clicked && clicked->overridden && row->active.getToggleState() &&
+                  !root.current()->findTrack(4)->muted && OpJournal(doc->store()).headSeq() == beforeToggle,
+              "SC-826: activating the track overrides its mute lane without a redundant edit");
+    }
 }
 
 void mixerShowsAutomation(AppCommands &commands, const std::filesystem::path &dir) {
@@ -52522,6 +52894,15 @@ void songTempoEnvelope(AppCommands &commands, const std::filesystem::path &dir) 
         if (item.text == "Global Groove Amount" && item.isEnabled)
             chooseGroove = item.action;
     }
+    const auto mixerTitle = root.arrangement.headerMenu(1, true);
+    for (juce::PopupMenu::MenuItemIterator it(mixerTitle); it.next();)
+        check(it.getItem().text != "Show Automation", "SC-623: Main mixer title stays short in Automation Mode");
+    const auto mainHeaderMenu = root.arrangement.headerMenu(1);
+    bool headerHasAmount = false;
+    for (juce::PopupMenu::MenuItemIterator it(mainHeaderMenu, true); it.next();)
+        if (it.getItem().text == "Global Groove Amount" && it.getItem().isEnabled && it.getItem().action)
+            headerHasAmount = true;
+    check(headerHasAmount, "DF-W83: Main header offers the active groove lane with Groove Pool tables");
     const auto ordinary = root.automationChoices(2);
     check(chooseTempo && std::none_of(ordinary.begin(), ordinary.end(), [](const auto &target) {
               return target.paramName == "Song Tempo";
@@ -52602,8 +52983,9 @@ void songTempoEnvelope(AppCommands &commands, const std::filesystem::path &dir) 
             check(root.command(AppCommands::Undo), "DF-W83: undo dragged Groove Amount while slider stays focused");
             document->tick(0);
             root.frame();
-            check(root.grooves.amount.getValue() == 0. && root.grooves.pool().amount == 80.,
-                  "DF-W83: focused Groove Amount updates cleanly on Undo");
+            check(document->session().automationOverridden() && root.grooves.pool().amount == 80. &&
+                      root.grooves.amount.getValue() == 80. && root.transport.grooveAmount.getValue() == 80.,
+                  "DF-W83: focused Groove Amount shows the restored amount after Undo, which overrides the lane");
             root.command(AppCommands::ToggleGroovePool);
             peer.removeChildComponent(&root);
         }
@@ -60773,6 +61155,8 @@ struct ListedAudioType final : juce::AudioIODeviceType {
                                                      : "") {}
         int ins, outs;
         bool inclusiveInputs, oversizedFirstGrant;
+        bool *badFirstOpen = nullptr;
+        bool handsFree = false, rejectFormatRetry = false;
         bool firstOpen = true;
         double currentRate;
         int currentBuffer = 256;
@@ -60792,8 +61176,11 @@ struct ListedAudioType final : juce::AudioIODeviceType {
         }
         juce::StringArray getOutputChannelNames() override { return names(outs); }
         juce::StringArray getInputChannelNames() override { return names(inclusiveInputs ? 2 : ins); }
-        juce::Array<double> getAvailableSampleRates() override { return {32000., 44100., 48000.}; }
+        juce::Array<double> getAvailableSampleRates() override {
+            return handsFree ? juce::Array<double>{16000.} : juce::Array<double>{32000., 44100., 48000.};
+        }
         juce::Array<int> getAvailableBufferSizes() override {
+            if (badFirstOpen) return {128, 384, 512, 8192};
             return oversizedFirstGrant ? juce::Array<int>{128, 384, 1024, 8192} : juce::Array<int>{256, 512};
         }
         int getDefaultBufferSize() override { return oversizedFirstGrant ? 8192 : 256; }
@@ -60802,6 +61189,15 @@ struct ListedAudioType final : juce::AudioIODeviceType {
             activeOuts = within(out, outs);
             currentRate = rate;
             currentBuffer = oversizedFirstGrant && firstOpen ? 8192 : buffer;
+            if (rejectFormatRetry && badFirstOpen && !*badFirstOpen && rate >= 44100.)
+                return "Retry refused.";
+            if (handsFree) {
+                currentRate = 16000.;
+                currentBuffer = 256;
+            } else if (badFirstOpen && std::exchange(*badFirstOpen, false)) {
+                currentRate = 32000.;
+                currentBuffer = 8192;
+            }
             firstOpen = false;
             return {};
         }
@@ -60827,6 +61223,7 @@ struct ListedAudioType final : juce::AudioIODeviceType {
     juce::String unavailableOutput;
     double nativeRate = 48000.;
     bool reportsInactiveInputs = false, requireSafeBufferRetry = false, combinedDevice = false;
+    bool badFirstOpen = false, dropRateOnInput = false, rejectFormatRetry = false;
     int inputAttempts = 0;
     int defaultIn;
     bool refused, held; // held: every output is in use by another program (SC-375, the walk's A35)
@@ -60844,8 +61241,13 @@ struct ListedAudioType final : juce::AudioIODeviceType {
     juce::AudioIODevice *createDevice(const juce::String &out, const juce::String &in) override {
         if (in.isNotEmpty())
             ++inputAttempts;
-        return new Device(out, in, refused, held || (unavailableOutput.isNotEmpty() && out == unavailableOutput),
-                          nativeRate, getTypeName(), reportsInactiveInputs, requireSafeBufferRetry);
+        auto *result = new Device(out, in, refused, held || (unavailableOutput.isNotEmpty() && out == unavailableOutput),
+                                  nativeRate, getTypeName(), reportsInactiveInputs, requireSafeBufferRetry);
+        if (badFirstOpen)
+            result->badFirstOpen = &badFirstOpen;
+        result->handsFree = dropRateOnInput && in.isNotEmpty();
+        result->rejectFormatRetry = rejectFormatRetry;
+        return result;
     }
 };
 void combinedAudioInputName(const std::filesystem::path &dir) {
@@ -60928,6 +61330,78 @@ void combinedAudioInputName(const std::filesystem::path &dir) {
               "DF-W51: Input Config saves under the displayed name and activates only channel two");
     }
 }
+void combinedDriverPreservesInputsAndConfig(const std::filesystem::path &dir) {
+    settings::AppSettings prefs(appdata::App::Daw, dir / "combined-use-config.json");
+    auto custom = settings::defaultChannelConfig(2, 2);
+    custom.monoInputs[0] = {1, true, "Vocal"};
+    custom.monoInputs[1] = {2, false, ""};
+    custom.stereoInputs[0] = {1, false, ""};
+    std::string why;
+    check(keepChannelConfig(prefs, "Interface", true, custom, why),
+          "combined driver: save custom Input Config under device name");
+    juce::AudioDeviceManager manager;
+    auto driver = std::make_unique<ListedAudioType>(juce::StringArray{"Interface"}, 0);
+    driver->outs = juce::StringArray{"Interface"};
+    driver->reportsInactiveInputs = true;
+    driver->combinedDevice = true;
+    manager.addAudioDeviceType(std::move(driver));
+    check(openAudioDevice(manager, audioStartupSetup(prefs), prefs, false).isEmpty(),
+          "combined driver: open interface without separate inputDeviceName");
+    auto *combined = dynamic_cast<ListedAudioType::Device *>(manager.getCurrentAudioDevice());
+    check(combined != nullptr && manager.getAudioDeviceSetup().inputDeviceName.isEmpty(),
+          "combined driver: setup.inputDeviceName is empty");
+    if (!combined) return;
+    combined->activeIns.setRange(0, 2, true);
+    const auto visible = readExternalAudioInputs(manager, prefs);
+    check(visible.size() == 1 && visible[0].label == "Vocal" && visible[0].channels == std::vector<std::uint32_t>{0},
+          "combined driver: readExternalAudioInputs resolves saved Input Config under device name");
+    check(useChannelConfig(manager, prefs).isEmpty(), "combined driver: useChannelConfig succeeds");
+    const auto *after = manager.getCurrentAudioDevice();
+    check(after != nullptr && manager.getAudioDeviceSetup().inputDeviceName == "Interface" &&
+              after->getActiveInputChannels().toInteger() == 1,
+          "combined driver: useChannelConfig binds the interface and preserves saved active inputs");
+    // Changing sample rate from an unnamed combined input must also keep the saved active inputs.
+    auto reset = manager.getAudioDeviceSetup();
+    reset.inputDeviceName.clear();
+    reset.inputChannels.clear();
+    check(manager.setAudioDeviceSetup(reset, true).isEmpty(),
+          "combined driver: return to unnamed combined input before rate change");
+    combined = dynamic_cast<ListedAudioType::Device *>(manager.getCurrentAudioDevice());
+    if (!combined) return;
+    combined->activeIns.setRange(0, 2, true);
+    AudioDevicePage page(manager, prefs);
+    AudioDevicePage::MicrophoneHooks hooks;
+    hooks.permission = [] { return AudioInputPermission::granted; };
+    page.setMicrophoneHooks(hooks);
+    juce::ComboBox *rateBox = nullptr;
+    for (auto *child : page.getChildren())
+        if (auto *box = dynamic_cast<juce::ComboBox *>(child); box && box->getTitle() == "In/Out Sample Rate")
+            rateBox = box;
+    check(rateBox != nullptr && rateBox->getItemText(1) == "44100",
+          "combined driver: locate Sample Rate chooser");
+    if (!rateBox) return;
+    rateBox->setSelectedId(2, juce::sendNotificationSync);
+    auto *afterRate = manager.getCurrentAudioDevice();
+    check(page.error().isEmpty() && afterRate != nullptr && afterRate->getCurrentSampleRate() == 44100. &&
+              afterRate->getActiveInputChannels().toInteger() == 1,
+          "combined driver: changing sample rate keeps saved active inputs instead of zeroing them");
+
+    check(manager.setAudioDeviceSetup(reset, true).isEmpty(), "SC-864: reset before checking No Device");
+    combined = dynamic_cast<ListedAudioType::Device *>(manager.getCurrentAudioDevice());
+    check(combined != nullptr, "SC-864: the combined device remains open");
+    if (!combined) return;
+    combined->activeIns.setRange(0, 2, true);
+    check(prefs.set("audio.inputDevice", kNoInputDevice, {}, why) &&
+              readExternalAudioInputs(manager, prefs).empty() && useChannelConfig(manager, prefs).isEmpty() &&
+              manager.getAudioDeviceSetup().inputDeviceName.isEmpty(),
+          "SC-864: explicit No Device hides even active unnamed inputs and prevents binding them");
+    check(prefs.set("audio.inputDevice", std::string{}, {}, why), "SC-864: allow the system input again");
+    hooks.permission = [] { return AudioInputPermission::denied; };
+    page.setMicrophoneHooks(hooks);
+    rateBox->setSelectedId(2, juce::sendNotificationSync);
+    check(manager.getAudioDeviceSetup().inputDeviceName.isEmpty(),
+          "SC-864: a rate change with denied permission cannot bind the combined input");
+}
 void releaseBackgroundAudio(const std::filesystem::path &dir) {
     settings::AppSettings store(appdata::App::Daw, dir / "background-audio.json");
     constexpr auto key = "audio.releaseDeviceInBackground";
@@ -60950,6 +61424,18 @@ void releaseBackgroundAudio(const std::filesystem::path &dir) {
           "SC-08: When Stopped releases on stop even if focus was already elsewhere");
     check(update(false, false).isEmpty() && !open() && update(false, true).isEmpty() && open(),
           "SC-08: When Stopped reopens for playback requested while still in the background");
+    check(update(false, false).isEmpty() && !open() &&
+              !audioPlaybackProblem(manager.getCurrentAudioDevice(), false, false).empty() &&
+              background.reopenForPlayback(manager, store, false).isEmpty() && open() &&
+              audioPlaybackProblem(manager.getCurrentAudioDevice(), false, false).empty() &&
+              audioPlaybackProblem(manager.getCurrentAudioDevice(), false, true).empty(),
+          "SC-08 / SC-871: playback and audition reopen a background-released device before checking availability");
+    check(store.set(key, "always", {}, why) && update(false, false).isEmpty() && !open() &&
+              background.reopenForPlayback(manager, store, false).isEmpty() && !open() && background.released &&
+              background.reopenForPlayback(manager, store, true).isEmpty() && open() &&
+              audioPlaybackProblem(manager.getCurrentAudioDevice(), false, false).empty() &&
+              store.set(key, "whenStopped", {}, why),
+          "SC-08 / SC-871: Always stays closed while unfocused and reopens immediately on foreground Play");
     check(update(false, false).isEmpty() && !open() && update(true, false).isEmpty() && open() &&
               manager.getAudioDeviceSetup() == before && listed->inputAttempts == 0,
           "SC-08: returning restores the same channels and format without opening the microphone");
@@ -61008,6 +61494,148 @@ void linuxBackendChooser(const std::filesystem::path &dir) {
     panel.restoreDefaults();
     check(audioStartupDriver(saved).empty(), "SC-393: Restore Defaults clears the backend and driver together");
 #endif
+}
+void noAudioDeviceGuardsAndOutputNoDevice(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "no-audio-device.adi", true, {}, error);
+    check(document != nullptr, "no-device: open project document");
+    if (!document) return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands,
+                          document->views(), document->sessionState(), "no-audio-device");
+    root.audioPlaybackUnavailable = [] { return audioPlaybackProblem(nullptr, false, false); };
+    auto &sel = root.arrangement.geometry.selection;
+    sel.start = 0;
+    sel.end = textproj::kPPQ;
+    sel.marked = true;
+    check(!root.command(AppCommands::PlayStop) && !document->mailbox().desiredPlaying() &&
+              document->mailbox().settled() && root.error().find("Settings > Audio") != std::string::npos,
+          "no-device: PlayStop refuses without queueing Play into the mailbox");
+    check(!root.command(AppCommands::ContinuePlay) && !document->mailbox().desiredPlaying() &&
+              document->mailbox().settled() && root.error().find("Settings > Audio") != std::string::npos,
+          "no-device: ContinuePlay refuses without queueing Continue");
+    check(!root.command(AppCommands::PlaySelection) && !document->mailbox().desiredPlaying() &&
+              document->mailbox().settled() && root.error().find("Settings > Audio") != std::string::npos,
+          "no-device: PlaySelection refuses without queueing selection playback");
+    check(!root.playFrom(0) && !document->mailbox().desiredPlaying() && document->mailbox().settled() &&
+              root.error().find("Settings > Audio") != std::string::npos,
+          "no-device: playFrom refuses without queueing playback");
+    document->release();
+
+    const auto prefsFile = dir / "output-no-device.json";
+    settings::AppSettings prefs(appdata::App::Daw, prefsFile);
+    juce::AudioDeviceManager manager;
+    manager.addAudioDeviceType(std::make_unique<ListedAudioType>(juce::StringArray{"Mic"}, 0));
+    check(openAudioDevice(manager, audioStartupSetup(prefs), prefs, false).isEmpty() &&
+              manager.getCurrentAudioDevice() != nullptr,
+          "no-device: open initial Speakers output");
+    AudioDevicePage page(manager, prefs);
+    juce::ComboBox *outputBox = nullptr;
+    for (auto *child : page.getChildren())
+        if (auto *box = dynamic_cast<juce::ComboBox *>(child); box && box->getTitle() == "Audio Output Device")
+            outputBox = box;
+    check(outputBox != nullptr, "no-device: locate Audio Output Device chooser");
+    if (!outputBox) return;
+    outputBox->setSelectedId(1, juce::sendNotificationSync);
+    check(manager.getCurrentAudioDevice() == nullptr && prefs.get("audio.outputDevice") == "No Device",
+          "no-device: selecting No Device closes output and stores kNoOutputDevice");
+    settings::AppSettings reloaded(appdata::App::Daw, prefsFile);
+    check(reloaded.get("audio.outputDevice") == "No Device",
+          "no-device: kNoOutputDevice is saved to disk even when no device stays open");
+    check(openAudioDevice(manager, audioStartupSetup(reloaded), reloaded, false).isEmpty() &&
+              manager.getCurrentAudioDevice() == nullptr,
+          "no-device: next launch keeps Audio Output Device closed instead of reopening Speakers");
+    // Replugging an explicit input while Output is No Device must not keep a fallback output open.
+    settings::AppSettings fallbackPrefs(appdata::App::Daw, dir / "output-no-device-fallback.json");
+    check(openAudioDevice(manager, audioStartupSetup(fallbackPrefs), fallbackPrefs, false).isEmpty() &&
+              manager.getAudioDeviceSetup().outputDeviceName == "Speakers",
+          "no-device: simulate fallback Speakers open before input returns");
+    check(reopenReturnedAudioDevice(manager, reloaded, {}, "Mic", true).isEmpty(),
+          "no-device: returning input reopens cleanly with Output set to No Device");
+    const auto *inputOnly = manager.getCurrentAudioDevice();
+    check(inputOnly != nullptr && manager.getAudioDeviceSetup().outputDeviceName.isEmpty() &&
+              manager.getAudioDeviceSetup().inputDeviceName == "Mic" &&
+              inputOnly->getActiveOutputChannels().isZero() && !inputOnly->getActiveInputChannels().isZero(),
+          "no-device: returning input keeps Output closed instead of keeping fallback Speakers");
+    {
+        juce::AudioDeviceManager::AudioDeviceSetup forPreview;
+        forPreview.inputDeviceName = "Mic";
+        forPreview.sampleRate = 48000.;
+        forPreview.bufferSize = 256;
+        check(manager.initialise(2, 0, nullptr, false, {}, &forPreview).isEmpty() &&
+                  manager.getCurrentAudioDevice() && manager.getCurrentAudioDevice()->getActiveOutputChannels().isZero(),
+              "SC-871: preview fixture has a running input and no active outputs");
+        engine::SamplePreview preview;
+        check(audioPlaybackProblem(manager.getCurrentAudioDevice(), false, false).empty() &&
+                  !audioPlaybackProblem(manager.getCurrentAudioDevice(), true, false).empty(),
+              "SC-871: input only can clock playback while the engine is on");
+        if (audioPlaybackProblem(manager.getCurrentAudioDevice(), false, true).empty())
+            preview.play(dir / "silent-audition.wav");
+        check(preview.status().phase == engine::SamplePreview::Phase::Idle,
+              "SC-871: a device with no active outputs leaves sample preview idle");
+    }
+    // A failed attempt to close only the output must leave the working choice saved.
+    {
+        settings::AppSettings prior(appdata::App::Daw, dir / "refused-no-output.json");
+        std::string reason;
+        check(prior.set("audio.outputDevice", "Speakers", {}, reason) &&
+                  prior.set("audio.inputDevice", "Mic", {}, reason) && prior.save(reason),
+              "SC-871: save both devices before trying to close just the output");
+        juce::AudioDeviceManager duplex;
+        auto fake = std::make_unique<ListedAudioType>(juce::StringArray{"Mic"}, 0);
+        auto *const backend = fake.get();
+        duplex.addAudioDeviceType(std::move(fake));
+        check(openAudioDevice(duplex, audioStartupSetup(prior), prior, true).isEmpty() &&
+                  duplex.getAudioDeviceSetup().inputDeviceName == "Mic",
+              "SC-871: open both sides before the refused change");
+        AudioDevicePage chooser(duplex, prior);
+        AudioDevicePage::MicrophoneHooks hooks;
+        hooks.permission = [] { return AudioInputPermission::granted; };
+        chooser.setMicrophoneHooks(hooks);
+        backend->refused = true;
+        juce::ComboBox *outputs = nullptr;
+        for (auto *child : chooser.getChildren())
+            if (auto *box = dynamic_cast<juce::ComboBox *>(child); box && box->getTitle() == "Audio Output Device")
+                outputs = box;
+        if (outputs) outputs->setSelectedId(1, juce::sendNotificationSync);
+        settings::AppSettings kept(appdata::App::Daw, dir / "refused-no-output.json");
+        check(outputs && chooser.error().isNotEmpty() && prior.get("audio.outputDevice") == "Speakers" &&
+                  kept.get("audio.outputDevice") == "Speakers",
+              "SC-871: if input-only open fails, the output setting survives in memory and on disk");
+    }
+    const auto openMicAlone = [&](bool missingOutput, bool rejectRetry, bool handsFree) {
+        settings::AppSettings micPrefs(appdata::App::Daw, dir / "mic-only.json");
+        std::string reason;
+        check(micPrefs.set("audio.outputDevice", missingOutput ? "Speakers" : "No Device", {}, reason) &&
+                  micPrefs.set("audio.inputDevice", "Mic", {}, reason) &&
+                  micPrefs.set("audio.sampleRate", 48000, {}, reason) &&
+                  micPrefs.set("audio.bufferSize", 512, {}, reason),
+              "SC-871: configure microphone with a closed or unavailable output");
+        juce::AudioDeviceManager mic;
+        auto fake = std::make_unique<ListedAudioType>(juce::StringArray{"Mic"}, 0, false, missingOutput);
+        fake->badFirstOpen = !handsFree;
+        fake->rejectFormatRetry = rejectRetry;
+        fake->dropRateOnInput = handsFree;
+        mic.addAudioDeviceType(std::move(fake));
+        const auto why = openAudioDevice(mic, audioStartupSetup(micPrefs), micPrefs, true);
+        const auto *current = mic.getCurrentAudioDevice();
+        if (handsFree || rejectRetry) {
+            check(why.isNotEmpty() && current == nullptr && !why.contains("is open."),
+                  missingOutput ? "SC-871: close an unplayable fallback input"
+                                : "SC-871: close an unplayable input even when Output is No Device");
+        } else {
+            const auto actual = mic.getAudioDeviceSetup();
+            check(current && current->getActiveOutputChannels().isZero() &&
+                      !current->getActiveInputChannels().isZero() && actual.sampleRate == 44100. &&
+                      actual.bufferSize == 512 && why.isNotEmpty() == missingOutput,
+                  missingOutput ? "SC-871: a fallback microphone negotiates a usable format"
+                                : "SC-871: No Device on output negotiates a usable input-only format");
+        }
+    };
+    for (const bool missing : {false, true}) {
+        openMicAlone(missing, false, false);
+        openMicAlone(missing, true, false);
+        openMicAlone(missing, false, true);
+    }
 }
 // The first launch follows the device's rate and waits to open a microphone until recording needs it.
 void firstRunAudioInput(const std::filesystem::path &dir) {
@@ -61137,6 +61765,32 @@ void firstRunAudioInput(const std::filesystem::path &dir) {
               "recording after permission uses the saved microphone rather than the system default");
     }
 }
+void savedRateNegotiationAndInputFormatGuard(const std::filesystem::path &dir) {
+    settings::AppSettings prefs(appdata::App::Daw, dir / "saved-rate-headset.json");
+    std::string why;
+    check(prefs.set("audio.sampleRate", 48000, {}, why) && prefs.set("audio.bufferSize", 512, {}, why),
+          "SC-381: save sampleRate and bufferSize as on second launch");
+    juce::AudioDeviceManager manager;
+    auto type = std::make_unique<ListedAudioType>(juce::StringArray{"Headset Mic"}, 0);
+    type->outs = juce::StringArray{"Headset Stereo"};
+    auto *const driver = type.get();
+    driver->badFirstOpen = true;
+    manager.addAudioDeviceType(std::move(type));
+    check(openAudioDevice(manager, audioStartupSetup(prefs), prefs, false).isEmpty() &&
+              manager.getAudioDeviceSetup().sampleRate == 44100. &&
+              manager.getAudioDeviceSetup().bufferSize == 512,
+          "SC-381: openAudioDevice still negotiates a playable rate and buffer after audio.sampleRate is saved");
+    driver->badFirstOpen = false;
+    driver->dropRateOnInput = true;
+    check(openAudioDevice(manager, audioStartupSetup(prefs), prefs, false).isEmpty() &&
+              manager.getAudioDeviceSetup().sampleRate == 48000.,
+          "SC-381: open headset output-only at 48 kHz before pressing Record");
+    const auto recErr = openRecordingInput(manager, prefs);
+    check(recErr.contains("16000 Hz") && recErr.contains("Settings > Audio") &&
+              manager.getAudioDeviceSetup().inputDeviceName.isEmpty() &&
+              manager.getAudioDeviceSetup().sampleRate == 48000.,
+          "SC-381: openRecordingInput refuses a 16 kHz hands-free drop and rolls back to 48 kHz output");
+}
 // SC-375 and the walk's A35: when the output cannot be opened at launch (unplugged, or held by another
 // program), the box names the device and the cause, and a free input is not dropped with it; a device
 // chosen afterwards in Settings then plays at once, which the application makes sure of by attaching its
@@ -61196,6 +61850,93 @@ void playbackProblemNotices(AppCommands &commands, const std::filesystem::path &
               !root.devices.hasPlaybackProblem(21) && root.status.audioSettings.isVisible(),
           "when playback problems clear, their marks and action go away and Audio Settings remains available");
 }
+void replugRestoresSavedFormatAndChannels(const std::filesystem::path &dir) {
+    settings::AppSettings store(appdata::App::Daw, dir / "replug-return.json");
+    std::string why;
+    check(store.set("audio.outputDevice", "Interface", {}, why) &&
+              store.set("audio.inputDevice", "Interface", {}, why) &&
+              store.set("audio.sampleRate", 44100, {}, why) &&
+              store.set("audio.bufferSize", 256, {}, why),
+          "SC-378: save interface rate and buffer");
+    juce::AudioDeviceManager manager;
+    auto driver = std::make_unique<ListedAudioType>(juce::StringArray{"Interface", "USB Mic"}, 0);
+    auto *const fakeDriver = driver.get();
+    driver->outs = juce::StringArray{"Speakers", "Interface"};
+    manager.addAudioDeviceType(std::move(driver));
+    // Fallback Speakers opened output-only at 48 kHz / 512 samples with inputChannels cleared by useChannelConfig.
+    juce::AudioDeviceManager::AudioDeviceSetup fallback;
+    fallback.outputDeviceName = "Speakers";
+    fallback.sampleRate = 48000.;
+    fallback.bufferSize = 512;
+    check(openAudioDevice(manager, fallback, store, false).isEmpty() &&
+              manager.getAudioDeviceSetup().inputChannels.isZero(),
+          "SC-378: fallback Speakers opens output-only with cleared input channel mask");
+    check(reopenReturnedAudioDevice(manager, store, "Interface", "Interface", true).isEmpty(),
+          "SC-378: returning interface reopens cleanly");
+    const auto restored = manager.getAudioDeviceSetup();
+    const auto *device = manager.getCurrentAudioDevice();
+    check(restored.outputDeviceName == "Interface" && restored.inputDeviceName == "Interface" &&
+              restored.sampleRate == 44100. && restored.bufferSize == 256 && device != nullptr &&
+              device->getActiveInputChannels().countNumberOfSetBits() == 2 &&
+              device->getActiveOutputChannels().countNumberOfSetBits() == 2,
+          "SC-378: returning interface restores saved rate, buffer, input and output channels");
+    // If only an explicit input returns while output is the system default (empty), keep the working output open.
+    check(openAudioDevice(manager, fallback, store, false).isEmpty(),
+          "SC-378: reopen Speakers before input-only return");
+    check(reopenReturnedAudioDevice(manager, store, {}, "USB Mic", true).isEmpty(),
+          "SC-378: returning input with empty chosenOutput reopens cleanly");
+    const auto inputBack = manager.getAudioDeviceSetup();
+    const auto *afterInput = manager.getCurrentAudioDevice();
+    check(inputBack.outputDeviceName == "Speakers" && inputBack.inputDeviceName == "USB Mic" &&
+              afterInput != nullptr && afterInput->getActiveOutputChannels().countNumberOfSetBits() == 2 &&
+              afterInput->getActiveInputChannels().countNumberOfSetBits() == 2,
+          "SC-378: returning input preserves the working system output instead of silencing it");
+    // With no saved sampleRate and an open default recording input, returning output uses native rate
+    // instead of keeping the fallback rate and preserves the active default input.
+    settings::AppSettings unsavedRate(appdata::App::Daw, dir / "replug-unsaved-rate.json");
+    check(unsavedRate.set("audio.outputDevice", "Interface", {}, why),
+          "SC-378: configure explicit output with unset rate and system-default input");
+    juce::AudioDeviceManager::AudioDeviceSetup withMic = fallback;
+    withMic.inputDeviceName = "USB Mic";
+    withMic.sampleRate = 44100.;
+    check(openAudioDevice(manager, withMic, unsavedRate, true).isEmpty(),
+          "SC-378: open fallback output with active system recording mic at 44.1 kHz");
+    check(reopenReturnedAudioDevice(manager, unsavedRate, "Interface", {}, true).isEmpty(),
+          "SC-378: returning output reopens cleanly without saved rate");
+    const auto nativeBack = manager.getAudioDeviceSetup();
+    check(nativeBack.outputDeviceName == "Interface" && nativeBack.inputDeviceName == "USB Mic" &&
+              nativeBack.sampleRate == 48000.,
+          "SC-378: unset saved rate resets to the returning device's native rate and keeps active default input");
+
+    manager.closeAudioDevice();
+    check(!manager.getCurrentAudioDevice(), "SC-863: unplug with no fallback leaves no device open");
+    check(reopenReturnedAudioDevice(manager, store, "Interface", "Interface", true).isEmpty() &&
+              manager.getCurrentAudioDevice() && manager.getAudioDeviceSetup().sampleRate == 44100. &&
+              manager.getAudioDeviceSetup().bufferSize == 256 &&
+              manager.getCurrentAudioDevice()->getActiveInputChannels().countNumberOfSetBits() == 2 &&
+              manager.getCurrentAudioDevice()->getActiveOutputChannels().countNumberOfSetBits() == 2,
+          "SC-863: a returning device restores the saved format and both sides with no fallback");
+    check(reopenReturnedAudioDevice(manager, store, "Interface", {}, false).isEmpty() &&
+              manager.getCurrentAudioDevice() && manager.getAudioDeviceSetup().inputDeviceName.isEmpty() &&
+              manager.getCurrentAudioDevice()->getActiveInputChannels().isZero(),
+          "SC-863: returning playback does not reopen the input without microphone permission");
+    // A returning device that only offers an unplayable 16 kHz hands-free format must restore
+    // the working fallback output and suppress repeated Return retries until it disappears.
+    fakeDriver->dropRateOnInput = true;
+    check(openAudioDevice(manager, fallback, store, false).isEmpty() &&
+              manager.getAudioDeviceSetup().outputDeviceName == "Speakers",
+          "SC-863: fallback Speakers is running before unplayable return");
+    check(reopenReturnedAudioDevice(manager, store, "Interface", "Interface", true).isNotEmpty() &&
+              manager.getCurrentAudioDevice() != nullptr &&
+              manager.getAudioDeviceSetup().outputDeviceName == "Speakers",
+          "SC-863: a failed return restores the running fallback output instead of leaving silence");
+    ReturnedDeviceGuard guard;
+    check(!guard.blocked("Interface", "Interface"), "SC-863: guard allows first return attempt");
+    guard.noteFailure("Interface", "Interface");
+    check(guard.blocked("Interface", "Interface"), "SC-863: guard suppresses repeat return loop after failure");
+    guard.clear();
+    check(!guard.blocked("Interface", "Interface"), "SC-863: clearing on unplug allows next replug attempt");
+}
 void heldOutputKeepsInput(const std::filesystem::path &dir) {
     settings::AppSettings fresh(appdata::App::Daw, dir / "held-output-audio.json");
     juce::AudioDeviceManager manager;
@@ -61215,6 +61956,45 @@ void heldOutputKeepsInput(const std::filesystem::path &dir) {
               device->getActiveInputChannels().countNumberOfSetBits() == 2,
           "the free input is open, inputs 1/2 on, though the output is not");
     check(why.contains("Settings"), "and it says where to choose another output");
+}
+void failedOrNoOpAudioEditDoesNotArmUserChoice(const std::filesystem::path &dir) {
+    settings::AppSettings prefs(appdata::App::Daw, dir / "audio-user-choice.json");
+    juce::AudioDeviceManager manager;
+    auto driver = std::make_unique<ListedAudioType>(juce::StringArray{"Mic"}, 0);
+    auto *const type = driver.get();
+    type->outs = juce::StringArray{"Interface", "Busy Output", "Speakers"};
+    type->unavailableOutput = "Busy Output";
+    manager.addAudioDeviceType(std::move(driver));
+    check(openAudioDevice(manager, audioStartupSetup(prefs), prefs, false).isEmpty(),
+          "SC-378: open initial interface");
+    AudioDevicePage page(manager, prefs);
+    bool lastApplied = false, lastDeviceChanged = false;
+    int calls = 0;
+    page.onSetupChanged = [&](bool applied, bool deviceChanged) {
+        lastApplied = applied;
+        lastDeviceChanged = deviceChanged;
+        ++calls;
+    };
+    juce::ComboBox *output = nullptr;
+    for (auto *child : page.getChildren())
+        if (auto *box = dynamic_cast<juce::ComboBox *>(child); box && box->getTitle() == "Audio Output Device")
+            output = box;
+    check(output != nullptr, "SC-378: locate Audio Output Device chooser");
+    if (!output) return;
+    // Selecting a held output fails: must not arm deviceChanged.
+    check(output->getItemText(2) == "Busy Output" && output->getItemText(3) == "Speakers",
+          "SC-378: output chooser lists the expected test devices");
+    output->setSelectedId(3, juce::sendNotificationSync);
+    check(calls == 1 && !lastApplied && !lastDeviceChanged && page.error().isNotEmpty(),
+          "SC-866: a refused output choice leaves the next automatic change alone");
+    // Selecting a valid different output succeeds and arms deviceChanged.
+    output->setSelectedId(4, juce::sendNotificationSync);
+    check(calls == 2 && lastApplied && lastDeviceChanged && page.error().isEmpty(),
+          "SC-378: a real output change reports both applied and deviceChanged");
+    const auto before = manager.getAudioDeviceSetup();
+    output->onChange();
+    check(calls == 3 && lastApplied && !lastDeviceChanged && manager.getAudioDeviceSetup() == before,
+          "SC-866: applying the same output does not mark the next hotplug as a user choice");
 }
 void deviceOutputGrantPublication() {
     struct Processor final : engine::BlockProcessor {
@@ -61243,12 +62023,28 @@ void deviceOutputGrantPublication() {
     bridge.audioDeviceIOCallbackWithContext(nullptr, 0, nullptr, 4, 1, {});
     check(processor.rendered.enabled == sparseGrant.enabled && processor.rendered.trackStereoPairs == 0,
           "SC-628: a restarted driver keeps track pairs silent until Output Config is published");
-    bridge.setTrackStereoPairs(1u << 6);
-    bridge.setMonoOutputs(0b1100);
+    check(bridge.takeOutputConfigNeeded() && !bridge.takeOutputConfigNeeded(),
+          "SC-861: each fresh grant requests Output Config once");
+    const auto applyOutputs = [&] {
+        bridge.setTrackStereoPairs(1u << 6);
+        bridge.setMonoOutputs(0b1100);
+    };
+    applyOutputs();
     bridge.audioDeviceIOCallbackWithContext(nullptr, 0, nullptr, 4, 1, {});
     check(processor.rendered == engine::OutputChannelMap{0b11001100, 1u << 6, 0b1100} &&
               bridge.configuredOutputs() == processor.rendered,
           "SC-628: Output Config can split 3/4 without disabling either physical channel");
+    // Poll the owner after a live driver restart with no device-list notification.
+    bridge.audioDeviceAboutToStart(&driver);
+    check(bridge.configuredOutputs() && bridge.configuredOutputs()->trackStereoPairs == 0 &&
+              bridge.configuredOutputs()->monoOutputs == 0,
+          "SC-628: a restart cannot inherit another device's channel choices");
+    if (bridge.takeOutputConfigNeeded())
+        applyOutputs();
+    (void)bridge.takeDeviceProblem();
+    bridge.audioDeviceIOCallbackWithContext(nullptr, 0, nullptr, 4, 1, {});
+    check(processor.rendered == engine::OutputChannelMap{0b11001100, 1u << 6, 0b1100},
+          "SC-861: after the owner polls a live restart, stereo 7/8 and mono 3 and 4 sound again");
     configure({});
     check(duringPrepare == sparseGrant && bridge.physicalOutputChannels() == engine::OutputChannelMap{0},
           "restarting keeps the previous complete grant until the new grant is ready, including an empty grant");
@@ -61259,6 +62055,7 @@ void deviceOutputGrantPublication() {
           "the complete grant preserves all 64 output bits");
     bridge.audioDeviceStopped();
     check(!bridge.physicalOutputChannels(), "a stopped device has no output grant");
+    check(!bridge.takeOutputConfigNeeded(), "SC-861: stopping cancels a pending output refresh");
 }
 void missingCueOutputStatus(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
@@ -62361,13 +63158,16 @@ int main(int argc, char **argv) {
         runFixture("transport", "releaseBackgroundAudio", [&] { releaseBackgroundAudio(temp.path()); });
         runFixture("transport", "linuxBackendChooser", [&] { linuxBackendChooser(temp.path()); });
         runFixture("transport", "firstRunAudioInput", [&] { firstRunAudioInput(temp.path()); });
+        runFixture("transport", "savedRateNegotiationAndInputFormatGuard", [&] { savedRateNegotiationAndInputFormatGuard(temp.path()); });
         runFixture("transport", "playbackProblemNotices", [&] { playbackProblemNotices(commands, temp.path()); });
+        runFixture("transport", "noAudioDeviceGuardsAndOutputNoDevice", [&] { noAudioDeviceGuardsAndOutputNoDevice(commands, temp.path()); });
         runFixture("transport", "arrangementRulerAndGrid", [&] { arrangementRulerAndGrid(commands, temp.path()); });
         runFixture("transport", "keyboardTimelineZoom", [&] { keyboardTimelineZoom(commands, temp.path()); });
         runFixture("transport", "sharedValueSlider", [&] { sharedValueSlider(temp.path()); });
         runFixture("transport", "classicScopeValueControl", [&] { classicScopeValueControl(commands); });
         runFixture("transport", "arrangementRulerNavigation", [&] { arrangementRulerNavigation(temp.path()); });
         runFixture("transport", "arrangementScrollZoomPersistBudget", [&] { arrangementScrollZoomPersistBudget(temp.path()); });
+        runFixture("transport", "replugRestoresSavedFormatAndChannels", [&] { replugRestoresSavedFormatAndChannels(temp.path()); });
         runFixture("transport", "heldOutputKeepsInput", [&] { heldOutputKeepsInput(temp.path()); });
         runFixture("transport", "deviceOutputGrantPublication", deviceOutputGrantPublication);
         runFixture("transport", "missingCueOutputStatus", [&] { missingCueOutputStatus(commands, temp.path()); });
@@ -62375,6 +63175,7 @@ int main(int argc, char **argv) {
         runFixture("transport", "controlBarAdjustments", [&] { controlBarAdjustments(commands, temp.path()); });
         runFixture("transport", "lateBlockInfo", [&] { lateBlockInfo(temp.path()); });
         runFixture("transport", "controlBarFeedback", [&] { controlBarFeedback(temp.path()); });
+        runFixture("transport", "failedOrNoOpAudioEditDoesNotArmUserChoice", [&] { failedOrNoOpAudioEditDoesNotArmUserChoice(temp.path()); });
         runFixture("transport", "selectedTrackScrollsIntoView", [&] { selectedTrackScrollsIntoView(commands, temp.path()); });
         runFixture("transport", "anchoredTrackResize", [&] { anchoredTrackResize(commands, temp.path()); });
         runFixture("transport", "newerProjectCommands", [&] { newerProjectCommands(commands, temp.path()); });
@@ -62582,6 +63383,7 @@ int main(int argc, char **argv) {
         runFixture("settings", "agentSettingsAvailability", [&] { agentSettingsAvailability(temp.path()); });
         runFixture("settings", "settingsAvailabilityAndTestTone", [&] { settingsAvailabilityAndTestTone(temp.path()); });
         runFixture("settings", "combinedAudioInputName", [&] { combinedAudioInputName(temp.path()); });
+        runFixture("settings", "combinedDriverPreservesInputsAndConfig", [&] { combinedDriverPreservesInputsAndConfig(temp.path()); });
         runFixture("settings", "settingsPluginScan", [&] { settingsPluginScan(temp.path()); });
         runFixture("settings", "undoHistoryWindow", [&] { undoHistoryWindow(commands, temp.path()); });
         runFixture("settings", "undoHistoryKeptRedo", undoHistoryKeptRedo);
@@ -66406,15 +67208,39 @@ int main(int argc, char **argv) {
         table.rebuild();
         check(table.rows()[0]->switches[0]->getToggleState() != midiPortDefault("track"), "the table shows what is kept");
         {
-            // SC-405: every switch does something, or is not a switch.
+            // SC-405 / SC-59: every switch does something, or is not a switch.
             const auto &in = table.rows()[0]->switches, &out = table.rows()[1]->switches;
-            check(in[0]->isEnabled() && in[3]->isEnabled() && !in[1]->isEnabled() && !in[2]->isEnabled() &&
-                      in[1]->getTooltip().contains("sync") && in[2]->getTooltip().contains("Remote"),
-                  "an input's Track and MPE are switches; Sync and Remote, read by nothing yet, are dimmed and say why");
+            check(in[0]->isEnabled() && in[2]->isEnabled() && in[3]->isEnabled() && !in[1]->isEnabled() &&
+                      in[1]->getTooltip().contains("sync"),
+                  "an input's Track, Remote (SC-59) and MPE are switches; Sync is dimmed and says why");
             check(out[0]->isEnabled() && !out[1]->isEnabled() && !out[2]->isEnabled() && !out[3]->isEnabled() &&
                       out[1]->getTooltip().contains("sync") && out[2]->getTooltip().contains("Remote") &&
                       out[3]->getTooltip().contains("input"),
                   "an output's Track switch enables hardware routing; Sync, Remote and MPE are dimmed and say why");
+            posted.clear();
+            auto &remote = *in[2];
+            if (remote.isEnabled()) {
+                remote.setToggleState(true, juce::dontSendNotification);
+                remote.onClick();
+            }
+            for (auto &job : posted)
+                job();
+            check(midiPortSwitches(settings.get("midi.ports"), "in:port-1").remote &&
+                      portHost.ports()[0].switches.remote && table.error().empty(),
+                  "SC-862: clicking Remote on a MIDI input enables it in settings and on the port host");
+            table.rebuild();
+            auto &again = *table.rows()[0]->switches[2];
+            check(again.getToggleState() && !table.rows()[1]->switches[2]->getToggleState(),
+                  "SC-862: the rebuilt table keeps Remote on the input alone");
+            posted.clear();
+            if (again.isEnabled()) {
+                again.setToggleState(false, juce::dontSendNotification);
+                again.onClick();
+            }
+            for (auto &job : posted)
+                job();
+            check(!portHost.ports()[0].switches.remote && changes == 3 && table.error().empty(),
+                  "SC-862: switching Remote back off reaches the input without changing the output");
         }
         check(settings.get("midi.ports")["in:port-1"].value("name", std::string()) == "Keystation 61",
               "the record keeps the port's name (N61)");
@@ -66451,6 +67277,22 @@ int main(int argc, char **argv) {
         portHost.refresh();
         check(writes == 1, "a record that agrees is not written again");
         check(settings.set("midi.ports", settings::Value::object(), {}, refused), "the records cleared again");
+    }
+    {
+        // A different MIDI device arriving at a reused identifier must not inherit the old device's switches.
+        std::string refused;
+        auto displaced = settings::Value::object();
+        displaced["in:shared"] = {{"track", true}, {"mpe", true}, {"remote", true}, {"name", "MIDI Keyboard"}};
+        check(settings.set("midi.ports", displaced, {}, refused), "seed displaced keyboard record");
+        MidiPortHost::Port pads;
+        pads.id = "in:shared";
+        pads.name = "Pad Controller";
+        pads.input = true;
+        MidiPortHost portHost([&settings] { return settings.get("midi.ports"); }, {pads});
+        check(portHost.ports().size() == 1 && !portHost.ports()[0].switches.track &&
+                  !portHost.ports()[0].switches.mpe && !portHost.ports()[0].switches.remote,
+              "MidiPortHost does not apply a displaced device's switches to a different device on the same id");
+        check(settings.set("midi.ports", settings::Value::object(), {}, refused), "clear displaced test record");
     }
     {
         // SC-52: the saved keyboard is still connected when a second one of the same model arrives.
