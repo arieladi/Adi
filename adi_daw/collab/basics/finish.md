@@ -3990,3 +3990,11 @@ CLAIMED SC-1733, recorder, 2026-12-31 · Preserve the unnamed song on close afte
 CLAIMED SC-1734, recorder, 2026-12-31 · Deferred recovery respects later user snapshots. Plan +30 / -3.
 CLAIMED SC-1735, recorder, 2026-12-31 · Reject impossible high halves in narrow file identities. Plan +25 / -2.
 CLAIMED SC-1736, recorder, 2026-12-31 · Check the first Save lease after history reload and repair if reproduced. Plan +40 / -4.
+
+## Arrangement automation editing · Codex Pro inspector · 2026-12-31
+
+SC-772 · automationMode, automationBreakpointModifiers, automationBreakpointDrags, automationCurveGestures and automationShiftStretch. One click splits a curve without changing it. Shift-click selects the segment. Dragging moves time and value. A stroke can switch between steps and freehand, with Shift at 1/25. Neighbor snap works without the grid. Shift-stretch on the left moves earlier points. A selection can flatten fully and Edit Value moves selected points together. Ctrl+Delete clears the displayed envelope. Plan 165 source and 190 test lines, final +167/−75 source, +130/−8 tests and one changed shortcut line in each of three PC references.
+
+For win: codex/sc772-automation-editing at c2791cd49 is ready against 1d85573d6. The tests alone on 5c6c44566 gave 12 failures. After repair on cc6430eb2 the three PC shortcut references failed. Each generated map matched after adding just the new Delete Automation chord. On the final commit all 207 focused checks passed. Inspected eight pictures including the split curve, drag preview and result, Shift-stretch and flattened selection.
+
+Windows with warnings as errors passed six validators, the full core run (444 listed, optional FFmpeg skipped), all 18 window cases, 24 additional GUI targets, four export and four plug-in tests. The focused run printed the harness probe and two 32-byte debug allocations. Mac with warnings as errors passed 48 tests covering the window suites and automation on cc6430eb2. Only the three PC references changed after that run. GCC not run.
