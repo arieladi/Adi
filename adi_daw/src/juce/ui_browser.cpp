@@ -1675,8 +1675,16 @@ void BrowserPanel::refill(int selectRow, bool keepListPosition) {
 }
 void BrowserPanel::enableGrooves() {
     const auto after = std::ranges::find(sidebar_, Samples, &Entry::glyph);
-    if (after != sidebar_.end() && std::ranges::find(sidebar_, Grooves, &Entry::glyph) == sidebar_.end())
-        sidebar_.insert(after + 1, Entry{"Grooves", Grooves});
+    if (after == sidebar_.end() || std::ranges::find(sidebar_, Grooves, &Entry::glyph) != sidebar_.end())
+        return;
+    // SC-762: Grooves belongs to Categories. Library scans replace only the Places below it.
+    Entry entry{"Grooves", Grooves};
+    entry.section = after->section;
+    entry.factoryName = entry.name;
+    const auto at = sidebar_.insert(after + 1, std::move(entry));
+    ++baseEntries_;
+    if (selected_ >= at - sidebar_.begin())
+        ++selected_;
 }
 void BrowserPanel::showGrooves() {
     const auto found = std::ranges::find(sidebar_, Grooves, &Entry::glyph);
