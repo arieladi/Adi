@@ -13,9 +13,11 @@
 
 #include "temp_directory.hpp"
 #include "older_minor_fixture.hpp"
+#include "wait_for_event.hpp"
 #include "midi_destinations_fixture.hpp"
 #include "chain_mix_fixture.hpp"
 
+#include "adi/engine/audio_recording.hpp"
 #include "adi/engine/midi_hardware.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/engine/session.hpp"
@@ -37,7 +39,9 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -79,6 +83,8 @@ public:
     [[nodiscard]] std::int64_t tailSamples() const noexcept override { return 0; }
 
     void prepare(double sampleRate, std::int32_t maxFrames) override {
+        if (std::exchange(failNextPrepare, false))
+            throw std::runtime_error("transient prepare failure");
         ++prepares;
         lastRate = sampleRate;
         lastFrames = maxFrames;
@@ -139,6 +145,7 @@ public:
     std::map<std::string, double> values;
     std::vector<engine::RouteChoice> routes;
     bool acceptRoutes = true;
+    bool failNextPrepare = false;
     bool wantsClock = false, sawPlaying = false, sawRecording = false; // SC-333
 
 private:
@@ -404,6 +411,148 @@ void testRateChangeKeepsThePlace() {
     eqi(s.transport().position(), std::llround(4.01 * 96000.0), "a block size change alone moves nothing");
     s.prepare(48000.0, 256);
     eqi(s.transport().position(), std::llround(4.01 * 48000.0), "and back down, still 4.01 s");
+}
+
+void testUnsupportedFormatSilencesAndPreservesState() {
+    const adi::test::TempDirectory scratch("session", "unsupported-rate");
+    section("unsupported hardware rate silences playback, preserves state, and settles recording");
+    auto store = makeProject(scratch.path() / "p.adi");
+    if (!store) return;
+    Loader loader;
+    ToneNode tone(0.5f);
+    Session s;
+    s.setSourcesFor([&](std::int64_t id) {
+        return id == 1 ? std::vector<Node*>{&tone} : std::vector<Node*>{};
+    });
+    SessionSpec spec;
+    spec.sampleRate = 48000.0;
+    spec.maxFrames = 512;
+    check(s.load(*store, loader.fn(), spec), "load: " + s.error());
+    const auto origin = static_cast<std::int64_t>(4.0 * 48000.0);
+    s.transport().locate(origin);
+    s.transport().play();
+    {
+        Out o(512);
+        AudioIo io = makeIo(o, 512);
+        s.process(io);
+        check(o.first() == 0.25f, "plays normally at 48 kHz before switching to an unsupported rate");
+    }
+    const auto beforeSwitch = s.transport().position();
+    // Switching to 16 kHz / 512 samples must silence output rather than playing the 48 kHz graph
+    // at one-third speed, and must keep spec_ and transport_.position() at their last valid rate.
+    s.prepare(16000.0, 512);
+    check(s.spec().sampleRate == 48000.0 && s.transport().position() == beforeSwitch,
+          "refused 16 kHz prepare preserves the last working format and position");
+    {
+        Out o(512);
+        std::fill(o.l.begin(), o.l.end(), 1.0f);
+        std::fill(o.r.begin(), o.r.end(), 1.0f);
+        AudioIo io = makeIo(o, 512);
+        s.process(io);
+        check(o.first() == 0.0f && o.last() == 0.0f && s.transport().position() == beforeSwitch,
+              "callbacks at 16 kHz write silence and do not advance transport on the stale 48 kHz graph");
+    }
+    // Repeating the same refused rate must not turn live again via the same-format shortcut.
+    s.prepare(16000.0, 512);
+    s.processDropout(512, 128);
+    eqi(s.transport().position(), beforeSwitch, "a repeated refusal cannot advance the clock through a dropout");
+    // An edit can publish another graph before the device recovers.
+    (void)s.rebuild();
+    Out muted(128);
+    s.process(makeIo(muted, 128));
+    check(muted.first() == 0.0f && muted.r.back() == 0.0f && s.transport().position() == beforeSwitch,
+          "an owner rebuild while the driver still has a refused rate cannot unmute the old format");
+    // Returning to a supported rate restores audio and scales time from the preserved 48 kHz position.
+    s.prepare(96000.0, 512);
+    check(s.spec().sampleRate == 96000.0,
+          "recovering to 96 kHz rebuilds and resumes live playback");
+    eqi(s.transport().position(), beforeSwitch * 2, "recovery scales the preserved 48 kHz position cleanly to 96 kHz");
+    {
+        Out o(512);
+        AudioIo io = makeIo(o, 512);
+        s.process(io);
+        check(o.first() == 0.25f, "audio plays again once a supported rate returns");
+    }
+    // Switching mid-recording to an unsupported rate (16 kHz / 512) or oversized buffer (48 kHz / 8192)
+    // must still acknowledge the stopped recorder snapshot so poll(false) finishes instead of hanging.
+    s.prepare(48000.0, 512);
+    check(s.setSelectionArmedTrack(2), "arm audio track 2 for mid-recording format refusal check");
+    std::int64_t streamTime = 0;
+    const auto verifyMidRecordingRefusal = [&](double badRate, std::int32_t badFrames, const char* label) {
+        AudioRecordingSpec rec;
+        rec.workFolder = scratch.path();
+        rec.sampleRate = 48000;
+        rec.maxFrames = 512;
+        rec.ringFrames = 48000;
+        rec.targets = {{2, {0, 1}}};
+        std::string recErr;
+        check(s.startRecording(rec, recErr), std::string("start recording before ") + label + ": " + recErr);
+        std::array<float, 512> inL{}, inR{};
+        inL.fill(0.25f);
+        inR.fill(-0.25f);
+        const float* inPtrs[]{inL.data(), inR.data()};
+        Out o(512);
+        AudioIo io = makeIo(o, 512);
+        io.in = inPtrs;
+        io.numIn = 2;
+        io.streamTimeSamples = streamTime;
+        s.process(io);
+        streamTime += 512;
+        s.prepare(badRate, badFrames);
+        check(s.spec().sampleRate == 48000.0 && s.spec().maxFrames == 512,
+              std::string("mid-recording ") + label + " keeps the last usable device format");
+        Out badOut(badFrames);
+        AudioIo badIo = makeIo(badOut, badFrames);
+        badIo.streamTimeSamples = streamTime;
+        s.process(badIo);
+        streamTime += badFrames;
+        std::optional<AudioRecordingResult> settled;
+        (void)adi::test::waitForEvent("refused-format recording settle", [&] {
+            settled = s.recording().poll(false);
+            return settled.has_value();
+        });
+        check(settled.has_value() && settled->frames == 512,
+              std::string("mid-recording ") + label + " settles poll(false) cleanly with the captured frames");
+        if (settled) (void)settled->discard();
+        s.prepare(48000.0, 512);
+        Out recovered(512);
+        s.process(makeIo(recovered, 512));
+        check(recovered.first() == 0.25f, std::string("recovers playback after ") + label);
+    };
+    verifyMidRecordingRefusal(16000.0, 512, "16 kHz / 512");
+    verifyMidRecordingRefusal(48000.0, 8192, "48 kHz / 8192");
+}
+
+void testSameFormatRebuildRecoversAfterPrepareFailure() {
+    const adi::test::TempDirectory scratch("session", "same-format-recovery");
+    section("SC-860 -- a same-format rebuild recovers after a transient prepare failure");
+    auto store = makeProject(scratch.path() / "p.adi");
+    if (!store) return;
+    Loader loader;
+    ToneNode tone(0.5f);
+    Session s;
+    s.setSourcesFor([&](std::int64_t id) {
+        return id == 1 ? std::vector<Node*>{&tone} : std::vector<Node*>{};
+    });
+    SessionSpec spec;
+    spec.sampleRate = 48000.0;
+    spec.maxFrames = 512;
+    check(s.load(*store, loader.fn(), spec), "load: " + s.error());
+    check(!loader.made.empty(), "loaded test device");
+    if (loader.made.empty()) return;
+    s.transport().play();
+    s.release();
+    loader.made[0]->failNextPrepare = true;
+    s.prepare(48000.0, 512);
+    check(!s.deviceFormatReady(), "transient prepare failure keeps released graph muted");
+    Out silent(512);
+    s.process(makeIo(silent, 512));
+    check(silent.first() == 0.0f, "muted while rebuild failed");
+    check(s.rebuild() && s.deviceFormatReady(),
+          "SC-860: subsequent rebuild at the matching supported rate restores deviceFormatReady");
+    Out audible(512);
+    s.process(makeIo(audible, 512));
+    check(audible.first() == 0.25f, "SC-860: audio plays again after same-format rebuild succeeds");
 }
 
 void testBlockSizeChangesWithoutReload() {
@@ -1551,6 +1700,8 @@ int main() {
     rack_fixture::testRackSelectorLeavesFade();
     testBlockSizeChangesWithoutReload();
     testRateChangeKeepsThePlace();
+    testUnsupportedFormatSilencesAndPreservesState();
+    testSameFormatRebuildRecoversAfterPrepareFailure();
     testRefreshFollowsTheRows();
     testStateAndTheMirror();
     testAProjectWithoutAMasterIsRefusedNotCrashed();

@@ -36,7 +36,7 @@ struct Failure {WarpError code;const char* text;};
 void cancelled(std::stop_token stop){if(stop.stop_requested())throw Failure{WarpError::Cancelled,"warp cancelled"};}
 struct Decoded {
     fs::path file;bool pinned=false;
-    explicit Decoded(const fs::path& source):file(playableFile(source)),pinned(file!=source){}
+    Decoded(const fs::path& source,std::stop_token stop):file(playableFile(source,stop)),pinned(file!=source){}
     ~Decoded(){if(pinned)try{defaultDecodeCache().release(file);}catch(...){}}
 };
 std::shared_ptr<PreparedWarp> stage(const WarpRenderPlan& plan,std::uint16_t channels) {
@@ -356,7 +356,7 @@ WarpResult prepareWarpWithTiming(const WarpRenderPlan& plan,const WarpTimingAnal
     try {
         cancelled(stop);
 
-        Decoded decoded(plan.source);std::shared_ptr<PreparedWarp> converted;
+        Decoded decoded(plan.source,stop);std::shared_ptr<PreparedWarp> converted;
         auto reader=std::make_unique<WavReader>(decoded.file);validate(plan,*reader);
         auto working=plan;
         if(working.mode==WarpMode::Beats && working.transients.empty()) {
@@ -404,6 +404,7 @@ WarpResult prepareWarpWithTiming(const WarpRenderPlan& plan,const WarpTimingAnal
         }
         result.prepared=std::move(prepared);
     } catch(const Failure& failure){result.error=failure.code;result.detail=failure.text;}
+      catch(const DecodeError& failure){result.error=failure.problem()==DecodeProblem::Cancelled?WarpError::Cancelled:WarpError::Io;result.detail=failure.what();}
       catch(const std::exception& failure){result.error=WarpError::Io;result.detail=failure.what();}
     return result;
 }

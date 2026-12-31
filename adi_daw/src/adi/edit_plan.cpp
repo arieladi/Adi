@@ -224,7 +224,9 @@ clip_edit::PreparedEdit detail::prepareCaptured(Store& store,const EditScope& sc
         for(const auto& placed:input.incoming)masks.push_back({placed.lane,placed.span});
         const std::set<std::int64_t> relocated(batch.relocated.begin(),batch.relocated.end());
         for(const auto& lane:scope.targets) {
-            SQLite::Statement query(store.db(),"SELECT id FROM clips WHERE track_id=? AND lane_id IS ?" +
+            // As in clipRangeQuery, avoid a song-wide NULL-lane index walk.
+            // Both operands here are integer or NULL, so affinity is immaterial.
+            SQLite::Statement query(store.db(),"SELECT id FROM clips WHERE track_id=? AND +lane_id IS ?" +
                 engine::excludeSlotClips(store.db(), "clips.id") + " ORDER BY id");
             query.bind(1,lane.track);
             if(lane.lane)query.bind(2,*lane.lane);else query.bind(2);

@@ -173,19 +173,13 @@ bool quantizeApply(OpContext &context, const Payload &payload, std::string &erro
         auto stream = read(context, payload);
         const auto ids = selection(payload);
         selectedExist(stream, ids);
-        const auto options = parseSettings(payload);
+        const Quantizer quantizer(payload);
         for (auto &record : stream.records)
             if (ids.contains(record.note.note_id)) {
                 auto &note = record.note;
-                const auto oldEnd = add(note.start_ticks, note.dur_ticks);
-                const auto start = options.starts ? quantized(note.start_ticks, options) : note.start_ticks;
-                const auto end = options.ends ? quantized(oldEnd, options) : add(start, note.dur_ticks);
-                // Minimum one tick when independent start/end snaps collapse a note.
-                const auto positiveEnd = end > start ? end : add(start, 1);
-                if (start < 0 && positiveEnd > std::numeric_limits<std::int64_t>::max() + start)
-                    throw std::runtime_error("quantized duration overflows int64");
+                const auto [start, duration] = quantizer.timing(note.start_ticks, note.dur_ticks);
                 note.start_ticks = start;
-                note.dur_ticks = positiveEnd - start;
+                note.dur_ticks = duration;
             }
         return save(context, payload, stream.encode(true), error);
     } catch (const std::exception &e) {
@@ -290,6 +284,17 @@ const OpDescriptor descriptors[] = {
     {"note.restoreNotes", "Restore an exact notes stream with the same note identities", Scope::Edit,
      EngineImpact::Snapshot, restoreFields, false, false, restoreApply, captureStream, ""}};
 } // namespace
+Quantizer::Quantizer(const Payload &payload) : options(parseSettings(payload)) {}
+std::pair<std::int64_t, std::int64_t> Quantizer::timing(std::int64_t before, std::int64_t duration) const {
+    const auto oldEnd = add(before, duration);
+    const auto start = options.starts ? quantized(before, options) : before;
+    const auto end = options.ends ? quantized(oldEnd, options) : add(start, duration);
+    // Minimum one tick when independent start/end snaps collapse a note.
+    const auto positiveEnd = end > start ? end : add(start, 1);
+    if (start < 0 && positiveEnd > std::numeric_limits<std::int64_t>::max() + start)
+        throw std::runtime_error("quantized duration overflows int64");
+    return {start, positiveEnd - start};
+}
 std::int64_t swungDivision(std::int64_t grid, int swing) {
     return grid + scale(grid, swing, 20000);
 }

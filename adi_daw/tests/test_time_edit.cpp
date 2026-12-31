@@ -5,6 +5,7 @@
 #include "adi/digest.hpp"
 #include "adi/edit_rows.hpp"
 #include "adi/engine/automation.hpp"
+#include "adi/engine/snapshot.hpp"
 #include "adi/history.hpp"
 #include "adi/store.hpp"
 #include "adi/store_rows.hpp"
@@ -340,6 +341,18 @@ void timeClipboardGuards() {
     check(OpJournal(*p.store).commit(rename).ok,"intervening native edit changes the clipboard preparation's expected head");
     const auto before=digestProject(*p.store).text;
     check(!clip_edit::commitPrepared(*p.store,stale).ok && digestProject(*p.store).text==before,"stale Paste Time refuses every material/map/automation write atomically");
+    db.exec("UPDATE automation_lanes SET visible=1,height=96 WHERE id=91");
+    const auto displayed=digestProject(*p.store).text;
+    const auto resized=clip_edit::preparePasteTime(*p.store,copy,4*q,48000);
+    check(resized.ok,
+          "showing or resizing an automation lane after Copy Time does not block Paste Time");
+    if(resized.ok) {
+        check(p.commit(resized) && p.integer("SELECT count(*) FROM automation_lanes WHERE id=91 AND visible=1 AND height=96")==1,
+              "SC-829: Paste Time leaves the destination lane visible at its new height");
+        check(History(*p.store).undo().ok && digestProject(*p.store).text==displayed,
+              "SC-829: Undo restores the music and retains the lane display");
+    }
+    db.exec("UPDATE automation_lanes SET visible=0,height=0 WHERE id=91");
     db.exec("UPDATE automation_lanes SET param_ref='volume' WHERE id=91");
     const auto ownerChanged=digestProject(*p.store).text;const auto refused=clip_edit::preparePasteTime(*p.store,copy,4*q,48000);
     check(!refused.ok && refused.error.find("lane changed")!=std::string::npos && digestProject(*p.store).text==ownerChanged,"copied automation cannot silently bind to a reused lane or another parameter");
@@ -353,6 +366,137 @@ void timeClipboardGuards() {
           !clip_edit::preparePasteTime(*p.store,copy,0,44100).ok &&
           !clip_edit::copyTime(*p.store,2*q,q,48000).ok,"cross-project implicit mapping, changed render rate and inverted Time selections refuse");
 }
+void tempoRampTimeEdits() {
+    Project p;auto& db=p.store->db();
+    db.exec("DELETE FROM tempo_map;INSERT INTO tempo_map(id,pos_ticks,bpm,curve,tension) VALUES(10,0,60,1,0),(11,23063040,120,0,0);"
+            "INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns) VALUES(7,22,'midi',1,3000000000,1000000000)");
+    const auto before=digestProject(*p.store).text;
+    check(p.commit(clip_edit::prepareInsertSilence(*p.store,2*q,q,48000)),"Insert Silence inside a linear tempo ramp");
+    {
+        const auto map=engine::TempoMap::fromRows(rows::readModel(*p.store).tempo);
+        check(std::abs(map.bpmAt(q)-75.0)<1e-6 && std::abs(map.bpmAt(2*q)-90.0)<1e-6 &&
+              std::abs(map.bpmAt(2*q+q/2)-90.0)<1e-6 && std::abs(map.bpmAt(4*q)-105.0)<1e-6 &&
+              std::abs(map.bpmAt(5*q)-120.0)<1e-6,
+              "Insert Silence preserves pre-cut and post-cut tempo ramps and holds the split tempo across the gap");
+        check(p.integer("SELECT pos_ns FROM clips WHERE id=7")==3666666667,
+              "Insert Silence shifts linear clips using the actual 90 BPM ramp tempo at the insertion point");
+    }
+    check(History(*p.store).undo().ok && digestProject(*p.store).text==before,"Undo restores the tempo ramp after Insert Silence");
+
+    check(p.commit(clip_edit::prepareDuplicateTime(*p.store,0,2*q,48000)),"Duplicate Time of the first half of a tempo ramp");
+    {
+        const auto map=engine::TempoMap::fromRows(rows::readModel(*p.store).tempo);
+        check(std::abs(map.bpmAt(q)-75.0)<1e-4 && std::abs(map.bpmAt(2*q)-60.0)<1e-6 &&
+              std::abs(map.bpmAt(3*q)-75.0)<1e-6 && std::abs(map.bpmAt(4*q)-90.0)<1e-6 &&
+              std::abs(map.bpmAt(5*q)-105.0)<1e-6 && std::abs(map.bpmAt(6*q)-120.0)<1e-6,
+              "Duplicate Time duplicates the 60->90 BPM ramp without flattening it and resumes 90->120 BPM after");
+    }
+    check(History(*p.store).undo().ok && digestProject(*p.store).text==before,"Undo restores the tempo ramp after Duplicate Time");
+
+    check(p.commit(clip_edit::prepareDeleteTime(*p.store,0,2*q,48000)),"Delete Time removing the first half of a tempo ramp");
+    {
+        const auto map=engine::TempoMap::fromRows(rows::readModel(*p.store).tempo);
+        check(std::abs(map.bpmAt(0)-90.0)<1e-6 && std::abs(map.bpmAt(q)-105.0)<1e-6 && std::abs(map.bpmAt(2*q)-120.0)<1e-6,
+              "Delete Time from tick 0 starts the surviving ramp at the evaluated tempo of the cut end");
+    }
+    check(History(*p.store).undo().ok && digestProject(*p.store).text==before,"Undo restores the tempo ramp after Delete Time from 0");
+
+    check(p.commit(clip_edit::prepareDeleteTime(*p.store,q,3*q,48000)),"Delete Time removing the middle of a tempo ramp");
+    {
+        const auto map=engine::TempoMap::fromRows(rows::readModel(*p.store).tempo);
+        check(std::abs(map.bpmAt(q/2)-67.5)<1e-4 && std::abs(map.bpmAt(q)-105.0)<1e-6 &&
+              std::abs(map.bpmAt(q+q/2)-112.5)<1e-6 && std::abs(map.bpmAt(2*q)-120.0)<1e-6,
+              "Delete Time in the middle of a ramp preserves both surviving ramp segments");
+    }
+    check(History(*p.store).undo().ok && digestProject(*p.store).text==before,"Undo restores the tempo ramp after middle Delete Time");
+
+    for(const char* sql:{
+            "DELETE FROM tempo_map;INSERT INTO tempo_map(id,pos_ticks,bpm,curve,tension) VALUES(10,0,60,2,0.7),(11,23063040,120,0,0);",
+            "DELETE FROM tempo_map;INSERT INTO tempo_map(id,pos_ticks,bpm,curve,tension) VALUES(10,0,60,2,-0.7),(11,23063040,120,0,0);"}) {
+        db.exec(sql);
+        const auto bezierOrig=engine::TempoMap::fromRows(rows::readModel(*p.store).tempo);
+        const auto bezierDigest=digestProject(*p.store).text;
+        check(p.commit(clip_edit::prepareDeleteTime(*p.store,0,q,48000)), "SC-822: cut the start of a Bezier ramp");
+        {
+            const auto map=engine::TempoMap::fromRows(rows::readModel(*p.store).tempo);
+            bool matches=true;
+            for(int i=0;i<=12;++i)
+                matches=matches && std::abs(map.bpmAt(i*q/4)-bezierOrig.bpmAt(q+i*q/4))<1e-2;
+            check(matches,"SC-822: the surviving curve starts at the new tempo at zero");
+        }
+        check(History(*p.store).undo().ok && digestProject(*p.store).text==bezierDigest,
+              "SC-822: Undo restores the first ramp point");
+        const auto part=clip_edit::copyTime(*p.store,q,2*q,48000);
+        check(part.ok && p.commit(clip_edit::preparePasteTime(*p.store,part,3*q,48000)),
+              "SC-822: paste into a different part of a curved tempo ramp");
+        {
+            const auto map=engine::TempoMap::fromRows(rows::readModel(*p.store).tempo);
+            bool matches=true;
+            for(int i=0;i<=20;++i) {
+                const auto at=i*q/4;
+                const auto source=at<3*q?at:at<4*q?at-2*q:at-q;
+                matches=matches && std::abs(map.bpmAt(at)-bezierOrig.bpmAt(source))<1e-2;
+            }
+            check(matches,"SC-822: Paste Time preserves both destination slopes and the copied curve");
+            check(std::abs(map.bpmAt(3*q-1)-bezierOrig.bpmAt(3*q-1))<1e-8 &&
+                  std::abs(map.bpmAt(4*q-1)-bezierOrig.bpmAt(2*q-1))<1e-8,
+                  "SC-822: both tempo jumps preserve the final tick on their left");
+        }
+        check(History(*p.store).undo().ok && digestProject(*p.store).text==bezierDigest,
+              "SC-822: Undo restores the curved paste destination");
+        check(p.commit(clip_edit::prepareInsertSilence(*p.store,2*q,q,48000)),
+              "Insert Silence inside a Bezier tempo ramp");
+        {
+            const auto map=engine::TempoMap::fromRows(rows::readModel(*p.store).tempo);
+            bool matches=std::abs(map.bpmAt(2*q)-bezierOrig.bpmAt(2*q))<1e-3 &&
+                         std::abs(map.bpmAt(2*q+q/2)-bezierOrig.bpmAt(2*q))<1e-3;
+            for(int i=1;i<=7;++i) {
+                const auto leftTick=i*q/4;
+                matches=matches && std::abs(map.bpmAt(leftTick)-bezierOrig.bpmAt(leftTick))<1e-2;
+                const auto rightOrig=2*q+i*q/4;
+                matches=matches && std::abs(map.bpmAt(rightOrig+q)-bezierOrig.bpmAt(rightOrig))<1e-2;
+            }
+            check(matches,"Insert Silence subdivides a Bezier tempo ramp without distorting either side");
+        }
+        check(History(*p.store).undo().ok && digestProject(*p.store).text==bezierDigest,
+              "Undo restores the Bezier tempo ramp after Insert Silence");
+
+        check(p.commit(clip_edit::prepareDuplicateTime(*p.store,0,2*q,48000)),
+              "Duplicate Time of the first half of a Bezier tempo ramp");
+        {
+            const auto map=engine::TempoMap::fromRows(rows::readModel(*p.store).tempo);
+            bool matches=true;
+            for(int i=1;i<=7;++i) {
+                const auto sampleTick=i*q/4;
+                const double expected=bezierOrig.bpmAt(sampleTick);
+                matches=matches && std::abs(map.bpmAt(sampleTick)-expected)<1e-2 &&
+                        std::abs(map.bpmAt(2*q+sampleTick)-expected)<1e-2 &&
+                        std::abs(map.bpmAt(4*q+sampleTick)-bezierOrig.bpmAt(2*q+sampleTick))<1e-2;
+            }
+            check(matches,"Duplicate Time preserves the curved Bezier tempo shape in both copies and the tail");
+        }
+        check(History(*p.store).undo().ok && digestProject(*p.store).text==bezierDigest,
+              "Undo restores the Bezier tempo ramp after Duplicate Time");
+
+        check(p.commit(clip_edit::prepareDeleteTime(*p.store,q,3*q,48000)),
+              "Delete Time removing the middle of a Bezier tempo ramp");
+        {
+            const auto map=engine::TempoMap::fromRows(rows::readModel(*p.store).tempo);
+            bool matches=true;
+            for(int i=1;i<=3;++i) {
+                const auto leftTick=i*q/4;
+                const auto rightOrig=3*q+i*q/4;
+                matches=matches && std::abs(map.bpmAt(leftTick)-bezierOrig.bpmAt(leftTick))<1e-2 &&
+                        std::abs(map.bpmAt(q+i*q/4)-bezierOrig.bpmAt(rightOrig))<1e-2;
+            }
+            check(matches,"Delete Time in the middle of a Bezier ramp preserves both curved halves");
+            check(std::abs(map.bpmAt(q-1)-bezierOrig.bpmAt(q-1))<1e-8,
+                  "SC-822: Delete Time preserves the last tick before the cut");
+        }
+        check(History(*p.store).undo().ok && digestProject(*p.store).text==bezierDigest,
+              "Undo restores the Bezier tempo ramp after middle Delete Time");
+    }
+}
 
 }
-int main(){try{removedSignatureUndo();compoundDeletion();automationCurves();boundaryClustersAndMetadata();guardsAndCollapsedLoops();timeClipboards();copiedTempoAndTuning();timeClipboardEnvelopeEdges();timeClipboardGuards();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{removedSignatureUndo();compoundDeletion();automationCurves();boundaryClustersAndMetadata();guardsAndCollapsedLoops();timeClipboards();copiedTempoAndTuning();timeClipboardEnvelopeEdges();timeClipboardGuards();tempoRampTimeEdits();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
