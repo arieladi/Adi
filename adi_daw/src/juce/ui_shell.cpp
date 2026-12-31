@@ -7555,8 +7555,14 @@ double AdiRootComponent::automationPlaying(const AutomationTarget &target) const
             return *played.value;
     } else if (target.paramRef == kDeviceActivatorParamRef) {
         if (const auto published = devices.publication ? devices.publication() : nullptr)
-            if (const auto *d = publishedDevice(*published, target.ownerId))
+            if (const auto *d = publishedDevice(*published, target.ownerId)) {
+                if (!d->playingEnabled.has_value()) {
+                    const auto played = followedLane(*current, target.ownerKind, target.ownerId, target.paramRef, timelineTick());
+                    if (played.value)
+                        return *played.value;
+                }
                 return d->enabledNow() ? 1.0 : 0.0;
+            }
     }
     return automationCurrent(target);
 }
