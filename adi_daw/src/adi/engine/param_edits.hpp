@@ -125,6 +125,8 @@ public:
     [[nodiscard]] bool hasPendingEvents() const noexcept {
         return read_.load(std::memory_order_relaxed) != write_.load(std::memory_order_acquire);
     }
+    /// Consumer-only: true when a drained native gesture is currently open on this parameter.
+    [[nodiscard]] bool isOpen(std::int64_t deviceId, std::int32_t paramIndex) const noexcept;
 
 private:
     struct Parameter {

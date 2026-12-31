@@ -95,9 +95,18 @@ ParameterControl::ParameterControl(DeviceChainStrip &s, std::int64_t d, const pa
     toggle.addMouseListener(this, false);
     menu.addMouseListener(this, true); // includes the ComboBox's label
     toggle.onClick = [this] {
-        gesture(engine::ParamEventKind::Begin, toggle.getToggleState() ? 0 : 1);
-        gesture(engine::ParamEventKind::Value, toggle.getToggleState() ? 1 : 0);
-        gesture(engine::ParamEventKind::End, toggle.getToggleState() ? 1 : 0);
+        const double previous = toggle.getToggleState() ? 0.0 : 1.0;
+        const double next = toggle.getToggleState() ? 1.0 : 0.0;
+        const SafePointer<ParameterControl> safe(this);
+        if (!gesture(engine::ParamEventKind::Begin, previous)) {
+            if (safe)
+                toggle.setToggleState(previous >= 0.5, juce::dontSendNotification);
+            return;
+        }
+        if (!safe) return;
+        gesture(engine::ParamEventKind::Value, next);
+        if (safe)
+            gesture(engine::ParamEventKind::End, next);
     };
     menu.onChange = [this] {
         if (!record || record->shape != panel::Shape::Menu) return;
