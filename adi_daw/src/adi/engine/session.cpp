@@ -3332,7 +3332,11 @@ bool Session::prepareLoad(const Store& store, DeviceLoader loader, SessionSpec s
             return false;
         }
         launchAudioDriver_ = std::make_unique<LaunchAudioDriver>(spec.launchAudio->view().tracks.size());
-    } else if (spec.performanceState && !spec.exporting && store.db().tableExists("clip_slots")) {
+    } else if (spec.performanceState && !spec.exporting &&
+               (store.db().tableExists("clip_slots") ||
+                (store.readOnly() && store.schemaMajor() == kSchemaMajor && store.schemaMinor() <= kSchemaMinor))) {
+        // Save As can upgrade a read-only song in place. Reserve the driver
+        // before playback starts even if only the upgraded copy has slots.
         launchAudioDriver_ = std::make_unique<LaunchAudioDriver>(kMaximumStoredLaunchTracks);
         storedLaunchIncarnation_ = nextLaunchIncarnation.fetch_add(1, std::memory_order_relaxed);
     }
@@ -3646,6 +3650,9 @@ bool Session::refresh(const Store& store) {
     // switch kept its stamp and has landed in the old file first (PD06-SAVEAS-GUARD).
     if (replaced) recordingProject_ = recordingIdentity(store);
     if (replaced && !store.readOnly()) observeEngineEdits();
+    // A pending scene can defer the rebuild. The connection has already
+    // changed, so the next refresh will no longer see a replacement.
+    if (replaced) observeLaunchAudits(store.readOnly());
     // The Session is already registered on this connection. A committed
     // scene audit may rebuild its clock during read-only observer delivery.
     const bool sceneAuditRefresh = !replaced && externalPublishGuard_ && adi::detail::appliedDispatchActive(store);
@@ -3713,8 +3720,6 @@ bool Session::refresh(const Store& store) {
     const bool rebuilt = rebuild();
     if (rebuilt) {
         appliedSequence_ = appliedSource_.sequence();
-        if (replaced)
-            observeLaunchAudits(store.readOnly());
         rackControlBasis_ = std::move(rackBasis);
     }
     return rebuilt;
