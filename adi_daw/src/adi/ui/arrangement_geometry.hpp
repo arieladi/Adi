@@ -110,7 +110,7 @@ inline std::string gridLabel(double quarters, bool triplet) {
 // tracks above (Live 12 manual 6.1, its demo arrangement; parity-7.3 row 17).
 struct ArrangementGeometry {
     static constexpr double kTimeZoomStep = 1.6;
-    static constexpr double kMinScale = 1.;
+    static constexpr double kMinScale = 0.01;
     // Live 12.4 reading R3 ends near 20.8 million pixels per four-quarter bar.
     static constexpr double kMaxScale = 5.2e6;
     double left = 0, minLeft = 0, scale = 48; // quarter notes at the left edge; pixels per quarter

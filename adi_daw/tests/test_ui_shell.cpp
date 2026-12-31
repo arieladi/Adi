@@ -1252,6 +1252,18 @@ void keyboardTimelineZoom(AppCommands &commands, const std::filesystem::path &di
     arrangement.fit(true);
     check(geo.scale == limit && std::abs(geo.x(anchor)) < 1e-6,
           "fitting a tiny time selection observes the same close zoom limit");
+    // A multi-hour span (4 hours = 28,800 quarters at 120 BPM) fits the canvas and persists in ViewStateStore.
+    const std::int64_t fourHours = 28800 * textproj::kPPQ;
+    geo.selection.start = 0;
+    geo.selection.end = fourHours;
+    arrangement.fit(true);
+    const double wideExpected = static_cast<double>(canvas.getWidth()) / 28800.;
+    check(geo.scale < 1. && std::abs(geo.scale - wideExpected) < 1e-9 &&
+              std::abs(geo.x(fourHours) - static_cast<double>(canvas.getWidth())) < 1e-5 &&
+              std::abs(document->views().load("keyboard-zoom").pixelsPerQuarter - wideExpected) < 1e-6 &&
+              renderedPixel(canvas, {4, laneTop(root, 3) + 20}) == look::lane,
+          "Zoom to Fit reaches multi-hour spans below 1 px/quarter, paints lanes cleanly, and persists the wide scale");
+    geo.scale = limit;
 
     // At the close limit a shade band, loop or selected range can span over ten million pixels.
     geo.left = .25;

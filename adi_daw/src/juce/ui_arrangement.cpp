@@ -243,7 +243,11 @@ void paintLanes(juce::Graphics &g, const ArrangementGeometry &geo, int width, in
                 bool selected) {
     // The shading follows the plain step, so triplets keep it on the bars.
     const double grid = geo.gridQuarters();
-    const double group = geo.plainGridQuarters() * 16;
+    double group = geo.plainGridQuarters() * 16;
+    if (geo.scale > 0. && group > 0.)
+        while (group * geo.scale < 16.)
+            group *= 2.;
+    const bool drawGrid = grid * geo.scale >= 2.;
     const bool metered = geo.metered();
     const auto shade = [selected](bool alternate) {
         return selected ? (alternate ? look::laneSelectedAlt : look::laneSelected)
@@ -257,7 +261,7 @@ void paintLanes(juce::Graphics &g, const ArrangementGeometry &geo, int width, in
         g.setColour(lane);
         g.fillRect(static_cast<float>(left), static_cast<float>(top), static_cast<float>(right - left),
                    static_cast<float>(height));
-        if (metered)
+        if (metered || !drawGrid)
             continue;
         const auto barInk = lane.darker(.66f), beatInk = lane.darker(.33f);
         for (double line = q; line < q + group && line < geo.left + width / geo.scale; line += grid)
@@ -267,7 +271,7 @@ void paintLanes(juce::Graphics &g, const ArrangementGeometry &geo, int width, in
                 g.fillRect(static_cast<int>((line - geo.left) * geo.scale), top, 1, height);
             }
     }
-    if (metered)
+    if (metered && drawGrid)
         geo.forEachGridLine(geo.tick(0.), geo.tick(static_cast<double>(width)), [&](std::int64_t line) {
             const double q = static_cast<double>(line) / textproj::kPPQ;
             const bool alt = static_cast<std::int64_t>(std::floor(q / group)) % 2 != 0;
