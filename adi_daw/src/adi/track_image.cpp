@@ -513,6 +513,11 @@ class TrackCopyImage {
             } else if (row.table == "macro_mappings" &&
                        (!owned("macros", values.at("macro_id")) || !owned("devices", values.at("target_device_id")))) {
                 omitted.insert(identity);
+            } else if (row.table == "clip_slots" &&
+                       (!owned("tracks", values.at("track_id")) || !endpointExists("scenes", values.at("scene_id")))) {
+                omitted.insert(identity);
+                if (!values.at("clip_id").is_null())
+                    omitted.insert(identityOf("clips", values.at("clip_id")));
             }
         }
 
@@ -570,11 +575,25 @@ class TrackCopyImage {
                 }
             }
 
+            if (row.table == "clip_launch") {
+                const std::pair<const char *, const char *> jumps[] = {
+                    {"follow_a", "follow_a_scene_id"},
+                    {"follow_b", "follow_b_scene_id"}
+                };
+                for (const auto &[action, scene] : jumps) {
+                    if (!values.at(scene).is_null() &&
+                        (foreignProject_ || current(db, catalog.get("scenes"), Payload{{"id", values.at(scene)}}).is_null())) {
+                        values[action] = 0;
+                        values[scene] = nullptr;
+                    }
+                }
+            }
+            if (row.table == "clips" && !row.before.at("alias_of").is_null() &&
+                !keys_.contains(identityOf("clips", row.before.at("alias_of"))) &&
+                (foreignProject_ || current(db, catalog.get("clips"), Payload{{"id", values.at("alias_of")}}).is_null()))
+                values["alias_of"] = nullptr;
             if (foreignProject_) {
                 // A matching id in another song is never evidence of a relationship.
-                if (row.table == "clips" && !row.before.at("alias_of").is_null() &&
-                    !keys_.contains(identityOf("clips", row.before.at("alias_of"))))
-                    values["alias_of"] = nullptr;
                 if (row.table == "mixer_strip" && !row.before.at("vca_group_id").is_null() &&
                     !keys_.contains(identityOf("tracks", row.before.at("vca_group_id"))))
                     values["vca_group_id"] = nullptr;
