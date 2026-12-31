@@ -11063,6 +11063,9 @@ void mixerDragHeard(const std::filesystem::path &dir) {
         doc->cancelMixerDrag(902);
         check(!doc->mixerDragging() && std::abs(doc->view().current()->findTrack(8)->pan - .5) < 1e-6,
               "SC-1609: cancelling the remaining turn restores the saved pan");
+        StoreError issue{};
+        auto other = Store::open(dir / "drag.adi", issue);
+        check(other != nullptr, "SC-1609: another window opens the song during the two turns");
         enum class FinishTurn { Cancel, Refuse, Commit };
         for (const auto finish : {FinishTurn::Cancel, FinishTurn::Refuse, FinishTurn::Commit}) {
             check(doc->beginMixerDrag(fader, -6.0, "Change Track Volume", 901) &&
@@ -11074,6 +11077,10 @@ void mixerDragHeard(const std::filesystem::path &dir) {
             rename.label = "Rename Track";
             check(doc->ops().submit(rename).ok && doc->mixerDrag(-0.8, 902) && panHeld(),
                   "SC-1609: the open pan is visible after a separate edit");
+            // This edit arrives after the last MIDI message. The other knob need not move again.
+            rename.payload["name"] = "Outside";
+            check(other && OpJournal(*other).commit(rename).ok && panHeld(),
+                  "SC-1609: a second connection edits the song while the pan is held");
             if (finish == FinishTurn::Refuse) {
                 doc->store().db().exec("CREATE TEMP TRIGGER refuse_fader BEFORE INSERT ON main.ops "
                                        "WHEN NEW.op_type='mixer.setVolume' BEGIN SELECT RAISE(ABORT,'refused fader'); END");
