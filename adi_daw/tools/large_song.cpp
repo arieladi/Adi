@@ -14,9 +14,11 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <filesystem>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -52,8 +54,9 @@ Size parse(int argc, char** argv) {
         const auto it = options.find(argv[i]);
         require(it != options.end() && i + 1 < argc, "expected --option number");
         const std::string_view arg(argv[i+1]);
-        const auto result = std::from_chars(arg.begin(), arg.end(), *it->second);
-        require(result.ec == std::errc{} && result.ptr == arg.end() && *it->second > 0, "expected positive integer");
+        const auto* const end = arg.data() + arg.size();
+        const auto result = std::from_chars(arg.data(), end, *it->second);
+        require(result.ec == std::errc{} && result.ptr == end && *it->second > 0, "expected positive integer");
     }
     require(s.tracks >= 2 && s.tracks <= s.clips && s.clips <= 1000000 && s.samples < s.clips &&
             s.paste <= s.clips && s.seconds <= 86400 && s.edits <= 1990,

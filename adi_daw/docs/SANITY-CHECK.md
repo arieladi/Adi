@@ -1089,6 +1089,24 @@ Faults and small gaps found by checking ADI against the Live 12 public manual (c
 | SC-1103 | Copying and pasting on one track avoids searching every other track in the main lane. | C | Fixed · test `selectedTrackWork` | `src/adi/edit_plan.cpp` | edit | 3 | Large songs |
 | SC-1104 | When I paste clips with envelopes, each automation destination leaves the other clips and their note streams in place while it prepares the edit. | C | Fixed · test `pasteWork` | `src/adi/automation_clipboard.cpp` | edit | 3 | Large songs |
 | SC-1540 | Pressing or releasing Phase Nudge while playing leaves the driver's current audio block intact. The window reads the published tempo map. SC-358 and DF-E137 still cover the wider tempo behaviour. | A | **Done on branch** | `src/adi/ui/project_document.cpp`, `src/adi/engine/session.cpp` | engine | 1 | `adi_ui_document_tests --phase-nudge-only` checks the render count on release and processes a block held by another thread across a press. |
+| SC-1560 | While a drag keeps the song's MIDI readers, whether a track is muted for recording is handed to the sound thread safely. | A | **Done on branch** | `src/adi/engine/midi_clips.cpp` | engine | 1 | New cases in `adi_gesture_playback_tests`. |
+| SC-1561 | Changing the sound device's rate or buffer during a drag leaves recording and MIDI preview working. | A | **Done on branch** | `src/adi/engine/gesture_preview.cpp` | engine | 1 | New cases in `adi_gesture_playback_tests`. |
+| SC-1562 | The same change also works in a song with a frozen track. | A | **Done on branch** | `src/adi/engine/gesture_preview.cpp` | engine | 1 | New cases in `adi_gesture_playback_tests`. |
+| SC-1563 | The Main loudness meter follows a new sample rate that arrives during a drag. | B | **Done on branch** | `src/adi/engine/gesture_preview.cpp` | engine | 1 | New cases in `adi_gesture_playback_tests`. |
+| SC-1564 | When a plug-in's own change is refused halfway, a second try keeps the first opening values for Undo. | B | **Done on branch** | `src/adi/engine/param_ops.cpp` | engine | 1 | New cases in `adi_ui_document_tests`. |
+| SC-1565 | Changing the groove of a Session audio clip while Main automates Global Groove Amount is heard at the next launch. | A | **Done on branch** | `src/adi/engine/clip_playback.cpp` | engine | 1 | New cases in `adi_session_warp_integration_tests`. |
+| SC-1566 | Taking the groove off a playing Session MIDI clip still ends the sounding note at its time. | B | **Done on branch** | `src/adi/engine/launch_midi.cpp` | engine | 1 | New cases in `adi_launch_midi_tests`. |
+| SC-1567 | Trimming the left edge of a looped MIDI clip in the Arrangement also wraps Start into the loop, completing SC-841. | A | **Done on branch** | `src/adi/clip_commands.cpp` | clips | 1 | New cases in `adi_clip_edit_tests`. |
+| SC-1568 | A folder that macOS does not let ADI read is skipped and the rest of a Browser Place is still listed. | B | **Done on branch** | `src/adi/library/index.cpp` | browser | 1 | New cases in `adi_library_tests`. |
+| SC-1569 | Delete Time and Insert Time keep the MIDI controller value before the selection. | A | **Done on branch** | `src/adi/ui/note_edits.hpp` | clips | 1 | New cases in `adi_ui_note_edits_tests`. |
+| SC-1570 | Switching a device on and disconnecting a route are checked for sidechain loops, completing SC-800. | A | **Done on branch** | `src/adi/ui/op_submitter.hpp` | routing | 1 | New cases in `adi_device_key_routes_tests`. |
+| SC-1571 | Cutting a curved MIDI envelope at the middle of an odd length keeps its shape. | C | **Done on branch** | `src/adi/ui/note_edits.hpp` | clips | 1 | New cases in `adi_ui_note_edits_tests`. |
+| SC-1572 | Notes that fall together are reduced to one before they trim unselected notes. | B | **Done on branch** | `src/adi/ui/note_edits.hpp` | clips | 1 | New cases in `adi_ui_note_edits_tests`. |
+| SC-1573 | Global Groove Amount follows Undo, Redo and automation after it was dragged. | A | **Done on branch** | `src/juce/ui_grooves.cpp` | window | 1 | New cases in `adi_ui_shell_tests`. |
+| SC-1574 | In Fold, dragging a note below the lowest row keeps it on the lowest row. | B | **Done on branch** | `src/juce/ui_clipview.cpp` | window | 1 | New cases in `adi_ui_shell_tests`. |
+| SC-1575 | A MIDI-mapped switch that the song refuses leaves its automation lane alone. | B | **Done on branch** | `src/juce/ui_midi_map.cpp` | window | 1 | New cases in `adi_ui_shell_tests`. |
+| SC-1576 | After Escape on a send the song refused, the next send drag on that strip works. | B | **Done on branch** | `src/juce/ui_mixer.cpp` | window | 1 | New cases in `adi_ui_shell_tests`. |
+| SC-1577 | A setting that only affects listening does not count as a change of a device's controls. | B | **Done on branch** | `src/adi/engine/param_ops.cpp` | engine | 1 | New cases in `adi_mix_document_tests`. |
 
 ### MIDI clips and Note Editor, 30 December 2026
 

@@ -4641,6 +4641,46 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
         root.frame();
         check(buttonFill(reverb->active) == look::accent && buttonFill(delay->active) == look::buttonRest,
               "returnHeardDuringSolo ignores a stored non-return cyclic send dropped by planGraph");
+        auto *fourth = rowOf(root.mixer, 4);
+        check(fourth != nullptr && fourth->sendKnobs().size() == 2, "4 Audio has Send A and Send B");
+        if (fourth != nullptr && fourth->sendKnobs().size() == 2) {
+            int started = 0;
+            root.beginMixerDrag = [&](const gesture::RelativeScalarSelection &, std::optional<double>,
+                                      const std::string &) {
+                ++started;
+                return true;
+            };
+            root.mixerDrag = [](double) { return true; };
+            root.endMixerDrag = [] { return true; };
+            root.cancelMixerDrag = [] {};
+            auto &blocked = *fourth->sendKnobs()[1];
+            auto &fresh = *fourth->sendKnobs()[0];
+            const auto left = juce::ModifierKeys::leftButtonModifier;
+            const auto blockedStart = blocked.getLocalBounds().getCentre().toFloat();
+            const auto blockedDrag = blockedStart.translated(0.f, -36.f);
+            blocked.mouseDown(pressAt(blocked, blockedStart, left));
+            blocked.mouseDrag(dragAt(blocked, blockedStart, blockedDrag, left));
+            check(started == 0 && fourth->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)),
+                  "Escape cancels a drag on an unplanned send rejected by checkSendPaths");
+            blocked.mouseUp(dragAt(blocked, blockedStart, blockedDrag, left));
+            const auto prior = History(*store).head();
+            const auto freshStart = fresh.getLocalBounds().getCentre().toFloat();
+            const auto freshDrag = freshStart.translated(0.f, -36.f);
+            fresh.mouseDown(pressAt(fresh, freshStart, left));
+            fresh.mouseDrag(dragAt(fresh, freshStart, freshDrag, left));
+            fresh.mouseUp(dragAt(fresh, freshStart, freshDrag, left));
+            root.frame();
+            check(findSend(root.reader().sends(), 4, 5) != nullptr && History(*store).head() != prior,
+                  "a new send still commits after cancelling an unplanned send with Escape");
+            if (History(*store).head() != prior) {
+                check(root.command(AppCommands::Undo), "undo the new send on 4 Audio");
+                root.frame();
+            }
+            root.beginMixerDrag = {};
+            root.mixerDrag = {};
+            root.endMixerDrag = {};
+            root.cancelMixerDrag = {};
+        }
         check(root.command(AppCommands::Undo), "undo non-return cyclic send seed");
         root.frame();
     }
@@ -16095,11 +16135,10 @@ void midiFileDrop(AppCommands &commands, const std::filesystem::path &dir) {
         const auto headBefore = OpJournal(document->store()).headSeq();
         selection.insert = 36 * beat;
         strip.filesDropped(savedDrop, 10, 10);
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-        while (OpJournal(document->store()).headSeq() == headBefore && std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        (void)test::waitForEvent(".clip.adi drop on Mixer strip", [&] {
             root.frame();
-        }
+            return OpJournal(document->store()).headSeq() != headBefore;
+        });
         check(clipsOn(2) == beforeHeader + 1 && root.command(AppCommands::Undo) && clipsOn(2) == beforeHeader,
               ".clip.adi library clip dropped on a Mixer strip imports cleanly and undoes in one step");
     }
@@ -26310,6 +26349,20 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
         for (int i = 0; i < 2; ++i)
             check(History(*store).head() != beforeOctave && root.command(AppCommands::Undo), "undo a folded row step");
         check(History(*store).head() == beforeOctave, "the two moves undo independently");
+        root.frame();
+        ed.select({4}); // G3 (67), top folded row
+        const auto gBox = *ed.boxOf(note(4));
+        const juce::Point<float> grabG(static_cast<float>(static_cast<int>(gBox.x + gBox.width / 2)),
+                                       static_cast<float>(gBox.y + gBox.height / 2));
+        const juce::Point<float> belowRows(grabG.x, static_cast<float>(ed.notesArea().getY() + ed.keys.contentHeight() + 24));
+        check(ed.keys.contentHeight() + 24 < ed.notesArea().getHeight(), "folded rows leave empty space below them");
+        ed.mouseDown(pressAt(ed, grabG));
+        ed.mouseDrag(dragAt(ed, grabG, belowRows));
+        check(ed.shown(note(4)).key == 60, "dragging below the bottom folded row clamps to the lowest folded note instead of snapping back");
+        ed.mouseUp(pressAt(ed, belowRows));
+        check(note(4).key == 60, "releasing below the bottom folded row commits the move to the lowest folded note");
+        check(History(*store).head() != beforeOctave && root.command(AppCommands::Undo) &&
+                  History(*store).head() == beforeOctave, "undo folded overshoot move");
         root.frame();
         check(ed.keyPressed(key('f')) && !ed.folded() && ed.keyPressed(key('g')) && !ed.scaleFolded(),
               "leave Fold to Notes and Fold to Scale");
@@ -52834,6 +52887,41 @@ void songTempoEnvelope(AppCommands &commands, const std::filesystem::path &dir) 
               "DF-W83: overriding with the stored amount adds no Undo step");
         moveAmount(root.grooves.amount, 45.);
         moveAmount(root.transport.grooveAmount, 80.);
+        {
+            UiPeerRoot peer;
+            peer.setSize(root.getWidth(), root.getHeight());
+            root.setBounds(0, 0, root.getWidth(), root.getHeight());
+            peer.addAndMakeVisible(root);
+            peer.setVisible(true);
+            peer.addToDesktop(0);
+            check(root.command(AppCommands::ToggleGroovePool) && root.grooves.amount.isShowing(),
+                  "DF-W83: show Groove Pool for focused Amount slider check");
+            const auto bounds = root.grooves.amount.getLocalBounds().toFloat();
+            const juce::Point<float> start{bounds.getX() + 4.f, bounds.getCentreY()};
+            const juce::Point<float> end{bounds.getX() + 44.f, bounds.getCentreY()};
+            const auto left = juce::ModifierKeys::leftButtonModifier;
+            root.grooves.amount.mouseDown(pressAt(root.grooves.amount, start, left));
+            root.grooves.amount.mouseDrag(dragAt(root.grooves.amount, start, end, left));
+            root.grooves.amount.mouseUp(dragAt(root.grooves.amount, start, end, left));
+            document->tick(0);
+            root.frame();
+            const double dragged = root.grooves.amount.getValue();
+            check(root.grooves.amount.hasKeyboardFocus(false) && dragged > 0. &&
+                      document->session().automationOverridden(),
+                  "DF-W83: dragging Groove Amount in a shown window leaves keyboard focus on the slider");
+            root.transport.reEnable.onClick();
+            document->tick(0);
+            root.frame();
+            check(root.grooves.amount.hasKeyboardFocus(false) && root.grooves.amount.getValue() == 0.,
+                  "DF-W83: focused Groove Amount still follows automation after Re-Enable");
+            check(root.command(AppCommands::Undo), "DF-W83: undo dragged Groove Amount while slider stays focused");
+            document->tick(0);
+            root.frame();
+            check(root.grooves.amount.getValue() == 0. && root.grooves.pool().amount == 80.,
+                  "DF-W83: focused Groove Amount updates cleanly on Undo");
+            root.command(AppCommands::ToggleGroovePool);
+            peer.removeChildComponent(&root);
+        }
         const auto populated = envelopeOf(*root.current(), amount);
         if (populated.lane && populated.data && populated.data->points.size() == 2) {
             const auto clearPoints = automation::deletePoints(populated.data->id, populated.lane->id, nullptr,
@@ -53503,6 +53591,72 @@ void automationDeviceActivator(AppCommands &commands, const std::filesystem::pat
         if (reenable && reenable->isEnabled && reenable->action)
             reenable->action();
         check(!doc->session().automationOverridden(), "the device menu returns the Activator to automation");
+    }
+    {
+        settings::AppSettings frozenPrefs(appdata::App::Daw, dir / "midi-frozen-activator.json");
+        check(frozenPrefs.set("midi.takeoverMode", "none", {}, error), "jump takeover for frozen activator check");
+        AppCommands frozenCommands(frozenPrefs);
+        const auto frozenProject = dir / "midi-frozen-activator.adi";
+        auto doc = ProjectDocument::open(frozenProject, true, loader, error);
+        check(doc != nullptr, "a project for MIDI-mapped frozen Device Activator refusal");
+        if (doc) {
+            const auto wav = dir / "midi-frozen-source.wav";
+            {
+                std::vector<float> samples(512, 0.25f);
+                audio::WavWriter writer(wav, 48000, 1, audio::WavFormat::Float32);
+                writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+            }
+            AudioImport import;
+            bool placed = doc->prepareImport(media::pathUtf8(wav), 1'700'000'000'000'000, import);
+            if (placed) {
+                auto drop = dropAudio(*doc->view().current(), 4, 0, "Source", import);
+                placed = drop.refusal.empty() && doc->ops().submit(std::move(drop.ops)).ok;
+            }
+            doc->store().db().exec(std::string("INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(3,'vst3','") +
+                                   test::kKnobsUid + "','UI knobs','effect')");
+            OpRequest chain, insert;
+            chain.opType = "chain.create";
+            chain.payload = {{"id", 3}, {"track", 4}, {"ord", 0}, {"name", "Devices"}};
+            insert.opType = "device.insert";
+            insert.payload = {{"id", device}, {"chain", 3}, {"ord", 0}, {"ref", 3}, {"name", "UI knobs"}, {"latency", 0}};
+            const bool ready = placed && doc->ops().submit({std::move(chain), std::move(insert)}).ok && doc->synchronise();
+            check(ready, "frozen activator fixture has audio and an effect on track 4");
+            if (ready) {
+                AdiRootComponent root(doc->view(), doc->ops(), doc->mailbox(), frozenCommands, doc->views(),
+                                      doc->sessionState(), "midi-frozen-activator");
+                root.afterEdit = [&] { doc->synchronise(); };
+                root.devices.publication = [&] { return doc->parameterFeed().current(); };
+                root.overrideLane = [&](std::int64_t laneId) { return doc->overrideAutomationLane(laneId); };
+                doc->tick(1);
+                const auto pub = doc->parameterFeed().current();
+                const auto *dev = pub && !pub->empty() ? publishedDevice(*pub, device) : nullptr;
+                check(dev != nullptr, "frozen activator fixture publishes device 3");
+                if (dev) {
+                    const auto activator = deviceActivatorTarget(*dev);
+                    root.showAutomation(4, activator);
+                    check(root.addAutomationPoint(4, 0, 1.0) && root.armMidiMap(activator),
+                          "automate and MIDI-map track 4 Device Activator");
+                    root.remoteMidi("Keys", 1, 42, 127, false, juce::Time::getMillisecondCounterHiRes());
+                    root.toggleMidiMap();
+                    doc->prepare(48000, 128);
+                    doc->configureTrackRenderDispatch([](std::function<void()>) {});
+                    std::int64_t now = 1;
+                    const bool frozen = doc->freezeTrack(4) &&
+                        test::waitWhileAdvancing([&] { return doc->trackRenderRunning(); }, [&] { doc->tick(++now); },
+                                                 std::chrono::seconds(60), std::chrono::seconds(300)).finished &&
+                        doc->takeTrackRenderStatus().has_value();
+                    root.frame();
+                    check(frozen && doc->view().current()->findTrack(4)->frozen && !doc->session().automationOverridden(),
+                          "track 4 freezes with Device Activator automation active");
+                    root.remoteMidi("Keys", 1, 42, 0, false, juce::Time::getMillisecondCounterHiRes());
+                    doc->tick(++now);
+                    root.frame();
+                    check(!doc->session().automationOverridden(),
+                          "a refused MIDI Device Activator turn on a frozen track leaves automation active");
+                }
+            }
+            doc->release();
+        }
     }
     {
         auto doc = ProjectDocument::open(project, false, loader, error);

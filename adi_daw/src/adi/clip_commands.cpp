@@ -2890,12 +2890,25 @@ void trimFrozenStart(Payload& image,std::int64_t begin,const edit::TimeMap& time
     }
     const auto origin=tickAt(begin),last=tickAt(end);
     if(last<origin)throw std::runtime_error("left trim has an invalid musical span");
-    const auto offset=edit::addTime(oldOffset,origin-oldOrigin);
+    auto offset=edit::addTime(oldOffset,origin-oldOrigin);
     if(offset < -limit || offset > limit || (audio && !physical && offset<0))
         throw std::runtime_error("left trim source offset outside supported range");
     // An unlooped MIDI or warped clip must keep Start before its End marker.
     // Unwarped audio plays from its physical pins instead.
-    const auto& children=image.at("children");
+    auto& children=image.at("children");
+    if(!audio && row.at("loop_enabled")!=0 && !row.at("loop_len_ticks").is_null()) {
+        const auto loopStart=adi::detail::signedInteger(row.at("loop_start_ticks"));
+        const auto loopLen=adi::detail::signedInteger(row.at("loop_len_ticks"));
+        if(loopStart>=0 && loopLen>0) {
+            const auto loopEnd=edit::addTime(loopStart,loopLen);
+            offset=clip_edit::wrapCut(offset,loopStart,loopEnd);
+            if(children.contains("clip_properties") && !children.at("clip_properties").empty()) {
+                auto& marker=children.at("clip_properties").front().at("end_marker_ticks");
+                if(!marker.is_null() && adi::detail::signedInteger(marker)<=offset)
+                    marker=loopEnd;
+            }
+        }
+    }
     if((!audio || warpSource) && row.at("loop_enabled")==0 && children.contains("clip_properties") &&
        !children.at("clip_properties").empty() && !children.at("clip_properties")[0].at("end_marker_ticks").is_null() &&
        offset>=adi::detail::signedInteger(children.at("clip_properties")[0].at("end_marker_ticks")))

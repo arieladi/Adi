@@ -152,7 +152,7 @@ inline std::vector<LibraryFile> readUnindexedPlace(LibraryPlace &place, std::sto
     const auto skipEntry = [](const std::error_code &ec, const char *operation, const fs::path &path) {
         if (!ec)
             return false;
-        if (ec == std::errc::no_such_file_or_directory || ec == std::errc::permission_denied)
+        if (ec == std::errc::no_such_file_or_directory || library::detail::isScanAccessDenied(ec))
             return true;
         throw fs::filesystem_error(operation, path, ec);
     };
@@ -170,7 +170,7 @@ inline std::vector<LibraryFile> readUnindexedPlace(LibraryPlace &place, std::sto
         const auto entry = *parent;
         std::error_code ec;
         parent.increment(ec);
-        if (stack.size() == 1 && ec == std::errc::permission_denied)
+        if (stack.size() == 1 && library::detail::isScanAccessDenied(ec))
             throw fs::filesystem_error("read directory", place.root, ec);
         (void)skipEntry(ec, "read directory", entry.path().parent_path());
         const auto status = entry.symlink_status(ec);

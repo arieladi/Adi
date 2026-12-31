@@ -241,8 +241,6 @@ void unusableFormatSaid(const std::filesystem::path &dir) {
 }
 
 void unsupportedFormatWhileRecordingLandsTake(const std::filesystem::path &dir, bool releaseFirst) {
-    using Clock = std::chrono::steady_clock;
-    using namespace std::chrono_literals;
     std::string error;
     auto doc = ui::ProjectDocument::open(dir / (releaseFirst ? "format-restart.adi" : "format-change.adi"), true, {}, error);
     check(doc != nullptr, "SC-737: open a project for unsupported format switch while recording");
@@ -294,15 +292,14 @@ void unsupportedFormatWhileRecordingLandsTake(const std::filesystem::path &dir, 
     bigIo.numOut = 2;
     bigIo.frames = bigFrames;
     std::optional<ui::ProjectDocument::TakeLanded> landed;
-    const auto deadline = Clock::now() + 5s;
-    for (std::int64_t step = 0; !landed && Clock::now() < deadline; ++step) {
+    std::int64_t step = 0;
+    (void)test::waitForEvent("SC-737 unsupported format take publication", [&] {
         bigIo.streamTimeSamples = static_cast<std::int64_t>(blocks) * frames + step * bigFrames;
         doc->process(bigIo);
-        doc->tick(step + 1);
+        doc->tick(++step);
         landed = doc->takeLanded();
-        if (!landed)
-            std::this_thread::sleep_for(1ms);
-    }
+        return landed.has_value();
+    });
     check(landed && landed->ok && landed->clips.size() == 1 && !doc->recording() && !doc->landingTake(),
           "SC-737: switching to an unsupported buffer size still lands the recorded take without hanging");
     if (landed && landed->ok && landed->clips.size() == 1) {
@@ -835,6 +832,15 @@ void phaseNudgeDuringPlayback(const std::filesystem::path &path) {
             renderValid = render.valid();
             processed = render.process(io);
         });
+        struct JoinDriver {
+            std::atomic<bool> &release;
+            std::thread &worker;
+            ~JoinDriver() {
+                release.store(true, std::memory_order_release);
+                if (worker.joinable())
+                    worker.join();
+            }
+        } joinDriver{nudged, driver};
         while (!inRender.load(std::memory_order_acquire))
             std::this_thread::yield();
         const bool engaged = doc->setPhaseNudge(1);
@@ -5996,8 +6002,6 @@ void resamplingRecording(const std::filesystem::path &dir) {
 }
 
 void trackAudioInputRecordingCompensatesSourceLatency(const std::filesystem::path &dir) {
-    using Clock = std::chrono::steady_clock;
-    using namespace std::chrono_literals;
     constexpr std::int32_t delay = 256;
     class LatentDelay final : public device::DeviceInstance {
       public:
@@ -6127,13 +6131,20 @@ void trackAudioInputRecordingCompensatesSourceLatency(const std::filesystem::pat
     doc->prepare(48000, frames);
     check(doc->startRecording(0, 0, false), "Audio From: start punched TrackTap recording");
     std::optional<ui::ProjectDocument::TakeLanded> punched;
-    const auto deadline = Clock::now() + 5s;
-    for (std::int64_t stream = 0; !punched && Clock::now() < deadline; stream += frames) {
+    std::int64_t stream = 0;
+    for (; !punched && stream <= 1200 + delay + 4 * frames; stream += frames) {
         doc->process({outputs, nullptr, 2, 0, frames, stream});
         doc->tick(stream + frames);
         punched = doc->takeLanded();
-        if (!punched && stream > 1200 + delay + 4 * frames)
-            std::this_thread::sleep_for(1ms);
+    }
+    if (!punched) {
+        (void)test::waitForEvent("Audio From punched TrackTap publication", [&] {
+            doc->process({outputs, nullptr, 2, 0, frames, stream});
+            stream += frames;
+            doc->tick(stream);
+            punched = doc->takeLanded();
+            return punched.has_value();
+        });
     }
     check(punched && punched->ok && punched->clips.size() == 1, "Audio From: punched TrackTap clip lands");
     if (punched && punched->ok && punched->clips.size() == 1) {
@@ -10555,8 +10566,6 @@ void arrangementMidiRecordTriplets(const std::filesystem::path &dir, bool loop) 
            "straight 1/8: no line lies inside the take, so 0.55 stays where it was played");
 }
 void mixedPunchOutKeepsCompensatedAudioTail(const std::filesystem::path &dir) {
-    using Clock = std::chrono::steady_clock;
-    using namespace std::chrono_literals;
     std::string error;
     auto doc = ui::ProjectDocument::open(dir / "mixed-punch-tail.adi", true, {}, error);
     check(doc != nullptr, "F2: open a project for mixed Audio+MIDI Punch-Out");
@@ -10601,8 +10610,8 @@ void mixedPunchOutKeepsCompensatedAudioTail(const std::filesystem::path &dir) {
     io.frames = frames;
     bool midiQueued = false;
     std::optional<ui::ProjectDocument::TakeLanded> landed;
-    const auto deadline = Clock::now() + 5s;
-    for (std::int64_t stream = 0; !landed && Clock::now() < deadline; stream += frames) {
+    std::int64_t stream = 0;
+    const auto step = [&] {
         if (!midiQueued && stream == punchInSample) {
             midiQueued = doc->session().enqueueMidiInput(punchInSample + 100,
                              {0, engine::EventType::NoteOn, 0, 60, 1, 0, 1.0}, punchInSample + 100) &&
@@ -10617,11 +10626,15 @@ void mixedPunchOutKeepsCompensatedAudioTail(const std::filesystem::path &dir) {
         }
         io.streamTimeSamples = stream;
         doc->process(io);
-        doc->tick(stream + frames);
+        stream += frames;
+        doc->tick(stream);
         landed = doc->takeLanded();
-        if (!landed && stream > punchOutSample + latency + 4 * frames)
-            std::this_thread::sleep_for(1ms);
-    }
+        return landed.has_value();
+    };
+    while (!landed && stream <= punchOutSample + latency + 4 * frames)
+        (void)step();
+    if (!landed)
+        (void)test::waitForEvent("F2 mixed punch-out take publication", step);
     check(landed && landed->ok && landed->clips.size() == 2,
           "F2: both Audio and MIDI clips land automatically after Punch-Out");
     if (landed && landed->ok && landed->clips.size() == 2) {
@@ -15492,9 +15505,11 @@ struct SharedWindows {
             return WindowStateKnobs::loadState(role, bytes);
         }
         bool defer = false;
+        std::string refuseParam;
         std::optional<device::ParamValue> pending;
         bool hasPendingParamChanges() const noexcept override { return pending.has_value(); }
         bool setParam(const std::string &key, const device::ParamValue &value) override {
+            if (!refuseParam.empty() && key == refuseParam) return false;
             if (!defer || key != "gain") return WindowStateKnobs::setParam(key, value);
             pending = value;
             return true;
@@ -15856,6 +15871,48 @@ void outsideFirstUndo(const std::filesystem::path &dir) {
         check(pair.other->ops().redo().ok && pair.other->synchronise(), "redo the first device edit");
         pair.first->tick(300);
         check(changed() && pair.savesCleanly(), "outside Redo still restores the newer sound");
+    }
+    // Partial refusal on retry must not overwrite the original opening value or chunk.
+    {
+        SharedWindows pair(dir / "partial-knob-refusal.adi");
+        const auto start = History(pair.other->store()).head();
+        pair.instance(*pair.first)->refuseParam = "gain";
+        pair.turn(*pair.other, "cutoff", 0.8);
+        pair.turn(*pair.other, "gain", 0.9);
+        pair.first->tick(100);
+        check(pair.follows("cutoff", 0.8) && pair.follows("gain", 0.25),
+              "partial parameter refusal applies the earlier knob and stops before recording");
+        pair.instance(*pair.first)->refuseParam.clear();
+        pair.turn(*pair.other, "gain", 0.7);
+        pair.first->tick(200);
+        check(pair.follows("cutoff", 0.8) && pair.follows("gain", 0.7) && pair.savesCleanly(),
+              "retry after partial parameter refusal applies both knobs");
+        check(pair.other->ops().restoreHistoryHead(start, 300).ok && pair.other->synchronise(),
+              "undo both knobs after partial refusal");
+        pair.first->tick(400);
+        check(pair.follows("cutoff", 0.5) && pair.follows("gain", 0.25) && pair.savesCleanly(),
+              "outside Undo restores the original opening of the first knob after partial refusal");
+    }
+    {
+        SharedWindows pair(dir / "partial-state-refusal.adi");
+        const auto start = History(pair.other->store()).head();
+        pair.instance(*pair.first)->refuseParam = "cutoff";
+        pair.instance(*pair.other)->patch = 9;
+        check(pair.other->capturePluginState(), "save a new state before a refused knob");
+        pair.turn(*pair.other, "cutoff", 0.8);
+        pair.first->tick(100);
+        check(pair.instance(*pair.first)->patch == 9 && pair.follows("cutoff", 0.5),
+              "state loads before the subsequent parameter refusal");
+        pair.instance(*pair.first)->refuseParam.clear();
+        pair.turn(*pair.other, "cutoff", 0.7);
+        pair.first->tick(200);
+        check(pair.instance(*pair.first)->patch == 9 && pair.follows("cutoff", 0.7) && pair.savesCleanly(),
+              "retry after state-then-knob refusal completes recall");
+        check(pair.other->ops().restoreHistoryHead(start, 300).ok && pair.other->synchronise(),
+              "undo state and knob after partial refusal");
+        pair.first->tick(400);
+        check(pair.instance(*pair.first)->patch == 1 && pair.follows("cutoff", 0.5) && pair.savesCleanly(),
+              "outside Undo restores the original opening state after partial refusal");
     }
 }
 

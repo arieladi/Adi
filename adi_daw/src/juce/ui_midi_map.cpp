@@ -431,12 +431,13 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
         };
         if (target.ownerKind == "device") {
             if (target.paramRef == kDeviceActivatorParamRef) {
-                overrideAcceptedLane();
                 const bool want = next >= .5;
                 const auto published = root.devices.publication ? root.devices.publication() : nullptr;
                 const auto *d = published ? publishedDevice(*published, id) : nullptr;
-                if (!d || d->enabled != want || !root.overrideLane)
-                    root.submitEdit("device.setEnabled", {{"id", id}, {"enabled", want}}, "Change Device Activator");
+                // Returning to the saved value only needs an override. Otherwise the edit must succeed first.
+                if ((d && d->enabled == want && root.overrideLane) ||
+                    root.submitEdit("device.setEnabled", {{"id", id}, {"enabled", want}}, "Change Device Activator"))
+                    overrideAcceptedLane();
                 return;
             }
             if (!root.devices.gesture || target.nativeParamId.empty())
@@ -451,22 +452,22 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
                 return;
             }
         } else if (target.paramRef == "mute") {
-            overrideAcceptedLane();
             const auto snapshot = root.current();
             const bool wantMuted = next >= .5;
             const auto *t = snapshot ? snapshot->findTrack(id) : nullptr;
-            if (!t || t->muted != wantMuted || !root.overrideLane)
+            if ((t && t->muted == wantMuted && root.overrideLane) ||
                 root.submitEdit("track.setMute", {{"id", id}, {"muted", wantMuted}},
-                                wantMuted ? "Deactivate Track" : "Activate Track");
+                                wantMuted ? "Deactivate Track" : "Activate Track"))
+                overrideAcceptedLane();
             return;
         } else {
             const bool pan = target.paramRef == "pan", send = target.ownerKind == "routing";
             const char *label = pan ? "Change Track Panning" : send ? "Change Send Level" : "Change Track Volume";
             if (!root.beginBoundDrag || !root.boundDrag || !root.endBoundDrag) {
-                overrideAcceptedLane();
                 // A standalone window has no live document coordinator.
-                root.submitEdit(pan ? "mixer.setPan" : send ? "routing.setGain" : "mixer.setVolume",
-                                {{"id", id}, {pan ? "pan" : "db", writtenAutomationValue(target, next)}}, label);
+                if (root.submitEdit(pan ? "mixer.setPan" : send ? "routing.setGain" : "mixer.setVolume",
+                                    {{"id", id}, {pan ? "pan" : "db", writtenAutomationValue(target, next)}}, label))
+                    overrideAcceptedLane();
                 return;
             }
             if (turn && !root.boundDrag(binding.id, next)) {

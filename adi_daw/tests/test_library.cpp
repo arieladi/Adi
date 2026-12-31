@@ -451,6 +451,11 @@ private:
 #endif
 };
 void unreadableSubfolderKeepsSiblings() {
+    check(library::detail::isScanAccessDenied(std::make_error_code(std::errc::permission_denied)) &&
+              library::detail::isScanAccessDenied(std::make_error_code(std::errc::operation_not_permitted)) &&
+              !library::detail::isScanAccessDenied(std::make_error_code(std::errc::no_such_file_or_directory)) &&
+              !library::detail::isScanAccessDenied(std::make_error_code(std::errc::io_error)),
+          "unreadable subfolder check covers both permission_denied and macOS TCC operation_not_permitted");
     Fixture f;
     const auto blocked = f.root / "restricted";
     fs::create_directory(blocked);
