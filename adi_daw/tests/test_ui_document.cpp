@@ -4031,6 +4031,16 @@ void pluginWindowStateUndo(const std::filesystem::path &dir) {
             check(false, "HI-07: open an editor with a chunk that also carries a host-visible control");
         }
     }
+    // Read the journalled chunk immediately. As in undo() and redo(), give the
+    // live device one normal owner tick to process the state change.
+    const auto savedEditorPatch = [](ui::ProjectDocument &doc, std::int64_t id) {
+        SQLite::Statement row(doc.store().db(), "SELECT b.data FROM plugin_state p JOIN state_blobs b ON "
+                                                "b.hash_blake3=p.state_hash WHERE p.device_id=? AND p.stream_role='chunk'");
+        row.bind(1, id);
+        if (!row.executeStep()) return -1;
+        const auto data = row.getColumn(0);
+        return data.getBytes() ? static_cast<int>(*static_cast<const std::uint8_t *>(data.getBlob())) : -1;
+    };
     if (auto doc = start("revert-snapshot-open.adi")) {
         const auto id = fixtureId(*doc);
         auto *plugin = live(*doc, id);
@@ -4042,10 +4052,11 @@ void pluginWindowStateUndo(const std::filesystem::path &dir) {
             check(!reverted.sessionReloadRequired, "HI-07: the baseline snapshot needs no editor overlay reload");
             check(reverted.opsApplied > 0, "HI-07: the captured plug-in edit is reverted");
             check(doc->synchronise(), "HI-07: synchronise the snapshot");
-            check(patch(*doc, id) == 1, "HI-07: the snapshot restored the original patch");
+            check(savedEditorPatch(*doc, id) == 1, "HI-07: the snapshot restored the saved patch");
             doc->tick(1);
-            check(patch(*doc, id) == 1 && History(doc->store()).nextRedo() && redo(*doc) && patch(*doc, id) == 18,
-                  "HI-07: the original patch is audible and the edit before Snapshot Revert is redoable");
+            check(patch(*doc, id) == 1, "HI-07: the snapshot restored the original live patch");
+            check(History(doc->store()).nextRedo() && redo(*doc) && patch(*doc, id) == 18,
+                  "HI-07: the edit before Snapshot Revert is redoable");
         } else {
             check(false, "HI-07: open an editor after taking a baseline snapshot");
         }
@@ -4063,12 +4074,13 @@ void pluginWindowStateUndo(const std::filesystem::path &dir) {
                 const auto jumped = doc->ops().restoreHistoryHead(before, 300);
                 check(jumped.ok, "HI-07: jump to the head before both patch changes");
                 check(doc->synchronise(), "HI-07: synchronise the history jump");
-                check(patch(*doc, id) == 1, "HI-07: history jump loads the original live patch");
+                check(savedEditorPatch(*doc, id) == 1, "HI-07: history jump restored the saved patch");
                 check(History(doc->store()).head() == before, "HI-07: history jump reaches the requested head");
                 check(doc->ops().timeline().steps.size() == steps + 1,
                       "HI-07: history retains the previously unannounced editor step");
                 doc->tick(1);
-                check(patch(*doc, id) == 1 && redo(*doc) && patch(*doc, id) == 12 &&
+                check(patch(*doc, id) == 1, "HI-07: history jump loads the original live patch");
+                check(redo(*doc) && patch(*doc, id) == 12 &&
                           redo(*doc) && patch(*doc, id) == 27,
                       "HI-07: both the closed and open editor steps can be redone after the jump");
             } else {
