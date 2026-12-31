@@ -3998,3 +3998,7 @@ SC-772 · automationMode, automationBreakpointModifiers, automationBreakpointDra
 For win: codex/sc772-automation-editing at c2791cd49 is ready against 1d85573d6. The tests alone on 5c6c44566 gave 12 failures. After repair on cc6430eb2 the three PC shortcut references failed. Each generated map matched after adding just the new Delete Automation chord. On the final commit all 207 focused checks passed. Inspected eight pictures including the split curve, drag preview and result, Shift-stretch and flattened selection.
 
 Windows with warnings as errors passed six validators, the full core run (444 listed, optional FFmpeg skipped), all 18 window cases, 24 additional GUI targets, four export and four plug-in tests. The focused run printed the harness probe and two 32-byte debug allocations. Mac with warnings as errors passed 48 tests covering the window suites and automation on cc6430eb2. Only the three PC references changed after that run. GCC not run.
+
+## Sample Editor and mixer review · Codex Pro inspector · 2026-12-31
+
+CLAIMED SC-1720, SC-1721, SC-1722, SC-1723, SC-1724, SC-1725, SC-1726, SC-1727, SC-1728, SC-1729, inspector, 2026-12-31 · Review of SC-764, SC-766, SC-768 and SC-770. Keyboard priority, Arrangement buttons, reversed Warp commands, frozen selection, waveform readiness, selection notification, remapped commands, frozen controls, marker selection and CPU bars. Check the four blockers first and keep the other changes small. Plan 110 source and 210 test lines. Stack the two reviewed branches for one final run.
