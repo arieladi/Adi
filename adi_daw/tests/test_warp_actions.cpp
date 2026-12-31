@@ -328,12 +328,16 @@ void correctWarpedSourceTempo() {
 }
 void disableWarpOnLoop() {
     Fixture f;
-    auto on = f.options();
-    if (!apply(f, clip_edit::prepareSetWarp(*f.store, 7, on, 48000), "warp audio before enabling its loop"))
-        return;
     OpRequest loop;
     loop.opType = "clip.setLoop";
     loop.payload = {{"id", 7}, {"on", true}, {"start", q}, {"length", 2 * q}};
+    const auto unwarped = digestProject(*f.store).text;
+    const auto refused = OpJournal(*f.store).commit(loop);
+    check(!refused.ok && refused.error.find("Warp") != std::string::npos && digestProject(*f.store).text == unwarped,
+          "SC-776: a direct Loop command on unwarped audio is refused without changing the project");
+    auto on = f.options();
+    if (!apply(f, clip_edit::prepareSetWarp(*f.store, 7, on, 48000), "warp audio before enabling its loop"))
+        return;
     if (!OpJournal(*f.store).commit(loop).ok) {
         check(false, "loop the middle two beats of the warped source");
         return;

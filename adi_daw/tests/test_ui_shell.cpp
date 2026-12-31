@@ -11696,6 +11696,11 @@ void arrangementClipSelectionPaint(AppCommands &commands, const std::filesystem:
 
     // SC-90: compare a column through the waveform and through the note, including the ink.
     check(root.command(AppCommands::Undo), "SC-90: start with both clips active");
+    clip_edit::WarpOptions warp;
+    warp.analysis.sourceBpm = 120;
+    warp.analysis.fromFirstBeat = false;
+    check(root.commitEdit(clip_edit::prepareSetWarp(root.editStore(), audioClip, warp, root.editRate())),
+          "SC-90: enable Warp before looping the waveform");
     for (const auto trackId : {midiTrack, audioTrack}) {
         const auto clipId = trackId == midiTrack ? midiClip : audioClip;
         check(root.submitEdit("clip.setLoop", {{"id", clipId}, {"on", true}, {"start", 0}, {"length", 2 * beat}}, "Set Loop"),
@@ -24088,6 +24093,15 @@ void clipViewFields(AppCommands &commands, const std::filesystem::path &dir) {
           "the loop's Set Position moves its start to the marker and switches the loop on, one undo step");
     check(root.command(AppCommands::Undo), "undo");
     root.frame();
+    const auto presetLength = loopLengthOf(details());
+    geo.selection.insert = bar + presetLength + beat;
+    const auto endHere = ClipWindow::of(details()).toSource(geo.selection.insert);
+    check(!details().loopEnabled && panel.setFieldHere(Field::Length) && details().loopEnabled &&
+              details().loopStartTicks == endHere - presetLength && loopLengthOf(details()) == presetLength &&
+              undoIs("Set Loop Length"),
+          "SC-776: with Loop off, Set Length ends the preset loop here and switches it on");
+    check(root.command(AppCommands::Undo), "undo Set Loop Length");
+    root.frame();
     // The Signature: typed, dragged by its denominator, refused when it is not one.
     check(panel.typeField(Field::Signature, "3/4") && panel.readings().signature == "3 / 4" && details().signature.local &&
               details().signature.numerator == 3 && undoIs("Change Clip Time Signature"),
@@ -28608,8 +28622,8 @@ void clipViewMulti(AppCommands &commands, const std::filesystem::path &dir) {
     check(made, "two MIDI tracks with a clip each and an audio track with two clips");
     auto &db = store->db();
     db.exec("INSERT INTO media_files(id,hash_blake3,rel_path,format,sample_rate,channels,frames,orig_name,bit_depth) "
-            "VALUES(1,'multi-kick','kick.wav','wav',48000,1,96000,'Kick.wav',16),"
-            "(2,'multi-snare','snare.wav','wav',44100,1,88200,'Snare.wav',16);"
+            "VALUES(1,'multi-kick','multi-kick.wav','wav',48000,1,96000,'Kick.wav',16),"
+            "(2,'multi-snare','multi-snare.wav','wav',44100,1,88200,'Snare.wav',16);"
             "INSERT INTO audio_clips(clip_id,media_id,src_len_frames,warp_enabled,warp_mode) "
             "VALUES(13,1,96000,1,'beats'),(14,2,88200,1,'beats');");
     for (const auto &[id, frames] : {std::pair<std::int64_t, std::int64_t>{13, 96000}, {14, 88200}}) {
@@ -28646,8 +28660,29 @@ void clipViewMulti(AppCommands &commands, const std::filesystem::path &dir) {
         root.frame();
     };
 
-    // A second MIDI clip and an audio clip picked with it: both MIDI clips are shown, the audio clip is not.
+    const auto multiPicture = [&](const char *name) {
+        const auto folder = juce::SystemStats::getEnvironmentVariable("ADI_UI_PARITY", {});
+        if (folder.isEmpty())
+            return;
+        const auto picture = panel.createComponentSnapshot(panel.getLocalBounds());
+        const auto file = juce::File(folder).getChildFile(name);
+        file.deleteFile();
+        if (auto stream = file.createOutputStream())
+            juce::PNGImageFormat{}.writeImageToStream(picture, *stream);
+    };
     geo.selection.pickedClips = {12, 13};
+    root.frame();
+    check(panel.shownClips() == std::vector<std::int64_t>{11, 12, 13} && panel.readings().title == "3 Clips" &&
+              !ed.isVisible() && !panel.sample.isVisible() && panel.warpBox().isEmpty(),
+          "SC-776: mixed selection keeps all three clips and shows only shared properties");
+    multiPicture("adi-multi-mixed.png");
+    check(panel.rename("Together") && value(*store, "SELECT COUNT(*) FROM clips WHERE name='Together'") == "3" &&
+              submitter.nextUndo()->opCount == 3, "SC-776: rename the mixed selection in one step");
+    check(root.command(AppCommands::Undo), "undo mixed rename");
+    root.frame();
+
+    // With just the MIDI clips selected the layered editor returns.
+    geo.selection.pickedClips = {12};
     root.frame();
     check(panel.clip() == 11 && panel.others().size() == 1 && panel.others()[0].details.id == 12 &&
               panel.others()[0].colour != panel.colour(),
@@ -29073,6 +29108,15 @@ void clipViewMulti(AppCommands &commands, const std::filesystem::path &dir) {
           "one clip shown: the title is its name; a clip with no name reads its track's");
 
     root.arrangement.selectClip(3, 13);
+    root.frame();
+    geo.selection.pickedClips = {11};
+    root.frame();
+    const bool warpedMixed = panel.toggleWarp();
+    check(panel.shownClips() == std::vector<std::int64_t>{13, 11} && panel.readings().title == "2 Clips" &&
+              panel.readings().sampleName.isEmpty() && !warpedMixed && !panel.sample.isVisible(),
+          "SC-776: audio first also keeps both kinds and cannot warp just the audio");
+    if (warpedMixed)
+        root.command(AppCommands::Undo);
     geo.selection.pickedClips = {14};
     root.frame();
     const auto summary = panel.readings();
@@ -29106,6 +29150,63 @@ void clipViewMulti(AppCommands &commands, const std::filesystem::path &dir) {
     root.frame();
     check(audioCount("SELECT COUNT(*) FROM clips WHERE id IN (13,14) AND loop_enabled=0"),
           "one Undo switches off both audio clips' loops");
+    {
+        using Field = ClipViewPanel::Field;
+        const auto changeBoth = [&](Field field, std::int64_t ticks, const char *label) {
+            const auto beforeField = submitter.nextUndo()->txnId;
+            const auto result = panel.setField(field, ticks);
+            const auto matches = [&](const engine::ClipDetails &clip) {
+                switch (field) {
+                case Field::Start: return clip.startMarkerTicks == ticks;
+                case Field::End: return endMarkerOf(clip) == ticks;
+                case Field::Position: return clip.loopStartTicks == ticks;
+                default: return loopLengthOf(clip) == ticks;
+                }
+            };
+            check(result && matches(*panel.details()) && matches(panel.others().front().details) &&
+                      submitter.nextUndo()->opCount == 2, label);
+            if (submitter.nextUndo()->txnId != beforeField)
+                check(root.command(AppCommands::Undo), "one Undo for both clips");
+            root.frame();
+            check(submitter.nextUndo()->txnId == beforeField, "SC-776: both fields reverted in one step");
+        };
+        changeBoth(Field::Start, beat, "SC-776: edit both start markers");
+        changeBoth(Field::End, 3 * beat, "SC-776: edit both end markers");
+        changeBoth(Field::Position, beat, "SC-776: edit both loop positions");
+        changeBoth(Field::Length, 2 * beat, "SC-776: edit both loop lengths");
+        check(submitter.submit(op("clip.setEndMarker", {{"id", 14}, {"ticks", beat}}, "Short End")).ok,
+              "SC-776: shorten just the second clip's end");
+        root.frame();
+        const auto shortEnd = submitter.nextUndo()->txnId;
+        check(!panel.setField(Field::Start, 2 * beat) && panel.details()->startMarkerTicks == 0 &&
+                  submitter.nextUndo()->txnId == shortEnd, "SC-776: an invalid second marker leaves both starts alone");
+        check(root.command(AppCommands::Undo), "undo the short End");
+        root.frame();
+        const auto attachSource = [&](int id, const char *name, std::uint32_t rate) {
+            const auto path = dir / name;
+            audio::WavWriter writer(path, rate, 1, audio::WavFormat::Pcm16);
+            const std::vector<float> samples(2 * rate, .125f);
+            writer.write(samples.data(), 2 * rate);
+            writer.close();
+            SQLite::Statement attach(db, "UPDATE media_files SET hash_blake3=? WHERE id=?");
+            attach.bind(1, media::blake3File(path).hex);
+            attach.bind(2, id);
+            attach.exec();
+        };
+        attachSource(1, "multi-kick.wav", 48000);
+        const auto beforeMissing = submitter.nextUndo()->txnId;
+        check(!panel.toggleWarp() && audioCount("SELECT COUNT(*) FROM audio_clips WHERE warp_enabled=1") &&
+                  submitter.nextUndo()->txnId == beforeMissing, "SC-776: missing second source leaves both clips alone");
+        attachSource(2, "multi-snare.wav", 44100);
+        const auto beforeWarp = submitter.nextUndo()->txnId;
+        check(panel.toggleWarp() && audioCount("SELECT COUNT(*) FROM audio_clips WHERE warp_enabled=0"),
+              "SC-776: Warp off applies to both clips at their own sample rates");
+        if (submitter.nextUndo()->txnId != beforeWarp)
+            check(root.command(AppCommands::Undo), "undo multi-clip Warp");
+        root.frame();
+        check(audioCount("SELECT COUNT(*) FROM audio_clips WHERE warp_enabled=1") &&
+                  submitter.nextUndo()->txnId == beforeWarp, "SC-776: one Undo restores both Warp maps");
+    }
     db.exec("UPDATE audio_clips SET warp_enabled=0 WHERE clip_id=14");
     view.refresh(*store);
     root.frame();
@@ -29152,6 +29253,28 @@ void clipViewMulti(AppCommands &commands, const std::filesystem::path &dir) {
 
         check(submitter.submit(op("clip.setGain", {{"id", 14}, {"gain", 2.}}, "Set Clip Gain")).ok,
               "SC-208: set different Gain on the secondary audio clip");
+        const auto dragBack = [&](Field field, float extreme, const char *picture) {
+            root.frame();
+            const auto at = panel.fieldBox(field).getCentre().toFloat();
+            const ClipFieldGesture gesture(panel, at);
+            gesture.down();
+            gesture.drag(at.translated(0.f, extreme));
+            const auto to = at.translated(0.f, extreme + (extreme < 0.f ? 8.f : -8.f));
+            gesture.drag(to);
+            const auto shownValue = gesture.slider() ? gesture.slider()->getTextFromValue(0.) : juce::String{};
+            check(field == Field::Gain ? shownValue == "-118.00" : shownValue == "46",
+                  "SC-776: the held control already reads one value after reaching the limit");
+            multiPicture(picture);
+            gesture.up(to);
+            root.frame();
+        };
+        root.frame();
+        escapeClipField(root, submitter, Field::Gain, 500.f);
+        dragBack(Field::Gain, 480.f, "adi-multi-gain.png");
+        check(closeTo(gainOf(13), -118.) && closeTo(gainOf(14), -118.) && submitter.nextUndo()->opCount == 2,
+              "SC-776: after touching minimum, Gain moves together before release");
+        check(root.command(AppCommands::Undo) && closeTo(gainOf(13), 0.) && closeTo(gainOf(14), 2.),
+              "SC-776: one Undo brings back the gain difference");
         root.frame();
         dragUp(panel.fieldBox(Field::Gain).getCentre().toFloat());
         check(closeTo(gainOf(13), 2.) && closeTo(gainOf(14), 4.) && submitter.nextUndo()->opCount == 2,
@@ -29172,6 +29295,11 @@ void clipViewMulti(AppCommands &commands, const std::filesystem::path &dir) {
               "SC-208: typed Pitch transposes both selected audio clips in one Undo step");
         check(submitter.submit(op("audioClip.setTranspose", {{"id", 14}, {"semitones", 3.25}}, "Set Clip Pitch")).ok,
               "SC-208: give the secondary clip its own detune");
+        dragBack(Field::Pitch, -180.f, "adi-multi-pitch.png");
+        check(closeTo(pitchOf(13), 46.) && closeTo(pitchOf(14), 46.) && submitter.nextUndo()->opCount == 2,
+              "SC-776: after touching maximum, Pitch moves together including detune before release");
+        check(root.command(AppCommands::Undo) && closeTo(pitchOf(13), 3.) && closeTo(pitchOf(14), 3.25),
+              "SC-776: one Undo brings back the pitch difference");
         root.frame();
         check(panel.typeField(Field::Pitch, "5") && closeTo(pitchOf(13), 5.) && closeTo(pitchOf(14), 5.25) &&
                   submitter.nextUndo()->opCount == 2,
@@ -41198,10 +41326,14 @@ void arrangementClipRepeats(AppCommands &commands, const std::filesystem::path &
         check(false, "SC-448: both fixtures reach the view snapshot");
         return;
     }
+    clip_edit::WarpOptions warp;
+    warp.analysis.sourceBpm = 120;
+    warp.analysis.fromFirstBeat = false;
     const auto midi = midiTrack->clips.front()->id, audio = audioTrack->clips.front()->id;
     check(root.submitEdit("note.insert",
                           {{"clip", midi}, {"note", 1}, {"start", beat / 4}, {"dur", beat / 2}, {"key", 60}, {"vel", 100}},
                           "Add Note") &&
+              root.commitEdit(clip_edit::prepareSetWarp(root.editStore(), audio, warp, root.editRate())) &&
               root.submitEdit("clip.setLoop", {{"id", audio}, {"on", true}, {"start", 0}, {"length", 2 * beat}}, "Set Loop") &&
               root.submitEdit("clip.resize", {{"id", audio}, {"pos", beat}, {"length", 6 * beat}}, "Resize Clip"),
           "SC-448: add the MIDI note and extend the looped audio");
