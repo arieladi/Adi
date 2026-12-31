@@ -3801,3 +3801,9 @@ For win: codex/sound-cards at ec1657714 is ready. Windows gate should check rest
 ## Interrupted take recovery · Codex Pro recorder · 31 December 2026
 CLAIMED SC-735, recorder, 2026-12-31 · Restore MIDI and mixed recordings on instrument tracks and reject frozen targets and group members before staging. Plan +120 / -10 with tests.
 CLAIMED SC-743, recorder, 2026-12-31 · Preserve first Save on startup recovery of an Untitled song without reclassifying a named song. Plan +105 / -10 with tests.
+
+## Mapped song backup · checker · 31 December 2026 · result
+
+SC-1106 · backupWithProjectAudio · planned 20 source and 65 test lines, final +8/-1 source, +41/-2 tests, one register row. The mapped run failed three times before bba7fdbe7 and passed three times there and three more on 3df119471. --mapped-backup-only uses a Windows network drive for TEMP and TMP. The normal local fixture passes as well. Windows Debug with warnings as errors passed six validators, 443 core tests and one optional loudness skip, all 18 window registrations, all 24 extra GUI targets, four exports and four plug-in suites.
+
+For win: codex/mapped-backup at 3df119471 is ready
