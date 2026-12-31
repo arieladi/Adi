@@ -4038,8 +4038,14 @@ void pluginWindowStateUndo(const std::filesystem::path &dir) {
         if (plugin && snap.ok && begin(*doc, id)) {
             plugin->patch = 18;
             const auto reverted = doc->ops().revertSnapshot(snap.id, 200);
-            check(reverted.ok && doc->synchronise() && patch(*doc, id) == 1,
-                  "HI-07: reverting to a snapshot at the current head settles the open editor and restores the snapshot");
+            check(reverted.ok, "HI-07: accept the snapshot prepared before the editor opened");
+            check(!reverted.sessionReloadRequired, "HI-07: the baseline snapshot needs no editor overlay reload");
+            check(reverted.opsApplied > 0, "HI-07: the captured plug-in edit is reverted");
+            check(doc->synchronise(), "HI-07: synchronise the snapshot");
+            check(patch(*doc, id) == 1, "HI-07: the snapshot restored the original patch");
+            doc->tick(1);
+            check(patch(*doc, id) == 1 && History(doc->store()).nextRedo() && redo(*doc) && patch(*doc, id) == 18,
+                  "HI-07: the original patch is audible and the edit before Snapshot Revert is redoable");
         } else {
             check(false, "HI-07: open an editor after taking a baseline snapshot");
         }
@@ -4055,10 +4061,16 @@ void pluginWindowStateUndo(const std::filesystem::path &dir) {
             if (begin(*doc, id) && live(*doc, id)) {
                 live(*doc, id)->patch = 27;
                 const auto jumped = doc->ops().restoreHistoryHead(before, 300);
-                check(jumped.ok && doc->synchronise() && patch(*doc, id) == 1 &&
-                          History(doc->store()).head() == before &&
-                          doc->ops().timeline().steps.size() == steps + 1,
-                      "HI-07: jumping history settles the open editor and restores the target state");
+                check(jumped.ok, "HI-07: jump to the head before both patch changes");
+                check(doc->synchronise(), "HI-07: synchronise the history jump");
+                check(patch(*doc, id) == 1, "HI-07: history jump loads the original live patch");
+                check(History(doc->store()).head() == before, "HI-07: history jump reaches the requested head");
+                check(doc->ops().timeline().steps.size() == steps + 1,
+                      "HI-07: history retains the previously unannounced editor step");
+                doc->tick(1);
+                check(patch(*doc, id) == 1 && redo(*doc) && patch(*doc, id) == 12 &&
+                          redo(*doc) && patch(*doc, id) == 27,
+                      "HI-07: both the closed and open editor steps can be redone after the jump");
             } else {
                 check(false, "HI-07: reopen editor before history jump");
             }
