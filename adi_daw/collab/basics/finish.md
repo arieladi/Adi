@@ -3923,6 +3923,21 @@ CLAIMED SC-1341, core-1, 31 December 2026. Plan 195 lines on codex/racks-day-win
 CLAIMED SC-1323, core-1, 31 December 2026. Plan 135 lines on codex/racks-day-window.
 CLAIMED SC-1326, core-1, 31 December 2026. Plan 110 lines on codex/racks-day-window.
 
+- SC-1320 47d7c9282 · planned 95 lines, final +78/-9 · rackTracks passed.
+- SC-1321 4a91d93dc · planned 170 lines, final +151/-16 · mixFunctionPresetsAndTrackDefaults passed.
+- SC-1322 0cc5d5828 · planned 45 lines, final +52/-2 · deviceRangeEdits passed.
+- SC-1342 2a185af8f · planned 145 lines, final +127/-5 · pasteDropsCrossGroupReturnSend passed.
+- SC-1343 605b50369 · planned 30 lines, final +19/-3 · liveInputMonitoring passed.
+- SC-1324 56c650a52 · planned 60 lines, final +55/-5 · rackAndInstrumentOrdering passed.
+- SC-1325 09215c849 · planned 65 lines, final +49/-0 · moveDeviceRange passed.
+- SC-1344 7f4b6f1a4, 22eb66aeb · planned 130 lines, final +178/-18 · deletedCueAndReferenceTracks, deletedReferenceRole and checkTrackHandler passed.
+- SC-1340 07e0c50b2 · planned 150 lines, final +139/-5 · groupBounceFollowsAudioRouting and trackRenderMenu passed.
+- SC-1341 24034188c · planned 195 lines, final +205/-10 · singleOutputCue and missingCueOutputStatus passed.
+- SC-1323 4ca7ae85c · planned 135 lines, final +127/-14 · mixFunctionInsideRack passed.
+- SC-1326 40cb0f44c · planned 110 lines, final +104/-2 · stackRackAvailabilityAndControls passed.
+
+For win: codex/racks-day at a7af2722d and codex/racks-day-window at 40cb0f44c are ready. The window branch includes the core head and main ab05b07d4. Full Linux on 700a1eac5 had 445 passes, one optional skip and one failure in Undo sequences. SC-1344 follow-up passed 8/8 and three isolated Undo sequence runs. Mac 47/47 on the window head including all 27 GUI targets. Whole Windows run PASS on the same commit, validators 6/0, core 444/0 with one optional skip, UI 18/0, export 4/0 and plug-in 4/0. Manual hardware and interaction checks remain.
+
 ## Looped Warp display checks · l-builder-d · 31 December 2026
 
 SC-728 · `waveformLoopRepeats` and `sampleEditorMouse`. Planned 35 source and 55 test lines. Final source +32/-12 and tests +44/-9. The waveform, loop notches, volume and fade preview ranges, selection and Follow playhead now use musical repeats for streaming Warp. Physical loops and reversed Complex renders keep their elapsed time. The display uses the mode, direction and formant setting in the snapshot. It cannot see a fallback to prepared audio decided at runtime.
