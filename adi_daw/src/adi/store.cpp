@@ -1475,6 +1475,17 @@ std::string Store::essentialExtensionProblem(int readerVersion) const {
     return inspectEssentialExtensions(*db_, readerVersion);
 }
 
+std::unique_ptr<SQLite::Database> Store::openSaveReader(const fs::path& source) const {
+    const auto* name = sqlite3_db_filename(db_->getHandle(), "main");
+    const bool immutable = name && sqlite3_uri_boolean(name, "immutable", 0) != 0;
+    // Only inherit the fallback used for a protected WAL folder. Never
+    // ignore frames that appeared after the project was opened.
+    if (immutable && !walProjectWithoutFrames(source))
+        throw std::runtime_error("The project changed on disk. Reopen it before saving a copy.");
+    const int flags = SQLite::OPEN_READONLY | SQLITE_OPEN_FULLMUTEX | (immutable ? SQLite::OPEN_URI : 0);
+    return std::make_unique<SQLite::Database>(immutable ? immutableUri(source) : sqlitePath(source), flags);
+}
+
 bool Store::close() {
     if (detail::appliedDispatchActive(*this)) {
         lastError_ = "reentrant Store close during applied-batch delivery";

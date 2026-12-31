@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include "test_groups.hpp"
 #include "adi/mix/focus/Core.hpp"
 #include "adi/mix/focus/Transform.hpp"
 #include "adi/mix/focus/Mailbox.hpp"
@@ -1330,7 +1331,7 @@ void adi::test::countReplacedNew() noexcept {
 void adi::test::countReplacedDelete(void*p) noexcept {
     if(inAudio&&p)++deallocations;
 }
-int main(){
+int main(int argc, char **argv) {
     std::setvbuf(stdout,nullptr,_IONBF,0);
 #if defined(_MSC_VER) && defined(_DEBUG)
     _CrtSetReportMode(_CRT_ASSERT,_CRTDBG_MODE_FILE);_CrtSetReportFile(_CRT_ASSERT,_CRTDBG_FILE_STDERR);
@@ -1338,42 +1339,46 @@ int main(){
     _set_abort_behavior(0,_WRITE_ABORT_MSG|_CALL_REPORTFAULT);
 #endif
     try {
-        lazyOwnerStorage();
-        nonfiniteInputs<float>();
-        nonfiniteInputs<double>();
-        sourceTaggedFirOracle();
-        phaseRateOracles();
-        firRateOracles();
-        stagedTransformBudget();
-        firSampleBudget();
-        causalFirGenerations();
-        firCallbackPartitions();
-        firHalfPaddedTransform();
-        firCallbackWorkDistribution();
-        for (const auto nodes : {std::size_t{1}, f::kNodes}) {
-            firInternalKeyReuse<float>(192000., nodes, false);
-            firInternalKeyReuse<double>(192000., nodes, false);
+        adi::test::Groups groups(argc, argv, checks);
+        if (groups.begin("phase", "lazyOwnerStorage")) lazyOwnerStorage();
+        if (groups.begin("phase", "nonfiniteInputs-float")) nonfiniteInputs<float>();
+        if (groups.begin("phase", "nonfiniteInputs-double")) nonfiniteInputs<double>();
+        if (groups.begin("phase", "sourceTaggedFirOracle")) sourceTaggedFirOracle();
+        if (groups.begin("phase", "phaseRateOracles")) phaseRateOracles();
+        if (groups.begin("rates", "firRateOracles")) firRateOracles();
+        if (groups.begin("budget", "stagedTransformBudget")) stagedTransformBudget();
+        if (groups.begin("budget", "firSampleBudget")) firSampleBudget();
+        if (groups.begin("budget", "causalFirGenerations")) causalFirGenerations();
+        if (groups.begin("budget", "firCallbackPartitions")) firCallbackPartitions();
+        if (groups.begin("budget", "firHalfPaddedTransform")) firHalfPaddedTransform();
+        if (groups.begin("budget", "firCallbackWorkDistribution")) firCallbackWorkDistribution();
+        if (groups.begin("reuse", "firInternalKeyReuse")) {
+            for (const auto nodes : {std::size_t{1}, f::kNodes}) {
+                firInternalKeyReuse<float>(192000., nodes, false);
+                firInternalKeyReuse<double>(192000., nodes, false);
+            }
+            firInternalKeyReuse<float>(48000., 1, true);
+            firInternalKeyReuse<double>(48000., 1, true);
         }
-        firInternalKeyReuse<float>(48000., 1, true);
-        firInternalKeyReuse<double>(48000., 1, true);
-        fftChecks();
-        mailboxConcurrency();
-        defaultsAndReadiness();
-        coreConcurrency();
-        coherentFirPolicy();
-        pinnedFrequencyCalibration();
-        invalidCachedLatency();
-        noStaleReactivation();
-        alternatingBankConcurrency();
-        contextOwnership();
-        heldCompositionOffer<float>();
-        heldCompositionOffer<double>();
-        immutableOfferConsumption();
-        withdrawnLatencyOffer();
-        configurationIdentityHelpers();
-        scalarOnlyRequests();
-        pinnedCandidateWithMovingScalars();
-        latencyAndSafety();
+        if (groups.begin("control", "fftChecks")) fftChecks();
+        if (groups.begin("control", "mailboxConcurrency")) mailboxConcurrency();
+        if (groups.begin("control", "defaultsAndReadiness")) defaultsAndReadiness();
+        if (groups.begin("control", "coreConcurrency")) coreConcurrency();
+        if (groups.begin("control", "coherentFirPolicy")) coherentFirPolicy();
+        if (groups.begin("control", "pinnedFrequencyCalibration")) pinnedFrequencyCalibration();
+        if (groups.begin("control", "invalidCachedLatency")) invalidCachedLatency();
+        if (groups.begin("control", "noStaleReactivation")) noStaleReactivation();
+        if (groups.begin("control", "alternatingBankConcurrency")) alternatingBankConcurrency();
+        if (groups.begin("control", "contextOwnership")) contextOwnership();
+        if (groups.begin("control", "heldCompositionOffer-float")) heldCompositionOffer<float>();
+        if (groups.begin("control", "heldCompositionOffer-double")) heldCompositionOffer<double>();
+        if (groups.begin("control", "immutableOfferConsumption")) immutableOfferConsumption();
+        if (groups.begin("control", "withdrawnLatencyOffer")) withdrawnLatencyOffer();
+        if (groups.begin("control", "configurationIdentityHelpers")) configurationIdentityHelpers();
+        if (groups.begin("control", "scalarOnlyRequests")) scalarOnlyRequests();
+        if (groups.begin("control", "pinnedCandidateWithMovingScalars")) pinnedCandidateWithMovingScalars();
+        if (groups.begin("control", "latencyAndSafety")) latencyAndSafety();
+        if (!groups.complete()) return 2;
         check(allocations == 0, "zero C++ callback allocations");
         check(deallocations == 0, "zero C++ callback deallocations");
         std::printf("{\"checks\":%d,\"failures\":%d,\"callback_allocations\":%llu,"

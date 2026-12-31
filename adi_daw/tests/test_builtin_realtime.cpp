@@ -33,6 +33,7 @@
 // Built with -DADI_ACCEPTANCE=ON; meaningful timings need an optimised build
 // (RelWithDebInfo or Release): a debug build checks allocations only.
 
+#include "test_groups.hpp"
 #include "temp_directory.hpp"
 #include "acceptance/wts01_harness.hpp"
 #include "adi/audio/floating_point_control.hpp"
@@ -946,7 +947,8 @@ constexpr double kLength = 0.1;
 constexpr bool kTimed = false;
 #endif
 
-int main() {
+int main(int argc, char **argv) {
+    test::Groups groups(argc, argv, checks);
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 #if defined(_MSC_VER) && defined(_DEBUG)
     _CrtSetAllocHook(crtHook);
@@ -958,6 +960,8 @@ int main() {
 #endif
     try {
         for (std::int32_t frames : {64, 128}) {
+            const auto part = std::to_string(frames);
+            if (!groups.begin(part, "devices-" + part)) continue;
             std::printf("\n[each built-in alone, %d frames]\n", frames);
             eachBuiltinAlone(frames, 10.0 * kLength);
         }
@@ -965,6 +969,8 @@ int main() {
                                              "org.adidaw.builtin.reverb", "org.adidaw.builtin.delay",
                                              "org.adidaw.builtin.adi-shaper"};
         for (std::int32_t frames : {64, 128}) {
+            const auto part = std::to_string(frames);
+            if (!groups.begin(part, "project-" + part)) continue;
             std::printf("\n[WTS-01's project, %d frames]\n", frames);
             theSessionsProject(frames, 20.0 * kLength, true, chain, true);
             contended(frames, 10.0 * kLength, chain, true, true, true);
@@ -988,6 +994,8 @@ int main() {
         }
         if constexpr (kTimed) {
             for (std::int32_t frames : {64, 128}) {
+                const auto part = std::to_string(frames);
+                if (!groups.begin(part, "tail-" + part)) continue;
                 std::printf("\n[the tail after 60 s of silence, %d frames]\n", frames);
                 eachTailAfterSilence(frames);
             }
@@ -995,6 +1003,7 @@ int main() {
     } catch (const std::exception& e) {
         check(false, std::string("the suite threw: ") + e.what());
     }
+    if (!groups.complete()) return 2;
     std::printf("\n%s -- %d checks, %d failure(s)\n", failures ? "FAILED" : "PASS", checks, failures);
     return failures ? 1 : 0;
 }

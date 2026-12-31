@@ -247,7 +247,7 @@ while :; do
     ui_sha=$sha
     uj=$(gh run view "$id" --repo $R --json databaseId,headSha,status,conclusion,url,jobs --jq '{databaseId,headSha,status,conclusion,url,jobs:[.jobs[]|{name,status,conclusion,startedAt,completedAt,url}]}' 2>/dev/null) || { again "run $id"; continue; }
   fi
-  j=$( { gh pr view "$n" --repo $R --json statusCheckRollup,baseRefName,headRefOid,files,changedFiles 2>/dev/null; printf '%s\n' "$uj"; } | "$PY" -I "$SP/land_checks.py") || { again "its checks"; continue; }
+  j=$( { gh pr view "$n" --repo $R --json statusCheckRollup,baseRefName,headRefOid,files,changedFiles 2>/dev/null; printf '%s\n' "$uj"; } | "$PY" -I "$SP/land_checks.py" ${merged:+--merged}) || { again "its checks"; continue; }
   j=$(printf '%s' "$j" | tr -d '\r')
   v=$(field "$j" 1)
   bad=$(field "$j" 3); cancelled=$(field "$j" 4)

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "test_groups.hpp"
+#include "wait_for_event.hpp"
 #include "midi_destinations_fixture.hpp"
 #include "older_minor_fixture.hpp"
 #include "adi/audio/wav_file.hpp"
@@ -14,6 +16,7 @@
 #include "adi/warp_commands.hpp"
 #include "adi/edit_plan.hpp"
 #include "adi/engine/clip_details.hpp"
+#include "adi/engine/midi_memory.hpp"
 #include "adi/engine/launcher.hpp"
 #include "adi/engine/recording_recovery_plan.hpp"
 #include "adi/library/index.hpp"
@@ -7171,7 +7174,8 @@ void refusedRecordingKeepsAudio(const std::filesystem::path &dir, bool loop = fa
 // stays in the recording folder. The played notes are still added where they were played, and the
 // message says so. Both the plain take and the loop take. With nothing played, the plain take adds an
 // empty MIDI clip, as a take whose audio is added does, and the loop take is refused as before.
-void refusedRecordingKeepsMidi(const std::filesystem::path &dir, bool loop, bool played = true) {
+void refusedRecordingKeepsMidi(const std::filesystem::path &dir, bool loop, bool played = true,
+                              bool refuseMidi = false, bool releaseOnly = false) {
     std::string error;
     auto doc = ui::ProjectDocument::open(dir / "record.adi", true, {}, error);
     check(doc != nullptr, "SC-679: a project for a mixed take whose audio cannot be added");
@@ -7220,7 +7224,7 @@ void refusedRecordingKeepsMidi(const std::filesystem::path &dir, bool loop, bool
     block();
     if (played)
         check(doc->session().enqueueMidiInput(80, {0, engine::EventType::NoteOn, 1, 64, 9, 0, 1.0}, 80) &&
-                  doc->session().enqueueMidiInput(112, {0, engine::EventType::NoteOff, 1, 64, 9, 0, .5}, 112),
+                  doc->session().enqueueMidiInput(112, {0, engine::EventType::NoteOff, 1, 64, 9, 0, 64 / 127.0}, 112),
               "SC-679: one note is played while the take records");
     // The device loses one block of input, so the kept WAV has a silent stretch the message must name.
     io.unmeasuredInputGap = true;
@@ -7228,9 +7232,25 @@ void refusedRecordingKeepsMidi(const std::filesystem::path &dir, bool loop, bool
     io.unmeasuredInputGap = false;
     for (int i = 0; i < (loop ? 5 : 1); ++i)
         block();
+    if (releaseOnly) {
+        // Only consume the first event. The take still contains the played
+        // note, while Capture MIDI has only the release after its watermark.
+        std::vector<engine::MidiMemorySnapshot> history;
+        if (!doc->session().readMidiHistories(history, error) || history.size() != 1 ||
+            history.front().events.size() != 2 || history.front().events.back().event.type != engine::EventType::NoteOff)
+            throw std::runtime_error("expected one note in the live history");
+        history.front().events.resize(1);
+        doc->session().consumeMidiHistories(history);
+    }
+    // The WAV cannot be published. Fail the fallback MIDI write as well, without
+    // changing which tracks are armed or what the running input has heard.
+    if (refuseMidi)
+        doc->store().db().exec("CREATE TEMP TRIGGER refuse_midi BEFORE INSERT ON main.clips "
+                               "WHEN NEW.kind='midi' BEGIN SELECT RAISE(ABORT,'MIDI write refused'); END");
     doc->stopRecording();
     block();
-    doc->release();
+    if (!refuseMidi)
+        doc->release();
     check(doc->settleRecording(), "SC-679: the mixed take settles");
     std::filesystem::path capture;
     for (const auto &entry : std::filesystem::directory_iterator(recovery))
@@ -7246,7 +7266,44 @@ void refusedRecordingKeepsMidi(const std::filesystem::path &dir, bool loop, bool
     check(landed && landed->warns() &&
               landed->message.find("64 frames of audio lost at take frame") != std::string::npos,
           "SC-679: the window is told to show the message, and it names the silence in the kept WAV");
+    if (refuseMidi) {
+        db.exec("DROP TRIGGER refuse_midi");
+        check(landed && !landed->ok && midiClips() == 0 && !capture.empty() &&
+                  landed->message.find(media::pathUtf8(capture)) != std::string::npos &&
+                  landed->message.find("The MIDI could not be added") != std::string::npos &&
+                  landed->message.find("MIDI write refused") != std::string::npos &&
+                  landed->message.find("The MIDI was added") == std::string::npos,
+              "SC-679: refusing both keeps the audio location and explains the MIDI refusal");
+        if (releaseOnly) {
+            check(landed && landed->message.find("Capture MIDI") == std::string::npos && !doc->canCaptureMidi(),
+                  "SC-58: a refused take cannot promise recovery from a remaining note end");
+            const auto empty = doc->captureRecentMidi(0, false);
+            check(!empty.ok && empty.message.find("No new MIDI") != std::string::npos,
+                  "SC-58: the release was retained but cannot create a clip");
+            doc->release();
+            return;
+        }
+        check(doc->session().midiHistoryAvailable(2) && !doc->session().midiHistoryAvailable(3),
+              "SC-58: only the MIDI track with recent input has a capture available");
+        check(landed && landed->message.find("Capture MIDI") != std::string::npos && doc->canCaptureMidi(),
+              "SC-58: the warning points to Capture MIDI while the played input is available");
+        const auto caught = doc->captureRecentMidi(0, false);
+        if (!caught.ok)
+            std::printf("SC-58: Capture MIDI after refusal: %s\n", caught.message.c_str());
+        check(caught.ok && caught.clips.size() == 1 && midiClips() == 1 &&
+                  !doc->session().midiHistoryAvailable(2),
+              "SC-58: after the write obstruction clears, Capture MIDI still adds the note");
+        if (caught.ok && caught.clips.size() == 1) {
+            const auto detail = engine::readClipDetails(doc->store(), caught.clips.front(), true, true);
+            check(detail.clip && detail.clip->notes.size() == 1 && detail.clip->notes.front().key == 64,
+                  "SC-58: the recovered key is the one played in the refused take");
+        }
+        doc->release();
+        return;
+    }
     if (!played) {
+        check(landed && landed->message.find("Capture MIDI") == std::string::npos,
+              "SC-58: a take with nothing played does not promise a capture");
         if (loop)
             check(landed && !landed->ok && landed->message.starts_with("Could not add the recorded take. ") &&
                       midiClips() == 0,
@@ -7442,7 +7499,7 @@ void recordWithDeviceLatency(const std::filesystem::path &dir, int startSample =
               "SC-20, SC-22: the waveform drawn while recording is the part of the take the clip will play");
     }
 }
-void recordMidiWhenAudioFallsBeforeSongStart(const std::filesystem::path &dir) {
+void recordMidiWhenAudioFallsBeforeSongStart(const std::filesystem::path &dir, bool missingInput = false) {
     std::string error;
     auto doc = ui::ProjectDocument::open(dir / "short-mixed.adi", true, {}, error);
     if (!doc)
@@ -7468,6 +7525,34 @@ void recordMidiWhenAudioFallsBeforeSongStart(const std::filesystem::path &dir) {
     const float *inputs[]{input.data()};
     float *outputs[]{left.data(), right.data()};
     engine::AudioIo io{outputs, inputs, 2, 1, block, 0};
+    if (missingInput) {
+        // The first callback carries playable MIDI but no physical input.
+        doc->store().db().exec("CREATE TEMP TRIGGER refuse_midi BEFORE INSERT ON main.clips "
+                               "WHEN NEW.kind='midi' BEGIN SELECT RAISE(ABORT,'MIDI write refused'); END");
+        io.in = nullptr;
+        io.numIn = 0;
+        check(doc->session().enqueueMidiInput(8, {0, engine::EventType::NoteOn, 0, 60, 1, 0, 1.}, 8) &&
+                  doc->session().enqueueMidiInput(24, {0, engine::EventType::NoteOff, 0, 60, 1, 0, 0.}, 24),
+              "SC-679: a MIDI note arrives while the input is missing");
+        doc->process(io);
+        doc->tick(block);
+        doc->stopRecording();
+        io.streamTimeSamples += block;
+        doc->process(io);
+        doc->tick(2 * block);
+        check(doc->settleRecording(), "SC-679: settle the take without an audio file");
+        doc->store().db().exec("DROP TRIGGER refuse_midi");
+        const auto result = doc->takeLanded();
+        if (result) std::printf("SC-679 input refusal: %s\n", result->message.c_str());
+        check(result && !result->ok && result->warns() &&
+                  result->message.find("did not deliver the input channels") != std::string::npos &&
+                  result->message.find("MIDI write refused") != std::string::npos &&
+                  result->message.find("Try Capture MIDI") != std::string::npos,
+              "SC-679: missing audio and failed MIDI give both reasons and the capture hint");
+        check(doc->captureRecentMidi(0, false).ok, "SC-58: the note survives missing audio");
+        doc->release();
+        return;
+    }
     doc->process(io);
     io.streamTimeSamples += block;
     using engine::EventType;
@@ -9400,7 +9485,7 @@ void arrangementMidiRecordTriplets(const std::filesystem::path &dir, bool loop) 
     expect(late[1] == std::vector<std::int64_t>{13200 * beat / 24000},
            "straight 1/8: no line lies inside the take, so 0.55 stays where it was played");
 }
-void mixedPunchKeepsMidi(const std::filesystem::path &dir, bool keepSecondAudio = false) {
+void mixedPunchKeepsMidi(const std::filesystem::path &dir, bool keepSecondAudio = false, bool refuseMidi = false) {
     std::string error;
     auto doc = ui::ProjectDocument::open(dir / "mixed-punch.adi", true, {}, error);
     check(doc != nullptr, "SC-26: a project for a mixed punch take");
@@ -9450,23 +9535,52 @@ void mixedPunchKeepsMidi(const std::filesystem::path &dir, bool keepSecondAudio 
     };
     block();
     check(doc->session().enqueueMidiInput(80, {0, engine::EventType::NoteOn, 1, 64, 9, 0, 1.0}, 80) &&
-              doc->session().enqueueMidiInput(112, {0, engine::EventType::NoteOff, 1, 64, 9, 0, .5}, 112),
+              doc->session().enqueueMidiInput(112, {0, engine::EventType::NoteOff, 1, 64, 9, 0, 64 / 127.0}, 112),
           "SC-26: capture one MIDI note within the brace");
+    io.unmeasuredInputGap = refuseMidi;
     block();
+    io.unmeasuredInputGap = false;
     block();
     const auto preview = doc->liveMidiTakes();
     check(preview.size() == 1 && preview.front().start == start && preview.front().end == end,
           "SC-26: the MIDI preview preserves both authored punch ticks within the captured samples");
+    if (refuseMidi)
+        doc->store().db().exec("CREATE TEMP TRIGGER refuse_midi BEFORE INSERT ON main.clips "
+                               "WHEN NEW.kind='midi' BEGIN SELECT RAISE(ABORT,'MIDI write refused'); END");
     doc->stopRecording();
     block();
-    doc->release();
-    check(doc->settleRecording(), "SC-26: settle the mixed punch take");
+    if (!refuseMidi)
+        doc->release();
+    // Service the window's normal owner turns after recording has stopped.
+    // The writer and the publication worker both have to finish before the
+    // recovery folder and the committed clip rows can be inspected.
+    auto tickTime = io.streamTimeSamples;
+    const bool published = test::waitForEvent("SC-26 mixed punch take publication", [&] {
+        if (doc->landingTake())
+            doc->tick(++tickTime);
+        return !doc->landingTake();
+    });
+    check(published && doc->settleRecording(), "SC-26: settle the mixed punch take");
 
     std::filesystem::path capture;
     for (const auto &entry : std::filesystem::directory_iterator(recovery))
         if (entry.is_directory() && media::pathUtf8(entry.path().filename()).starts_with(".adi-record-"))
             capture = entry.path();
     const auto landed = doc->takeLanded();
+    if (refuseMidi) {
+        doc->store().db().exec("DROP TRIGGER refuse_midi");
+        if (landed) std::printf("SC-679 punch refusal: %s\n", landed->message.c_str());
+        check(landed && !landed->ok && landed->warns() && !capture.empty() &&
+                  landed->message.find(media::pathUtf8(capture)) != std::string::npos &&
+                  landed->message.find("compensated punch range") != std::string::npos &&
+                  landed->message.find("frames of audio lost") != std::string::npos &&
+                  landed->message.find("MIDI write refused") != std::string::npos &&
+                  landed->message.find("Try Capture MIDI") != std::string::npos,
+              "SC-679: punch refusal preserves both causes, the gap, folder and recovery hint");
+        check(doc->captureRecentMidi(0, false).ok, "SC-58: the refused punch note can be captured");
+        doc->release();
+        return;
+    }
     const int expectedClips = keepSecondAudio ? 2 : 1;
     check(landed && landed->ok && landed->clips.size() == static_cast<std::size_t>(expectedClips) &&
               landed->message.find("compensated punch range") != std::string::npos && !capture.empty() &&
@@ -13917,6 +14031,29 @@ void automaticDailyVersions(const std::filesystem::path &path) {
               persisted.back().opSeq == closedHead && reopened->view().storeCurrent(reopened->store()),
           "SC-156: closing keeps the last edit and reopening without changes takes no new snapshot");
 }
+void midiRecoveryAfterMove() {
+#if !defined(_WIN32)
+    namespace fs = std::filesystem;
+    test::TempDirectory temp("ui_document", "moved-midi");
+    const auto folder = temp.path() / "Open";
+    fs::create_directory(folder);
+    std::string error;
+    auto doc = ui::ProjectDocument::open(folder / "Song.adi", true, {}, error);
+    OpRequest arm;
+    arm.opType = "track.setArm";
+    arm.payload = {{"id", 2}, {"armed", true}};
+    if (!doc || !doc->ops().submit(arm).ok || !doc->synchronise()) throw std::runtime_error("moved MIDI fixture");
+    doc->enableRecordingRecovery();
+    doc->prepare(48000, 64);
+    fs::rename(folder, temp.path() / "Moved");
+    fs::create_directory(folder);
+    const bool started = doc->startRecording(0, 0, false);
+    check(!started && doc->error() == kProjectMoved && fs::is_empty(folder),
+          "MIDI recovery cannot open take files in the replacement folder");
+    if (started) doc->settleRecording();
+    doc->release();
+#endif
+}
 int crashMidiTakeChild(std::string_view mode, const std::filesystem::path &project,
                        const std::filesystem::path &workFolder) {
     std::string error;
@@ -14177,6 +14314,8 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
     runCase("midi-loop", "sc680-midi-loop", false, true, true);
 }
 
+static bool documentLifetime(test::TempDirectory &temp);
+
 int main(int argc, char **argv) {
 #if defined(_MSC_VER) && defined(_DEBUG)
     _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
@@ -14275,6 +14414,16 @@ int main(int argc, char **argv) {
             test::TempDirectory loopedSilent("ui_document", "loop-publication-refused-silent-midi");
             refusedRecordingKeepsMidi(silent.path(), false, false);
             refusedRecordingKeepsMidi(loopedSilent.path(), true, false);
+            test::TempDirectory both("ui_document", "mixed-refuse-both");
+            test::TempDirectory bothLoop("ui_document", "mixed-refuse-both-loop");
+            refusedRecordingKeepsMidi(both.path(), false, true, true);
+            refusedRecordingKeepsMidi(bothLoop.path(), true, true, true);
+            test::TempDirectory releaseOnly("ui_document", "refused-release-only");
+            refusedRecordingKeepsMidi(releaseOnly.path(), false, true, true, true);
+            test::TempDirectory bothPunch("ui_document", "refused-both-punch");
+            mixedPunchKeepsMidi(bothPunch.path(), false, true);
+            test::TempDirectory missingInput("ui_document", "refused-missing-input");
+            recordMidiWhenAudioFallsBeforeSongStart(missingInput.path(), true);
             test::TempDirectory punched("ui_document", "mixed-punch-outside");
             mixedPunchKeepsMidi(punched.path());
             test::TempDirectory partlyPunched("ui_document", "mixed-punch-partly-outside");
@@ -14432,36 +14581,39 @@ int main(int argc, char **argv) {
         longTakeStopResponse(speedDir.path());
         return failures != 0;
     }
-    {
-        test::TempDirectory waveDir("ui_document", "wave-detail");
-        waveformDetail(waveDir.path());
+    test::Groups groups(argc, argv, checks);
+    if (groups.begin("files", "waveforms-and-backup")) {
+        {
+            test::TempDirectory waveDir("ui_document", "wave-detail");
+            waveformDetail(waveDir.path());
+        }
+        projectBackupSchedule();
+        {
+            test::TempDirectory revisionDir("ui_document", "backup-revision");
+            projectBackupRevision(revisionDir.path());
+        }
+        {
+            test::TempDirectory syncDir("ui_document", "shared-storage");
+            sharedStorageWarning(syncDir.path());
+        }
+        peakSpans();
+        punchedWaveformBounds();
+        recordedWaveformHandoff();
+        reversedWaveform();
+        {
+            test::TempDirectory offsetDir("ui_document", "wave-offsets");
+            waveformSourceOffsets(offsetDir.path());
+        }
+        {
+            test::TempDirectory loopDir("ui_document", "loop-waveforms");
+            waveformLoopRepeats(loopDir.path());
+        }
+        {
+            test::TempDirectory bitDepthDir("ui_document", "record-bit-depth");
+            recordingBitDepth(bitDepthDir.path());
+        }
     }
-    projectBackupSchedule();
-    {
-        test::TempDirectory revisionDir("ui_document", "backup-revision");
-        projectBackupRevision(revisionDir.path());
-    }
-    {
-        test::TempDirectory syncDir("ui_document", "shared-storage");
-        sharedStorageWarning(syncDir.path());
-    }
-    peakSpans();
-    punchedWaveformBounds();
-    recordedWaveformHandoff();
-    reversedWaveform();
-    {
-        test::TempDirectory offsetDir("ui_document", "wave-offsets");
-        waveformSourceOffsets(offsetDir.path());
-    }
-    {
-        test::TempDirectory loopDir("ui_document", "loop-waveforms");
-        waveformLoopRepeats(loopDir.path());
-    }
-    {
-        test::TempDirectory bitDepthDir("ui_document", "record-bit-depth");
-        recordingBitDepth(bitDepthDir.path());
-    }
-    {
+    if (groups.begin("record", "automation")) {
         test::TempDirectory automationDir("ui_document", "automation-record");
         arrangementAutomation(automationDir.path());
         recordedAutomationLinear(automationDir.path());
@@ -14470,6 +14622,8 @@ int main(int argc, char **argv) {
         mixerDragAfterSessionLaunchKeepsOverride(dragLaunchDir.path());
         test::TempDirectory captureAutomationDir("ui_document", "capture-automation");
         captureDuringAutomation(captureAutomationDir.path());
+    }
+    if (groups.begin("record", "record-midi-audio")) {
         test::TempDirectory recordDir("ui_document", "record");
         test::TempDirectory externalInputDir("ui_document", "external-input");
         externalInputRecording(externalInputDir.path());
@@ -14492,6 +14646,8 @@ int main(int argc, char **argv) {
         arrangementMidiRecord(quantizedRecordingDir.path() / "quantized-mixed.adi", true, true);
         arrangementMidiAutoTiming(recordDir.path() / "midi-auto.adi", false);
         arrangementMidiAutoTiming(recordDir.path() / "midi-auto-overdub.adi", true);
+    }
+    if (groups.begin("record", "midi-loop")) {
         test::TempDirectory midiLoopDir("ui_document", "midi-loop");
         arrangementMidiLoopRecord(midiLoopDir.path() / "midi-only.adi", false);
         arrangementMidiLoopRecord(midiLoopDir.path() / "mixed.adi", true);
@@ -14499,10 +14655,14 @@ int main(int argc, char **argv) {
         test::TempDirectory tripletDir("ui_document", "record-quantize-triplets");
         arrangementMidiRecordTriplets(tripletDir.path(), false);
         arrangementMidiRecordTriplets(tripletDir.path(), true);
+    }
+    if (groups.begin("takes", "punch")) {
         test::TempDirectory punchRecoveryDir("ui_document", "mixed-punch-recovery");
         mixedPunchKeepsMidi(punchRecoveryDir.path());
         test::TempDirectory partialPunchDir("ui_document", "mixed-punch-partial");
         mixedPunchKeepsMidi(partialPunchDir.path(), true);
+    }
+    if (groups.begin("takes", "lost-takes")) {
         test::TempDirectory lostLinearDir("ui_document", "lost-take-audio-linear");
         lostTakeAudioWarns(lostLinearDir.path(), false, false, true);
         test::TempDirectory keptLinearDir("ui_document", "kept-take-audio-linear");
@@ -14513,6 +14673,8 @@ int main(int argc, char **argv) {
         lostTakeAudioWarns(lostLoopMidiDir.path(), true, true, true);
         test::TempDirectory keptLoopDir("ui_document", "kept-take-audio-loop");
         lostTakeAudioWarns(keptLoopDir.path(), true, false, false);
+    }
+    if (groups.begin("takes", "latency")) {
         test::TempDirectory latencyDir("ui_document", "latency");
         test::TempDirectory calibrated("ui_document", "calibrated-loop");
         calibratedOverdub(calibrated.path());
@@ -14539,6 +14701,8 @@ int main(int argc, char **argv) {
         refusedRecordingKeepsMidi(refusedMidiDir.path(), false);
         test::TempDirectory refusedSilentMidiDir{"ui_document", "recording_publication_refused_silent_midi"};
         refusedRecordingKeepsMidi(refusedSilentMidiDir.path(), false, false);
+    }
+    if (groups.begin("record", "loop")) {
         test::TempDirectory loopClockDir("ui_document", "loop-clock-admission");
         loopClockAdmission(loopClockDir.path());
         test::TempDirectory xrunDir("ui_document", "recording-gap-xrun");
@@ -14559,8 +14723,20 @@ int main(int argc, char **argv) {
         refusedRecordingKeepsMidi(refusedLoopMidiDir.path(), true);
         test::TempDirectory refusedLoopSilentMidiDir("ui_document", "loop-publication-refused-silent-midi");
         refusedRecordingKeepsMidi(refusedLoopSilentMidiDir.path(), true, false);
+        test::TempDirectory bothRefusedDir("ui_document", "mixed-refuse-both");
+        test::TempDirectory bothLoopRefusedDir("ui_document", "mixed-refuse-both-loop");
+        refusedRecordingKeepsMidi(bothRefusedDir.path(), false, true, true);
+        refusedRecordingKeepsMidi(bothLoopRefusedDir.path(), true, true, true);
+        test::TempDirectory releaseOnly("ui_document", "refused-release-only");
+        refusedRecordingKeepsMidi(releaseOnly.path(), false, true, true, true);
+        test::TempDirectory bothPunch("ui_document", "refused-both-punch");
+        mixedPunchKeepsMidi(bothPunch.path(), false, true);
+        test::TempDirectory missingInput("ui_document", "refused-missing-input");
+        recordMidiWhenAudioFallsBeforeSongStart(missingInput.path(), true);
         test::TempDirectory countInDir("ui_document", "count-in");
         countInPositionFeedback(countInDir.path());
+    }
+    if (groups.begin("files", "save")) {
         test::TempDirectory guardDir("ui_document", "guard");
         saveAsKeepsTheTake(guardDir.path());
         test::TempDirectory afterDir("ui_document", "after-save-as");
@@ -14587,6 +14763,8 @@ int main(int argc, char **argv) {
         cancelledRepeatOfAFirstSave(cancelledRepeatDir.path());
         test::TempDirectory changedSampleDir("ui_document", "changed-sample");
         changedSampleStillSaves(changedSampleDir.path());
+    }
+    if (groups.begin("files", "read-only")) {
         test::TempDirectory newerDir("ui_document", "newer-project");
         newerProjectNotice(newerDir.path());
         test::TempDirectory protectedDir("ui_document", "write-protected");
@@ -14595,6 +14773,8 @@ int main(int argc, char **argv) {
         projectWithoutSafetyCopy(noSafetyCopyDir.path());
         test::TempDirectory refusedDir("ui_document", "refused");
         discardRefusalSaid(refusedDir.path());
+    }
+    if (groups.begin("record", "playback")) {
         test::TempDirectory dragDir("ui_document", "drag");
         mixerDragHeard(dragDir.path());
         test::TempDirectory commitDir("ui_document", "commit");
@@ -14603,8 +14783,12 @@ int main(int argc, char **argv) {
         metronomeAndLoopPlayback(metronomeLoopDir.path());
         test::TempDirectory stoppedDir("ui_document", "stopped-commit");
         playRightAfterAStoppedCommit(stoppedDir.path());
+    }
+    if (groups.begin("large", "large-song")) {
         test::TempDirectory speedDir("ui_document", "large-song");
         largeSongResponse(speedDir.path());
+    }
+    if (groups.begin("render", "render")) {
         test::TempDirectory renderDir("ui_document", "track-render");
         trackRenderLifecycle(renderDir.path());
         test::TempDirectory armDir("ui_document", "manual-arm-history");
@@ -14621,13 +14805,103 @@ int main(int argc, char **argv) {
         selectionArmRenders(exportBlocksDir.path());
     }
     test::TempDirectory temp("ui_document", "lifetime");
+    if (groups.begin("takes", "document-lifetime") && !documentLifetime(temp))
+        return 1;
+    groups.run("devices", "deviceGraphWorkers", [&] { deviceGraphWorkers(temp.path()); });
+    groups.run("devices", "unusableFormatSaid", [&] { unusableFormatSaid(temp.path()); });
+    groups.run("devices", "newerSongKeepsMpeOutput", [&] { newerSongKeepsMpeOutput(temp.path()); });
+    groups.run("devices", "refusedBeginOwnership", [&] { refusedBeginOwnership(temp.path()); });
+    groups.run("devices", "playbackProblemProjection", [&] { playbackProblemProjection(); });
+    groups.run("devices", "interruptedStartup", [&] { interruptedStartup(temp.path()); });
+    groups.run("devices", "heldOffAfterACrash", [&] { heldOffAfterACrash(temp.path()); });
+    groups.run("devices", "rememberedRouteStartsANewInstance", [&] { rememberedRouteStartsANewInstance(temp.path()); });
+    groups.run("devices", "importWithChoices", [&] { importWithChoices(temp.path()); });
+    groups.run("devices", "pluginTouchPublication", [&] {
+        pluginTouchPublication(temp.path() / "plugin-touch.adi");
+    });
+    groups.run("devices", "moveOrdinaryDevice", [&] {
+        moveOrdinaryDevice(temp.path() / "move-device.adi");
+    });
+    groups.run("devices", "deviceRangeEdits", [&] {
+        deviceRangeEdits(temp.path() / "device-range.adi");
+    });
+    groups.run("devices", "extractRackChain", [&] { extractRackChain(temp.path()); });
+    groups.run("devices", "extractDrumChain", [&] { extractDrumChain(temp.path()); });
+    groups.run("devices", "dropDeviceOnNewTrack", [&] { dropDeviceOnNewTrack(temp.path()); });
+    groups.run("devices", "playDrumKit", [&] { playDrumKit(temp.path()); });
+    groups.run("devices", "drumReturnMixerGating", [&] { drumReturnMixerGating(temp.path()); });
+    groups.run("devices", "dropSampleInstrument", [&] { dropSampleInstrument(temp.path()); });
+    groups.run("devices", "colorDeviceUndo", [&] { colorDeviceUndo(temp.path()); });
+    groups.run("devices", "devicePresetRoundTrip", [&] { devicePresetRoundTrip(temp.path()); });
+    groups.run("devices", "devicePresetExportGate", [&] { devicePresetExportGate(temp.path()); });
+    groups.run("devices", "hotSwapLiveState", [&] {
+        test::TempDirectory hotSwapStateDir("ui_document", "hot-swap-state");
+        hotSwapLiveState(hotSwapStateDir.path());
+    });
+    groups.run("devices", "hangingNotes", [&] {
+        test::TempDirectory hangingNotesDir("ui_document", "hanging-notes");
+        hangingNotes(hangingNotesDir.path());
+    });
+    groups.run("presets", "pluginWindowStateUndo", [&] {
+        test::TempDirectory pluginWindowStateDir("ui_document", "plugin-window-state");
+        pluginWindowStateUndo(pluginWindowStateDir.path());
+    });
+    groups.run("presets", "compareDeviceSettings", [&] { compareDeviceSettings(temp.path()); });
+    groups.run("presets", "builtinDeviceControls", [&] { builtinDeviceControls(temp.path()); });
+    groups.run("presets", "builtinEqPairedGesture", [&] { builtinEqPairedGesture(temp.path()); });
+    groups.run("presets", "builtinEqNameOnReopen", [&] { builtinEqNameOnReopen(temp.path()); });
+    groups.run("presets", "trackDefaults", [&] { trackDefaults(temp.path()); });
+    groups.run("presets", "trackRackDefaults", [&] { trackRackDefaults(temp.path()); });
+    groups.run("presets", "rackChainPresets", [&] { rackChainPresets(temp.path()); });
+    groups.run("presets", "lowHighPreset", [&] { lowHighPreset(temp.path()); });
+    groups.run("presets", "chainFilterTypes", [&] { chainFilterTypes(temp.path()); });
+    groups.run("presets", "compareFilterTypes", [&] { compareFilterTypes(temp.path()); });
+    groups.run("presets", "chainUtilityChannels", [&] { chainUtilityChannels(temp.path()); });
+    groups.run("presets", "deviceDefaultPresets", [&] { deviceDefaultPresets(temp.path()); });
+    groups.run("presets", "songFolderDevicePresets", [&] { songFolderDevicePresets(temp.path()); });
+    groups.run("large", "mixSurfacePublication", [&] {
+        mixSurfacePublication(temp.path() / "mix-surface.adi");
+    });
+    groups.run("large", "capturedPluginState", [&] { capturedPluginState(temp.path()); });
+    groups.run("large", "unannouncedPatchReachesExportAndFreeze", [&] {
+        unannouncedPatchReachesExportAndFreeze(temp.path());
+    });
+    groups.run("large", "keptRedoReload", [&] {
+        keptRedoReload(temp.path() / "kept-redo-reload.adi");
+    });
+    groups.run("large", "historyCompactsBetweenEdits", [&] {
+        historyCompactsBetweenEdits(temp.path() / "history-compacts-between-edits.adi");
+    });
+    groups.run("large", "historyFileCompactionRespectsTransportAndClose", [&] {
+        historyFileCompactionRespectsTransportAndClose(temp.path() / "sc170-compaction.adi");
+    });
+    groups.run("record", "phaseNudgeDuringPlayback", [&] {
+        phaseNudgeDuringPlayback(temp.path() / "phase-nudge.adi");
+    });
+    groups.run("takes", "reportedDeviceLatency", [&] { reportedDeviceLatency(temp.path()); });
+    groups.run("large", "selectedOrArmedInstrumentStaysAwake", [&] {
+        selectedOrArmedInstrumentStaysAwake(temp.path());
+    });
+    groups.run("large", "slowProjectOpen", [&] { slowProjectOpen(temp.path()); });
+    groups.run("large", "backgroundWorkersOpenReadOnly", [&] { backgroundWorkersOpenReadOnly(temp.path()); });
+    groups.run("large", "manyDeviceTickSpeed", [&] { manyDeviceTickSpeed(temp.path()); });
+    groups.run("takes", "midiCrashRecovery", [&] {
+        midiCrashRecovery(temp.path(), media::pathFromUtf8(argv[0]));
+    });
+    if (!groups.complete()) return 2;
+    std::printf("%d checks, %d failures\n", checks, failures);
+    return failures ? 1 : 0;
+}
+
+static bool documentLifetime(test::TempDirectory &temp) {
+    midiRecoveryAfterMove();
     std::string error;
     Tone tone;
     auto doc = ui::ProjectDocument::open(temp.path() / "project.adi", true, {}, error);
     check(doc != nullptr, "New creates a playable project");
     if (!doc) {
         std::printf("%s\n", error.c_str());
-        return 1;
+        return false;
     }
     // New is the store's project root: four source tracks and Main.
     const auto *made = doc->view().current().get();
@@ -15108,6 +15382,7 @@ int main(int argc, char **argv) {
                 return st.statesApplied + st.statesAppliedEqual + st.statesCleared + st.statesRefused + st.unknownDevice;
             };
             const auto appliedBefore = handed();
+            cab->copyImportedMedia = [] { return false; }; // exercise missing media in an in-place slot
             check(cab->assignSample(device, 1, wav, 7) && cab->ops().nextUndo() &&
                       cab->ops().nextUndo()->label == "Assign device sample",
                   "a fixture WAV assigned to Impulse, one step named Assign device sample");
@@ -15663,65 +15938,5 @@ int main(int argc, char **argv) {
             check(false, e.what());
         }
     }
-    deviceGraphWorkers(temp.path());
-    unusableFormatSaid(temp.path());
-    newerSongKeepsMpeOutput(temp.path());
-    refusedBeginOwnership(temp.path());
-    playbackProblemProjection();
-    interruptedStartup(temp.path());
-    heldOffAfterACrash(temp.path());
-    rememberedRouteStartsANewInstance(temp.path());
-    importWithChoices(temp.path());
-    pluginTouchPublication(temp.path() / "plugin-touch.adi");
-    moveOrdinaryDevice(temp.path() / "move-device.adi");
-    deviceRangeEdits(temp.path() / "device-range.adi");
-    extractRackChain(temp.path());
-    extractDrumChain(temp.path());
-    dropDeviceOnNewTrack(temp.path());
-    playDrumKit(temp.path());
-    drumReturnMixerGating(temp.path());
-    dropSampleInstrument(temp.path());
-    colorDeviceUndo(temp.path());
-    devicePresetRoundTrip(temp.path());
-    devicePresetExportGate(temp.path());
-    {
-        test::TempDirectory hotSwapStateDir("ui_document", "hot-swap-state");
-        hotSwapLiveState(hotSwapStateDir.path());
-    }
-    {
-        test::TempDirectory hangingNotesDir("ui_document", "hanging-notes");
-        hangingNotes(hangingNotesDir.path());
-    }
-    {
-        test::TempDirectory pluginWindowStateDir("ui_document", "plugin-window-state");
-        pluginWindowStateUndo(pluginWindowStateDir.path());
-    }
-    compareDeviceSettings(temp.path());
-    builtinDeviceControls(temp.path());
-    builtinEqPairedGesture(temp.path());
-    builtinEqNameOnReopen(temp.path());
-    trackDefaults(temp.path());
-    trackRackDefaults(temp.path());
-    rackChainPresets(temp.path());
-    lowHighPreset(temp.path());
-    chainFilterTypes(temp.path());
-    compareFilterTypes(temp.path());
-    chainUtilityChannels(temp.path());
-    deviceDefaultPresets(temp.path());
-    songFolderDevicePresets(temp.path());
-    mixSurfacePublication(temp.path() / "mix-surface.adi");
-    capturedPluginState(temp.path());
-    unannouncedPatchReachesExportAndFreeze(temp.path());
-    keptRedoReload(temp.path() / "kept-redo-reload.adi");
-    historyCompactsBetweenEdits(temp.path() / "history-compacts-between-edits.adi");
-    historyFileCompactionRespectsTransportAndClose(temp.path() / "sc170-compaction.adi");
-    phaseNudgeDuringPlayback(temp.path() / "phase-nudge.adi");
-    reportedDeviceLatency(temp.path());
-    selectedOrArmedInstrumentStaysAwake(temp.path());
-    slowProjectOpen(temp.path());
-    backgroundWorkersOpenReadOnly(temp.path());
-    manyDeviceTickSpeed(temp.path());
-    midiCrashRecovery(temp.path(), media::pathFromUtf8(argv[0]));
-    std::printf("%d checks, %d failures\n", checks, failures);
-    return failures ? 1 : 0;
+    return true;
 }

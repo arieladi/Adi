@@ -91,19 +91,27 @@ bool midiToolsFocused(const ClipViewPanel &panel) {
     const auto *tools = panel.midiTools();
     return tools && tools->isShowing() && tools->hasKeyboardFocus(true);
 }
-bool clipboardCommand(int id) noexcept {
-    return id == AppCommands::Cut || id == AppCommands::Copy || id == AppCommands::Paste ||
-           id == AppCommands::Duplicate;
-}
 bool deviceOrTrackEditCommand(int id) noexcept {
-    return clipboardCommand(id) || id == AppCommands::RenameTrack || id == AppCommands::DeleteTrack;
+    return AppCommands::clipboardOrTimeCommand(id) ||
+           id == AppCommands::RenameTrack || id == AppCommands::DeleteTrack;
+}
+bool toolWindowFocused(const AdiRootComponent &root) {
+    return root.pluginHost && root.pluginHost->blocksSongEditFocused();
 }
 // SC-681: these panels handle their own edits. A shortcut they pass on must leave the song alone.
-bool blocksSongClipboard(const AdiRootComponent &root, int id) noexcept {
-    return clipboardCommand(id) &&
+bool blocksSongClipboard(const AdiRootComponent &root, int id) {
+    // A Stack tile owns device edits, but never the Arrangement's time selection.
+    if (id >= AppCommands::CutTime && id <= AppCommands::InsertSilence && root.mixViewPanel.stack.hasDeviceContext())
+        return true;
+    return AppCommands::clipboardOrTimeCommand(id) &&
            ((root.browser.isShowing() && root.browser.hasKeyboardFocus(true)) ||
+            (root.grooves.isShowing() && root.grooves.hasKeyboardFocus(true)) ||
+            midiToolsFocused(root.clipView) ||
             (root.undoHistory.isShowing() && root.undoHistory.hasKeyboardFocus(true)) ||
-            (root.clipView.envelopes.isShowing() && root.clipView.envelopes.hasKeyboardFocus(true)));
+            (root.clipView.sample.isShowing() && root.clipView.sample.hasKeyboardFocus(true)) ||
+            (root.clipView.audioEnvelopes.isShowing() && root.clipView.audioEnvelopes.hasKeyboardFocus(true)) ||
+            (root.clipView.envelopes.isShowing() && root.clipView.envelopes.hasKeyboardFocus(true)) ||
+            toolWindowFocused(root));
 }
 // SC-258 provisional policy pending a Live 12 reading of Undo during Arrangement Record.
 constexpr bool kHoldHistoryUntilArrangementTakeLands = true;
@@ -1757,7 +1765,11 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         info.shortName = "Delete";
         info.setActive(active_->browser.isShowing() && active_->browser.tuningSelected());
     }
-    if (active_ && id == DeleteTrack && midiToolsFocused(active_->clipView)) {
+    if (active_ && id == DeleteTrack && active_->grooves.isShowing() && active_->grooves.hasKeyboardFocus(true)) {
+        info.shortName = "Delete";
+        info.setActive(active_->grooves.tableSelected());
+    }
+    if (active_ && id == DeleteTrack && (midiToolsFocused(active_->clipView) || toolWindowFocused(*active_))) {
         info.shortName = "Delete";
         info.setActive(false);
     }
@@ -3053,9 +3065,11 @@ void AdiRootComponent::refreshHistoryControls() {
     const bool recordingHeld = recordingHoldsHistory();
     const HistoryControlState state{view_.committedGeneration(), recordingHeld,
                                     !recordingHeld && (editHeld() || infoTextChanged()),
-                                    !recordingHeld && pluginEditorStateHeld && pluginEditorStateHeld()};
+                                    !recordingHeld && pluginEditorStateHeld && pluginEditorStateHeld(),
+                                    clipView.hasMarkerDrag()};
     if (historyControlState_ == state)
         return;
+    const bool markerChanged = state.markerDrag != (historyControlState_ && historyControlState_->markerDrag);
     historyControlState_ = state;
     const auto present = [&](BarItem &button, bool redo) {
         const auto [title, enabled] = historyCommandInfo(redo);
@@ -3071,6 +3085,8 @@ void AdiRootComponent::refreshHistoryControls() {
     };
     present(transport.undo, false);
     present(transport.redo, true);
+    if (markerChanged)
+        commands_.manager.commandStatusChanged();
 }
 std::int64_t AdiRootComponent::timelineTick() const noexcept {
     const auto *tempo = reader_->tempo();
@@ -3519,6 +3535,8 @@ bool AdiRootComponent::keyPressed(const juce::KeyPress &key) {
     if (!isEnabled())
         return true;
     if (midiMapMode() && midiMapKey(key))
+        return true;
+    if (key == juce::KeyPress(juce::KeyPress::escapeKey) && clipView.cancelMarkerDrag())
         return true;
     // SC-377: Esc stops a drop whose files are still being read.
     if (capturing_ && key == juce::KeyPress(juce::KeyPress::escapeKey) && cancelCapture) {
@@ -5574,7 +5592,7 @@ std::pair<std::string, bool> AdiRootComponent::historyCommandInfo(bool redo) con
     if (infoTextChanged())
         return redo ? std::pair{"Nothing to " + verb, false} : std::pair{verb + " Edit Info Text", true};
     // A held knob edit is the step Undo takes back: its own label once committed, the verb meanwhile.
-    if (clipView.hasToolPreview() || editHeld())
+    if (clipView.hasMarkerDrag() || clipView.hasToolPreview() || editHeld())
         return redo ? std::pair{"Nothing to " + verb, false} : std::pair{verb, true};
     const auto step = redo ? submitter_.nextRedo() : submitter_.nextUndo();
     if (!canUndo(redo))
@@ -5934,6 +5952,7 @@ bool AdiRootComponent::dropMidiFiles(const std::vector<std::pair<std::string, st
         selection.pickedClips.clear();
         arrangement.revealTrack = firstTrack;
         publishSelection();
+        browser.focusInsertedClip();
         return true;
     } catch (const std::exception &exception) {
         return fail(exception.what());
@@ -6052,12 +6071,16 @@ bool AdiRootComponent::dropAudioFiles(const std::vector<std::pair<std::string, s
     if (importMaterial && importAsks(commands_.settings())) {
         importPrompt_ = std::make_unique<ImportPrompt>(
             files.size(), last,
-            [this, files, track, pos, separate, appendMidi](std::optional<ImportChoices> answer, bool stopAsking) {
+            [this, files, track, pos, separate, appendMidi, fromList = browser.list.hasKeyboardFocus(true)](
+                std::optional<ImportChoices> answer, bool stopAsking) {
                 // The prompt goes once it is answered (deleted after its own click returns); the drop
                 // goes on with its choices.
                 if (importPrompt_) {
+                    const bool returnToList = fromList && importPrompt_->hasKeyboardFocus(true);
                     removeChildComponent(importPrompt_.get());
                     juce::MessageManager::callAsync([prompt = std::shared_ptr<ImportPrompt>(importPrompt_.release())] {});
+                    if (returnToList)
+                        focusIfShowing(browser.list);
                 }
                 if (!answer) {
                     say("Nothing imported.");
@@ -6133,6 +6156,7 @@ void AdiRootComponent::finishImport(std::int64_t first, std::int64_t onTrack, co
                         sel.end = c->posTicks + c->lengthTicks;
                     }
         publishSelection();
+        browser.focusInsertedClip();
     }
     if (!message.empty())
         say(message);
@@ -6333,6 +6357,7 @@ bool AdiRootComponent::landPlainDrop(const std::vector<std::pair<std::string, st
                     sel.end = c->posTicks + c->lengthTicks;
                 }
     publishSelection();
+    browser.focusInsertedClip();
     return true;
 }
 bool AdiRootComponent::groupTracks(bool ungroup, std::int64_t group) {
@@ -6872,7 +6897,9 @@ ExportChoices AdiRootComponent::exportDefaults() const {
         c.lengthTicks = current->transport.loopEndTicks - current->transport.loopStartTicks;
     } else {
         c.startTicks = 0;
-        c.lengthTicks = arrangementEnd();
+        const auto song = arrangementRange();
+        c.lengthTicks = song.length;
+        c.songEnd = song.songEnd;
     }
     if (current && current->sampleRate > 0)
         c.sampleRate = static_cast<int>(current->sampleRate);
@@ -6892,7 +6919,7 @@ ExportRanges AdiRootComponent::exportRanges() const {
         current && current->transport.loopEndTicks > current->transport.loopStartTicks)
         ranges.loop = ExportRange{current->transport.loopStartTicks,
                                   current->transport.loopEndTicks - current->transport.loopStartTicks};
-    ranges.song = ExportRange{0, arrangementEnd()};
+    ranges.song = arrangementRange();
     return ranges;
 }
 void AdiRootComponent::setAutomationMode(bool on) {
@@ -8110,6 +8137,7 @@ bool AdiRootComponent::restoreHistory(const std::function<History::Result()> &re
         return true;
     if (!result.ok)
         return fail(result.error.empty() ? "That step could not be restored." : result.error);
+    clipView.cancelMarkerDrag();
     arrangement.followPaused = true; // as an undo pauses it
     if (afterEdit)
         afterEdit();
@@ -8272,17 +8300,25 @@ bool AdiRootComponent::linkLoopToSelection() {
         return true;
     return setLoopRange({std::min(sel.start, sel.end), std::max(sel.start, sel.end)});
 }
-std::int64_t AdiRootComponent::arrangementEnd() const {
+ExportRange AdiRootComponent::arrangementRange() const {
     const auto current = view_.current();
-    std::int64_t end = 0;
     if (!current)
-        return end;
+        return {};
+    SongEnd end;
     for (const auto &t : current->tracks)
         for (const auto &c : t->clips)
-            end = std::max(end, c->posTicks + c->lengthTicks);
+            if (current->tempo)
+                end.include(*c);
+            else
+                end.ticks = std::max(end.ticks, c->posTicks + c->lengthTicks);
     for (const auto &l : locatorsOf(*current))
-        end = std::max(end, l.pos);
-    return end;
+        end.ticks = std::max(end.ticks, l.pos);
+    if (end.ns == 0 || !current->tempo)
+        return {0, end.ticks};
+    return {0, end.position(*current->tempo, current->sampleRate), end};
+}
+std::int64_t AdiRootComponent::arrangementEnd() const {
+    return arrangementRange().length;
 }
 bool AdiRootComponent::jumpTo(std::int64_t tick) {
     // While playing, playback jumps there (manual 6.4); while stopped, the insert marker goes there.
@@ -8825,8 +8861,10 @@ bool AdiRootComponent::command(int id) {
     if (newerProjectEdit(*this, id))
         return fail(kNewerProjectReason);
     // SC-243: menu and remapped Delete bypass the tool controls' own reset keys.
-    if (id == AppCommands::DeleteTrack && midiToolsFocused(clipView))
+    if (id == AppCommands::DeleteTrack && (midiToolsFocused(clipView) || toolWindowFocused(*this)))
         return false;
+    if (id == AppCommands::DeleteTrack && grooves.isShowing() && grooves.hasKeyboardFocus(true))
+        return grooves.removeSelected();
     if ((mixViewPanel.stack.hasToolbarFocus() || mixViewPanel.hasAnalyzerControlFocus() ||
          mixViewPanel.hasChannelControlFocus()) && deviceOrTrackEditCommand(id))
         return false;
@@ -8847,6 +8885,11 @@ bool AdiRootComponent::command(int id) {
             return fail(kRecordingHistoryMessage);
         if (!takingBackOwnStep_ && !commitInfoText())
             return false;
+        // Undo the uncommitted preview without touching the preceding step or the redo chain.
+        if (!takingBackOwnStep_ && clipView.hasMarkerDrag()) {
+            if (id == AppCommands::Redo) return false;
+            return clipView.cancelMarkerDrag();
+        }
         if (clipView.hasToolPreview()) {
             if (id == AppCommands::Redo) return false;
             clipView.cancelTool();
