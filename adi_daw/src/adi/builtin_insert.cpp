@@ -58,6 +58,24 @@ void requireDeviceInsertTrack(const SQLite::Database& db, std::int64_t track, De
         throw std::runtime_error(std::string(deviceName) + " is an instrument: load it onto a MIDI track");
     throw std::runtime_error(std::string(deviceName) + " is a MIDI effect: load it onto a MIDI track");
 }
+// The owning MIDI track can also contain audio-only branches. A drum pad
+// receives MIDI, but the rack's return receives only the audio sent to it.
+void requireDeviceInsertChain(const SQLite::Database& db, std::int64_t chain, DeviceRole role) {
+    if (role == DeviceRole::AudioEffect) return;
+    SQLite::Statement parent(db, "SELECT d.rack_kind FROM device_chains c "
+        "JOIN devices d ON d.id=c.parent_device_id WHERE c.id=?");
+    parent.bind(1, chain);
+    if (!parent.executeStep()) return;
+    const auto kind = parent.getColumn(0).getString();
+    if (kind == "audio_effect" || kind == "effect")
+        throw std::runtime_error("Only audio effects can go in an Audio Effect Rack.");
+    if (kind == "drum" && db.tableExists("rack_drum_chains")) {
+        SQLite::Statement send(db, "SELECT is_return FROM rack_drum_chains WHERE chain_id=?");
+        send.bind(1, chain);
+        if (send.executeStep() && send.getColumn(0).getInt() != 0)
+            throw std::runtime_error("Only audio effects can go in a Drum Rack return chain.");
+    }
+}
 DeviceRole deviceRole(std::string_view subtype) noexcept {
     if (subtype == "midi_effect") return DeviceRole::MidiEffect;
     if (subtype == "instrument" || subtype == "drum") return DeviceRole::Instrument;
@@ -301,6 +319,9 @@ static PreparedBuiltinInsert prepareInsert(Store& store,const rows::PluginRef& r
                 append("chain.create",{{"id",result.chainId},{"track",track},{"ord",0},{"name","Devices"}},"chain",result.chainId);
             }
         }
+        detail::requireDeviceInsertChain(db, result.chainId, insertionRole);
+        if (registered && insertionRole == detail::DeviceRole::AudioEffect && !reference.getColumn(1).isNull())
+            detail::requireDeviceInsertChain(db, result.chainId, detail::deviceRole(reference.getColumn(1).getString()));
         auto order = detail::deviceChainOrder(db, result.chainId);
         if(!std::in_range<std::int64_t>(order.size()))throw std::runtime_error("device order is exhausted");
         const auto anchor = replace ? replace : before;
@@ -768,6 +789,9 @@ PreparedDeviceMove prepareDeviceMove(Store& store, std::span<const DeviceMoveSou
             root.bind(1, track);
             if (root.executeStep()) destination = root.getColumn(0).getInt64();
         }
+        if (destination)
+            for (const auto& device : moved)
+                detail::requireDeviceInsertChain(db, *destination, device.role);
         const auto originalPosition = static_cast<std::size_t>(first - from.begin());
         from.erase(first, last);
         const bool sameChain = destination == source.chain;
