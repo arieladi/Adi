@@ -265,25 +265,34 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
         const auto id = stored->id;
         auto keep = learning;
         // Replace the initial provisional Absolute Learn step so one Undo removes the Learn.
+        // If recording holds Undo history, commit the refined mode directly rather than dropping it.
         const auto step = root.submitter_.nextUndo();
-        if (!step || !bindTxn || step->txnId != bindTxn || root.editHeld() || !root.takeBackOwnStep())
-            return;
-        loaded.reset();
-        refresh();
-        const auto provisional = root.submitter_.nextRedo();
-        if (!provisional || provisional->txnId != bindTxn)
-            return;
+        bool replacedProvisional = false;
+        if (step && bindTxn && step->txnId == bindTxn && !root.editHeld() && !root.recordingHoldsHistory() &&
+            root.takeBackOwnStep()) {
+            loaded.reset();
+            refresh();
+            const auto provisional = root.submitter_.nextRedo();
+            if (!provisional || provisional->txnId != bindTxn)
+                return;
+            replacedProvisional = true;
+        }
         if (commit(std::move(*op), head)) {
             moves.erase(id);
             triggerHigh.erase(id);
             if (keep) {
-                const auto replaced = root.submitter_.nextUndo();
-                keep->bindTxn = replaced ? replaced->txnId : 0;
+                if (replacedProvisional) {
+                    const auto replaced = root.submitter_.nextUndo();
+                    keep->bindTxn = replaced ? replaced->txnId : 0;
+                } else {
+                    keep->bindTxn = 0;
+                }
                 learning = std::move(keep);
             }
-        } else if (const auto redo = root.submitter_.nextRedo(); redo && redo->txnId == bindTxn) {
-            // Keep the original assignment if the replacement could not be saved.
-            (void)root.command(AppCommands::Redo);
+        } else if (replacedProvisional) {
+            if (const auto redo = root.submitter_.nextRedo(); redo && redo->txnId == bindTxn)
+                // Keep the original assignment if the replacement could not be saved.
+                (void)root.command(AppCommands::Redo);
         }
         repaint();
     }
