@@ -4186,3 +4186,7 @@ CLAIMED SC-739, repairs, 2026-12-31 · codex/required-extension on #1023. Check 
 ## Recording and editing across tempo ramps · Codex Pro recorder · 31 December 2026
 CLAIMED SC-756, recorder, 2026-12-31 · Keep valid linear and Bézier clocks when committing a Session slot or capturing a Session performance. Plan +220 / -40.
 CLAIMED SC-734, recorder, 2026-12-31 · Edit the tempo inside a ramp at the playhead and preserve tension when converting unwarped durations. Plan +125 / -12.
+
+## Clip View loop and shared properties · Codex Pro inspector · 2026-12-31
+
+CLAIMED SC-776, inspector, 2026-12-31 · Check Set Loop Length while off, loop eligibility, mixed selection and shared Start, End, Position, Length, Warp, Gain and Pitch edits. Live 12 §§8.2.1, 8.9 and 8.13. Plan 210 source and 200 test lines.
