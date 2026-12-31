@@ -684,7 +684,7 @@ std::string dryRecipe(Store& store, std::int64_t id, std::int64_t ns, std::int64
     // Tempo points in the fingerprint are absolute. Equal frame counts can span
     // different beats once the tempo changes, even at identical clip offsets.
     if (tempoRows > 1) source["start_tick"] = tick;
-    return recipeHash({{"version",1},{"kind","PreFx"},{"source",source},{"engine",kVersion},
+    return recipeHash({{"version",2},{"kind","PreFx"},{"source",source},{"engine",kVersion},
                        {"rate",rate},{"frames",frames},{"format","stereo-f32-peak"}});
 }
 
@@ -855,7 +855,8 @@ MaterialEdit prepareAudioConsolidation(Store& store, const RangeSelection& selec
         });
         if (active.empty()) throw std::runtime_error("no audio clips in selection");
         engine::Transport transport;
-        engine::ClipPlayback playback(engine::readClipProject(store,model,false,rate),transport,rate,2,512,nullptr,true);
+        engine::ClipPlayback playback(engine::readClipProject(store,model,false,rate),transport,rate,2,512,nullptr,true,
+                                      engine::ClipPlayback::WarpPlayback::Streaming,true);
         const auto fatal = playback.fatalProblems();
         if (!fatal.empty()) throw std::runtime_error(fatal.front());
         for (const auto& clip : model.clips)

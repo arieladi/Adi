@@ -8,8 +8,10 @@
 // Auto Fades shows stale once they are turned on, and its song still opens.
 #include "adi/audio/wav_file.hpp"
 #include "adi/auto_fades.hpp"
+#include "adi/consolidate.hpp"
 #include "adi/engine/clip_playback.hpp"
 #include "adi/engine/session.hpp"
+#include "adi/history.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/ops.hpp"
 #include "adi/render/queue.hpp"
@@ -264,6 +266,49 @@ void bounceInPlace(const fs::path &folder) {
               std::to_string(overlapRatio) + " of one clip)");
     song->document->release();
 }
+
+// Consolidate across the overlapping clips, then inspect the consolidated WAV scaled by its clip gain.
+void consolidate(const fs::path &folder, bool overrideOff) {
+    auto song = overlappingClips(folder, overrideOff ? "track_override" : "consolidate");
+    if (overrideOff)
+        require(song->doc().ops().submit(setAutoFades(kTrack, AutoFadeSettings{})).ok &&
+                song->doc().synchronise(), "disable automatic fades on this track");
+    auto &store = song->doc().store();
+    const clip_edit::RangeSelection range{
+        {kTrack}, {1, 0}, {1, static_cast<std::int64_t>(std::llround(static_cast<double>(kEnd) * 1.e9 / kRate))}};
+    auto prepared = clip_edit::prepareAudioConsolidation(store, range, kRate);
+    require(prepared.edit.ok && clip_edit::commitMaterial(store, prepared).ok,
+            "Consolidate overlapping clips: " + prepared.edit.error);
+    auto &db = store.db();
+    SQLite::Statement row(db,
+        "SELECT m.rel_path,c.gain_db FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
+        "JOIN media_files m ON m.id=a.media_id WHERE c.track_id=?");
+    row.bind(1, kTrack);
+    require(row.executeStep(), "Consolidate leaves one clip on the audio track");
+    const auto wav = media::projectFolder(store) / media::pathFromUtf8(row.getColumn(0).getString());
+    const double gain = std::pow(10.0, row.getColumn(1).getDouble() / 20.0);
+    audio::WavReader reader(wav);
+    require(reader.frames() == static_cast<std::uint64_t>(kEnd), "Consolidated WAV spans both clips");
+    std::vector<float> interleaved(static_cast<std::size_t>(reader.frames()) * reader.channels());
+    reader.read(interleaved.data(), static_cast<std::uint32_t>(reader.frames()));
+    std::vector<float> leftChannel(static_cast<std::size_t>(reader.frames()));
+    for (std::size_t i = 0; i < leftChannel.size(); ++i)
+        leftChannel[i] = static_cast<float>(static_cast<double>(interleaved[i * reader.channels()]) * gain);
+    require(!row.executeStep(), "Consolidate leaves no second clip");
+    if (overrideOff) {
+        const double single = leftChannel.at(static_cast<std::size_t>(kSecond / 2));
+        check(single > .05 && std::abs(ratio(leftChannel, kSecond + kSecond / 4, single) - 2.) < .02 &&
+                  std::abs(ratio(leftChannel, kRamp / 4, single) - 1.) < .02 &&
+                  std::abs(ratio(leftChannel, kEnd - kRamp / 4, single) - 1.) < .02,
+              "Consolidate respects a track override that disables the song fades");
+    } else {
+        expectFaded(leftChannel, "Consolidate");
+    }
+    check(History(store).undo().ok &&
+              db.execAndGet("SELECT COUNT(*) FROM clips WHERE track_id=" + std::to_string(kTrack)).getInt() == 2,
+          "Consolidate: Undo restores both original clips");
+    song->document->release();
+}
 // The frozen track as the Arrangement shows it: frozen, and whether its title says stale.
 bool shownStale(ui::ProjectDocument &doc) {
     const auto current = doc.view().current();
@@ -336,6 +381,10 @@ int main(int argc, char **argv) {
         if (only == "all" || only == "export") exportAudio(folder.path());
         if (only == "all" || only == "freeze") freezeTrack(folder.path());
         if (only == "all" || only == "bounce") bounceInPlace(folder.path());
+        if (only == "all" || only == "consolidate") {
+            consolidate(folder.path(), false);
+            consolidate(folder.path(), true);
+        }
         if (only == "all" || only == "stale") staleFreeze(folder.path());
     } catch (const std::exception &error) {
         check(false, error.what());
