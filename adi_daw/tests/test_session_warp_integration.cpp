@@ -384,6 +384,13 @@ void sessionGroove(bool resident, bool sourcesOnly = false, bool complexMode = f
         require(!sameStoredLaunchSources(*grooved,*groovedManual) && !sameLaunchSource(*grooved,*groovedManual) &&
                 !sameStoredWarpSource(*grooved,*groovedManual,101),
                 "overriding Main groove automation when a Session slot uses a groove invalidates Session sources");
+        db.exec("INSERT INTO automation_segment_ranges"
+                "(data_id,clip_id,record_index,progress_begin,progress_end,source_first,source_last) "
+                "SELECT id,NULL,0,0.0,0.5,0.0,130.0 FROM automation_data WHERE lane_id=1 AND clip_id IS NULL");
+        const auto groovedSliced = readClipProject(*store,rows::readModel(*store),true);
+        require(!sameStoredLaunchSources(*grooved,*groovedSliced) && !sameLaunchSource(*grooved,*groovedSliced) &&
+                !sameStoredWarpSource(*grooved,*groovedSliced,101),
+                "changing a curve slice on Main groove automation invalidates Session sources");
         return;
     }
     db.exec("INSERT INTO clip_grooves VALUES(101,1)");

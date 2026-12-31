@@ -410,7 +410,7 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
         }
         Turn *turn = found != turns.end() ? &found->second : nullptr;
         const auto range = automationRange(target);
-        const double before = turn ? turn->value : root.automationCurrent(target);
+        const double before = turn ? turn->value : root.automationPlaying(target);
         const auto value = moves[binding.id].update(raw, static_cast<Mode>(b.at("mode").get<int>()),
             static_cast<Takeover>(b.at("takeover").get<int>()), b.at("range_min").get<double>(),
             b.at("range_max").get<double>(), automationLevel(range, before), target.stepCount, target.stepCount == 2,
@@ -431,7 +431,12 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
         };
         if (target.ownerKind == "device") {
             if (target.paramRef == kDeviceActivatorParamRef) {
-                if (root.submitEdit("device.setEnabled", {{"id", id}, {"enabled", next >= .5}}, "Change Device Activator"))
+                const bool want = next >= .5;
+                const auto published = root.devices.publication ? root.devices.publication() : nullptr;
+                const auto *d = published ? publishedDevice(*published, id) : nullptr;
+                // Returning to the saved value only needs an override. Otherwise the edit must succeed first.
+                if ((d && d->enabled == want && root.overrideLane) ||
+                    root.submitEdit("device.setEnabled", {{"id", id}, {"enabled", want}}, "Change Device Activator"))
                     overrideAcceptedLane();
                 return;
             }
@@ -447,7 +452,12 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
                 return;
             }
         } else if (target.paramRef == "mute") {
-            if (root.activateTrack(id, false))
+            const auto snapshot = root.current();
+            const bool wantMuted = next >= .5;
+            const auto *t = snapshot ? snapshot->findTrack(id) : nullptr;
+            if ((t && t->muted == wantMuted && root.overrideLane) ||
+                root.submitEdit("track.setMute", {{"id", id}, {"muted", wantMuted}},
+                                wantMuted ? "Deactivate Track" : "Activate Track"))
                 overrideAcceptedLane();
             return;
         } else {
@@ -490,7 +500,9 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
         }
         turn->moved = now;
         turn->value = next;
-        overrideAcceptedLane();
+        // A bound mixer drag suspends its own lane in preview and records or overrides it on release.
+        if (target.ownerKind == "device")
+            overrideAcceptedLane();
     }
 
     // True when it ended a mixer's drag that was still open.

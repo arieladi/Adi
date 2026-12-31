@@ -289,11 +289,18 @@ static bool sameGroovePattern(const groove::Pattern& x, const groove::Pattern& y
 static bool sameGrooveAmount(const ClipProject& a, const ClipProject& b) noexcept {
     if (!a.grooveAmount && !b.grooveAmount) return a.grooves.amount == b.grooves.amount;
     if (!a.grooveAmount || !b.grooveAmount) return false;
+    const auto sameSlice = [](const CurveSlice* p, const CurveSlice* q) noexcept {
+        if (!p && !q) return true;
+        if (!p || !q) return false;
+        return p->begin == q->begin && p->end == q->end &&
+            p->sourceFirst == q->sourceFirst && p->sourceLast == q->sourceLast;
+    };
     return a.grooveAmount->defaultValue == b.grooveAmount->defaultValue &&
         std::ranges::equal(a.grooveAmount->points, b.grooveAmount->points,
-            [](const PlacedPoint& p, const PlacedPoint& q) noexcept {
+            [&](const PlacedPoint& p, const PlacedPoint& q) noexcept {
                 return p.sample == q.sample && p.value == q.value &&
-                    p.tension == q.tension && p.curve == q.curve && p.beatPosition == q.beatPosition;
+                    p.tension == q.tension && p.curve == q.curve && p.beatPosition == q.beatPosition &&
+                    sameSlice(p.slice, q.slice);
             });
 }
 

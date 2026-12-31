@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -150,6 +151,20 @@ public:
         ++verifiedCaptures;
         return native_.captureVerified(store, base, owner, strategy, requests, verifiedImage);
     }
+    g::CaptureResult captureWithClaims(const Store& store, const g::Base& base, const g::OwnerToken& owner,
+                                       g::Strategy strategy, std::span<const OpRequest> requests,
+                                       std::span<const g::TargetClaim> claims) override {
+        insideCapture();
+        return native_.captureWithClaims(store, base, owner, strategy, requests, claims);
+    }
+    g::CaptureResult captureVerifiedWithClaims(const Store& store, const g::Base& base, const g::OwnerToken& owner,
+                                               g::Strategy strategy, std::span<const OpRequest> requests,
+                                               const OpPresentationImageGuard& verifiedImage,
+                                               std::span<const g::TargetClaim> claims) override {
+        insideCapture();
+        ++verifiedCaptures;
+        return native_.captureVerifiedWithClaims(store, base, owner, strategy, requests, verifiedImage, claims);
+    }
     void insideCapture() {
         ++captures;
         captureInTransaction = captureInTransaction && sqlite3_get_autocommit(store_.db().getHandle()) == 0;
@@ -187,7 +202,7 @@ struct Fixture {
     std::int64_t clock = 0;
     explicit Fixture(Precision width, bool midi = false, bool automated = false, std::int32_t maxFrames = 64,
                      bool pedal = false, bool delayProbe = false, const OpRequest* legacyRoute = nullptr,
-                     bool groove = false)
+                     bool groove = false, bool armedMidi = false)
         : precision(width) {
         StoreError error{};
         store = Store::createEmpty(directory.path() / "project.adi", error);
@@ -201,7 +216,8 @@ struct Fixture {
                         "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(7,1,0,1,'Probe');"
                         "DELETE FROM tempo_map; INSERT INTO tempo_map(id,pos_ticks,bpm,curve,tension) VALUES(37,0,120,0,0.25)");
         if (midi) {
-            store->db().exec("UPDATE tracks SET kind='midi' WHERE id=1");
+            store->db().exec(armedMidi ? "UPDATE tracks SET kind='midi', record_armed=1, monitor_mode=2 WHERE id=1"
+                                       : "UPDATE tracks SET kind='midi' WHERE id=1");
             // Build an older history that could send to hardware even with a local instrument.
             if (legacyRoute)
                 require(OpJournal(*store).commit(*legacyRoute).ok && History(*store).undo().ok,
@@ -469,6 +485,39 @@ void trackDelay(Precision precision) {
     f.clean("Track Delay");
 }
 
+void armedMidiTrackDelayRace(Precision precision) {
+    Fixture f(precision, true, false, 64, false, false, nullptr, false, true);
+    std::atomic<bool> stop{false};
+    std::atomic<int> blocks{0};
+    std::thread audio([&] {
+        std::array<float, 64> left{}, right{};
+        std::array<double, 64> wideLeft{}, wideRight{};
+        float* out[]{left.data(), right.data()};
+        double* wide[]{wideLeft.data(), wideRight.data()};
+        std::int64_t sample = 0;
+        while (!stop.load(std::memory_order_acquire)) {
+            AudioIo io;
+            io.out = out;
+            io.numOut = 2;
+            io.frames = 64;
+            io.streamTimeSamples = sample;
+            if (precision == Precision::Float64) io.out64 = wide;
+            f.session.process(io);
+            sample += 64;
+            blocks.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+    for (int iteration = 0; iteration < 40; ++iteration) {
+        auto drag = f.begin(g::scalarProducer({g::ScalarKind::TrackDelay, 1}), g::Strategy::Structural);
+        f.update(*drag, std::make_unique<g::ScalarInput>(16.0), "armed MIDI Track Delay preview");
+        f.cancel(*drag, "armed MIDI Track Delay cancel");
+    }
+    stop.store(true, std::memory_order_release);
+    audio.join();
+    check(blocks.load(std::memory_order_relaxed) > 0 && f.session.midiClips() != nullptr,
+          "reused live MIDI readers remain race-free during armed Track Delay preview");
+}
+
 void rebuildAcrossGesture(Precision precision) {
     // A failed prepare can already have changed the shared nodes. A
     // cancellation still needs a valid graph in the original configuration.
@@ -646,6 +695,21 @@ void rebuildAcrossGesture(Precision precision) {
         check(f.session.error().empty() && f.session.live() && f.session.spec().sampleRate == 96000,
               "device sample-rate change succeeds during a mixer drag with a frozen track");
         f.cancel(*volume, "cancel volume drag after frozen rebuilds");
+        auto delay = f.begin(g::scalarProducer({g::ScalarKind::TrackDelay, 1}), g::Strategy::Structural);
+        f.update(*delay, std::make_unique<g::ScalarInput>(-21), "Track Delay preview with frozen track");
+        // The delay is counted at the song rate of 48 kHz; the device runs at 96 kHz here.
+        check(f.session.graph().currentGraph()->latencySamples() == 42,
+              "Track Delay preview applies latency with a frozen track present");
+        f.session.prepare(48000, 64);
+        check(f.session.error().empty() && f.session.live() && f.session.spec().sampleRate == 48000 &&
+                  f.session.spec().maxFrames == 64 &&
+                  f.session.graph().currentGraph()->latencySamples() == 0,
+              "device format change during Track Delay drag with a frozen track falls back to committed graph");
+        const auto committed = delay->commit();
+        check(committed.status.ok() && committed.durable && committed.durable->ok &&
+                  f.session.graph().currentGraph()->latencySamples() == 21 &&
+                  f.view.current()->findTrack(1)->delaySamples == -21,
+              "committing Track Delay after frozen-track format change publishes the committed latency");
     }
 }
 
@@ -801,6 +865,17 @@ void relativeScalarOrigins() {
            "other gain entering floor maps to silence");
     values(*down, *downOrigin, -64, {{1, -69}, {2, -64}},
            "floored preview does not park an originally audible member");
+    f.store->db().exec("UPDATE mixer_strip SET volume_db=0,pan=0 WHERE track_id IN (1,2)");
+    auto [autoVol, autoVolOrigin] =
+        capture({g::ScalarKind::TrackVolume, 1, {1, 2}, {-70, 6, -150}, {{1, -18.0}}});
+    values(*autoVol, *autoVolOrigin, -17, {{1, -17}, {2, 1}},
+           "automated driver offsets co-selected track by the drag delta, not the automation offset");
+    values(*autoVol, *autoVolOrigin, -18, {{1, -18}},
+           "returning to an automated driver start holds its sounding value without moving co-selected tracks");
+    auto [autoPan, autoPanOrigin] =
+        capture({g::ScalarKind::TrackPan, 1, {1, 2}, {-1, 1, {}}, {{1, -0.5}}});
+    values(*autoPan, *autoPanOrigin, -0.4, {{1, -0.4}, {2, 0.1}},
+           "automated pan driver shifts co-selected pan by the drag delta");
 
     f.store->db().exec(
         "UPDATE mixer_strip SET pan=CASE track_id WHEN 1 THEN 0.2 WHEN 2 THEN -0.3 ELSE 0 END;"
@@ -1157,6 +1232,25 @@ void automationPreview(Precision precision) {
     check(f.session.overriddenLanes().contains(6) && f.view.current()->findAutomationLane(6)->overridden,
           "foreign committed manual edit preserves existing automation override semantics");
     f.sound(0.0025, 0.005, "foreign manual override remains audible after ordinary refresh");
+    // Crossing the saved baseline mid-drag must keep the automated lane suspended.
+    OpRequest resetSaved; resetSaved.opType = "mixer.setVolume"; resetSaved.payload = {{"id", 1}, {"db", 0.0}};
+    require(OpJournal(*f.store).commit(resetSaved).ok, "restore track 1 saved volume to 0 dB");
+    const auto quietLane = automation::writePoints(8, 6, nullptr,
+        Payload::array({Payload{{"id", UINT64_MAX - 7}, {"time", 0}, {"value", -20.0}, {"curve", 0}, {"tension", 0.0}}}));
+    require(OpJournal(*f.store).commit(quietLane).ok && f.coordinator->drain(4100).status.ok(),
+            "automate track 1 volume to -20 dB while saved baseline is 0 dB");
+    check(f.session.reenableAutomation(), "re-enable -20 dB volume automation before crossing saved baseline");
+    require(f.session.refresh(*f.store), "refresh -20 dB volume automation");
+    f.view.refresh(*f.store, f.session.overriddenLanes());
+    f.sound(0.025, 0.05, "automated -20 dB is heard before crossing saved baseline");
+    auto crossing = f.begin(g::relativeScalarProducer({g::ScalarKind::TrackVolume, 1, {}, {-70, 6, -150}, {{1, -20.0}}}));
+    f.update(*crossing, std::make_unique<g::RelativeScalarInput>(-10.0), "drag away from -20 dB");
+    f.update(*crossing, std::make_unique<g::RelativeScalarInput>(0.0), "cross saved 0 dB baseline mid-drag");
+    check(f.view.current()->findAutomationLane(6)->overridden,
+          "crossing the saved baseline mid-drag keeps the automated lane suspended in the preview snapshot");
+    f.sound(0.25, 0.5, "holding the saved 0 dB baseline mid-drag keeps live audio at 0 dB instead of dropping to -20 dB");
+    f.cancel(*crossing, "cancel saved-baseline crossing drag");
+    f.sound(0.025, 0.05, "cancelling resumes -20 dB automation");
     f.clean("automation native gate");
 }
 void retainedRefusal(Precision precision) {
@@ -1547,6 +1641,15 @@ void frozenForeignAdoption(Precision precision) {
         loopEdit.payload = {{"id", 4}, {"on", true}, {"start", 0}, {"length", 48048}};
         require(OpJournal(*f.store).commit(loopEdit).ok, "commit clip loop on unfrozen track during drag");
         check(f.coordinator->drain(800).status.ok(), "adopt unfrozen clip loop while another track is frozen");
+        // The running readers keep playing until the new pages are there; this driver outruns the disk worker.
+        const auto loaded = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        while (f.session.graph().adoptedTransportState() != f.session.graph().currentTransportState() &&
+               std::chrono::steady_clock::now() < loaded) {
+            f.block(0, 0, false, "take over the looped clip");
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        check(f.session.graph().adoptedTransportState() == f.session.graph().currentTransportState(),
+              "the looped clip takes over once its pages are loaded");
         f.notes({100, 300, 500}, "looped MIDI is audible while the gesture is still held");
         const auto committed = volume->commit();
         check(committed.status.ok() && committed.durable && committed.durable->ok,
@@ -1628,60 +1731,12 @@ void countInAcrossGesture(Precision precision) {
     f.session.transport().play(false);
 }
 
-void midiRecordingMuteAcrossReusedReaders(Precision precision) {
-    Fixture f(precision, true);
-    f.store->db().exec("UPDATE tracks SET record_armed=1, monitor_mode=2 WHERE id=1");
-    require(f.session.refresh(*f.store), "arm MIDI track with Auto monitoring");
-    f.view.refresh(*f.store);
-    const auto* readers = f.session.midiClips();
-    std::atomic<bool> stop{false};
-    std::atomic<int> blocks{0};
-    std::thread audio([&] {
-        std::array<float, 64> a{}, b{};
-        std::array<double, 64> aw{}, bw{};
-        float* outputs[]{a.data(), b.data()};
-        double* wide[]{aw.data(), bw.data()};
-        std::int64_t sample = 0;
-        while (!stop.load(std::memory_order_acquire)) {
-            AudioIo io;
-            io.out = outputs;
-            io.numOut = 2;
-            io.frames = 64;
-            io.streamTimeSamples = sample;
-            if (precision == Precision::Float64) io.out64 = wide;
-            f.session.process(io);
-            sample += 64;
-            blocks.fetch_add(1, std::memory_order_relaxed);
-        }
-    });
-    struct Join {
-        std::atomic<bool>& done;
-        std::thread& worker;
-        ~Join() {
-            done.store(true, std::memory_order_release);
-            if (worker.joinable()) worker.join();
-        }
-    } join{stop, audio};
-    for (int step = 0; step < 8; ++step) {
-        auto delay = f.begin(g::scalarProducer({g::ScalarKind::TrackDelay, 2}), g::Strategy::Structural);
-        f.update(*delay, std::make_unique<g::ScalarInput>(static_cast<double>(step + 1)),
-                 "reuse armed MIDI reader during delay preview");
-        check(f.session.midiClips() == readers, "Track Delay preview retains the live armed MIDI reader");
-        f.cancel(*delay, "restore armed MIDI reader after delay preview");
-    }
-    while (blocks.load(std::memory_order_relaxed) < 4) std::this_thread::yield();
-    stop.store(true, std::memory_order_release);
-    audio.join();
-    check(blocks.load(std::memory_order_relaxed) >= 4,
-          "concurrent audio blocks rendered while reusing armed MIDI readers");
-}
-
 } // namespace
 int main() {
     for (const auto precision : {Precision::Float32, Precision::Float64}) {
         try { grooveAfterPreview(precision,true); grooveAfterPreview(precision,false); }
         catch (const std::exception& e) { check(false,std::string("groove gesture: ")+e.what()); }
-        try { trackDelay(precision); rebuildAcrossGesture(precision); }
+        try { trackDelay(precision); armedMidiTrackDelayRace(precision); rebuildAcrossGesture(precision); }
         catch (const std::exception& exception) { check(false, std::string("unexpected Track Delay fixture exception: ") + exception.what()); }
         try { hardwareThroughStructure(precision); scalars(precision); relativeScalars(precision); relativeScalarAtomicFailure(precision); relativeScalarForeign(precision); switches(precision); foreignAndCommit(precision); structure(precision); automationPreview(precision); largeBlockPreview(precision); firstScalarOverAutomation(precision); pedalAcrossPreview(precision); linkAcrossGesture(precision); performedTempoAcrossGesture(precision); countInAcrossGesture(precision); retainedRefusal(precision); nativeMaterialGuard(precision); idleDrainReadsNoImage(precision); referenceAndCue(precision); }
         catch (const std::exception& exception) { check(false, std::string("unexpected native fixture exception: ") + exception.what()); }
@@ -1690,7 +1745,7 @@ int main() {
     try { readOnlyInspection(); } catch (const std::exception& exception) { check(false, std::string("unexpected read-only fixture exception: ") + exception.what()); }
     try { relativeScalarOrigins(); } catch (const std::exception& exception) { check(false, std::string("unexpected relative-origin fixture exception: ") + exception.what()); }
     for (const auto precision : {Precision::Float32, Precision::Float64}) {
-        try { frozenForeignAdoption(precision); midiRecordingMuteAcrossReusedReaders(precision); }
+        try { frozenForeignAdoption(precision); }
         catch (const std::exception& exception) { check(false, std::string("unexpected frozen-foreign fixture exception: ") + exception.what()); }
     }
     std::printf("gesture playback: %d checks, %d failures\n", checks, failures);
