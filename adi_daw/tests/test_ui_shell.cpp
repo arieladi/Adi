@@ -49479,6 +49479,49 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
               "Escape requests cancellation and leaves progress visible during cleanup");
         progressWindow.exitModalState(0);
         check(!root.isCurrentlyBlockedByAnotherModalComponent(), "cleanup returns input to the project window");
+
+        // On 125%–300% scaled displays, AudioExportWindow must clamp to usable bounds and scroll so
+        // Export, Cancel, and the Advanced Files column stay reachable. Use a fresh State::SetUp page
+        // because progressPage is in State::Exporting where setAdvanced() intentionally returns early.
+        auto scaledPage = std::make_unique<ExportPage>(page.choices(), std::vector<ExportTrack>{{0, "Main"}},
+                                                       root.reader().meters());
+        auto &fitPage = *scaledPage;
+        auto fitDialog = std::make_unique<AudioExportWindow>(std::move(scaledPage), &root, false);
+        auto &fitWindow = *fitDialog;
+        fitPage.setAdvanced(false);
+        const juce::Rectangle<int> scaled300(0, 0, 640, 320);
+        fitWindow.fitToArea(scaled300);
+        check(fitWindow.getWidth() <= scaled300.getWidth() && fitWindow.getHeight() <= scaled300.getHeight() &&
+                  scaled300.contains(fitWindow.getBounds()) && fitWindow.isResizable(),
+              "Simple Export clamps inside a 300%-scaled 1080p screen");
+        fitWindow.viewport().setViewPosition(0, std::max(0, fitPage.getHeight() - fitWindow.viewport().getViewHeight()));
+        const auto visibleSimple = fitWindow.viewport().getViewArea();
+        check(visibleSimple.contains(fitPage.exportButton.getBounds()) &&
+                  visibleSimple.contains(fitPage.cancelButton.getBounds()),
+              "scrolling Simple Export brings Export and Cancel into view on a 300% screen");
+
+        fitPage.setAdvanced(true);
+        check(fitPage.getWidth() == ExportPage::kAdvancedWidth && fitPage.getHeight() == ExportPage::kAdvancedHeight,
+              "idle ExportPage switches to 1872x690 Advanced layout before screen-fit checks");
+        const juce::Rectangle<int> scaled125(0, 0, 1536, 824);
+        fitWindow.fitToArea(scaled125);
+        check(fitWindow.getWidth() <= scaled125.getWidth() && fitWindow.getHeight() <= scaled125.getHeight() &&
+                  scaled125.contains(fitWindow.getBounds()) && fitWindow.isResizable(),
+              "Advanced Export (1872 px wide) clamps inside a 125%-scaled 1080p screen");
+        fitWindow.viewport().setViewPosition(std::max(0, fitPage.getWidth() - fitWindow.viewport().getViewWidth()), 0);
+        const auto visibleAdvanced = fitWindow.viewport().getViewArea();
+        check(visibleAdvanced.contains(fitPage.exportButton.getBounds()) &&
+                  visibleAdvanced.contains(fitPage.cancelButton.getBounds()),
+              "scrolling Advanced Export horizontally exposes Export and Cancel on a 125% screen");
+
+        fitPage.setAdvanced(false);
+        check(fitPage.getWidth() == ExportPage::kWidth && fitPage.getHeight() == ExportPage::kHeight,
+              "switching back restores Simple Export dimensions");
+        const juce::Rectangle<int> largeScreen(0, 0, 1920, 1040);
+        fitWindow.fitToArea(largeScreen);
+        check(fitWindow.viewport().getWidth() == ExportPage::kWidth &&
+                  fitWindow.viewport().getHeight() == ExportPage::kHeight && !fitWindow.isResizable(),
+              "Simple Export keeps its exact designed size on a large 100% display");
     }
     document->release();
 }

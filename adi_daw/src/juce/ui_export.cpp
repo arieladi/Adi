@@ -1289,28 +1289,96 @@ void ExportPage::paintVeil(juce::Graphics &g) {
         centred(utf8(warnings_[i]), warningsAt + 18 * static_cast<int>(i), look::fontCaption, cautionHead());
 }
 AudioExportWindow::AudioExportWindow(std::unique_ptr<ExportPage> page, juce::Component *owner, bool native)
-    : DialogWindow("Export Audio", look::panel, false, native) {
+    : DialogWindow("Export Audio", look::panel, false, native), owner_(owner), native_(native) {
     if (native) {
         setUsingNativeTitleBar(true);
         setAssociatedComponent(owner);
     }
     setResizable(false, false);
     auto *content = page.release();
-    setContentOwned(content, true);
+    auto scroll = std::make_unique<juce::Viewport>();
+    scroll->setScrollBarsShown(true, true);
+    scroll->setSingleStepSizes(24, 24);
+    scroll->setViewedComponent(content, true);
+    viewport_ = scroll.get();
+    setContentOwned(scroll.release(), false);
+    setContentComponentSize(content->getWidth(), content->getHeight());
     // A child of the page, as a window takes no children but its content; it shows tips only for what is in
     // this window (JUCE matches the pointer's window), so the project window's own tips are unchanged.
     tooltips_ = std::make_unique<juce::TooltipWindow>(content);
-    if (native) {
-        centreAroundComponent(owner, getWidth(), getHeight());
-        // The advanced side is 1872 wide: the window centres again on ADI's and stays on that screen.
-        content->onSizeChanged = [this, owned = juce::Component::SafePointer<juce::Component>(owner)] {
-            if (owned == nullptr)
-                return;
-            centreAroundComponent(owned, getWidth(), getHeight());
-            if (const auto *display = juce::Desktop::getInstance().getDisplays().getDisplayForRect(owned->getScreenBounds()))
-                setBounds(getBounds().constrainedWithin(display->userBounds.toNearestInt()));
-        };
+    const auto fitOnScreen = [this](juce::Component *anchor) {
+        const auto &displays = juce::Desktop::getInstance().getDisplays();
+        const auto *display = anchor != nullptr && !anchor->getScreenBounds().isEmpty()
+                                  ? displays.getDisplayForRect(anchor->getScreenBounds())
+                                  : displays.getDisplayForRect(getScreenBounds());
+        if (display == nullptr)
+            display = displays.getPrimaryDisplay();
+        if (display != nullptr && !display->userBounds.isEmpty())
+            fitToArea(display->userBounds.toNearestInt(), anchor);
+        else if (viewport_ != nullptr && viewport_->getViewedComponent() != nullptr)
+            setContentComponentSize(viewport_->getViewedComponent()->getWidth(),
+                                    viewport_->getViewedComponent()->getHeight());
+    };
+    if (native)
+        fitOnScreen(owner);
+    content->onSizeChanged = [this, fitOnScreen] {
+        if (native_)
+            fitOnScreen(owner_.getComponent());
+        else if (viewport_ != nullptr && viewport_->getViewedComponent() != nullptr) {
+            setResizeLimits(1, 1, 10000, 10000);
+            setContentComponentSize(viewport_->getViewedComponent()->getWidth(),
+                                    viewport_->getViewedComponent()->getHeight());
+        }
+    };
+}
+void AudioExportWindow::fitToArea(juce::Rectangle<int> usableArea, juce::Component *centreOn) {
+    auto *page = viewport_ ? viewport_->getViewedComponent() : nullptr;
+    if (page == nullptr || usableArea.isEmpty())
+        return;
+    const auto border = getContentComponentBorder();
+    const int pageW = std::max(1, page->getWidth()), pageH = std::max(1, page->getHeight());
+    const int maxViewW = std::max(1, usableArea.getWidth() - border.getLeftAndRight());
+    const int maxViewH = std::max(1, usableArea.getHeight() - border.getTopAndBottom());
+    const int bar = viewport_->getScrollBarThickness();
+    const bool needH = pageW > maxViewW, needV = pageH > maxViewH;
+    int viewW = pageW, viewH = pageH;
+    if (needV && !needH)
+        viewW = std::min(maxViewW, pageW + bar);
+    else if (needH && !needV)
+        viewH = std::min(maxViewH, pageH + bar);
+    viewW = std::min(viewW, maxViewW);
+    viewH = std::min(viewH, maxViewH);
+    const int outerW = std::min(usableArea.getWidth(), viewW + border.getLeftAndRight());
+    const int outerH = std::min(usableArea.getHeight(), viewH + border.getTopAndBottom());
+    const bool overflows = viewW < pageW || viewH < pageH;
+    setResizable(overflows, false);
+    if (overflows)
+        setResizeLimits(std::min(320, outerW), std::min(240, outerH),
+                        std::max(outerW, pageW + border.getLeftAndRight()),
+                        std::max(outerH, pageH + border.getTopAndBottom()));
+    else {
+        setResizeLimits(1, 1, 10000, 10000);
+        // Removing the resizer changes the non-native window's content border.
+        // Let the window use its new insets when the entire page fits.
+        setContentComponentSize(pageW, pageH);
     }
+    const auto anchor = centreOn != nullptr && !centreOn->getScreenBounds().isEmpty()
+                            ? centreOn->getScreenBounds().getCentre()
+                            : usableArea.getCentre();
+    auto target = overflows ? juce::Rectangle<int>(0, 0, outerW, outerH) : getBounds();
+    target.setCentre(anchor);
+    setBounds(target.constrainedWithin(usableArea));
+}
+void AudioExportWindow::parentSizeChanged() {
+    DialogWindow::parentSizeChanged();
+    if (!native_)
+        return;
+    const auto &displays = juce::Desktop::getInstance().getDisplays();
+    const auto *display = displays.getDisplayForRect(getScreenBounds());
+    if (display == nullptr)
+        display = displays.getPrimaryDisplay();
+    if (display != nullptr && !display->userBounds.isEmpty())
+        fitToArea(display->userBounds.toNearestInt());
 }
 void AudioExportWindow::closeButtonPressed() {
     if (onClose)
