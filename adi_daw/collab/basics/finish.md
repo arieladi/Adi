@@ -4125,3 +4125,7 @@ For win: codex/settings-day at 61b745fae is ready on #1023. Overlap with codex/m
 SC-772 · Kept both test commands where the Main tempo test met the automation editing test. No change to the repair or its line count. Both commands pass separately, 58 Main automation and 209 editing checks. Eight pictures identical to the ones inspected. Same assertion probe and two small debug allocations.
 
 For win: codex/sc772-automation-editing at 2834b7ad7 is ready against ab05b07d4, replacing c2791cd49. Full Windows with warnings as errors passed six validators, 444 core entries with optional FFmpeg skipped, 18 window tests, four export and four plug-in tests. Also passed the 24 other GUI targets, four focused window tests and 48 Mac tests including the automation and window suites.
+
+## MIDI tool edits · Codex Pro inspector · 2026-12-31
+
+CLAIMED SC-774, inspector, 2026-12-31 · Check Reset with a live preview, Redo after cancelling a preview, Velocity Shaper note selection with a time range and breakpoint hit testing, and hidden Swing in Quantize Settings. Live 12 §11.1, §11.2.7 and §11.2.12. Plan 65 source and 115 test lines.
