@@ -29,22 +29,12 @@ std::vector<audio::WarpAnchor> projectWarpAnchors(std::span<const WarpMarker> ma
     for(std::size_t index=1;index<markers.size();++index)
         if(markers[index].sourceFrame<=markers[index-1].sourceFrame || markers[index].tick<=markers[index-1].tick)
             throw std::runtime_error("warp marker clocks must increase");
-    std::vector<WarpMarker> points(markers.begin(),markers.end());
     for(const auto& event:tempo.events) {
         if(event.posTicks<0)throw std::runtime_error("warp needs a nonnegative project tempo map");
         if(origin<0 && event.posTicks>std::numeric_limits<std::int64_t>::max()+origin)
             throw std::runtime_error("warp source tick exceeds signed range");
-        const auto tick=event.posTicks-origin;
-        if(tick<=0 || tick>=markers.back().tick)continue;
-        const auto next=std::lower_bound(markers.begin(),markers.end(),tick,[](const WarpMarker& point,auto at){return point.tick<at;});
-        if(next->tick==tick)continue;
-        const auto& a=*(next-1);const auto& b=*next;
-        const long double progress=static_cast<long double>(tick-a.tick)/static_cast<long double>(b.tick-a.tick);
-        const auto source=a.sourceFrame+static_cast<std::int64_t>(std::llround(progress*static_cast<long double>(b.sourceFrame-a.sourceFrame)));
-        points.push_back({source,tick});
     }
-    std::sort(points.begin(),points.end(),[](const auto& a,const auto& b){return a.tick<b.tick;});
-    std::vector<audio::WarpAnchor> result;result.reserve(points.size());
+    std::vector<audio::WarpAnchor> result;result.reserve(markers.size());
     const bool hasRamps = std::any_of(tempo.events.begin(), tempo.events.end(),
         [](const TempoEvent& point) { return point.curve == 1 || point.curve == 2; });
     const auto append = [&](const WarpMarker& point, double exactFrame) {
@@ -80,14 +70,35 @@ std::vector<audio::WarpAnchor> projectWarpAnchors(std::span<const WarpMarker> ma
         }
         append(right,rightFrame);
     };
-    auto previous = warpClockFrame(tempo, origin, points.front().tick, rate);
-    append(points.front(),previous);
-    for (std::size_t i=1; i<points.size(); ++i) {
-        const auto next = warpClockFrame(tempo, origin, points[i].tick, rate);
-        if (hasRamps && points[i].sourceFrame > points[i-1].sourceFrame)
-            subdivide(subdivide,points[i-1],previous,points[i],next);
-        else append(points[i],next);
-        previous = next;
+    // Both clocks are ordered. Keep the authored endpoints of each interval
+    // mandatory and only insert tempo points that have room on both clocks.
+    auto last = markers.front();
+    auto previous = warpClockFrame(tempo, origin, last.tick, rate);
+    append(last,previous);
+    const auto advance = [&](WarpMarker point, double frame) {
+        if (hasRamps) subdivide(subdivide,last,previous,point,frame);
+        else append(point,frame);
+        last = point;
+        previous = frame;
+    };
+    std::size_t event = 0;
+    for (std::size_t i = 1; i < markers.size(); ++i) {
+        const auto& a = markers[i-1];
+        const auto& b = markers[i];
+        const auto end = warpClockFrame(tempo,origin,b.tick,rate);
+        while (event < tempo.events.size()) {
+            const auto tick = tempo.events[event].posTicks - origin;
+            if (tick >= b.tick) break;
+            ++event;
+            if (tick <= a.tick) continue;
+            const auto progress = static_cast<long double>(tick-a.tick) / static_cast<long double>(b.tick-a.tick);
+            const auto source = a.sourceFrame + std::llround(progress * static_cast<long double>(b.sourceFrame-a.sourceFrame));
+            if (source <= last.sourceFrame || source >= b.sourceFrame) continue;
+            const auto frame = warpClockFrame(tempo,origin,tick,rate);
+            if (std::llround(frame) <= std::llround(previous) || std::llround(frame) >= std::llround(end)) continue;
+            advance({source,tick},frame);
+        }
+        advance(b,end);
     }
     return result;
 }

@@ -643,6 +643,74 @@ void rampProjection() {
               "real warped audio plays to the integrated end of the ramp and stops on that sample");
     }
 }
+void subSampleTempoBoundaryProjection() {
+    const auto project = [](const std::vector<WarpMarker>& markers, const TempoMap& tempo) {
+        try {
+            return projectWarpAnchors(markers, tempo, 0, 48000);
+        } catch (const std::runtime_error& error) {
+            std::printf("tempo projection refused: %s\n", error.what());
+            return std::vector<audio::WarpAnchor>{};
+        }
+    };
+    const auto strictlyIncreasing = [](const std::vector<audio::WarpAnchor>& anchors) {
+        if (anchors.size() < 2) return false;
+        for (std::size_t i = 1; i < anchors.size(); ++i)
+            if (anchors[i].sourceFrame <= anchors[i - 1].sourceFrame ||
+                anchors[i].outputFrame <= anchors[i - 1].outputFrame)
+                return false;
+        return true;
+    };
+    {
+        const TempoMap nearMarkers{{{0, 120, 0}, {1, 100, 0}, {q / 2 + 1, 140, 0}, {q - 1, 90, 0}}};
+        const std::vector<WarpMarker> markers{{0, 0}, {6000, q / 2}, {12000, q}};
+        const auto projected = project(markers, nearMarkers);
+        check(strictlyIncreasing(projected) && projected.size() == 3 && projected[1].sourceFrame == 6000 &&
+                  projected.front() == audio::WarpAnchor{0, 0} &&
+                  projected.back().sourceFrame == 12000,
+              "tempo events within half a sample of authored Warp markers do not fail projection");
+    }
+    {
+        const TempoMap pair{{{0, 120, 0}, {q / 2, 100, 0}, {q / 2 + 1, 140, 0}}};
+        const std::vector<WarpMarker> markers{{0, 0}, {12000, q}};
+        const auto projected = project(markers, pair);
+        check(strictlyIncreasing(projected) && projected.size() == 3 && projected[1].sourceFrame == 6000 &&
+                  projected.front() == audio::WarpAnchor{0, 0} &&
+                  projected.back().sourceFrame == 12000,
+              "two tempo events within half a sample of each other collapse cleanly during projection");
+    }
+    {
+        // These synthetic points have distinct source samples but the same
+        // output sample as the authored midpoint on either side.
+        const TempoMap fast{{{0, 120, 0}, {q / 2 - 1, 120, 0}, {q / 2 + 1, 140, 0}}};
+        const auto projected = project({{0, 0}, {q / 2, q / 2}, {q, q}}, fast);
+        check(strictlyIncreasing(projected) && projected.size() == 3 &&
+                  projected[1] == audio::WarpAnchor{static_cast<std::uint64_t>(q / 2), 12000},
+              "authored midpoint wins both output collisions even when source samples are distinct");
+    }
+    {
+        const TempoMap steady{{{0, 120, 0}}};
+        const std::vector<WarpMarker> collapsedAuthored{{0, 0}, {1, 1}, {12000, q}};
+        bool threw = false;
+        try {
+            (void)projectWarpAnchors(collapsedAuthored, steady, 0, 48000);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        check(threw, "two authored Warp markers below output sample precision still refuse projection");
+    }
+    {
+        Fixture f;
+        f.store->db().exec("UPDATE audio_clips SET reverse=1 WHERE clip_id=7;"
+                           "DELETE FROM tempo_map;"
+                           "INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120),(1,100)");
+        f.load(Precision::Float32);
+        const auto output = f.render(24000, Precision::Float32);
+        double power = 0;
+        for (std::size_t frame = 2000; frame < 10000; ++frame) power += output[frame * 2] * output[frame * 2];
+        check(f.session.problems().empty() && power > 1.0,
+              "prepared warped clip beside a 1-tick tempo boundary loads and plays cleanly");
+    }
+}
 void unwarpedPitch() {
     for(const double semitones:{12.0,-0.5}) {
         Fixture fixture;
@@ -1168,6 +1236,7 @@ int main(int argc,char** argv) {
             groups.run("modes", "sharedBeatsOnsets", sharedBeatsOnsets);
             groups.run("modes", "sourceRatesAndTempoBoundary", sourceRatesAndTempoBoundary);
             groups.run("modes", "rampProjection", rampProjection);
+            groups.run("modes", "subSampleTempoBoundaryProjection", subSampleTempoBoundaryProjection);
             groups.run("clips", "modelAndRefusals", modelAndRefusals);
             groups.run("clips", "workerFailure", workerFailure);
             groups.run("clips", "replacementSourceInvalidatesWarp", replacementSourceInvalidatesWarp);
