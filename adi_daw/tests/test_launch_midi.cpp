@@ -528,6 +528,40 @@ void chaseAfterGroove() {
     }
 }
 
+void adoptedGrooveReleaseAfterUnassign() {
+    const std::array rows{note(7, 0, 8, 42, 60)};
+    auto amount = std::make_shared<AutomationLaneProgram>();
+    amount->defaultValue = 100.;
+    std::vector<groove::PreparedHit> hits(1);
+    hits[0].timing = 2.; // plays [2, 10) instead of [0, 8)
+    const auto grooved = LaunchMidiClip::prepare(7, rows, {}, {}, nullptr, {}, nullptr, amount, hits);
+    const auto plain = LaunchMidiClip::prepare(7, rows);
+    check(grooved.has_value() && plain.has_value(), "prepare grooved and plain Session MIDI clips");
+    if (!grooved || !plain)
+        return;
+    Driver driver;
+    driver.block.frames = 6;
+    check(driver.render(section(7, 0, 6, 6, 0), &*grooved) && driver.output.size() == 1 &&
+          driver.output.at(0).type == EventType::NoteOn && driver.output.at(0).frame == 2,
+          "grooved Session note starts at shifted sample 2");
+    const auto noteId = driver.output.at(0).noteId;
+    driver.deliver();
+
+    // Remove the groove while the note is held (moving_ becomes null). The adopted
+    // voice must still emit its NoteOff on exact sample 10 inside [6, 14).
+    driver.revision.program = 2;
+    driver.block.frames = 8;
+    driver.block.sample = 6;
+    const auto before = allocations;
+    countAllocations = true;
+    const bool ok = driver.render(section(7, 6, 14, 8, 6, 6), &*plain);
+    countAllocations = false;
+    check(ok && allocations == before && driver.output.size() == 1 &&
+          driver.output.at(0).type == EventType::NoteOff && driver.output.at(0).noteId == noteId &&
+          driver.output.at(0).frame == 4,
+          "removing groove mid-note releases the adopted voice at its original grooved end sample");
+}
+
 void chaseFlagsRespectSettings() {
     std::array rows{note(7, -3, 12, 42, 60), note(7, 4, 8, 43, 64)};
     controllers::Lane ccLane;
@@ -752,6 +786,7 @@ int main() {
     driverAllocations();
     chaseFlagsRespectSettings();
     chaseAfterGroove();
+    adoptedGrooveReleaseAfterUnassign();
     std::printf("launch MIDI: %d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

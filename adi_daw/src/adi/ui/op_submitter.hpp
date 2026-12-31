@@ -511,7 +511,8 @@ private:
 
     bool attachRoutingValidation(std::span<const OpRequest> batch, CommitOptions& options) const {
         const auto changesRouting = [](const OpRequest& r) {
-            return r.opType == "device.move" || r.opType == "routing.connect" ||
+            return r.opType == "device.move" || r.opType == "device.setEnabled" ||
+                   r.opType == "routing.connect" || r.opType == "routing.disconnect" ||
                    r.opType == "routing.setEnabled" || r.opType == "routing.setSendTap" ||
                    r.opType == "routing.setTrackAudioInput" || r.opType == "routing.setTrackAudioOutputMode" ||
                    r.opType == "routing.setKeyTap" || r.opType == "chain.setDrumSend" ||

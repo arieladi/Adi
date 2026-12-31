@@ -117,6 +117,68 @@ void timelines() {
     check(std::abs(at(*changes.forTrack(1), 20) - 0.75) < 1e-12,
           "curve phase follows musical ticks through a step tempo change");
     input = model();
+    constexpr std::int64_t kBar = 4 * 5765760;
+    input.clips[0].lengthTicks = 2 * kBar;
+    input.tempo.front().bpm = 60;
+    input.tempo.front().curve = 1;
+    rows::TempoEvent fast;
+    fast.posTicks = kBar;
+    fast.bpm = 120;
+    fast.curve = 0;
+    input.tempo.push_back(fast);
+    input.controllers[0].points = {{1, 0, 0, 0, 1, 0}, {2, kBar, 1, 0, 0, 0}};
+    MidiControllerPrograms ramped(input, 48000);
+    const auto rampProgram = ramped.forTrack(1);
+    const auto expectedBarEnd =
+        static_cast<std::int64_t>(std::llround(TempoMap::fromRows(input.tempo).ticksToSeconds(kBar) * 48000.0));
+    const auto expectedHalfBar =
+        static_cast<std::int64_t>(std::llround(TempoMap::fromRows(input.tempo).ticksToSeconds(kBar / 2) * 48000.0));
+    check(rampProgram && rampProgram->nextBoundary(1, expectedBarEnd + 1000) == expectedBarEnd &&
+              std::abs(at(*rampProgram, expectedHalfBar) - 0.5) < 1e-4 &&
+              at(*rampProgram, expectedBarEnd) == 1.0,
+          "controller envelopes align with TempoMap across a linear tempo ramp");
+    input = model();
+    input.clips[0].lengthTicks = 2 * kBar;
+    input.tempo.front().bpm = 90;
+    input.tempo.front().curve = 2;
+    input.tempo.front().tension = 1.0;
+    rows::TempoEvent faster;
+    faster.posTicks = kBar;
+    faster.bpm = 210;
+    faster.curve = 0;
+    input.tempo.push_back(faster);
+    input.controllers[0].points = {{1, 0, 0, 0, 1, 0}, {2, kBar, 1, 0, 0, 0}};
+    MidiControllerPrograms curved(input, 48000);
+    const auto curvedProgram = curved.forTrack(1);
+    const auto curvedTempo = TempoMap::fromRows(input.tempo);
+    const auto expectedCurvedEnd =
+        static_cast<std::int64_t>(std::llround(curvedTempo.ticksToSeconds(kBar) * 48000.0));
+    const auto expectedCurvedMid =
+        static_cast<std::int64_t>(std::llround(curvedTempo.ticksToSeconds(kBar / 2) * 48000.0));
+    double curvedMid = -1.0;
+    bool curvedOk = false;
+    if (curvedProgram) {
+        audio::CallbackScope callback;
+        curvedOk = curvedProgram->valueAt(0, expectedCurvedMid, curvedMid);
+    }
+    check(curved.problems().empty() && curvedProgram && curvedOk &&
+              curvedProgram->nextBoundary(1, expectedCurvedEnd + 1000) == expectedCurvedEnd &&
+              std::abs(curvedMid - 0.5) < 1e-4 && at(*curvedProgram, expectedCurvedEnd) == 1.0 &&
+              callbackAllocations.load(std::memory_order_relaxed) == 0,
+          "controller envelopes follow a Bezier tempo ramp without callback allocations");
+    input = model();
+    rows::TempoEvent lateStart;
+    lateStart.posTicks = 2400;
+    lateStart.bpm = 60;
+    input.tempo = {lateStart};
+    input.clips[0].lengthTicks = 4800;
+    input.controllers[0].points = {{1, 0, 0, 0, 1, 0}, {2, 2400, 1, 0, 0, 0}};
+    MidiControllerPrograms lateTempo(input, 48048);
+    const auto lateProgram = lateTempo.forTrack(1);
+    check(lateTempo.problems().empty() && lateProgram && lateProgram->nextBoundary(1, 50) == 20 &&
+              std::abs(at(*lateProgram, 10) - 0.5) < 1e-12 && at(*lateProgram, 20) == 1.0,
+          "a first tempo event after tick zero extends back to tick zero like TempoMap");
+    input = model();
     input.clips[0].loopEnabled = true;
     input.clips[0].loopStartTicks = 0;
     input.clips[0].loopLenTicks = 2400;

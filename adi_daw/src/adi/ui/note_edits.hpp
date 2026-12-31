@@ -1423,6 +1423,14 @@ inline void emitSegment(std::vector<controllers::Point> &dst, const controllers:
                 pushOrMerge(dst, tMid + shift, vMid, kLog,
                             static_cast<float>(std::clamp(static_cast<double>(a.tension) * 2.0 * (fb - fMid), -1.0, 1.0)));
                 pushOrMerge(dst, t1 + shift, vb, 0, 0.0f, endFlags);
+            } else if (t0 == tMid && tMid + 1 < t1) {
+                const auto tNext = tMid + 1;
+                const double fNext = (static_cast<double>(tNext) - static_cast<double>(a.timeTicks)) / width;
+                const double vNext = engine::curveValue(a.value, b.value, fNext, a.curve, a.tension);
+                pushOrMerge(dst, t0 + shift, va, 1, 0.0f, startFlags);
+                pushOrMerge(dst, tNext + shift, vNext, kLog,
+                            static_cast<float>(std::clamp(static_cast<double>(a.tension) * 2.0 * (fb - fNext), -1.0, 1.0)));
+                pushOrMerge(dst, t1 + shift, vb, 0, 0.0f, endFlags);
             } else {
                 pushOrMerge(dst, t0 + shift, va, 1, 0.0f, startFlags);
                 pushOrMerge(dst, t1 + shift, vb, 0, 0.0f, endFlags);
@@ -1598,6 +1606,13 @@ inline void duplicateTimeEnvelopes(NoteEdit &edit, controllers::ReadResult lanes
                                           midi_envelope_edit::appendSlice(src, to, std::nullopt, length, dst);
                                       });
 }
+namespace midi_envelope_edit {
+inline void preserveLeadingValue(const std::vector<controllers::Point> &src, std::vector<controllers::Point> &dst,
+                                 std::int64_t anchor) {
+    if (!dst.empty() && std::abs(dst.front().value - src.front().value) > 1e-12)
+        dst.insert(dst.begin(), {0, anchor, std::clamp(src.front().value, 0.0, 1.0), 0.0f, 0, 0});
+}
+} // namespace midi_envelope_edit
 inline void deleteTimeEnvelopes(NoteEdit &edit, controllers::ReadResult lanes, std::int64_t from, std::int64_t to) {
     const auto length = to - from;
     if (length <= 0)
@@ -1606,7 +1621,10 @@ inline void deleteTimeEnvelopes(NoteEdit &edit, controllers::ReadResult lanes, s
                                       to, 0,
                                       [from, to, length](const auto &src, auto &dst) {
                                           midi_envelope_edit::appendSlice(src, std::nullopt, from, 0, dst);
+                                          const bool emptyPrefix = dst.empty();
                                           midi_envelope_edit::appendSlice(src, to, std::nullopt, -length, dst);
+                                          if (emptyPrefix)
+                                              midi_envelope_edit::preserveLeadingValue(src, dst, from);
                                       });
 }
 inline void insertTimeEnvelopes(NoteEdit &edit, controllers::ReadResult lanes, std::int64_t from, std::int64_t to) {
@@ -1617,7 +1635,10 @@ inline void insertTimeEnvelopes(NoteEdit &edit, controllers::ReadResult lanes, s
                                       from, length,
                                       [from, length](const auto &src, auto &dst) {
                                           midi_envelope_edit::appendSlice(src, std::nullopt, from, 0, dst);
+                                          const bool emptyPrefix = dst.empty();
                                           midi_envelope_edit::appendSlice(src, from, std::nullopt, length, dst);
+                                          if (emptyPrefix)
+                                              midi_envelope_edit::preserveLeadingValue(src, dst, from + length);
                                       });
 }
 // Duplicate Time (10.7.2): a copy of the notes that begin in `from` to `to` is placed after it, and
@@ -1753,6 +1774,26 @@ inline NoteEdit withOverlaps(const engine::ClipDetails &clip, NoteEdit edit) {
     std::vector<OpRequest> extra;
     std::vector<std::uint64_t> dropped, removed;
     const auto active = [&](const Placed &p) noexcept { return p.touched || (hasQuantize && p.quantizeTarget); };
+    // Two notes this batch puts on one key at one start are one note: the first stays. (Fit to Scale,
+    // an inversion, quantize or a fold can carry two notes to one place.) Deduplicate before testing
+    // unselected notes so a discarded duplicate cannot trim or erase material past the survivor's end.
+    for (std::size_t i = 0; i < notes.size(); ++i) {
+        const auto &first = notes[i];
+        if (!active(first) || first.gone)
+            continue;
+        for (std::size_t j = i + 1; j < notes.size(); ++j) {
+            auto &second = notes[j];
+            if (!active(second) || second.gone || second.key != first.key || second.start != first.start ||
+                !(first.placed || second.placed))
+                continue;
+            second.gone = true;
+            removed.push_back(second.id);
+            if (note_edits_detail::find(clip, second.id) != nullptr)
+                extra.push_back(op("note.delete", {{"clip", clip.id}, {"note", second.id}}, label));
+            else
+                dropped.push_back(second.id); // made by this batch: its ops go instead
+        }
+    }
     for (auto &old : notes) {
         if (active(old) || old.gone)
             continue;
@@ -1775,25 +1816,6 @@ inline NoteEdit withOverlaps(const engine::ClipDetails &clip, NoteEdit edit) {
             extra.push_back(op("note.delete", {{"clip", clip.id}, {"note", old.id}}, label));
         } else if (old.duration != was->durationTicks) {
             extra.push_back(op("note.resize", {{"clip", clip.id}, {"note", old.id}, {"dur", std::max<std::int64_t>(1, old.duration)}}, label));
-        }
-    }
-    // Two notes this batch puts on one key at one start are one note: the first stays. (Fit to Scale,
-    // an inversion, quantize or a fold can carry two notes to one place.)
-    for (std::size_t i = 0; i < notes.size(); ++i) {
-        const auto &first = notes[i];
-        if (!active(first) || first.gone)
-            continue;
-        for (std::size_t j = i + 1; j < notes.size(); ++j) {
-            auto &second = notes[j];
-            if (!active(second) || second.gone || second.key != first.key || second.start != first.start ||
-                !(first.placed || second.placed))
-                continue;
-            second.gone = true;
-            removed.push_back(second.id);
-            if (note_edits_detail::find(clip, second.id) != nullptr)
-                extra.push_back(op("note.delete", {{"clip", clip.id}, {"note", second.id}}, label));
-            else
-                dropped.push_back(second.id); // made by this batch: its ops go instead
         }
     }
     if (hasQuantize) {

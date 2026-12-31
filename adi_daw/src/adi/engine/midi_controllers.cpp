@@ -37,6 +37,11 @@ double difference(std::int64_t left, std::int64_t right) noexcept {
 }
 struct Clock {
     WarpArrangementClock warp;
+    Clock(const rows::Model &model, double rate) : warp(validatedTempo(model, rate), rate) {
+        if (!(warp.minTicksPerFrame() > 0) || !std::isfinite(warp.maxTicksPerFrame()) ||
+            (!model.tempo.empty() && !std::isfinite(warp.frameAtTick(static_cast<double>(model.tempo.back().posTicks)))))
+            throw std::runtime_error("invalid controller tempo clock");
+    }
     static TempoMap validatedTempo(const rows::Model &model, double rate) {
         if (!std::isfinite(rate) || rate < 44100 || rate > 768000)
             throw std::runtime_error("controller rate outside 44.1-768 kHz");
@@ -49,7 +54,6 @@ struct Clock {
         }
         return TempoMap::fromRows(model.tempo);
     }
-    Clock(const rows::Model &model, double rate) : warp(validatedTempo(model, rate), rate) {}
     double sampleAt(std::int64_t tick) const {
         if (tick < 0)
             throw std::runtime_error("negative controller placement");

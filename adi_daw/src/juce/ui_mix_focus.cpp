@@ -2,6 +2,7 @@
 #include "ui_mix_focus.hpp"
 #include "ui_look.hpp"
 #include "ui_shell.hpp"
+#include "adi/ui/automation_mode.hpp"
 #include "adi/ui/track_order.hpp"
 #include "adi/ui/arrangement_geometry.hpp"
 #include <algorithm>
@@ -206,6 +207,15 @@ void MixFocus::select(std::int64_t id) {
     active_ = id;
     refreshControls();
 }
+void MixFocus::refreshMute(const SnapshotReader &reader) {
+    const auto *t = reader.findTrack(active_);
+    bool activeMuted = t && t->muted;
+    if (t && reader.get())
+        if (const auto muteLane = followedLane(*reader.get(), "track", t->id, "mute", root_.timelineTick());
+            muteLane.value)
+            activeMuted = *muteLane.value >= 0.5;
+    mute.setToggleState(activeMuted, juce::dontSendNotification);
+}
 void MixFocus::refreshControls() {
     // The initial refresh runs while AdiRootComponent is still constructing its panel.
     const SnapshotReader snapshot(members_.empty() ? SnapshotPtr{} : root_.current());
@@ -225,7 +235,7 @@ void MixFocus::refreshControls() {
     const auto *t = snapshot.findTrack(active_);
     for (auto *button : {&star, &mute, &solo, &hearOne, &hearAll, &edit})
         button->setEnabled(t != nullptr);
-    mute.setToggleState(t && t->muted, juce::dontSendNotification);
+    refreshMute(snapshot);
     solo.setToggleState(t && t->soloed, juce::dontSendNotification);
     updateMatchControls();
 }
@@ -554,6 +564,7 @@ void MixFocus::frame(const SnapshotReader &reader) {
         generation_ = root_.generation();
         snapshot_ = reader.get();
     }
+    refreshMute(reader);
     const bool playing = root_.playing();
     const auto &transport = reader.transport();
     const bool looping = playing && transport.loopEnabled && transport.hasLoop;

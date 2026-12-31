@@ -805,6 +805,21 @@ void functions(AppCommands &commands, const std::filesystem::path &directory) {
           "expanded activation recovers an already-disabled native function");
     publication = std::make_shared<ParameterPublication>(*publication);
     publication->back().enabled = true;
+    publication->back().playingEnabled = false;
+    strip.frame(2); native = strip.panels[1].get(); ordinary = strip.panels[0].get();
+    native->enabled.onClick();
+    check(op == "device.setEnabled" && payload.at("enabled").get<bool>() &&
+              payload.at("id").get<std::int64_t>() == 20,
+          "clicking an automated-off native function activates and overrides instead of removing it");
+    publication = std::make_shared<ParameterPublication>(*publication);
+    publication->back().playingEnabled = true;
+    strip.frame(2); native = strip.panels[1].get();
+    native->enabled.onClick();
+    check(op == "device.setEnabled" && !payload.at("enabled").get<bool>() &&
+              payload.at("id").get<std::int64_t>() == 20,
+          "clicking an automated-on native function overrides it off instead of removing it");
+    publication = std::make_shared<ParameterPublication>(*publication);
+    publication->back().playingEnabled.reset();
     strip.frame(2); native = strip.panels[1].get(); ordinary = strip.panels[0].get();
     ordinary->enabled.onClick();
     check(op == "device.setEnabled" && payload.at("id").get<std::int64_t>() == 21,
@@ -1849,6 +1864,29 @@ void focusWorkspace(AppCommands &commands, const std::filesystem::path &director
     root.frame();
     check(focus.channelIds() == std::vector{first, added, second} && mix.stack.model().shownIndex(added),
           "manual membership is retained without writing a solo");
+    {
+        focus.select(first);
+        const auto muteTarget = activatorTarget(first);
+        check(root.addAutomationPoint(first, muteTarget, 0, 0.0, true) &&
+                  root.addAutomationPoint(first, muteTarget, textproj::kPPQ, 1.0, true) &&
+                  doc->synchronise(),
+              "seed track mute automation for Mix View Focus");
+        driver.locate(0);
+        doc->mailbox().publish(driver);
+        root.frame();
+        check(!focus.mute.getToggleState(),
+              "Mix View Focus shows Active before the mute automation step");
+        driver.locate(static_cast<std::int64_t>(std::max(48000.0, doc->mailbox().sampleRate())));
+        doc->mailbox().publish(driver);
+        root.frame();
+        check(focus.mute.getToggleState(),
+              "Mix View Focus follows Track Activator mute automation as the playhead crosses it");
+        check(doc->ops().undo().ok && doc->ops().undo().ok && doc->synchronise(),
+              "restore Mix View Focus fixture before solo test");
+        driver.locate(0);
+        doc->mailbox().publish(driver);
+        root.frame();
+    }
     focus.toggleMemberSolo(first);
     root.frame();
     check(!solo(first) && solo(second) && !solo(added) &&
@@ -2239,6 +2277,32 @@ void cleanCompressor(AppCommands &commands, const std::filesystem::path &directo
         if (!query.executeStep()) return {};
         return query.getColumn(0).getInt() != 0;
     };
+    {
+        const auto previousFeed = strip.publication;
+        const auto previousSubmit = strip.submit;
+        for (const bool playing : {false, true}) {
+            auto automated = std::make_shared<ParameterPublication>(*previousFeed());
+            for (auto &entry : *automated)
+                if (entry.id == found->id) entry.playingEnabled = playing;
+            strip.publication = [automated] { return automated; };
+            bool toggled = false;
+            strip.submit = [&](const std::string &op, Payload p) {
+                toggled = op == "device.setEnabled" && p.at("id") == found->id && p.at("enabled") == !playing;
+                return toggled;
+            };
+            refresh();
+            std::optional<bool> shown;
+            stack.model().forEachVisibleRow([&](const auto &row) {
+                stack.model().forEachChainItem(row.shown, [&](const auto &item) {
+                    if (item.ref.device == found->id && item.pill) shown = item.enabled;
+                });
+            });
+            check(shown == playing, "SC-820: folded dot shows the automated state");
+            check(clickDot(found->id) && toggled, "SC-820: folded dot toggles the sound without deleting the function");
+        }
+        strip.submit = previousSubmit;
+        strip.publication = previousFeed;
+    }
     const bool disabled = doc->deviceAction("device.setEnabled", {{"id", found->id}, {"enabled", false}});
     refresh();
     check(disabled && clickDot(found->id) && enabledInStore(found->id) == true,
@@ -2252,6 +2316,30 @@ void cleanCompressor(AppCommands &commands, const std::filesystem::path &directo
               std::any_of(restoredParams->begin(), restoredParams->end(), [&](const auto &d) {
                   return d.id == found->id && d.uid == "org.adidaw.mix.compressor";
               }), "one Undo recovers the active function removed by the actual folded dot");
+    const auto cleanId = found->id;
+    const auto activator = deviceActivatorTarget(*found);
+    check(root.addAutomationPoint(2, activator, 0, 0.0, true) && doc->synchronise(),
+          "SC-1607: add a Device Activator lane to Clean before the first audio block");
+    refresh();
+    const auto automated = doc->parameterFeed().current();
+    const auto clean = std::find_if(automated->begin(), automated->end(),
+                                    [cleanId](const auto &entry) { return entry.id == cleanId; });
+    const auto beforeClick = root.current();
+    const auto *authored = envelopeOf(*beforeClick, activator).lane;
+    check(authored && authored->enabled && clean != automated->end() && clean->enabled && !clean->playingEnabled.has_value(),
+          "SC-1607: Clean is enabled and has an active lane but no published playback value");
+    if (authored && clean != automated->end()) {
+        const auto kept = [&](bool on) {
+            refresh();
+            return enabledInStore(cleanId) == on && root.current()->findAutomationLane(authored->id);
+        };
+        const bool bypassed = strip.setEnabledExpected(*clean, false) && kept(false);
+        check(bypassed, "SC-1607: the first bypass before playback keeps Clean and its lane");
+        if (bypassed) {
+            check(clickDot(cleanId) && kept(true), "SC-1607: reactivating Clean keeps its lane");
+            check(clickDot(cleanId) && kept(false), "SC-1607: bypassing the overridden Clean keeps its lane");
+        }
+    }
     peer.removeChildComponent(&root);
     peer.removeFromDesktop();
 }

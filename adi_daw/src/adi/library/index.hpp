@@ -8,8 +8,16 @@
 #include <memory>
 #include <span>
 #include <stop_token>
+#include <system_error>
 #include <vector>
 namespace adi::library {
+namespace detail {
+// POSIX EACCES (permission_denied) and macOS TCC / FUSE EPERM (operation_not_permitted)
+// both report an unreadable child directory during Place traversal.
+inline bool isScanAccessDenied(const std::error_code& ec) noexcept {
+    return ec == std::errc::permission_denied || ec == std::errc::operation_not_permitted;
+}
+} // namespace detail
 struct SampleAnalysisOverrides;
 struct SampleAnalysisResolution;
 struct SampleAnalysisResolutionChanges;
