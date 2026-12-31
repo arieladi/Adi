@@ -8968,6 +8968,42 @@ void browserClipDrop(const std::filesystem::path &dir) {
     owner.reset();
     document->release();
 }
+void closeWithBrowserKeyboard(const std::filesystem::path &dir) {
+    settings::AppSettings settings(appdata::App::Daw, dir / "browser-close.json");
+    AppCommands commands(settings);
+    std::string error;
+    auto document = ProjectDocument::open(dir / "browser-close.adi", true, {}, error);
+    check(document != nullptr, "SC-1865: open the song");
+    if (!document)
+        return;
+    UiPeerRoot host;
+    auto owner = std::make_unique<AdiRootComponent>(document->view(), document->ops(), document->mailbox(), commands,
+                                                   document->views(), document->sessionState(), "browser-close");
+    auto &root = *owner;
+    host.setSize(1440, 900);
+    host.addAndMakeVisible(root);
+    root.setBounds(host.getLocalBounds());
+    host.setVisible(true);
+    host.addToDesktop(0);
+    if (!root.browser.isVisible())
+        root.command(AppCommands::ToggleBrowser);
+    root.frame();
+    root.browser.search.grabKeyboardFocus();
+    check(root.browser.search.hasKeyboardFocus(false), "SC-1865: the Browser's search field has the keyboard");
+    // Told about the Browser when only its component base is left.
+    struct Watch : juce::ComponentListener {
+        bool told = false, held = false;
+        void componentBeingDeleted(juce::Component &component) override {
+            told = true;
+            held = juce::Component::getCurrentlyFocusedComponent() == &component;
+        }
+    } watch;
+    root.browser.addComponentListener(&watch);
+    owner.reset();
+    check(watch.told && !watch.held,
+          "SC-1865: closing the song does not hand the keyboard to a Browser that is already taken down");
+    document->release();
+}
 void browserTagLabels(const std::filesystem::path &dir) {
     const auto folder = dir / "Tagged";
     std::filesystem::create_directory(folder);
@@ -63312,6 +63348,7 @@ int main(int argc, char **argv) {
         runFixture("browser", "deviceOutputMeters", [&] { deviceOutputMeters(commands, temp.path()); });
         runFixture("browser", "browserSidebarScroll", [&] { browserSidebarScroll(commands, temp.path()); });
         runFixture("browser", "browserClipDrop", [&] { browserClipDrop(temp.path()); });
+        runFixture("browser", "closeWithBrowserKeyboard", [&] { closeWithBrowserKeyboard(temp.path()); });
         runFixture("browser", "browserTagLabels", [&] { browserTagLabels(temp.path()); });
         runFixture("browser", "browserLabelEditing", [&] { browserLabelEditing(temp.path()); });
         runFixture("browser", "browserSidebarResize", [&] { browserSidebarResize(temp.path()); });
