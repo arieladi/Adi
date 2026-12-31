@@ -807,7 +807,14 @@ void testIdempotentPropose() {
     const int idsAfterStale = retained.ids;
     check(isToolError(retained.tool("changeset_propose", invalidDefault, key)),
           "a malformed retry of the queued proposal is refused");
-    const auto restored = retained.tool("changeset_propose", args, key).at("structuredContent");
+    auto wrongProject = args;
+    wrongProject["project"] = "no-such-project";
+    check(isToolError(retained.tool("changeset_propose", wrongProject, key)),
+          "a retry with an unknown project handle is refused");
+    const auto retried = retained.tool("changeset_propose", args, key);
+    check(!isToolError(retried), "a missing project retry leaves the saved proposal available");
+    if (isToolError(retried)) return;
+    const auto restored = retried.at("structuredContent");
     check(restored.value("id", "") == saved.value("id", "") && restored.value("status", "") == "awaiting_review" &&
               retained.ids == idsAfterStale && retained.queue.size() == 1,
           "after service eviction a malformed retry cannot displace the queue's original key");

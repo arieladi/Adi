@@ -798,7 +798,12 @@ void registerControlMethods(Service& service, ControlContext& ctx) {
         m.run = [&ctx, &service, scopedTier](CallContext& call, const Json& p) -> Outcome {
             RpcError e;
             auto project = ctx.projects.resolve(p, e, call.meta.boundProject);
-            if (!project) return failWith(e);
+            if (!project) {
+                if (call.meta.idempotencyKey &&
+                    ctx.queue.hasKey(call.who.credential, *call.meta.idempotencyKey))
+                    call.cacheable = false;
+                return failWith(e);
+            }
 
             // What the key stands for: the screened params, with the project
             // they resolved to (an omitted project is the bound one).
