@@ -62174,6 +62174,64 @@ void missingCueOutputStatus(AppCommands &commands, const std::filesystem::path &
     check(bounds == juce::Rectangle<int>(35, 620, 581, 22),
           "SC-431: the notice shares the existing Status Bar message rectangle at 1000 by 650");
     bridge.audioDeviceStopped();
+
+    engine::OutputChannelMap oneOut;
+    oneOut.enabled = 0b1u;
+    oneOut.trackStereoPairs = 0;
+    oneOut.monoOutputs = 0b1u;
+    using OutputNames = std::span<const std::pair<int, std::string>>;
+    const std::array<std::pair<int, std::string>, 1> monoName{{{0, "1"}}};
+    root.physicalOutputChannels = [&] { return std::optional{oneOut}; };
+    root.externalAudioOutputs = [] { return OutputNames{}; };
+    root.monoAudioOutputs = [&] { return oneOut.monoOutputs != 0 ? OutputNames{monoName} : OutputNames{}; };
+    root.frame();
+    check(root.status.messageText().contains("Cue Out 7/8 unavailable"),
+          "one-output mono device still reports Cue Out 7/8 unavailable");
+    if (!root.state().inOut)
+        root.command(AppCommands::ToggleInOut);
+    root.frame();
+    std::int64_t mainId = 0;
+    for (const auto &track : root.current()->tracks)
+        if (track->kind == "master") mainId = track->id;
+    MixerStrip master(root.mixer);
+    master.setSize(MixerPanel::kInOutWidth + MixerPanel::kControlsWidth, 88);
+    master.bind(mainId);
+    const auto menuItems = [&](bool cueMenu, const juce::String &pick = {}) {
+        juce::StringArray items;
+        bool opened = false;
+        master.onRoutingMenu = [&](MixerStrip::RoutingChooser actual, juce::PopupMenu menu) {
+            opened = true;
+            check(actual == (cueMenu ? MixerStrip::RoutingChooser::CueOut : MixerStrip::RoutingChooser::MainOut),
+                  "one-output mono device opens the requested output chooser");
+            for (juce::PopupMenu::MenuItemIterator it(menu); it.next();) {
+                const auto &item = it.getItem();
+                if (!item.isSeparator)
+                    items.add(item.text);
+                if (item.text == pick && item.isEnabled && item.action)
+                    item.action();
+            }
+        };
+        if (cueMenu)
+            master.cueOutMenu();
+        else
+            master.mouseDown(pressAt(master, {12.f, 8.f}, juce::ModifierKeys::leftButtonModifier));
+        master.onRoutingMenu = {};
+        check(opened, cueMenu ? "opened mono device Cue Out menu" : "opened mono device Main Out menu");
+        return items;
+    };
+    check(menuItems(false).contains("1/2"), "one-output mono device offers 1/2 in Main Out");
+    check(menuItems(true, "1/2").contains("1/2"), "one-output mono device offers 1/2 in Cue Out");
+    root.frame();
+    check(root.current()->cue.firstOutputChannel == 0 && !root.status.messageText().contains("Cue Out"),
+          "choosing 1/2 on a one-output mono device clears the missing Cue Out notice");
+    oneOut.monoOutputs = 0;
+    root.frame();
+    check(root.status.messageText().contains("Cue Out 1/2 unavailable"),
+          "disabling the sole mono output restores the missing Cue Out notice");
+    check(!menuItems(false).contains("1/2"), "disabled mono output hides 1/2 in Main Out");
+    check(!menuItems(true).contains("1/2"), "disabled mono output hides 1/2 in Cue Out");
+    root.physicalOutputChannels = {};
+    root.monoAudioOutputs = {};
 }
 // Walk-A A27: New, Open and Quit destroy the main window, and on Windows that can run the message loop
 // (UiaDisconnectAllProviders waits in a COM modal loop with a UI Automation client attached). The

@@ -418,11 +418,15 @@ void CueMonitor::process(const GraphHost& graph,const AudioIo& io,Click click) n
     }
     const auto physicalFirst=scene->settings.firstOutputChannel;
     const bool monoCue = scene->settings.monoOutput;
-    const int first = monoCue ? io.outputChannels.packedMono(physicalFirst)
-                              : io.outputChannels.pairConfigured(physicalFirst) ? io.packedOutputPair(physicalFirst) : -1;
+    const int packedCue = monoCue ? io.outputChannels.packedMono(physicalFirst)
+                                  : io.outputChannels.pairConfigured(physicalFirst) ? io.packedOutputPair(physicalFirst) : -1;
+    const bool cueFold = !monoCue && packedCue < 0 && io.numOut == 1 &&
+                         io.outputChannels.singleOutputMonoChannel(physicalFirst) >= 0;
+    const bool cueMono = monoCue || cueFold;
+    const int first = cueFold ? 0 : packedCue;
     auto* preview=impl_->preview;
     const bool sampleActive = preview && preview->active() && first >= 0 && first < io.numOut &&
-        (monoCue ? !io.exporting && ((io.out && io.out[first]) || (io.out64 && io.out64[first]))
+        (cueMono ? !io.exporting && ((io.out && io.out[first]) || (io.out64 && io.out64[first]))
                  : SamplePreview::canOutput(io,physicalFirst));
     // Checked vector iterators can take a lock on the audio thread in MSVC Debug.
     const auto* voices=scene->voices.data();
@@ -493,11 +497,11 @@ void CueMonitor::process(const GraphHost& graph,const AudioIo& io,Click click) n
             if(mainHeard[c])add(mainOut + c, i, !mainHeard[1] ? monoRef : r);
             // An output shared with Main already has the reference. Cue Out
             // also receives it on its separate outputs, past Main's chain.
-            if (first >= 0 && (!monoCue || c == 0)) {
+            if (first >= 0 && (!cueMono || c == 0)) {
                 const int cueChannel = first + c;
                 const bool onMain = cueChannel >= mainOut && cueChannel < mainOut + 2 && mainHeard[cueChannel - mainOut];
-                const double signal = monoCue ? (cue[0][index] + cue[1][index]) * .5 : cue[c][index];
-                add(cueChannel, i, signal * main * gain + (onMain ? 0. : monoCue ? monoRef : r));
+                const double signal = cueMono ? (cue[0][index] + cue[1][index]) * .5 : cue[c][index];
+                add(cueChannel, i, signal * main * gain + (onMain ? 0. : cueMono ? monoRef : r));
             }
         }
     }

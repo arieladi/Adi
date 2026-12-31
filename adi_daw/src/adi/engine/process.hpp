@@ -65,6 +65,18 @@ struct OutputChannelMap {
             return -1;
         return std::popcount(enabled & ((std::uint64_t{1} << first) - 1));
     }
+    [[nodiscard]] constexpr int singleOutputMonoChannel(int first) const noexcept {
+        if (std::popcount(enabled) != 1 || first < 0 || first >= maximumChannels - 1 || first % 2 != 0)
+            return -1;
+        const auto left = std::uint64_t{1} << first;
+        const auto right = std::uint64_t{1} << (first + 1);
+        const bool hasLeft = (enabled & left) != 0;
+        const bool hasRight = (enabled & right) != 0;
+        if (hasLeft == hasRight)
+            return -1;
+        const int sole = hasLeft ? first : first + 1;
+        return pairConfigured(first) || packedMono(sole) >= 0 ? sole : -1;
+    }
     bool operator==(const OutputChannelMap &) const = default;
 };
 

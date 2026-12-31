@@ -125,8 +125,17 @@ constexpr int kCuePairCount = engine::OutputChannelMap::maximumChannels - 1;
 bool monitorAvailable(const AdiRootComponent &root, int first, bool mono,
                       const std::optional<engine::OutputChannelMap> &grant) {
     if (grant) {
-        if (mono ? grant->packedMono(first) < 0 : !grant->pairConfigured(first) || grant->packedPair(first) < 0)
-            return false;
+        if (mono ? grant->packedMono(first) < 0 : !grant->pairConfigured(first) || grant->packedPair(first) < 0) {
+            const int sole = mono ? -1 : grant->singleOutputMonoChannel(first);
+            if (sole < 0) return false;
+            const auto has = [&](const auto &configured, int channel) {
+                if (!configured) return true;
+                const auto choices = configured();
+                return std::ranges::find(choices, channel, &std::pair<int, std::string>::first) != choices.end();
+            };
+            return (grant->pairConfigured(first) && has(root.externalAudioOutputs, first)) ||
+                   (grant->packedMono(sole) >= 0 && has(root.monoAudioOutputs, sole));
+        }
     } else if (root.physicalOutputChannels) {
         return false;
     }

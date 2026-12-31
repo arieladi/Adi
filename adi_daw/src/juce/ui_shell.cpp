@@ -2787,7 +2787,8 @@ void AdiRootComponent::frame() noexcept {
         const int first = snapshot->cue.firstOutputChannel;
         monoCue = snapshot->cue.monoOutput;
         if (monoCue ? outputs->packedMono(first) < 0
-                    : !outputs->pairConfigured(first) || outputs->packedPair(first) < 0)
+                    : (!outputs->pairConfigured(first) || outputs->packedPair(first) < 0) &&
+                      outputs->singleOutputMonoChannel(first) < 0)
             missingCue = first;
     }
     status.setMissingCueOutput(missingCue, monoCue);

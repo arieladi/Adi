@@ -1059,6 +1059,116 @@ void monitorDestinations() {
     }
 }
 
+void singleOutputClick(Precision precision) {
+    Fixture click;
+    click.main.value = click.reference.value = 0.;
+    check(click.op("transport.setMetronome", {{"on", true}}) && click.load(precision),
+          "load metronome for a one-output mono device");
+    click.session.transport().play();
+    Block one(512, 1);
+    one.io.outputChannels.enabled = 0b1u;
+    one.io.outputChannels.trackStereoPairs = 0;
+    one.io.outputChannels.monoOutputs = 0b1u;
+    click.process(one);
+    check(std::ranges::any_of(one.wide[0], [](double v) { return std::abs(v) > 0.01; }) &&
+              std::ranges::any_of(one.narrow[0], [](float v) { return std::abs(v) > 0.01f; }),
+          "metronome folds onto output 1 on a one-output mono device");
+    Block disabled(512, 1);
+    disabled.io.outputChannels.enabled = 0b1u;
+    disabled.io.outputChannels.trackStereoPairs = 0;
+    disabled.io.outputChannels.monoOutputs = 0;
+    click.session.transport().locate(0);
+    click.process(disabled);
+    check(std::ranges::all_of(disabled.wide[0], [](double v) { return v == 0.; }),
+          "disabling mono output 1 silences the one-output metronome");
+    Block right(512, 1);
+    right.io.outputChannels.enabled = 0b10u;
+    right.io.outputChannels.trackStereoPairs = 0;
+    right.io.outputChannels.monoOutputs = 0b10u;
+    click.session.transport().locate(0);
+    click.process(right);
+    check(std::ranges::any_of(right.wide[0], [](double v) { return std::abs(v) > 0.01; }),
+          "the right side of pair 1/2 can also be the sole physical output");
+    Block other(512, 1);
+    other.io.outputChannels.enabled = 0b100u;
+    other.io.outputChannels.trackStereoPairs = 0;
+    other.io.outputChannels.monoOutputs = 0b100u;
+    click.session.transport().locate(0);
+    click.process(other);
+    check(std::ranges::all_of(other.wide[0], [](double v) { return v == 0.; }),
+          "an unrelated single output stays silent for Cue Out 1/2");
+}
+void singleOutputPreview(Precision precision) {
+    SamplePreview preview;
+    Fixture audition;
+    audition.main.value = audition.reference.value = 0.;
+    audition.session.setSamplePreview(&preview);
+    check(audition.load(precision), "load sample preview for a one-output mono device");
+    const auto source = audition.temp.path() / "mono-fold.wav";
+    std::array<float, 8192> pcm;
+    for (std::size_t i = 0; i < pcm.size(); i += 2) {
+        pcm[i] = .5f;
+        pcm[i + 1] = -.25f;
+    }
+    audio::WavWriter writer(source, 48000, 2, audio::WavFormat::Float32);
+    writer.write(pcm.data(), static_cast<std::uint32_t>(pcm.size() / 2));
+    writer.close();
+    preview.play(source);
+    Block previewBlock(512, 1);
+    previewBlock.io.outputChannels.enabled = 0b1u;
+    previewBlock.io.outputChannels.trackStereoPairs = 0;
+    previewBlock.io.outputChannels.monoOutputs = 0b1u;
+    using namespace std::chrono_literals;
+    bool heard = false;
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (!heard && std::chrono::steady_clock::now() < deadline) {
+        audition.process(previewBlock);
+        previewBlock.io.streamTimeSamples += previewBlock.io.frames;
+        heard = near(previewBlock.wide[0].back(), .125) && near(previewBlock.narrow[0].back(), .125);
+        if (!heard) std::this_thread::sleep_for(1ms);
+    }
+    check(heard, "browser sample preview folds (L+R)*0.5 onto output 1 on a one-output mono device");
+}
+void singleOutputPfl(Precision precision) {
+    Fixture cued;
+    cued.main.value = .25;
+    cued.main.rightFactor = -.5;
+    cued.reference.value = 0.;
+    check(cued.op("track.setMute", {{"id", 1}, {"muted", true}}) &&
+              cued.op("cue.setMode", {{"on", true}}) &&
+              cued.op("cue.setTrack", {{"id", 1}, {"on", true}}) &&
+              cued.load(precision),
+          "load a cued track on a one-output mono device");
+    Block cueBlock(512, 1);
+    cueBlock.io.outputChannels.enabled = 0b1u;
+    cueBlock.io.outputChannels.trackStereoPairs = 0;
+    cueBlock.io.outputChannels.monoOutputs = 0b1u;
+    allocations.store(0);
+    countAllocations.store(true);
+    cued.process(cueBlock);
+    countAllocations.store(false);
+    check(allocations.load() == 0 && near(cueBlock.wide[0][511], .0625) && near(cueBlock.narrow[0][511], .0625),
+          "cued PFL audio folds (L+R)*0.5 onto output 1 without allocating on the callback");
+}
+void singleOutputCue() {
+    OutputChannelMap map;
+    map.enabled = 0b1u;
+    map.trackStereoPairs = 0;
+    map.monoOutputs = 0b1u;
+    check(map.singleOutputMonoChannel(0) == 0 && map.singleOutputMonoChannel(2) == -1,
+          "one-output mono device resolves pair 1/2 to output 1 only");
+    map.monoOutputs = 0;
+    check(map.singleOutputMonoChannel(0) == -1, "disabled mono output does not fold pair 1/2");
+    map.enabled = 0b11u;
+    map.monoOutputs = 0b11u;
+    check(map.singleOutputMonoChannel(0) == -1, "two-output device with pair 1/2 disabled stays unavailable");
+
+    for (const auto precision : {Precision::Float32, Precision::Float64}) {
+        singleOutputClick(precision);
+        singleOutputPreview(precision);
+        singleOutputPfl(precision);
+    }
+}
 void hardwareMainOut() {
     Fixture f;
     f.main.rightFactor = -0.5;
@@ -1240,5 +1350,5 @@ void allocation() {
 }
 
 }
-int main(){try{settings();deletedCueAndReferenceTracks();deletedReferenceRole();for (const bool mono : {false,true}) {trackExternalOutput(Precision::Float32, mono);trackExternalOutput(Precision::Float64, mono);}referenceSwap(Precision::Float32);referenceSwap(Precision::Float64);soloAndCue();compensatedAndClick();metronomeLevel();samplePreview();sparseCueOutput();metronomeOptions();automationOnlyRecordingClick();compensatedPunchClick();locateOutsideMidiPunchSilencesClick();formatChangeClearsPendingRecordingClick();offline();offlineCueModeIgnoresHiddenSolo();selectionAndRole();defaultRole();for(auto precision:{Precision::Float32,Precision::Float64}) { mainListening(precision,false); mainListening(precision,true); }filterListenLifecycle();automationLifetime();automationPlays();monitorDestinations();hardwareMainOut();inactiveBits();coldReference();allocation();}
+int main(){try{settings();deletedCueAndReferenceTracks();deletedReferenceRole();for (const bool mono : {false,true}) {trackExternalOutput(Precision::Float32, mono);trackExternalOutput(Precision::Float64, mono);}referenceSwap(Precision::Float32);referenceSwap(Precision::Float64);soloAndCue();compensatedAndClick();metronomeLevel();samplePreview();sparseCueOutput();metronomeOptions();automationOnlyRecordingClick();compensatedPunchClick();locateOutsideMidiPunchSilencesClick();formatChangeClearsPendingRecordingClick();offline();offlineCueModeIgnoresHiddenSolo();selectionAndRole();defaultRole();for(auto precision:{Precision::Float32,Precision::Float64}) { mainListening(precision,false); mainListening(precision,true); }filterListenLifecycle();automationLifetime();automationPlays();monitorDestinations();singleOutputCue();hardwareMainOut();inactiveBits();coldReference();allocation();}
     catch(const std::exception& e){check(false,e.what());}std::printf("%s -- %d checks, %d failure(s)\n",failures?"FAIL":"PASS",checks,failures);return failures?1:0;}
