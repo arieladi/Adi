@@ -783,7 +783,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     void pollRecording(bool deviceStopped);
     void landTake();
     TakeLanded commitMidiTake(MidiRecording &, const std::string &audioProblem, const std::string &audioLocation,
-                              std::string *midiRefusal = nullptr);
+                              std::string *midiRefusal = nullptr, bool retainAudioRecovery = false);
     // SC-679: the audio of a mixed take cannot be added; the MIDI still is, and the message says why and
     // where the audio stayed. A plain take with no notes adds an empty MIDI clip, as a take whose audio is
     // added does. Keep both reasons if MIDI also fails. An empty loop has only the audio refusal.

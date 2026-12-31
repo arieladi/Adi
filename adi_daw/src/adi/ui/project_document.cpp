@@ -7220,7 +7220,7 @@ void ProjectDocument::finishMidiTake(const MidiRecording &midi, const recording:
 }
 ProjectDocument::TakeLanded ProjectDocument::commitMidiTake(MidiRecording &midi, const std::string &audioProblem,
                                                             const std::string &audioLocation,
-                                                            std::string *midiRefusal) {
+                                                            std::string *midiRefusal, bool retainAudioRecovery) {
     const auto fail = [&](const std::string &why) -> TakeLanded {
         if (midiRefusal)
             *midiRefusal = why;
@@ -7258,9 +7258,10 @@ ProjectDocument::TakeLanded ProjectDocument::commitMidiTake(MidiRecording &midi,
                                         std::move(midi.recoveryOwnership), midi.recoveredTake);
                 midi.ownsRecoveryDir = false;
             } else {
-                // Audio stayed in its private folder; still record the receipt so this take is not
-                // re-offered and duplicated on later launches.
-                edit.attachMidiRecovery(midi.recoveryId, midi.recoveryProjectUuid, {}, {}, midi.recoveredTake);
+                // When audio failed temporarily, keep it recoverable with a MIDI-only receipt
+                // so retries never duplicate MIDI; unplaceable audio retires the take.
+                edit.attachMidiRecovery(midi.recoveryId, midi.recoveryProjectUuid, {}, {},
+                                        midi.recoveredTake, retainAudioRecovery);
             }
         }
         outcome.clips.reserve(edit.midiLandings.size());
@@ -7289,7 +7290,7 @@ ProjectDocument::TakeLanded ProjectDocument::keepMidiWithoutAudio(MidiRecording 
                                                                   const std::string &reason, bool outsideRange) {
     const auto location = retainedCaptureLocation(recorded);
     std::string midiRefusal;
-    auto outcome = commitMidiTake(midi, {}, location, &midiRefusal);
+    auto outcome = commitMidiTake(midi, {}, location, &midiRefusal, !outsideRange);
     if (!outcome.ok) {
         outcome.message = attachmentFailure(recorded, reason);
         if (!midiRefusal.empty()) {

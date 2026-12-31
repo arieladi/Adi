@@ -16379,13 +16379,34 @@ void mixedMidiOnlyRecoveryReceipt(const std::filesystem::path &dir, const std::f
     check(landed && landed->ok && clipsAfter == clipsBefore + 1 &&
               fs::is_regular_file(found->directory / "take-0.wav"),
           "mixed receipt: MIDI lands while unplaced audio stays in the private recording folder");
-    check(!findTakeIn(workFolder).has_value(),
-          "mixed receipt: launch discovery no longer re-offers the already-committed take");
-    const bool retry = doc->startTakeRecovery(*found) && doc->settleRecording();
-    const auto second = doc->takeLanded();
-    check(!retry || (second && !second->ok && second->message.find("already") != std::string::npos),
-          "mixed receipt: retrying recovery refuses to duplicate the MIDI clip");
+    check(findTakeIn(workFolder).has_value(),
+          "mixed receipt: unplaced audio remains discoverable until Samples/Recorded is writable");
+    const bool blockedRetry = doc->startTakeRecovery(*found) && doc->settleRecording();
+    const auto blockedLanded = doc->takeLanded();
+    const auto clipsWhileBlocked = doc->store().db().execAndGet("SELECT count(*) FROM clips").getInt();
+    check(clipsWhileBlocked == clipsBefore + 1 && (!blockedRetry || (blockedLanded && !blockedLanded->ok)),
+          "mixed receipt: retrying while Recorded is blocked refuses audio without duplicating MIDI");
+    const auto wave = found->directory / "take-0.wav";
+    const auto startFile = found->directory / "start.json";
+    const auto parked = workFolder / "start.parked";
+    fs::rename(startFile, parked);
+    check(!findTakeIn(workFolder), "mixed receipt: a journal alone does not offer already placed MIDI");
+    fs::rename(parked, startFile);
     fs::remove(samples / "Recorded");
+    const bool audioRetry = doc->startTakeRecovery(*found) && doc->settleRecording();
+    const auto audioLanded = doc->takeLanded();
+    const auto clipsAfterAudio = doc->store().db().execAndGet("SELECT count(*) FROM clips").getInt();
+    check(audioRetry && audioLanded && audioLanded->ok && clipsAfterAudio == clipsBefore + 2 &&
+              fs::is_regular_file(wave) &&
+              doc->store().db().execAndGet("SELECT count(*) FROM clips WHERE track_id = 2 AND kind = 'midi'").getInt() == 1 &&
+              doc->store().db().execAndGet("SELECT count(*) FROM clips WHERE track_id = 4 AND kind = 'audio'").getInt() == 1,
+          "mixed receipt: fixing Recorded recovers the unplaced audio without duplicating MIDI");
+    check(!findTakeIn(workFolder).has_value(),
+          "mixed receipt: launch discovery retires the take once its audio is placed");
+    const bool finalRetry = doc->startTakeRecovery(*found) && doc->settleRecording();
+    const auto finalLanded = doc->takeLanded();
+    check(!finalRetry || (finalLanded && !finalLanded->ok && finalLanded->message.find("already") != std::string::npos),
+          "mixed receipt: retrying after full recovery refuses cleanly");
 }
 
 void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::path &executable) {

@@ -34,6 +34,7 @@ struct LaunchTake {
     std::string sourceProject,projectUuid,recordingId;
     std::vector<std::int64_t> tracks;
     std::string projectName{}, trackNames{};
+    bool hasAudio = false;
 };
 
 // Register before any audio is accepted. The process shares a single native

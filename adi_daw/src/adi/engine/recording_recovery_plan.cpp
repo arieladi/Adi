@@ -649,6 +649,7 @@ std::vector<LaunchTake> findLaunchTakes() {
                     const bool hasMidi=take.plan.midi.has_value() && hasRecoverableMidi(target,id);
                     if(!hasAudio && !hasMidi)continue;
                     auto& item=result.emplace_back(LaunchTake{target,take.plan.sourceProject,take.plan.projectUuid,id,{}});
+                    item.hasAudio=hasAudio;
                     for(const auto& track:take.plan.targets)item.tracks.push_back(track.trackId);
                     if(hasMidi) {
                         for(const auto& mt:take.plan.midi->tracks)
