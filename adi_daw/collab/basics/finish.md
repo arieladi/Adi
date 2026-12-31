@@ -3779,6 +3779,26 @@ CLAIMED SC-1305, core-1, 31 December 2026. Plan 95 lines on codex/session-day-wi
 CLAIMED SC-1306, core-1, 31 December 2026. Plan 205 lines on codex/session-day-window.
 CLAIMED SC-1307, core-1, 31 December 2026. Plan 110 lines on codex/session-day-window.
 
+- SC-1300 6de81f254 · planned 85 lines, final +90/-4 · loopArchivesPreviousTake passed.
+- SC-1220 6a7a5af75 · planned 85 lines, final +80/-2 · verifyHybridTrackGainSplit passed.
+- SC-1221 89dbc587f · planned 135 lines, final +134/-16 · monitorAutoAndRecordingWithSession passed.
+- SC-1304 6aee439ef · planned 130 lines, final +119/-10 · consolidateCompedMidi passed.
+- SC-1231 554961c25 · planned 130 lines, final +135/-3 · saveAsDuringPendingSceneClockKeepsLaunchAudits and testSaveAsUpgradeActivatesSessionLaunch passed.
+- SC-1222 c658aa276 · planned 75 lines, final +75/-2 · mappedAndClipOwnedLaneDeletion passed.
+- SC-1223 c1a4d873c · planned 60 lines, final +59/-3 · slotsStayInTheirSong passed.
+- SC-1225 0da403253 · planned 95 lines, final +76/-2 · legatoPreservesPhaseWhenStartInsideLoop passed.
+- SC-1226 b42ca77f4 · planned 160 lines, final +157/-8 · backToArrangementPreparedScenes passed.
+- SC-1224 08daaa229 · planned 30 lines, final +27/-1 · linkedFollowPastClipLength passed.
+- SC-1227 489501a8e · planned 50 lines, final +47/-3 · sameSampleNoteRelease passed.
+- SC-1303 997887cc5 · planned 100 lines, final +93/-4 · recordClearsTakeAudition (Windows pending).
+- SC-1301 33123bcb2 · planned 115 lines, final +109/-1 · arrangementTakeLanes (Windows pending).
+- SC-1302 15fc1d2f9 · planned 95 lines, final +88/-3 · mixStackViewReopen (Windows pending).
+- SC-1305 94fb992ad · planned 95 lines, final +89/-1 · fadeEditorCrossfades (Windows pending).
+- SC-1306 c83a3aa4f · planned 205 lines, final +207/-1 · midiTakePreview (Windows pending).
+- SC-1307 9169e867d · planned 110 lines, final +98/-10 · arrangementAudioCompGestures and takeLanePlayback (Windows pending).
+
+For win: codex/session-day at 489501a8e is ready. Linux Debug with warnings as errors ran 447 tests in 3089.02 s. 445 passed, one optional loudness check skipped and adi_gesture_playback_tests failed 1 of 779 checks on looped MIDI onsets while a drag was held with another track frozen. That suite passed alone three times on the same build in 17.34, 17.22 and 17.45 s. Cause unconfirmed. All 17 targeted test groups passed in the full run. codex/session-day-window at 9169e867d adds six unbuilt Windows changes on that core head. Please give it to a Windows session for the app and GUI checks, including adi_ui_shell_tests --mixview-only.
+
 ## Sound cards and MIDI devices · Codex Pro recorder · 31 December 2026
 J138 planned +1150 / -110 together. Per-row plans below count the incoming patches before the register. Final counts include the row and tests in each commit.
 SC-860 · testUnsupportedFormatSilencesAndPreservesState and unusableFormatSaid · planned +153 / -9, final +197 / -15. Silence until a valid prepare, preserve the clock and finish stopped takes.
