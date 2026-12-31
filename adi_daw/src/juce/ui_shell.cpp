@@ -3925,6 +3925,11 @@ bool AdiRootComponent::setMixView(bool open, bool detached) {
         mixViewPanel.song.cancelSeek();
         mixViewPanel.stack.cancelInteractions(); devices.cancelFunctionInteractions();
     }
+    if (open && !detached) {
+        if (!alive) return false;
+        arrangement.clearHiddenTakeState();
+        if (!alive) return false;
+    }
     mixViewPanel.stack.suspendParameters(!open || (!detached && devices.parametersSuspended()));
     resized();
     return true;

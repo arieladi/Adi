@@ -57122,6 +57122,81 @@ void mixStackViewReopen(AppCommands &commands, const std::filesystem::path &dir)
         unrelated->db().exec("INSERT INTO project(id,name) VALUES(1,'Another project')");
         exercise(*unrelated, false, false);
     }
+    {
+        StoreError takeError{};
+        auto takeStore = Store::createEmpty(dir / "mixview-take-audition.adi", takeError);
+        check(static_cast<bool>(takeStore), "open Mix View take-lane fixture");
+        if (takeStore) {
+            const auto bar = 4 * textproj::kPPQ;
+            takeStore->db().exec(
+                "INSERT INTO project(id,name) VALUES(1,'Mix Takes');"
+                "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'audio','Vocal',0),(2,'master','Main',1);"
+                "INSERT INTO lanes(id,track_id,ord,kind,name) VALUES(31,1,0,'take','Pass 1');");
+            const auto addTakeClip = [&](std::int64_t id, std::optional<std::int64_t> lane, const char *name) {
+                SQLite::Statement insert(takeStore->db(),
+                                         "INSERT INTO clips(id,track_id,lane_id,kind,name,pos_ticks,length_ticks) "
+                                         "VALUES(?,1,?,'audio',?,0,?)");
+                insert.bind(1, id);
+                if (lane)
+                    insert.bind(2, *lane);
+                insert.bind(3, name);
+                insert.bind(4, bar);
+                insert.exec();
+            };
+            addTakeClip(11, {}, "Main");
+            addTakeClip(12, 31, "Take 1");
+            engine::ProjectView takeView;
+            takeView.refresh(*takeStore);
+            OpSubmitter takeSubmitter(*takeStore, takeView);
+            TransportMailbox takeMailbox;
+            ViewStateStore takePersistence(*takeStore);
+            SessionState takeSession(*takeStore);
+            AdiRootComponent takeRoot(takeView, takeSubmitter, takeMailbox, commands, takePersistence, takeSession,
+                                      "mixview-takes");
+            takeRoot.setSize(1200, 760);
+            takeRoot.frame();
+            auto &arr = takeRoot.arrangement;
+            auto &geo = arr.geometry;
+            std::vector<std::pair<std::int64_t, std::int64_t>> auditions;
+            takeRoot.setTakeLaneAudition = [&](std::int64_t track, std::int64_t lane) {
+                auditions.emplace_back(track, lane);
+                return true;
+            };
+            check(arr.toggleTakeLanes(1) && geo.takeLanesOpen(*takeRoot.reader().findTrack(1)),
+                  "open take lanes before entering Mix View");
+            check(arr.toggleTakeAudition(1, 31) && arr.takeAuditioned(1, 31),
+                  "audition a take lane before opening Mix View");
+            arr.takeSelection = ArrangementView::TakeSelection{1, 31, 0, bar};
+            arr.takeHeaderTarget = ArrangementView::TakeHeaderTarget{1, 31};
+            check(arr.canDeleteTakeHeader() && takeRoot.selectionText().startsWith("Time Selection"),
+                  "take selection and take header target are active while Arrangement is visible");
+            check(takeRoot.setMixView(true, true) && arr.takeAuditioned(1, 31) && arr.takeSelection &&
+                      arr.takeHeaderTarget && arr.canDeleteTakeHeader(),
+                  "detached Mix View keeps Arrangement visible and preserves take audition and selection");
+            check(takeRoot.setMixView(true, false) && !arr.takeAuditioned(1, 31) && !auditions.empty() &&
+                      auditions.back() == std::pair<std::int64_t, std::int64_t>{1, 0} && !arr.takeSelection &&
+                      !arr.takeHeaderTarget && !arr.canDeleteTakeHeader() &&
+                      !takeRoot.selectionText().startsWith("Time Selection") && geo.shownTakeLanes.contains(1),
+                  "docking Mix View clears take audition, selection and header target while keeping shownTakeLanes");
+            check(takeRoot.setMixView(false, false) && geo.takeLanesOpen(*takeRoot.reader().findTrack(1)),
+                  "returning from Mix View keeps take lanes open without restarting audition");
+            check(arr.toggleTakeAudition(1, 31) && arr.takeAuditioned(1, 31),
+                  "re-audition the take lane in Arrangement before opening docked Mix View");
+            arr.takeSelection = ArrangementView::TakeSelection{1, 31, 0, bar};
+            arr.takeHeaderTarget = ArrangementView::TakeHeaderTarget{1, 31};
+            check(takeRoot.setMixView(true, false) && !arr.takeAuditioned(1, 31) && !auditions.empty() &&
+                      auditions.back() == std::pair<std::int64_t, std::int64_t>{1, 0} && !arr.takeSelection &&
+                      !arr.takeHeaderTarget && !arr.canDeleteTakeHeader(),
+                  "opening docked Mix View directly from Arrangement clears take audition, selection and header target");
+            arr.takeHeaderTarget = ArrangementView::TakeHeaderTarget{1, 31};
+            check(!arr.canDeleteTakeHeader() && !takeRoot.command(AppCommands::DeleteTrack),
+                  "Delete cannot remove a take lane while docked Mix View covers Arrangement");
+            takeRoot.frame();
+            check(takeRoot.reader().findTrack(1) && takeRoot.reader().findTrack(1)->takeLanes.size() == 1,
+                  "blocked Delete in docked Mix View leaves the hidden take lane intact");
+            takeRoot.setTakeLaneAudition = {};
+        }
+    }
 }
 
 // SC-466: use the real per-song window host without adding native peers.

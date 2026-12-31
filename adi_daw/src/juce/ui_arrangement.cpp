@@ -1633,7 +1633,10 @@ void ArrangementView::firstShownIfHidden() {
         }
 }
 void ArrangementView::clearHiddenTakeState() {
-    const auto open = [this](std::int64_t track) {
+    const bool arrangementHidden = root.state().mixView && !root.state().mixViewDetached;
+    const auto open = [this, arrangementHidden](std::int64_t track) {
+        if (arrangementHidden)
+            return false;
         const auto *target = reader().findTrack(track);
         return target != nullptr && geometry.takeLanesOpen(*target);
     };
@@ -4142,7 +4145,8 @@ void ArrangementView::showAutoFades(std::optional<std::int64_t> track) {
         heldAutoFades_ = std::move(panel); // no window to call out from (a test): kept here until the next
 }
 bool ArrangementView::canDeleteTakeHeader() const {
-    if (!takeHeaderTarget || takeHeaderTarget->lane <= 0)
+    if (!takeHeaderTarget || takeHeaderTarget->lane <= 0 ||
+        (root.state().mixView && !root.state().mixViewDetached))
         return false;
     const auto snapshot = root.current();
     const auto *track = snapshot ? snapshot->findTrack(takeHeaderTarget->track) : nullptr;

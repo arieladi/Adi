@@ -1455,6 +1455,7 @@ class ArrangementView final : public juce::Component {
     juce::PopupMenu projectViewMenu();
     // A selected track left out gives the selection to the first track shown.
     void firstShownIfHidden();
+    void clearHiddenTakeState();
 
   private:
     juce::Component::SafePointer<AutoFadesPanel> autoFades_;
@@ -1489,7 +1490,6 @@ class ArrangementView final : public juce::Component {
     TrackRows trackRows_;
     // What the chosen view and the folded groups leave out, from the tree as it is.
     void leaveOut();
-    void clearHiddenTakeState();
     TrackTree tree_;
     // The menu's own look, Bitwig's; a menu keeps only a weak reference to it.
     std::unique_ptr<juce::LookAndFeel_V4> menuLook_;
