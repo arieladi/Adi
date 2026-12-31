@@ -18,6 +18,7 @@ byte for byte, taken from git history:
 | `schema-1.24.sql` | `30e87b1ba` | the fade system's stored part (ADR-0272, ADR-0278); frozen when 1.25 took Session View's tables |
 | `schema-1.25.sql` | `06fa088ae` | Session View's data (TM-SV-02, ADR-0318 d12); frozen when 1.28 took the MPE zone of a MIDI output |
 | `schema-1.28.sql` | `78626b20f` | the MPE zone of a hardware MIDI output (SC-406, ADR-0309 d6); frozen when 1.30 took a clip's beat origin and Warp settings |
+| `schema-1.30.sql` | `5840674ba` | a clip's beat origin and its own Warp settings (SC-210, SC-211, TM-WT-02); frozen when 1.31 took a track's Audio From and Audio To mode |
 
 They are test inputs, never edited. `tests/test_migrate.cpp` builds real 1.N
 files from them and upgrades each one. `tools/validate_schema.py` check 9 proves
@@ -92,6 +93,35 @@ proves that 1.30 only adds its two tables over 1.28 and keeps their rules.
 `adi_migrate_tests` proves that a 1.28 song with warped clips, an MPE
 output, Session data and fades opens unchanged apart from that marker, with
 a safety copy beside it.
+
+**1.31 is a track's Audio From and its Audio To mode** (SC-277, SC-331,
+SC-628; ADR-0288 d7 to d9, ADR-0292): `track_inputs`, its index
+`track_inputs_source` and `track_outputs`. They were staged in
+`../pending/track-routing-1.31.sql` with the note
+`../pending/track-routing-1.31.md`; the tables moved into `schema.sql`,
+the note into SPEC §6.7, and both files were removed. `schema-1.30.sql`
+was frozen, and the 1.31 entry of `migrationSteps()` creates the three
+empty objects in an older song. As staged, it also writes the essential
+project marker `org.adidaw.track-routing/audio_io` with minimum reader
+1031, which every 1.31 song carries, routes or none. Its id is -1031. The
+1.30 marker already holds id 0, or a row of another tool does, so the new
+row leaves max(id) where it was: no older edit's Undo or Redo meets it,
+and a row inserted with no id gets the id 1.30 gave. Should another row
+hold -1031, the marker goes one below the lowest id. No other row is
+written; every track keeps its destination, its input and its sends.
+Restoring a history state saved before 1.31 writes the marker again
+(`writeSchemaMarkers()`, shared with the step). Main Out and Cue Out
+(ADR-0291) need no object of their own: they keep their choice in the
+session row `cue.controls`, and take `ext:` references once the song has
+the tables. A reader without the code for the tables is told the marker's
+name and opens the song read-only. Main's builds are not such readers:
+their playback gate is at 1036 and they already read both tables, so they
+open a 1.31 song under SPEC §11 with the sentence for a newer format.
+Check 9j proves that 1.31 only adds its objects over 1.30 and keeps their
+rules. `adi_migrate_tests` proves that a 1.30 song with groups, returns,
+sends, an MPE output, warped clips with their settings, Session data and
+fades opens unchanged apart from that marker, with a safety copy beside
+it.
 
 **The empty numbers.** ADR-0318 d12 leaves 1.26, 1.27, 1.29, 1.32, 1.40 and
 1.49 empty. An empty number has no frozen file here and no step in

@@ -373,6 +373,17 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
                   TrackAudioInput input{source, *tap};
                   if (*tap == engine::Tap::PluginOutput) {
                       input.sourceDevice = st.getColumn("source_device_id").getInt64();
+                      // The device must sit on a top-level chain of the source
+                      // track, as the op asks (ADR-0292).
+                      SQLite::Statement owner(db, "SELECT 1 FROM devices d JOIN device_chains c ON c.id=d.chain_id "
+                                                  "WHERE d.id=? AND c.track_id=?");
+                      owner.bind(1, input.sourceDevice);
+                      owner.bind(2, source);
+                      if (!owner.executeStep()) {
+                          m.problems.push_back("track_inputs#" + std::to_string(destination) +
+                                               ": the plug-in output is not on its source track");
+                          return;
+                      }
                       input.outputIndex = static_cast<std::uint32_t>(st.getColumn("output_index").getInt64());
                   }
                   receiver->second->audioInput = input;

@@ -4,6 +4,7 @@
 #include "adi/engine/process.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <map>
 #include <set>
 #include <tuple>
@@ -25,6 +26,50 @@ PlannedKind kindOf(const std::string& trackKind) {
 
 /// Is `kind` a routing endpoint that names a track?
 bool namesATrack(const std::string& kind) { return kind == "track"; }
+
+/// The strongly connected part of each point of a graph given as successor
+/// lists (Tarjan's method, without recursion so a long chain cannot overflow
+/// the stack). Two points share a part exactly when each reaches the other.
+std::vector<std::size_t> stronglyConnected(const std::vector<std::vector<std::size_t>>& next) {
+    const std::size_t n = next.size();
+    constexpr std::size_t unseen = std::numeric_limits<std::size_t>::max();
+    std::vector<std::size_t> order(n, unseen), low(n, 0), part(n, unseen), stack;
+    std::vector<bool> stacked(n, false);
+    std::vector<std::pair<std::size_t, std::size_t>> walk;   // point, next successor to visit
+    std::size_t counter = 0, parts = 0;
+    const auto enter = [&](std::size_t v) {
+        order[v] = low[v] = counter++;
+        stack.push_back(v);
+        stacked[v] = true;
+        walk.emplace_back(v, 0);
+    };
+    for (std::size_t root = 0; root < n; ++root) {
+        if (order[root] != unseen) continue;
+        enter(root);
+        while (!walk.empty()) {
+            const std::size_t v = walk.back().first;
+            if (const std::size_t at = walk.back().second++; at < next[v].size()) {
+                const std::size_t w = next[v][at];
+                if (w >= n) continue;
+                if (order[w] == unseen) enter(w);
+                else if (stacked[w]) low[v] = std::min(low[v], order[w]);
+                continue;
+            }
+            walk.pop_back();
+            if (!walk.empty()) low[walk.back().first] = std::min(low[walk.back().first], low[v]);
+            if (low[v] != order[v]) continue;
+            std::size_t w = unseen;
+            while (w != v) {
+                w = stack.back();
+                stack.pop_back();
+                stacked[w] = false;
+                part[w] = parts;
+            }
+            ++parts;
+        }
+    }
+    return part;
+}
 
 }  // namespace
 
@@ -451,17 +496,20 @@ GraphPlan planGraph(const rows::Model& m) {
         std::vector<std::size_t> ready;
         for (std::size_t i = 0; i < n; ++i)
             if (indegree[i] == 0) ready.push_back(i);
-
         std::size_t seen = 0;
-        while (!ready.empty()) {
-            const std::size_t id = ready.back();
-            ready.pop_back();
-            ++seen;
-            if (const auto target = midiTargets.find(id); target != midiTargets.end() && --indegree[target->second] == 0)
-                ready.push_back(target->second);
-            for (const auto& e : plan.edges)
-                if (e.keyDevice==0 && e.from == id && e.to < n && --indegree[e.to] == 0)
-                    ready.push_back(e.to);
+        {
+            auto waiting = indegree;
+            const auto release = [&](std::size_t to) {
+                if (--waiting[to] == 0) ready.push_back(to);
+            };
+            while (!ready.empty()) {
+                const std::size_t id = ready.back();
+                ready.pop_back();
+                ++seen;
+                if (const auto target = midiTargets.find(id); target != midiTargets.end()) release(target->second);
+                for (const auto& e : plan.edges)
+                    if (e.keyDevice==0 && !e.feedback && e.from == id && e.to < n) release(e.to);
+            }
         }
         if (seen != n) {
             plan.cycle = true;
@@ -469,9 +517,81 @@ GraphPlan planGraph(const rows::Model& m) {
                 "the routing has a cycle; " + std::to_string(seen) + " of " +
                 std::to_string(n) + " nodes are reachable in order");
         }
+
+        // --- loops through an Audio From (1.31) ------------------------------
+        //
+        // The realiser joins device keys and drum return sends before any Audio
+        // From route, and drops the route that would close a loop. Ops refuse
+        // to store one, so they count every edge the realiser joins first. Each
+        // track is one point. A key enters the keyed device, which may be the
+        // track's instrument, and an Audio From at pre_fx leaves after the last
+        // instrument (`Session::tapFor`). Whether a device plays notes is known
+        // only once it is loaded, so a key counts as entering the whole track,
+        // and every tap as leaving it. A send or a key also leaves its track
+        // whatever its tap. This may refuse a route the realiser would keep (a
+        // track that keys an effect after another track's instrument and hears
+        // that track at pre_fx), never the other way round.
+        std::vector<std::pair<std::size_t, std::size_t>> inputs;
+        for (const auto& [receiver, input] : plan.trackInputs) {
+            const auto from = byId.find(input.sourceTrack);
+            const auto to = byId.find(receiver);
+            if (from != byId.end() && to != byId.end()) inputs.emplace_back(from->second, to->second);
+        }
+
+        // A track is on a counted loop when it shares a strongly connected
+        // part with both ends of an Audio From route, or, for `cycle`, lies on
+        // a loop of the edges `cycle` counts. Keys alone that go round, with no
+        // Audio From in the loop, are left to the realiser as before.
+        std::vector<bool> looped(n, false);
+        if (!inputs.empty()) {
+            std::vector<std::vector<std::size_t>> next(n);
+            for (const auto& e : plan.edges)
+                if (!e.feedback && e.from < n && e.to < n) next[e.from].push_back(e.to);
+            for (const auto& [from, to] : midiTargets) next[from].push_back(to);
+            if (!deviceLayout) deviceLayout.emplace(m);
+            for (const auto& chain : m.deviceChains) {
+                if (!chain.drum || !chain.drum->isReturn || !chain.parentDeviceId) continue;
+                const auto owner = deviceLayout->trackOf(*chain.parentDeviceId);
+                const auto from = owner ? byId.find(*owner) : byId.end();
+                if (from == byId.end()) continue;
+                for (const auto& send : chain.drumSends) {
+                    const auto to = send.returnTrack ? byId.find(*send.returnTrack) : byId.end();
+                    if (to != byId.end() && plan.nodes[to->second].kind == PlannedKind::Return)
+                        next[from->second].push_back(to->second);
+                }
+            }
+            for (const auto& [from, to] : inputs) next[from].push_back(to);
+            const auto part = stronglyConnected(next);
+            std::vector<bool> counted(n, false);
+            for (const auto& [from, to] : inputs)
+                if (part[from] == part[to]) counted[part[to]] = true;
+            for (std::size_t i = 0; i < n; ++i)
+                if (counted[part[i]]) looped[i] = true;
+        }
+        if (plan.cycle) {
+            std::vector<std::vector<std::size_t>> plain(n);
+            for (const auto& e : plan.edges)
+                if (e.keyDevice == 0 && !e.feedback && e.from < n && e.to < n) plain[e.from].push_back(e.to);
+            for (const auto& [from, to] : midiTargets) plain[from].push_back(to);
+            const auto part = stronglyConnected(plain);
+            std::vector<std::size_t> size(n, 0);
+            for (std::size_t i = 0; i < n; ++i) ++size[part[i]];
+            for (std::size_t i = 0; i < n; ++i)
+                if (size[part[i]] > 1 || std::ranges::find(plain[i], i) != plain[i].end()) looped[i] = true;
+        }
+        for (std::size_t i = 0; i < n; ++i)
+            if (looped[i]) plan.loopTracks.push_back(plan.nodes[i].trackId);
+        std::ranges::sort(plan.loopTracks);
+        plan.cycleWithInputs = !plan.loopTracks.empty();
     }
 
     return plan;
+}
+
+bool addsLoopTrack(std::span<const std::int64_t> before, const GraphPlan& after) {
+    return std::ranges::any_of(after.loopTracks, [&](std::int64_t track) {
+        return std::ranges::find(before, track) == before.end();
+    });
 }
 
 }  // namespace adi::engine

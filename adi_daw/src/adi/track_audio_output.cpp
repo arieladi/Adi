@@ -4,6 +4,8 @@
 #include "adi/engine/plan.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/store.hpp"
+#include "adi/store_rows.hpp"
+#include "adi/track_audio_input.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
 #include <set>
@@ -43,6 +45,15 @@ bool applyMode(OpContext& context, const Payload& payload, std::string& error) {
         track.bind(1, id);
         if (id <= 0 || !track.executeStep() || !isAudioOutputTrack(track.getColumn(0).getString()))
             throw std::runtime_error("Choose a track with an audio output.");
+        // Back to Normal restores the edge to the parent, or a main route the
+        // mode bypassed, which can close a loop. The other modes only remove
+        // it. A later op of the same commit may route the track elsewhere (the
+        // window's Audio To switches the mode back first, then moves the
+        // route), so the journal judges the whole commit (`CommitLoopCheck`).
+        if (mode == keys.front() && !context.replay) {
+            context.loopRefusal = "This output would create a routing loop.";
+            context.loopRefusalTrack = id;
+        }
         if (mode == keys.front()) {
             SQLite::Statement erase(context.db, "DELETE FROM track_outputs WHERE track_id=?");
             erase.bind(1, id);
@@ -128,7 +139,9 @@ TrackAudioOutputEdit prepareTrackAudioOutputMode(const Store& store, std::span<c
         }
         if (!edit.requests.empty()) {
             const auto after = engine::planGraph(edit.candidate);
-            if (after.cycle)
+            // A loop through an Audio From that was already there does not
+            // block another track's Audio To; the op asks the same.
+            if (after.cycle || engine::addsLoopTrack(before.loopTracks, after))
                 throw std::runtime_error("This output would create a routing loop.");
             for (const auto& problem : after.problems)
                 if (std::ranges::find(before.problems, problem) == before.problems.end())

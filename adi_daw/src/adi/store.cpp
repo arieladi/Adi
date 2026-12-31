@@ -638,10 +638,13 @@ const std::vector<MigrationStep>& migrationSteps() {
         // step also writes the essential marker org.adidaw.clip-warp/settings
         // with minimum reader 1030, as staged (below, in migrateSchema()).
         {kClipBeatOriginSchemaUserVersion % 1000, {"clip_beat_origins", "clip_warp_settings"}},
+        // 1.31 (SC-277, SC-331; ADR-0288 d7 to d9, ADR-0292): a track's Audio
+        // From and its Audio To mode. Two empty tables and the source index;
+        // the step also writes the essential marker
+        // org.adidaw.track-routing/audio_io with minimum reader 1031, as
+        // staged (below, in migrateSchema()). No route is written.
+        {kTrackRoutingSchemaUserVersion % 1000, {"track_inputs", "track_inputs_source", "track_outputs"}},
         };
-        if constexpr (kUserVersion >= kTrackRoutingSchemaUserVersion)
-            released.push_back({kTrackRoutingSchemaUserVersion % 1000,
-                {"track_inputs", "track_inputs_source", "track_outputs"}});
         if constexpr (kUserVersion >= kRecordQuantizeSchemaUserVersion)
             released.push_back({kRecordQuantizeSchemaUserVersion % 1000, {"track_record_quantize_triplets"}});
         if constexpr (kUserVersion >= kClipProgramSchemaUserVersion)
@@ -698,6 +701,24 @@ void writeSchemaMarkers(SQLite::Database& db, int minor) {
                 "'org.adidaw.clip-warp','settings','essential',1030) "
                 "ON CONFLICT(ns,key,scope_kind,IFNULL(scope_id,-1)) DO UPDATE SET "
                 "criticality=excluded.criticality,min_reader=max(extensions.min_reader,excluded.min_reader)");
+    // The 1.31 marker comes after the 1.30 marker, so a row at 0 or above is
+    // always there and an id below 0 cannot become max(id). It takes -1031,
+    // or one below the lowest id if another row already holds -1031; the
+    // primary key would refuse a second row there before the upsert could
+    // match the marker itself.
+    static_assert(kTrackRoutingMarkerId == -1031, "schema.sql writes the marker under id -1031");
+    if (minor >= kTrackRoutingSchemaUserVersion % 1000) {
+        SQLite::Statement marker(db,
+            "INSERT INTO extensions(id,ns,key,criticality,min_reader) "
+            "VALUES((SELECT CASE WHEN EXISTS(SELECT 1 FROM extensions WHERE id=?1) "
+            "THEN (SELECT min(id) FROM extensions)-1 ELSE ?1 END),"
+            "'org.adidaw.track-routing','audio_io','essential',?2) "
+            "ON CONFLICT(ns,key,scope_kind,IFNULL(scope_id,-1)) DO UPDATE SET "
+            "criticality=excluded.criticality,min_reader=max(extensions.min_reader,excluded.min_reader)");
+        marker.bind(1, kTrackRoutingMarkerId);
+        marker.bind(2, kTrackRoutingSchemaUserVersion);
+        marker.exec();
+    }
 }
 
 std::vector<std::string> tablesAddedAfter(int fromMinor) {
@@ -787,7 +808,8 @@ bool migrateSchema(SQLite::Database& db, int fromMinor, std::string& error,
                         db.exec(obj.sql);
                 }
             }
-            if (step.toMinor == clipWarpSettingsVersion % 1000)
+            if (step.toMinor == clipWarpSettingsVersion % 1000 ||
+                step.toMinor == kTrackRoutingSchemaUserVersion % 1000)
                 writeSchemaMarkers(db, step.toMinor);
             if (step.toMinor == 34)
                 db.exec("INSERT INTO clip_ram(clip_id) SELECT l.clip_id FROM clip_launch l "
@@ -802,16 +824,6 @@ bool migrateSchema(SQLite::Database& db, int fromMinor, std::string& error,
                         "VALUES('org.adidaw.clip-modulation','envelopes','essential',1035) "
                         "ON CONFLICT(ns,key,scope_kind,IFNULL(scope_id,-1)) DO UPDATE SET "
                         "criticality=excluded.criticality,min_reader=max(extensions.min_reader,excluded.min_reader)");
-            if (step.toMinor == kTrackRoutingSchemaUserVersion % 1000) {
-                // Match the staged schema's project marker on existing files.
-                SQLite::Statement marker(db,
-                    "INSERT INTO extensions(ns,key,criticality,min_reader) "
-                    "VALUES('org.adidaw.track-routing','audio_io','essential',?) "
-                    "ON CONFLICT(ns,key,scope_kind,IFNULL(scope_id,-1)) DO UPDATE SET "
-                    "criticality=excluded.criticality,min_reader=max(extensions.min_reader,excluded.min_reader)");
-                marker.bind(1, kTrackRoutingSchemaUserVersion);
-                marker.exec();
-            }
         }
         // Bookkeeping, then the version LAST: until this statement runs, the
         // file still says what it was, and a failure above rolls back to that.
@@ -1473,6 +1485,17 @@ std::string Store::essentialExtensionProblem(int readerVersion) const {
     if (!db_ || audio::onAudioThread)
         return {};
     return inspectEssentialExtensions(*db_, readerVersion);
+}
+
+std::unique_ptr<SQLite::Database> Store::openSaveReader(const fs::path& source) const {
+    const auto* name = sqlite3_db_filename(db_->getHandle(), "main");
+    const bool immutable = name && sqlite3_uri_boolean(name, "immutable", 0) != 0;
+    // Only inherit the fallback used for a protected WAL folder. Never
+    // ignore frames that appeared after the project was opened.
+    if (immutable && !walProjectWithoutFrames(source))
+        throw std::runtime_error("The project changed on disk. Reopen it before saving a copy.");
+    const int flags = SQLite::OPEN_READONLY | SQLITE_OPEN_FULLMUTEX | (immutable ? SQLite::OPEN_URI : 0);
+    return std::make_unique<SQLite::Database>(immutable ? immutableUri(source) : sqlitePath(source), flags);
 }
 
 bool Store::close() {

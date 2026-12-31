@@ -549,6 +549,22 @@ void testWalProjectInFolderThatRefusesNewFiles() {
                   toString(error) + ")");
         check(opened && opened->db().execAndGet("SELECT name FROM project").getString() == "Saved before the copy",
               "the read-only project shows its last saved change");
+        if (opened) {
+            StoreFileSave pending;
+            const auto prepared = opened->prepareFileSave(s / "Copy.adi", StoreSaveKind::copy, pending);
+            const auto copy = prepared.ok ? pending.write() : prepared;
+            check(copy.ok, "Save a Copy rescues the protected WAL song: " + copy.error);
+            const auto saved = opened->saveAs(s / "Rescued.adi");
+            check(saved.ok && !opened->readOnly() &&
+                      opened->db().execAndGet("SELECT name FROM project").getString() == "Saved before the copy",
+                  "Save As switches to the writable song with its saved change: " + saved.error);
+            if (saved.ok) {
+                opened->db().exec("UPDATE project SET name='More music'");
+                check(opened->saveAs(s / "Again.adi").ok &&
+                          opened->db().execAndGet("SELECT name FROM project").getString() == "More music",
+                      "a later Save As includes new WAL edits");
+            }
+        }
         check(opened && opened->close(), "the read-only project closes");
     }
     check(siblings(project).size() == 1 && fs::file_size(project) == bytes,
@@ -1088,16 +1104,19 @@ void testOpenSafetyHardening() {
     const auto stagedRouting = s / "track-routing.adi";
     fs::copy_file(base, stagedRouting);
     {
+        // Every 1.31 song has both routing tables and the audio_io marker.
         SQLite::Database raw(stagedRouting.string(), SQLite::OPEN_READWRITE);
-        std::ifstream ddl(ADI_TRACK_ROUTING_SCHEMA);
-        raw.exec(std::string{std::istreambuf_iterator<char>(ddl), {}});
+        check(raw.tableExists("track_inputs") && raw.tableExists("track_outputs") &&
+                  raw.execAndGet("SELECT count(*) FROM extensions WHERE ns='org.adidaw.track-routing' "
+                                 "AND key='audio_io' AND min_reader=1031 AND id=-1031").getInt() == 1,
+              "SC-628: a new song carries both routing tables and the audio_io marker");
         raw.exec("INSERT INTO tracks(id,kind) VALUES(999,'audio');"
                  "INSERT INTO track_outputs VALUES(999,'ext_out','ext:stereo:4')");
     }
     {
         auto st = Store::open(stagedRouting, err);
         check(st && !st->readOnly() && st->essentialExtensionProblem(kPlaybackSchemaUserVersion).empty(),
-              "SC-628: the new routing marker allows opening the staged song for editing");
+              "SC-628: the new routing marker allows opening the song for editing");
         if (st) st->db().exec("UPDATE extensions SET key='audio_routes' WHERE ns='org.adidaw.track-routing'");
     }
     {

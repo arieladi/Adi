@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/sample_defaults.hpp"
 #include "adi/material_commands.hpp"
-#include "adi/clip_commands.hpp"
 #include "adi/library/index.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/audio/io_audit.hpp"
@@ -81,6 +80,10 @@ void ordinary() {
     check(target.store->db().execAndGet("SELECT count(*) FROM clip_properties WHERE clip_id=7 AND signature_numerator=255 AND signature_denominator=128").getInt()==1,"native recalled signature properties survive actual project rows");
     for(const auto rate:{48000.0,44100.0})for(const auto width:{Precision::Float32,Precision::Float64}){const auto frames=static_cast<std::size_t>(rate*.8);const auto expected=render(*source.store,rate,width,frames),heard=render(*target.store,rate,width,frames);check(expected==heard && std::any_of(heard.begin(),heard.end(),[](double x){return x!=0;}),"saved source window, gain and curved fades play identically at both widths/rates across project tempo");}
     std::vector<OpRequest> requests;SQLite::Statement logged(target.store->db(),"SELECT op_type,payload FROM ops ORDER BY seq");while(logged.executeStep()){OpRequest request;request.opType=logged.getColumn(0).getString();const auto blob=logged.getColumn(1);const auto* bytes=static_cast<const std::uint8_t*>(blob.getBlob());request.payload=Payload::from_cbor(bytes,bytes+blob.getBytes());requests.push_back(std::move(request));}
+    // The journal holds the project-relative reference. Give the independent
+    // replay the song's media folder and take the original library file away.
+    fs::copy(target.temp.path() / "audio", replay.temp.path() / "audio");
+    fs::remove(source.source());
     check(OpJournal(*replay.store).commit(requests).ok,"actual journal CBOR replays the import with no sample library");
     History history(*target.store);check(history.undo().ok && target.store->db().execAndGet("SELECT count(*) FROM clips").getInt()==0,"one native undo removes the recalled import");check(history.redo().ok && target.store->db().execAndGet("SELECT src_start_frames FROM audio_clips WHERE clip_id=7").getInt64()==2400,"native redo restores source defaults without consulting a library");
     check(render(*replay.store,48000,Precision::Float64,38000)==render(*target.store,48000,Precision::Float64,38000),"journal replay and redo produce the same actual native PCM");
@@ -206,113 +209,76 @@ void atomicRecall() {
     {SQLite::Database native(media::pathUtf8(libraryPath),SQLite::OPEN_READONLY);SQLite::Statement get(native,"SELECT payload FROM annotations WHERE hash=?");get.bind(1,captured.hash);check(get.executeStep() && get.getColumn(0).getString()==text,"failed future-data recall preserves the original opaque annotation bytes");}
     auto legacy=clip_edit::prepareImportAudio(*other.store,other.options(source.source()),48000);check(legacy.edit.ok && clip_edit::commitMaterial(*other.store,legacy).ok && other.store->db().execAndGet("SELECT src_start_frames=0 AND src_len_frames=96000 FROM audio_clips").getInt()==1,"explicit import without a library retains the established original-source workflow");
 }
-// Format 1.30: Save Default Clip keeps the clip's own Warp controls and its 1.1.1
-// position, and a dropped sample gets them back with Undo. A default written
-// before them still loads exactly as it did.
-// The nine columns of `clip_warp_settings`. Its real values are compared with a tolerance.
-struct WarpRow {std::int64_t preserve,loopMode,transientEnvelope;double tonesGrain,textureGrain,fluctuation,formants;std::int64_t envelope,seed;};
-bool nearlyEqual(double a,double b){return std::abs(a-b)<1e-9;}
-void putWarpRow(Store& store,std::int64_t clip,const WarpRow& w) {
-    SQLite::Statement put(store.db(),"INSERT OR REPLACE INTO clip_warp_settings(clip_id,preserve,loop_mode,transient_envelope,tones_grain,texture_grain,fluctuation,formants,envelope,seed) VALUES(?,?,?,?,?,?,?,?,?,?)");
-    put.bind(1,clip);put.bind(2,w.preserve);put.bind(3,w.loopMode);put.bind(4,w.transientEnvelope);put.bind(5,w.tonesGrain);put.bind(6,w.textureGrain);
-    put.bind(7,w.fluctuation);put.bind(8,w.formants);put.bind(9,w.envelope);put.bind(10,w.seed);put.exec();
-}
-bool hasWarpRow(Store& store,std::int64_t clip,const WarpRow& w) {
-    SQLite::Statement get(store.db(),"SELECT preserve,loop_mode,transient_envelope,tones_grain,texture_grain,fluctuation,formants,envelope,seed FROM clip_warp_settings WHERE clip_id=?");
-    get.bind(1,clip);if(!get.executeStep())return false;
-    for(int i=0;i<9;++i)if(get.getColumn(i).isNull())return false;
-    const bool same=get.getColumn(0).getInt64()==w.preserve && get.getColumn(1).getInt64()==w.loopMode && get.getColumn(2).getInt64()==w.transientEnvelope &&
-        nearlyEqual(get.getColumn(3).getDouble(),w.tonesGrain) && nearlyEqual(get.getColumn(4).getDouble(),w.textureGrain) && nearlyEqual(get.getColumn(5).getDouble(),w.fluctuation) &&
-        nearlyEqual(get.getColumn(6).getDouble(),w.formants) && get.getColumn(7).getInt64()==w.envelope && get.getColumn(8).getInt64()==w.seed;
-    return same && !get.executeStep();
-}
-bool sameControls(const std::optional<library::SampleWarpControls>& c,const WarpRow& w) {
-    return c && c->preserve==w.preserve && c->loopMode==w.loopMode && c->transientEnvelope==w.transientEnvelope && c->tonesGrain && nearlyEqual(*c->tonesGrain,w.tonesGrain) &&
-        c->textureGrain && nearlyEqual(*c->textureGrain,w.textureGrain) && c->fluctuation && nearlyEqual(*c->fluctuation,w.fluctuation) && c->formants && nearlyEqual(*c->formants,w.formants) &&
-        c->envelope==w.envelope && c->seed==w.seed;
-}
-void warpValuesTravel() {
+void warpOnlyValues() {
+    // 1.30: a saved default would drop these without a word, so it says no and keeps the old one.
     Project source;original(source,true);auto& db=source.store->db();
-    const WarpRow all{8,2,37,45.123456789012,201.987654321,12.3456789,40.0000001,96,3};
-    putWarpRow(*source.store,7,all);
-    db.exec("INSERT INTO clip_beat_origins(clip_id,origin_ticks) VALUES(7,"+std::to_string(q/2)+")");
-    const auto captured=clip_edit::captureSampleDefaults(*source.store,7,48000);if(!captured.ok)std::printf("warp values: %s\n",captured.error.c_str());
-    check(captured.ok && sameControls(captured.settings->warpControls,all) && captured.settings->beatOriginTicks==q/2,"Save Default Clip takes all nine Warp controls and the 1.1.1 position");
-    if(!captured.ok)return;
-    test::TempDirectory home{"sample_defaults","warp_values"};std::string error;const auto libraryPath=home.path()/"library.sqlite";auto index=library::Index::open(libraryPath,error,false);if(!index)throw std::runtime_error(error);
-    check(clip_edit::saveSampleDefaults(*source.store,7,48000,*index,error)==library::SampleSettingsProblem::None && index->sampleSettings(captured.hash).data==captured.settings,"the Library keeps them with the sample");
-
-    const auto recall=[&](Project& target,const char* what) {
-        auto prepared=clip_edit::prepareImportAudio(*target.store,target.options(source.source()),48000,index.get());if(!prepared.edit.ok)std::printf("%s: %s\n",what,prepared.edit.error.c_str());
-        return prepared.edit.ok && clip_edit::commitMaterial(*target.store,prepared).ok;
+    const auto refused=[&](const char* insert,const char* table,const char* words) {
+        db.exec(insert);
+        const auto captured=clip_edit::captureSampleDefaults(*source.store,7,48000);
+        check(!captured.ok && captured.error.find(words)!=std::string::npos,"sample defaults name the Warp value they cannot keep");
+        db.exec(std::string("DELETE FROM ")+table);
+        check(clip_edit::captureSampleDefaults(*source.store,7,48000).ok,"without that value the same clip saves its defaults");
     };
-    // Each Warp mode keeps the whole row, whichever controls it shows.
-    const std::array<std::pair<audio::WarpMode,WarpRow>,4> modes{{
-        {audio::WarpMode::Beats,{4,1,63,10.5,1.25,0.75,99.875,8,0}},
-        {audio::WarpMode::Tones,{0,0,0,999.999,1000,100,0,256,9007199254740993}},
-        {audio::WarpMode::Texture,{32,2,100,1,333.333333333,55.5555555,12.125,128,17}},
-        {audio::WarpMode::ComplexPro,{1,0,12,77.7,88.8,0,66.6666666667,77,42}}}};
-    for(const auto& [mode,row]:modes) {
-        {SQLite::Statement setMode(db,"UPDATE audio_clips SET warp_mode=? WHERE clip_id=7");setMode.bind(1,audio::warpModeName(mode));setMode.exec();}
-        putWarpRow(*source.store,7,row);
-        const auto modeCapture=clip_edit::captureSampleDefaults(*source.store,7,48000);
-        check(modeCapture.ok && modeCapture.settings->warpMode==audio::warpModeName(mode) && sameControls(modeCapture.settings->warpControls,row),"each Warp mode captures all nine controls");
-        check(clip_edit::saveSampleDefaults(*source.store,7,48000,*index,error)==library::SampleSettingsProblem::None,"each Warp mode saves its default");
-        Project modeTarget;
-        check(recall(modeTarget,audio::warpModeName(mode)) && modeTarget.store->db().execAndGet("SELECT warp_mode FROM audio_clips WHERE clip_id=7").getString()==audio::warpModeName(mode) &&
-              hasWarpRow(*modeTarget.store,7,row),"a dropped sample gets the saved Warp mode and all nine controls");
-    }
-    {SQLite::Statement setMode(db,"UPDATE audio_clips SET warp_mode='re-pitch' WHERE clip_id=7");setMode.exec();}
-    putWarpRow(*source.store,7,all);
-    check(clip_edit::saveSampleDefaults(*source.store,7,48000,*index,error)==library::SampleSettingsProblem::None && index->sampleSettings(captured.hash).data==captured.settings,"the first default is saved again");
-
-    Project target;
-    check(recall(target,"recall"),"an import of the same sample uses its saved default");
-    auto& to=target.store->db();
-    const auto originRow="SELECT count(*) FROM clip_beat_origins WHERE clip_id=7 AND origin_ticks="+std::to_string(q/2);
-    check(hasWarpRow(*target.store,7,all),"the new clip gets all nine saved Warp controls");
-    check(to.execAndGet(originRow).getInt()==1,"the new clip gets the saved 1.1.1 position");
-    History history(*target.store);
-    check(history.undo().ok && to.execAndGet("SELECT count(*) FROM clip_warp_settings").getInt()==0 && to.execAndGet("SELECT count(*) FROM clip_beat_origins").getInt()==0 && to.execAndGet("SELECT count(*) FROM clips").getInt()==0,"one Undo takes the clip away with its Warp controls and 1.1.1 position");
-    check(history.redo().ok && hasWarpRow(*target.store,7,all) && to.execAndGet(originRow).getInt()==1,"Redo brings them back without the Library");
-
-    // A default in the version 1 shape, as every saved default was before this change.
-    auto older=*captured.settings;older.warpControls.reset();older.beatOriginTicks.reset();
-    const auto oldJson=library::encodeSampleSettings(older);
-    check(oldJson.at("version")==1 && oldJson.size()==34 && !oldJson.contains("clip_warp_settings") && !oldJson.contains("beat_origin_ticks"),"the older default is in the version 1 shape");
-    const auto put=[&](const std::string& text){SQLite::Database native(media::pathUtf8(libraryPath),SQLite::OPEN_READWRITE);SQLite::Statement update(native,"UPDATE annotations SET payload=? WHERE hash=?");update.bind(1,text);update.bind(2,captured.hash);update.exec();};
-    put(Payload{{"tags",Payload::array()},{"bpm",nullptr},{"rating",nullptr},{"sample_settings",oldJson}}.dump());
-    Project legacy;
-    check(recall(legacy,"older default"),"an older saved default still loads");
-    auto& was=legacy.store->db();
-    check(was.execAndGet("SELECT count(*) FROM clip_warp_settings").getInt()==0 && was.execAndGet("SELECT count(*) FROM clip_beat_origins").getInt()==0,"an older saved default adds no Warp controls and no 1.1.1 position");
-    const auto image=[](Store& store) {
-        auto copied=clip_edit::copyClip(store,7,48000.0);if(!copied.ok)throw std::runtime_error(copied.error);
-        copied.image["children"].erase("clip_warp_settings");copied.image["children"].erase("clip_beat_origins");
-        if(copied.image.contains("audioSource"))copied.image["audioSource"].erase("folder"); // each project's own folder
-        return copied.image;
-    };
-    check(image(*legacy.store)==image(*target.store),"apart from those two rows, the older default makes the same clip");
-
-    // Set 1.1.1 Here takes only a point before the end of the map, but a song may
-    // still hold one past it: Warp From Here with a slower tempo shortens the map
-    // and leaves 1.1.1 where it was. Save Default Clip keeps what the clip holds.
+    refused("INSERT INTO clip_warp_settings(clip_id,texture_grain) VALUES(7,200)","clip_warp_settings","Grain Size");
+    refused("INSERT INTO clip_beat_origins(clip_id,origin_ticks) VALUES(7,40000)","clip_beat_origins","1.1.1");
+}
+void unwarpedTransposed() {
+    // A 1 s source window pitched down 12 semitones plays for 2 s; a Start or Loop
+    // past 1 s must recall cleanly and preserve the pitched duration.
+    test::TempDirectory home{"sample_defaults","unwarped_transposed"};
+    std::string error;
+    auto index=library::Index::open(home.path()/"library.sqlite",error,false);
+    if(!index)throw std::runtime_error(error);
     {
-        Project late;original(late,true);
-        late.store->db().exec("INSERT INTO clip_beat_origins(clip_id,origin_ticks) VALUES(7,"+std::to_string(3*q)+")");
-        const auto past=clip_edit::captureSampleDefaults(*late.store,7,48000);
-        check(past.ok && past.settings->warpMarkers && past.settings->beatOriginTicks==3*q,"a 1.1.1 position past the end of the Warp map is saved as the clip holds it");
-        check(past.ok && clip_edit::saveSampleDefaults(*late.store,7,48000,*index,error)==library::SampleSettingsProblem::None,"the Library takes it");
-        Project lateTarget;
-        check(recall(lateTarget,"late origin") && lateTarget.store->db().execAndGet("SELECT count(*) FROM clip_beat_origins WHERE clip_id=7 AND origin_ticks="+std::to_string(3*q)).getInt()==1,"a dropped sample gets it back");
+        Project source,target;original(source);
+        source.store->db().exec("UPDATE audio_clips SET transpose_semis=-12 WHERE clip_id=7;"
+                                "UPDATE clips SET content_offset_ticks=13837824,length_ns=800000000,fade_in_ticks=0,fade_out_ticks=0 WHERE id=7;"
+                                "UPDATE clip_playback_details SET content_offset_ns=1200000000,source_end_ns=2000000000,"
+                                "in_begin_ns=NULL,in_end_ns=NULL,out_begin_ns=NULL,out_end_ns=NULL WHERE clip_id=7");
+        check(clip_edit::saveSampleDefaults(*source.store,7,48000,*index,error)==library::SampleSettingsProblem::None,
+              "save unwarped pitched-down sample defaults starting past unpitched length");
+        auto recalled=clip_edit::prepareImportAudio(*target.store,target.options(source.source()),48000,index.get());
+        if(!recalled.edit.ok)std::printf("pitch recall: %s\n",recalled.edit.error.c_str());
+        check(recalled.edit.ok && clip_edit::commitMaterial(*target.store,recalled).ok,
+              "pitched-down sample defaults starting past 1 s recall instead of refusing every drop");
+        if(recalled.edit.ok) {
+            check(target.store->db().execAndGet("SELECT length_ns FROM clips WHERE id=7").getInt64()==800000000,
+                  "recalled pitched-down clip keeps its full 800 ms extent after the 1.2 s Start");
+            const auto expected=render(*source.store,48000,Precision::Float64,38400);
+            const auto actual=render(*target.store,48000,Precision::Float64,38400);
+            check(expected==actual && std::any_of(actual.begin(),actual.end(),[](double x){return x!=0;}),
+                  "recalled pitched-down clip plays identical non-silent PCM to the saved clip");
+        }
     }
-
-    // A default from a newer ADI is refused in a plain sentence and kept as it is.
-    auto newer=library::encodeSampleSettings(*captured.settings);newer["clip_future"]=1;
-    const auto text=Payload{{"sample_settings",newer}}.dump();put(text);
-    Project other;auto refused=clip_edit::prepareImportAudio(*other.store,other.options(source.source()),48000,index.get());
-    check(!refused.edit.ok && refused.edit.error=="its saved default holds a setting this ADI does not know." && other.store->db().execAndGet("SELECT count(*) FROM ops").getInt()==0,"a default with a field this ADI does not know is refused in a plain sentence");
-    {SQLite::Database native(media::pathUtf8(libraryPath),SQLite::OPEN_READONLY);SQLite::Statement get(native,"SELECT payload FROM annotations WHERE hash=?");get.bind(1,captured.hash);check(get.executeStep() && get.getColumn(0).getString()==text,"the newer default stays in the Library byte for byte");}
+    {
+        Project source,target;original(source);
+        source.store->db().exec("UPDATE audio_clips SET transpose_semis=-12 WHERE clip_id=7;"
+                                "UPDATE clips SET loop_enabled=1,loop_start_ticks=5765760,loop_len_ticks=11531520,"
+                                "content_offset_ticks=0,length_ns=1500000000,fade_in_ticks=0,fade_out_ticks=0 WHERE id=7;"
+                                "UPDATE clip_playback_details SET content_offset_ns=0,source_end_ns=2000000000,"
+                                "loop_begin_ns=500000000,loop_end_ns=1500000000 WHERE clip_id=7");
+        const auto saved=clip_edit::saveSampleDefaults(*source.store,7,48000,*index,error);
+        if(saved!=library::SampleSettingsProblem::None)std::printf("loop save: %s\n",error.c_str());
+        check(saved==library::SampleSettingsProblem::None,"save unwarped pitched-down loop extending past unpitched length");
+        auto recalled=clip_edit::prepareImportAudio(*target.store,target.options(source.source()),48000,index.get());
+        if(!recalled.edit.ok)std::printf("pitch recall: %s\n",recalled.edit.error.c_str());
+        check(recalled.edit.ok && clip_edit::commitMaterial(*target.store,recalled).ok &&
+                  target.store->db().execAndGet("SELECT length_ns FROM clips WHERE id=7").getInt64()==1500000000,
+              "pitched-down loop defaults recall cleanly with full loop end");
+    }
+    {
+        Project source,target;original(source);
+        source.store->db().exec("UPDATE audio_clips SET transpose_semis=12 WHERE clip_id=7;"
+                                "UPDATE clips SET content_offset_ticks=0,length_ns=500000000,fade_in_ticks=0,fade_out_ticks=0 WHERE id=7;"
+                                "UPDATE clip_playback_details SET content_offset_ns=0,source_end_ns=NULL WHERE clip_id=7");
+        check(clip_edit::saveSampleDefaults(*source.store,7,48000,*index,error)==library::SampleSettingsProblem::None,
+              "save unwarped pitched-up sample defaults without explicit source_end_ns");
+        auto recalled=clip_edit::prepareImportAudio(*target.store,target.options(source.source()),48000,index.get());
+        if(!recalled.edit.ok)std::printf("pitch recall: %s\n",recalled.edit.error.c_str());
+        check(recalled.edit.ok && clip_edit::commitMaterial(*target.store,recalled).ok &&
+                  target.store->db().execAndGet("SELECT length_ns FROM clips WHERE id=7").getInt64()==500000000,
+              "pitched-up unwarped defaults recall at 0.5 s rather than 1.0 s with trailing silence");
+    }
 }
 }
-int main(){try{ordinary();warped();warpValuesTravel();loopsAndMarkers();pinnedEndAndSignedTrim();signedTrimRounding();guards();atomicRecall();}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{ordinary();warped();warpOnlyValues();unwarpedTransposed();loopsAndMarkers();pinnedEndAndSignedTrim();signedTrimRounding();guards();atomicRecall();}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

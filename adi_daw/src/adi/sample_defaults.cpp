@@ -6,6 +6,7 @@
 #include "adi/edit_time.hpp"
 #include "adi/edit_plan.hpp"
 #include "adi/audio/io_audit.hpp"
+#include "adi/audio/warp.hpp"
 #include "adi/audio/warp_map.hpp"
 #include "adi/engine/warp_projection.hpp"
 #include "adi/media/media_ops.hpp"
@@ -26,11 +27,6 @@ std::int64_t integer(const Payload& value){if(!value.is_number_integer() || (val
 std::optional<std::int64_t> optionalInteger(const Payload& row,const char* key){if(!row.contains(key) || row.at(key).is_null())return {};return integer(row.at(key));}
 Payload optional(const std::optional<std::int64_t>& value){return value?Payload(*value):Payload(nullptr);}
 Payload optional(const std::optional<double>& value){return value?Payload(*value):Payload(nullptr);}
-std::optional<double> optionalReal(const Payload& row,const char* key){
-    if(!row.contains(key) || row.at(key).is_null())return {};
-    if(!row.at(key).is_number())throw std::runtime_error("invalid native sample-setting number");
-    return row.at(key).get<double>();
-}
 bool boolean(const Payload& value){const auto v=integer(value);if(v!=0 && v!=1)throw std::runtime_error("unsupported native sample-setting flag");return v!=0;}
 void known(const Payload& row,std::initializer_list<const char*> keys) {
     const std::set<std::string> fields(keys.begin(),keys.end());
@@ -71,6 +67,8 @@ SampleDefaultsCapture captureSampleDefaults(Store& store,std::int64_t clipId,dou
         // Project/device automation is not portable per-file metadata. Refuse
         // instead of presenting a partial authored save as a complete default.
         for(const auto* table:{"automation_data","automation_segment_ranges"})if(image.at("children").contains(table) && !image.at("children").at(table).empty())throw std::runtime_error("clip automation cannot be saved as sample defaults");
+        if(child(image,"clip_warp_settings"))throw std::runtime_error("Sample defaults cannot keep this clip's own Warp settings, such as Grain Size or Formants. Nothing was saved.");
+        if(child(image,"clip_beat_origins"))throw std::runtime_error("Sample defaults cannot keep this clip's own 1.1.1 position. Nothing was saved.");
         SQLite::Statement media(store.db(),"SELECT hash_blake3,sample_rate,channels,frames FROM media_files WHERE id=?");media.bind(1,integer(source->at("media_id")));
         if(!media.executeStep() || media.getColumn(0).isNull() || media.getColumn(1).isNull() || media.getColumn(2).isNull() || media.getColumn(3).isNull())throw std::runtime_error("sample source identity/dimensions are missing");
         const auto rate=media.getColumn(1).getInt64(),channels=media.getColumn(2).getInt64(),frames=media.getColumn(3).getInt64();if(rate<1 || rate>768000 || channels<1 || channels>64 || frames<1)throw std::runtime_error("invalid source dimensions");
@@ -97,20 +95,6 @@ SampleDefaultsCapture captureSampleDefaults(Store& store,std::int64_t clipId,dou
         if(const auto* properties=child(image,"clip_properties")) {
             known(*properties,{"clip_id","end_marker_ticks","signature_numerator","signature_denominator","scale_root","scale_id","scale_mask"});
             settings.endMarkerTicks=optionalInteger(*properties,"end_marker_ticks");settings.signatureNumerator=optionalInteger(*properties,"signature_numerator");settings.signatureDenominator=optionalInteger(*properties,"signature_denominator");
-        }
-        // Format 1.30: the clip's own Warp controls and its 1.1.1 position go
-        // with the sample, as Live keeps both in a default clip.
-        if(const auto* warp=child(image,"clip_warp_settings")) {
-            known(*warp,{"clip_id","preserve","loop_mode","transient_envelope","tones_grain","texture_grain","fluctuation","formants","envelope","seed"});
-            library::SampleWarpControls w;
-            w.preserve=optionalInteger(*warp,"preserve");w.loopMode=optionalInteger(*warp,"loop_mode");w.transientEnvelope=optionalInteger(*warp,"transient_envelope");
-            w.tonesGrain=optionalReal(*warp,"tones_grain");w.textureGrain=optionalReal(*warp,"texture_grain");w.fluctuation=optionalReal(*warp,"fluctuation");
-            w.formants=optionalReal(*warp,"formants");w.envelope=optionalInteger(*warp,"envelope");w.seed=optionalInteger(*warp,"seed");
-            settings.warpControls=w;
-        }
-        if(const auto* origin=child(image,"clip_beat_origins")) {
-            known(*origin,{"clip_id","origin_ticks"});
-            settings.beatOriginTicks=integer(origin->at("origin_ticks"));
         }
         // copyClip freezes a legacy unwarped End when it has no physical pin.
         // Save the same effective source clock that playback uses.
@@ -143,8 +127,6 @@ std::optional<SampleSettings> loadSampleDefaults(Store &store, const library::In
     auto loaded = index.sampleSettings(key.get<std::string>());
     if (loaded.problem == library::SampleSettingsProblem::Missing)
         return {};
-    if (loaded.problem == library::SampleSettingsProblem::Unsupported)
-        throw std::runtime_error(loaded.error + ".");
     if (!loaded)
         throw std::runtime_error("cannot recall authored sample defaults: " + loaded.error);
     if (!imported.audio || loaded.data->sampleRate != imported.audio->sampleRate ||
@@ -158,8 +140,7 @@ void applySampleDefaults(Store& store,Payload& image,const SampleSettings& s,dou
     std::string error;if(library::validateSampleSettings(s,error)!=library::SampleSettingsProblem::None)throw std::runtime_error(error);
     auto& root=image.at("row");auto& source=image.at("children").at("audio_clips").at(0);edit::TimeMap time(store.db());
     const auto origin=root.at("time_base")==0?integer(root.at("pos_ticks")):time.ticks(integer(root.at("pos_ns")));const auto beginNs=root.at("time_base")==0?time.nanos(origin):integer(root.at("pos_ns"));
-    const auto naturalNs=edit::nanosFromSeconds(static_cast<double>(s.sourceLength)/s.sampleRate);
-    std::int64_t durationNs=naturalNs,tickSpan=0;
+    std::int64_t durationNs=0,tickSpan=0;
     if(s.warpEnabled) {
         if(s.sourceLength>0x7fffffff || referenceRate<44100 || referenceRate!=std::floor(referenceRate))throw std::runtime_error("saved Warp is outside native preparation bounds");
         const auto map=audio::readWarpMap(*s.warpMarkers,s.sourceLength);if(!map)throw std::runtime_error("invalid saved Warp map");
@@ -170,6 +151,9 @@ void applySampleDefaults(Store& store,Payload& image,const SampleSettings& s,dou
         const auto anchors=engine::projectWarpAnchors(map.markers,tempo,origin-s.contentOffsetTicks,referenceRate);if(anchors.empty() || !anchors.back().outputFrame || anchors.back().outputFrame>0x7fffffffULL)throw std::runtime_error("saved Warp output exceeds native bounds");
         root["time_base"]=0;root["pos_ticks"]=origin;root["pos_ns"]=nullptr;root["length_ticks"]=tickSpan;root["length_ns"]=nullptr;
     }else {
+        const auto rate=audio::pitchedSampleRate(static_cast<double>(s.sampleRate),s.transposeSemis);
+        if(rate<=0)throw std::runtime_error("invalid saved unwarped pitch");
+        const auto naturalNs=edit::nanosFromSeconds(static_cast<double>(s.sourceLength)/rate);
         const auto offset=(s.contentOffsetNs?*s.contentOffsetNs:nanos(time.durationSeconds(origin,s.contentOffsetTicks),referenceRate));
         auto end=std::min(naturalNs,s.sourceEndNs.value_or(naturalNs));if(s.endMarkerTicks && !s.sourceEndNs)end=std::min(end,nanos(time.durationSeconds(origin,*s.endMarkerTicks),referenceRate));
         std::optional<std::int64_t> loopBegin,loopEnd;
@@ -197,16 +181,6 @@ void applySampleDefaults(Store& store,Payload& image,const SampleSettings& s,dou
     constexpr std::array<const char*,4> nsNames{"in_begin_ns","in_end_ns","out_begin_ns","out_end_ns"};for(std::size_t i=0;i<4;++i)playback[nsNames[i]]=optional(s.fadeClockNs[i]);image["children"]["clip_playback_details"]=Payload::array({edit::defaultRow(store.db(),"clip_playback_details",playback)});
     const bool keepEndMarker=s.warpEnabled || !s.sourceEndNs;
     if(s.signatureNumerator || s.signatureDenominator || (keepEndMarker && s.endMarkerTicks))image["children"]["clip_properties"]=Payload::array({edit::defaultRow(store.db(),"clip_properties",{{"clip_id",image.at("id")},{"end_marker_ticks",keepEndMarker?optional(s.endMarkerTicks):Payload(nullptr)},{"signature_numerator",optional(s.signatureNumerator)},{"signature_denominator",optional(s.signatureDenominator)}})});
-    // A default saved before 1.30 has neither row, and the clip gets none.
-    const auto attach=[&](const char* table,const Payload& values) {
-        if(!store.db().tableExists(table))throw std::runtime_error("This song cannot hold every setting of the sample's saved default. Nothing was imported.");
-        image["children"][table]=Payload::array({edit::defaultRow(store.db(),table,values)});
-    };
-    if(const auto& w=s.warpControls)
-        attach("clip_warp_settings",{{"clip_id",image.at("id")},{"preserve",optional(w->preserve)},{"loop_mode",optional(w->loopMode)},{"transient_envelope",optional(w->transientEnvelope)},
-            {"tones_grain",optional(w->tonesGrain)},{"texture_grain",optional(w->textureGrain)},{"fluctuation",optional(w->fluctuation)},{"formants",optional(w->formants)},
-            {"envelope",optional(w->envelope)},{"seed",optional(w->seed)}});
-    if(s.beatOriginTicks)attach("clip_beat_origins",{{"clip_id",image.at("id")},{"origin_ticks",*s.beatOriginTicks}});
     if(std::any_of(s.fadeClockTicks.begin(),s.fadeClockTicks.end(),[](const auto& value){return value.has_value();})) {
         Payload fades={{"clip_id",image.at("id")}};constexpr std::array<const char*,4> names{"in_begin_ticks","in_end_ticks","out_begin_ticks","out_end_ticks"};for(std::size_t i=0;i<4;++i)fades[names[i]]=optional(s.fadeClockTicks[i]);image["children"]["clip_warp_fade_domains"]=Payload::array({edit::defaultRow(store.db(),"clip_warp_fade_domains",fades)});
     }

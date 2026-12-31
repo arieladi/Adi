@@ -106,6 +106,23 @@ struct GraphPlan {
     /// makes the refusal depend on the wording of an error message.
     bool cycle = false;
 
+    /// True when the routing has a cycle once each Audio From route counts as
+    /// its receiver waiting for its source (`cycle` implies it). `cycle` leaves
+    /// those routes out: the realiser drops the input that would close a loop
+    /// rather than refuse the plan. Ops refuse to store such a route.
+    /// This count also takes device keys and drum return sends, which the
+    /// realiser joins before any Audio From route. A key counts as entering
+    /// its whole track, since the keyed device may be the instrument a pre_fx
+    /// tap follows. A loop of those alone, with no Audio From in it, is left
+    /// to the realiser as before.
+    bool cycleWithInputs = false;
+
+    /// The tracks on a loop that `cycleWithInputs` counts, in id order: those
+    /// on a loop through an Audio From route, and those on a `cycle`. Empty
+    /// exactly when `cycleWithInputs` is false. An edit adds a loop when it
+    /// puts a track on one that was not on one before (`addsLoopTrack`).
+    std::vector<std::int64_t> loopTracks{};
+
     /// Everything that could not be planned, named rather than dropped: a
     /// routing row pointing at a track that is not there, a cycle, an endpoint
     /// kind this version does not understand. A plan that silently omitted them
@@ -145,5 +162,11 @@ private:
 /// because ADR-0021's oracle compares bytes and a plan that depended on row
 /// order would make the graph depend on how SQLite happened to return rows.
 [[nodiscard]] GraphPlan planGraph(const rows::Model&);
+
+/// True when `after` puts a track on a loop (`GraphPlan::loopTracks`) that is
+/// not in `before`, the loop tracks of the song before an edit. A song that
+/// already holds a loop still takes an edit that adds none, and the edit that
+/// clears it, while a second loop elsewhere is refused.
+[[nodiscard]] bool addsLoopTrack(std::span<const std::int64_t> before, const GraphPlan& after);
 
 }  // namespace adi::engine

@@ -67,7 +67,7 @@ void codec() {
     }
     auto outside=json;outside["source_start"]=s.frames;check(!decodeSampleSettings(outside),"saved source window cannot extend past the exact source length");
     auto invalid=json;invalid["frames"]=std::numeric_limits<std::uint64_t>::max();check(!decodeSampleSettings(invalid),"unsigned integers outside native signed frame bounds refuse");
-    invalid=json;invalid["version"]=3;check(decodeSampleSettings(invalid).problem==SampleSettingsProblem::Unsupported,"future sample-settings versions remain explicitly unsupported for editing");
+    invalid=json;invalid["version"]=2;check(decodeSampleSettings(invalid).problem==SampleSettingsProblem::Unsupported,"future sample-settings versions remain explicitly unsupported for editing");
     invalid=json;invalid["future"]=true;check(decodeSampleSettings(invalid).problem==SampleSettingsProblem::Unsupported,"unknown settings fields are not silently dropped");
     invalid=json;invalid["warp_markers"]="00zz";check(!decodeSampleSettings(invalid),"malformed authored Warp bytes refuse");
     invalid=json;invalid["warp_markers"]=nullptr;check(!decodeSampleSettings(invalid),"enabled Warp cannot lose its authored marker map");
@@ -208,58 +208,5 @@ void analysisExchange() {
           Json::parse(receiver->exportJson()).at("version") == 2,
           "explicitly clearing the last authored key restores version two exchange");
 }
-
-// Format 1.30: a default carries the clip's own Warp controls and its 1.1.1 position.
-// Every real value here is held exactly by a double, so the exact compare below
-// tests that the text loses nothing, not the rounding of a platform.
-SampleWarpControls controls() {
-    SampleWarpControls w;w.preserve=4;w.loopMode=1;w.transientEnvelope=70;w.tonesGrain=45.5;w.textureGrain=200;w.fluctuation=12.5;w.formants=40;w.envelope=64;w.seed=7;return w;
 }
-void warpControls() {
-    auto s=sample();s.warpControls=controls();s.beatOriginTicks=2882880;
-    const auto json=encodeSampleSettings(s);const auto decoded=decodeSampleSettings(Json::parse(json.dump()));
-    check(json.at("version")==2 && json.size()==36 && json.at("clip_warp_settings").size()==9 && json.at("beat_origin_ticks")==2882880,"a default with Warp controls or a 1.1.1 position is written as version 2");
-    check(decoded && *decoded.data==s,"every Warp control and the 1.1.1 position round trip through the saved text");
-    auto partial=sample();partial.warpControls=SampleWarpControls{};partial.warpControls->formants=0;
-    const auto some=encodeSampleSettings(partial);
-    check(some.at("clip_warp_settings").at("formants")==0.0 && some.at("clip_warp_settings").at("seed").is_null() && some.at("beat_origin_ticks").is_null() && decodeSampleSettings(some).data==std::optional(partial),"an empty control stays empty, so the mode keeps its measured default");
-    auto origin=sample();origin.beatOriginTicks=0;
-    check(encodeSampleSettings(origin).at("clip_warp_settings").is_null() && decodeSampleSettings(encodeSampleSettings(origin)).data==std::optional(origin),"a 1.1.1 position alone is kept");
-    check(encodeSampleSettings(sample()).at("version")==1 && encodeSampleSettings(sample()).size()==34,"a default without them keeps the version 1 shape");
-
-    // A default written before this change, by hand in the version 1 shape.
-    const std::string old=R"({"version":1,"sample_rate":44100,"channels":1,"frames":88200,"source_start":0,"source_length":88200,"warp_enabled":false,"warp_mode":"none","warp_markers":null,"transpose_semis":0.0,"formant_shift":0.0,"gain_db":-3.5,"reverse":false,"channel_mode":0,"loop_enabled":false,"muted":false,"content_offset_ticks":0,"loop_start_ticks":0,"loop_length_ticks":null,"end_marker_ticks":null,"fade_in_ticks":0,"fade_out_ticks":0,"fade_in_curve":1,"fade_out_curve":1,"fade_in_tension":null,"fade_out_tension":null,"content_offset_ns":0,"loop_begin_ns":null,"loop_end_ns":null,"source_end_ns":2000000000,"fade_clock_ns":[null,null,null,null],"fade_clock_ticks":[null,null,null,null],"signature_numerator":null,"signature_denominator":null})";
-    const auto legacy=decodeSampleSettings(Json::parse(old));
-    check(legacy && legacy.data->gainDb==-3.5 && legacy.data->sourceEndNs==2000000000 && !legacy.data->warpControls && !legacy.data->beatOriginTicks,"an older saved default still loads, with no Warp controls and no 1.1.1 position");
-    check(legacy && encodeSampleSettings(*legacy.data)==Json::parse(old),"an older saved default writes back in exactly its own shape");
-
-    // A newer default: refused in a plain sentence, never loaded in part.
-    auto future=json;future["version"]=3;const auto newer=decodeSampleSettings(future);
-    check(newer.problem==SampleSettingsProblem::Unsupported && newer.error=="its saved default comes from a newer ADI","a newer version is refused in a plain sentence");
-    future=json;future["clip_future"]=1;const auto unknown=decodeSampleSettings(future);
-    check(unknown.problem==SampleSettingsProblem::Unsupported && unknown.error=="its saved default holds a setting this ADI does not know","an unknown field is refused in a plain sentence");
-    future=json;future.erase("beat_origin_ticks");future["clip_future"]=nullptr;check(decodeSampleSettings(future).problem==SampleSettingsProblem::Unsupported,"version 2 names both of its fields");
-    future=json;future["version"]=1;check(decodeSampleSettings(future).problem==SampleSettingsProblem::Unsupported,"version 1 does not take the new fields");
-    // The writer never makes version 2 with both values null: it would write back as version 1.
-    future=json;future["clip_warp_settings"]=nullptr;future["beat_origin_ticks"]=nullptr;const auto empty=decodeSampleSettings(future);
-    check(empty.problem==SampleSettingsProblem::Invalid && empty.error=="a version 2 sample default holds Warp controls or a 1.1.1 position","version 2 with neither value is refused");
-    future=json;future["clip_warp_settings"]["grain_future"]=1;check(decodeSampleSettings(future).problem==SampleSettingsProblem::Invalid,"the Warp controls take no unknown control");
-    future=json;future["clip_warp_settings"].erase("seed");check(decodeSampleSettings(future).problem==SampleSettingsProblem::Invalid,"the Warp controls name each control");
-    const std::array<std::pair<const char*,Json>,11> outside{{{"preserve",3},{"preserve",64},{"loop_mode",3},{"transient_envelope",101},{"tones_grain",.5},{"texture_grain",1001},{"fluctuation",-1},{"formants",100.5},{"envelope",7},{"envelope",257},{"seed",-1}}};
-    for(const auto& [key,value]:outside){auto bad=json;bad["clip_warp_settings"][key]=value;check(!decodeSampleSettings(bad),"a Warp control outside its column's range is refused");}
-    auto bad=json;bad["clip_warp_settings"]["preserve"]=4.0;check(!decodeSampleSettings(bad),"an integer control is not taken from a real number");
-    bad=json;bad["clip_warp_settings"]["tones_grain"]="45";check(!decodeSampleSettings(bad),"a real control is not taken from text");
-    bad=json;bad["beat_origin_ticks"]=(std::int64_t{1}<<50)+1;check(!decodeSampleSettings(bad),"a 1.1.1 position past 2^50 is refused");
-    bad=json;bad["beat_origin_ticks"]=-1;check(!decodeSampleSettings(bad),"a negative 1.1.1 position is refused");
-
-    // Kept in the library, and a newer default there is not overwritten.
-    test::TempDirectory temp{"sample_settings","warp_controls"};const auto file=temp.path()/"library.sqlite";std::string error;auto index=Index::open(file,error,false);if(!index)throw std::runtime_error(error);
-    check(index->saveSampleSettings(hash,s,error)==SampleSettingsProblem::None && index->sampleSettings(hash).data==std::optional(s),"the library keeps the Warp controls and the 1.1.1 position");
-    index.reset();index=Index::open(file,error,false);check(index && index->sampleSettings(hash).data==std::optional(s),"they are there after the library is opened again");
-    if(!index)return;
-    check(index->saveSampleSettings(hash,sample(),error)==SampleSettingsProblem::None && Json::parse(index->exportJson())["media"][hash]["sample_settings"].at("version")==1,"saving the same sample without them writes version 1 again");
-    {SQLite::Database native(media::pathUtf8(file),SQLite::OPEN_READWRITE);auto payload=Json::parse(index->exportJson())["media"][hash];payload["sample_settings"]["version"]=3;SQLite::Statement put(native,"UPDATE annotations SET payload=? WHERE hash=?");put.bind(1,payload.dump());put.bind(2,hash);put.exec();}
-    check(index->saveSampleSettings(hash,s,error)==SampleSettingsProblem::Unsupported && error=="This sample already has a saved default from a newer ADI. Nothing was saved.","a save over a newer default says no in a plain sentence");
-}
-}
-int main(){try{codec();persistence();futureAndFailures();analysisExchange();warpControls();}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{codec();persistence();futureAndFailures();analysisExchange();}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

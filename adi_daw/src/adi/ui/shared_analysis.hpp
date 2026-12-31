@@ -57,6 +57,9 @@ class SharedAnalysis final {
         dsp::StereoEnvelopeMeter::Weighting weighting = dsp::StereoEnvelopeMeter::Weighting::Standard;
         bool linkedDynamic = false;
         bool kScale = false;
+        [[nodiscard]] constexpr auto effectiveWeighting() const noexcept {
+            return kScale ? dsp::StereoEnvelopeMeter::Weighting::Standard : weighting;
+        }
         auto operator<=>(const StereoMeterProfile &) const = default;
     };
     struct Request {

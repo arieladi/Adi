@@ -23,11 +23,7 @@ overload imports without consulting a library.
 
 The new clip keeps the requested identity, track and placement. Its source
 window, Warp/pitch/formant/reverse/channel controls, gain/mute, loop, source End,
-fade curves/tensions/clocks and signature come from the saved settings. In
-format 1.30 the clip's own Warp controls and its 1.1.1 position come too, as
-Live keeps them in a default clip. A default saved before they were kept adds
-neither row, and the clip is made exactly as before. One Undo takes the clip
-away with them. The
+fade curves/tensions/clocks and signature come from the saved settings. The
 initial arrangement extent runs from content offset to the source End or next
 loop boundary; the old arrangement rectangle, name, color and local scale
 context are project choices. Extending a recalled loop remains a separate edit.

@@ -4,8 +4,10 @@
 #include "adi/rack_auto_select.hpp"
 #include "adi/render/heavy_job.hpp"
 #include "adi/ui/panel_layout.hpp"
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -15,6 +17,7 @@
 #include <vector>
 namespace adi {
 class Store;
+namespace engine { struct TempoMap; }
 }
 namespace adi::ui {
 struct DesktopDefaults {
@@ -206,6 +209,15 @@ class TransportMailbox {
         write_.store(w + 1, std::memory_order_release);
         return true;
     }
+    // The owner has detached the driver. Do not execute queued seeks or selection starts.
+    void stopDetached(engine::Transport &transport) noexcept {
+        if (transport.playing())
+            stoppedAt_ = transport.position();
+        transport.play(false);
+        publish(transport, {});
+        playPending_.store(false, std::memory_order_release);
+        read_.store(write_.load(std::memory_order_acquire), std::memory_order_release);
+    }
     void drain(engine::Transport &transport) noexcept {
         drain(transport, [&transport](std::int64_t) noexcept { transport.play(true); });
     }
@@ -289,6 +301,7 @@ class TransportMailbox {
         // A Count-In before a recording is playing for the window: Space or Stop then stops it.
         playing_.store(t.playing() || t.countInRemaining() > 0, std::memory_order_relaxed);
         position_.store(t.position(), std::memory_order_relaxed);
+        continuePosition_.store(stoppedAt_.value_or(t.position()), std::memory_order_relaxed);
     }
     // Once after rendering, when the cursor has crossed all boundaries of this callback.
     void publish(const engine::Transport &t, engine::CountInPosition countIn, bool selectionEnded = false) noexcept {
@@ -323,10 +336,20 @@ class TransportMailbox {
         }
         return playPending_.load(std::memory_order_acquire) || playing();
     }
-    void setSampleRate(double rate) noexcept { sampleRate_.store(rate, std::memory_order_relaxed); }
+    // Message thread while the audio stream is stopped (BlockProcessor::prepare).
+    void setSampleRate(double rate) noexcept {
+        const double previous = sampleRate_.exchange(rate, std::memory_order_relaxed);
+        if (stoppedAt_ && std::isfinite(previous) && std::isfinite(rate) && previous > 0. && rate > 0. &&
+            previous != rate) {
+            const auto seconds = static_cast<long double>(*stoppedAt_) / previous;
+            stoppedAt_ = std::max<std::int64_t>(0, static_cast<std::int64_t>(std::llround(seconds * rate)));
+        }
+    }
     double sampleRate() const noexcept { return sampleRate_.load(std::memory_order_relaxed); }
     bool playing() const noexcept { return playing_.load(std::memory_order_relaxed); }
     std::int64_t position() const noexcept { return position_.load(std::memory_order_relaxed); }
+    static std::int64_t locateSample(const engine::TempoMap &tempo, std::int64_t tick, double rate) noexcept;
+    [[nodiscard]] std::int64_t continueTick(const engine::TempoMap &tempo, double rate) const noexcept;
     [[nodiscard]] engine::CountInPosition countInPosition() const noexcept {
         const auto packed = countInPosition_.load(std::memory_order_relaxed);
         return {-static_cast<int>(packed >> 16), static_cast<int>((packed >> 8) & 0xff),
@@ -347,7 +370,7 @@ class TransportMailbox {
     std::atomic<std::size_t> write_{0}, read_{0};
     std::atomic<bool> playing_{false};
     std::atomic<double> sampleRate_{0};
-    std::atomic<std::int64_t> position_{0};
+    std::atomic<std::int64_t> position_{0}, continuePosition_{0};
     static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
     std::atomic<std::uint32_t> countInPosition_{0};
     std::atomic<std::uint64_t> locateRevision_{0};

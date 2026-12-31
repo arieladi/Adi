@@ -198,14 +198,23 @@ bool vanished(const std::error_code& ec, const char* operation, const fs::path& 
     if (ec == std::errc::no_such_file_or_directory) return true;
     throw fs::filesystem_error(operation, path, ec);
 }
-// Empty when the file was deleted or renamed after enumeration.
-std::optional<Metadata> presentMetadata(const fs::path& path) {
+// True when a child entry vanished or refuses access during traversal.
+bool skippable(const std::error_code& ec, const char* operation, const fs::path& path) {
+    if (!ec) return false;
+    if (ec == std::errc::no_such_file_or_directory || detail::isScanAccessDenied(ec)) return true;
+    throw fs::filesystem_error(operation, path, ec);
+}
+// Empty when the file was deleted or renamed (or unreadable during scan).
+std::optional<Metadata> presentMetadata(const fs::path& path, bool skipDenied = false) {
+    const auto ignore = [&](const std::error_code& ec, const char* operation) {
+        return skipDenied ? skippable(ec, operation, path) : vanished(ec, operation, path);
+    };
     std::error_code ec;
     const auto size = fs::file_size(path, ec);
-    if (vanished(ec, "file_size", path)) return std::nullopt;
+    if (ignore(ec, "file_size")) return std::nullopt;
     if (size > static_cast<std::uintmax_t>(std::numeric_limits<std::int64_t>::max())) throw std::runtime_error("file too large");
     const auto written = fs::last_write_time(path, ec);
-    if (vanished(ec, "last_write_time", path)) return std::nullopt;
+    if (ignore(ec, "last_write_time")) return std::nullopt;
     const auto time = std::chrono::duration_cast<std::chrono::nanoseconds>(systemTime(written).time_since_epoch()).count();
     return Metadata{static_cast<std::int64_t>(size), time};
 }
@@ -429,21 +438,24 @@ ScanResult Index::scan(const Volume &volume, const fs::path &relativeFolder, std
             const auto file = *parent;
             std::error_code ec;
             parent.increment(ec);
-            (void)vanished(ec, "read directory", file.path().parent_path());
+            if (directories.size() == 1)
+                (void)vanished(ec, "read directory", start);
+            else
+                (void)skippable(ec, "read directory", file.path().parent_path());
             ++progress.visited;
             const auto status = file.symlink_status(ec);
-            if (vanished(ec, "file status", file.path())) {
+            if (skippable(ec, "file status", file.path())) {
                 report();
                 continue;
             }
             if (fs::is_directory(status)) {
                 report();
-                // Recheck after the observer. A removed child must not close
+                // Recheck after the observer. A removed or unreadable child must not close
                 // its surviving parent iterator or follow a replacement symlink.
                 const auto current = fs::symlink_status(file.path(), ec);
-                if (!vanished(ec, "directory status", file.path()) && fs::is_directory(current)) {
+                if (!skippable(ec, "directory status", file.path()) && fs::is_directory(current)) {
                     fs::directory_iterator child(file.path(), ec);
-                    if (!vanished(ec, "open directory", file.path())) {
+                    if (!skippable(ec, "open directory", file.path())) {
                         foundDirectories.push_back(file.path().lexically_relative(root));
                         if (child != end)
                             directories.push_back(std::move(child));
@@ -467,8 +479,8 @@ ScanResult Index::scan(const Volume &volume, const fs::path &relativeFolder, std
                 continue;
             }
             const auto key = normalized(rel,volume.caseSensitive);
-            // A file gone since enumeration stays out of keys: publication marks it missing.
-            const auto meta = presentMetadata(path);
+            // A file gone or unreadable since enumeration stays out of keys: publication marks it missing.
+            const auto meta = presentMetadata(path, true);
             if (!meta) {
                 report();
                 continue;
@@ -740,10 +752,7 @@ SampleSettingsProblem Index::saveSampleSettings(const std::string& hash,const Sa
             payload=libraryJson(field.getString());if(!payload.is_object()){error="invalid library annotation";return SampleSettingsProblem::Invalid;}
             if(payload.contains("sample_settings")) {
                 const auto old=decodeSampleSettings(payload.at("sample_settings"));
-                if(!old){
-                    error=old.problem==SampleSettingsProblem::Unsupported?"This sample already has a saved default from a newer ADI. Nothing was saved.":"existing sample settings are not editable: "+old.error;
-                    return old.problem;
-                }
+                if(!old){error="existing sample settings are not editable: "+old.error;return old.problem;}
                 if(payload.at("sample_settings")==encoded){transaction.commit();error.clear();return SampleSettingsProblem::None;}
             }
         }

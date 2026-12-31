@@ -35,6 +35,8 @@
 #include "adi/ui/send_edits.hpp"
 #include "adi/ui/tempo_edits.hpp"
 #include "adi/ui/track_edits.hpp"
+#include "adi/ui/routing_commit.hpp"
+#include "adi/ui/return_hearing.hpp"
 #include "adi/store.hpp"
 #include "adi/controller_lanes.hpp"
 #include "adi/edit_rows.hpp"
@@ -91,19 +93,27 @@ bool midiToolsFocused(const ClipViewPanel &panel) {
     const auto *tools = panel.midiTools();
     return tools && tools->isShowing() && tools->hasKeyboardFocus(true);
 }
-bool clipboardCommand(int id) noexcept {
-    return id == AppCommands::Cut || id == AppCommands::Copy || id == AppCommands::Paste ||
-           id == AppCommands::Duplicate;
-}
 bool deviceOrTrackEditCommand(int id) noexcept {
-    return clipboardCommand(id) || id == AppCommands::RenameTrack || id == AppCommands::DeleteTrack;
+    return AppCommands::clipboardOrTimeCommand(id) ||
+           id == AppCommands::RenameTrack || id == AppCommands::DeleteTrack;
+}
+bool toolWindowFocused(const AdiRootComponent &root) {
+    return root.pluginHost && root.pluginHost->blocksSongEditFocused();
 }
 // SC-681: these panels handle their own edits. A shortcut they pass on must leave the song alone.
-bool blocksSongClipboard(const AdiRootComponent &root, int id) noexcept {
-    return clipboardCommand(id) &&
+bool blocksSongClipboard(const AdiRootComponent &root, int id) {
+    // A Stack tile owns device edits, but never the Arrangement's time selection.
+    if (id >= AppCommands::CutTime && id <= AppCommands::InsertSilence && root.mixViewPanel.stack.hasDeviceContext())
+        return true;
+    return AppCommands::clipboardOrTimeCommand(id) &&
            ((root.browser.isShowing() && root.browser.hasKeyboardFocus(true)) ||
+            (root.grooves.isShowing() && root.grooves.hasKeyboardFocus(true)) ||
+            midiToolsFocused(root.clipView) ||
             (root.undoHistory.isShowing() && root.undoHistory.hasKeyboardFocus(true)) ||
-            (root.clipView.envelopes.isShowing() && root.clipView.envelopes.hasKeyboardFocus(true)));
+            (root.clipView.sample.isShowing() && root.clipView.sample.hasKeyboardFocus(true)) ||
+            (root.clipView.audioEnvelopes.isShowing() && root.clipView.audioEnvelopes.hasKeyboardFocus(true)) ||
+            (root.clipView.envelopes.isShowing() && root.clipView.envelopes.hasKeyboardFocus(true)) ||
+            toolWindowFocused(root));
 }
 // SC-258 provisional policy pending a Live 12 reading of Undo during Arrangement Record.
 constexpr bool kHoldHistoryUntilArrangementTakeLands = true;
@@ -149,50 +159,6 @@ bool audioDestination(const rows::Track &track, const rows::Track &target) {
         return *track.parentId == target.id && target.kind == "group";
     return target.kind == "master" || target.kind == "audio" || target.kind == "instrument" ||
            target.kind == "group" || target.kind == "return";
-}
-
-using AudioTrackLinks = std::vector<std::vector<std::size_t>>;
-enum class AudioRouteDirection { Upstream, Downstream };
-
-AudioTrackLinks audioTrackLinks(const engine::GraphPlan &plan, const rows::Model &model, AudioRouteDirection direction) {
-    AudioTrackLinks links(plan.nodes.size());
-    const auto add = [&](std::size_t from, std::size_t to) {
-        if (direction == AudioRouteDirection::Upstream)
-            links[to].push_back(from);
-        else
-            links[from].push_back(to);
-    };
-    // Device keys end inside a chain and return self-sends close outside the graph order.
-    for (const auto &edge : plan.edges)
-        if (!edge.feedback && edge.keyDevice == 0)
-            add(edge.from, edge.to);
-    // MIDI To orders the chains too, even though it passes no audio.
-    for (const auto &track : model.tracks) {
-        if (!track.midiTrackOutput) continue;
-        const auto from = plan.indexOf(track.id), to = plan.indexOf(track.midiTrackOutput->destination);
-        if (from && to)
-            add(*from, *to);
-    }
-    // Audio From monitoring creates dependencies in the realised graph.
-    for (const auto &[receiver, input] : plan.trackInputs) {
-        const auto from = plan.indexOf(input.sourceTrack), to = plan.indexOf(receiver);
-        if (from && to)
-            add(*from, *to);
-    }
-    return links;
-}
-
-std::vector<bool> reachableAudioTracks(const AudioTrackLinks &links, std::size_t start) {
-    std::vector<bool> visited(links.size(), false);
-    std::vector<std::size_t> visit{start};
-    visited[start] = true;
-    for (std::size_t at = 0; at < visit.size(); ++at)
-        for (const auto next : links[visit[at]])
-            if (!visited[next]) {
-                visited[next] = true;
-                visit.push_back(next);
-            }
-    return visited;
 }
 
 std::int64_t defaultAudioDestination(const rows::Model &model, const rows::Track &track) {
@@ -1757,7 +1723,11 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         info.shortName = "Delete";
         info.setActive(active_->browser.isShowing() && active_->browser.tuningSelected());
     }
-    if (active_ && id == DeleteTrack && midiToolsFocused(active_->clipView)) {
+    if (active_ && id == DeleteTrack && active_->grooves.isShowing() && active_->grooves.hasKeyboardFocus(true)) {
+        info.shortName = "Delete";
+        info.setActive(active_->grooves.tableSelected());
+    }
+    if (active_ && id == DeleteTrack && (midiToolsFocused(active_->clipView) || toolWindowFocused(*active_))) {
         info.shortName = "Delete";
         info.setActive(false);
     }
@@ -1868,6 +1838,17 @@ bool AppCommands::perform(const InvocationInfo &info) {
         return false;
     auto id = info.commandID;
     if (info.invocationMethod == InvocationInfo::fromKeyPress) {
+        // SC-787: a tool has already declined this key. An explicit menu choice is separate.
+        if (arrangementEditKey(id)) {
+            const auto focused = [](const juce::Component &c) { return c.isShowing() && c.hasKeyboardFocus(true); };
+            const auto &clip = active_->clipView;
+            const auto &mix = active_->mixViewPanel;
+            if (focused(active_->browser) || focused(active_->undoHistory) || focused(active_->grooves) ||
+                midiToolsFocused(clip) || focused(clip.sample) || focused(clip.envelopes) || focused(clip.audioEnvelopes) ||
+                mix.hasChannelControlFocus() || mix.hasAnalyzerControlFocus() || mix.stack.hasToolbarFocus() ||
+                (id != RenameTrack && mix.stack.hasDeviceContext()))
+                return true;
+        }
         if ((id == ToggleSends || id == ToggleMixerSends) && !active_->state().mixerView)
             return true;
         if (id == ToggleInOut && active_->state().mixerView)
@@ -2215,7 +2196,7 @@ void StatusBar::paint(juce::Graphics &g) {
         g.setColour(ink);
         if (root_.clipView.audio()) {
             if (const auto *node = root_.clipView.node())
-                root_.arrangement.canvas.paintWaveform(g, *node, node->posTicks, inner.getX(), inner.getRight(),
+                root_.arrangement.canvas.paintWaveform(g, *node, node->muted, node->posTicks, inner.getX(), inner.getRight(),
                                                        inner.getY(), inner.getBottom(), ink);
         } else if (!range)
             g.fillRect(inner.withSizeKeepingCentre(inner.getWidth(), 2.f));
@@ -2450,7 +2431,16 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
     juce::Desktop::getInstance().addFocusChangeListener(this);
     addMouseListener(&focusMarkClicks_, true);
 }
+// A component that goes away with the keyboard in it hands the keyboard to its parent. While the window is
+// taken down, that parent has already lost its own lists: nothing in it takes the keyboard any more.
+static void refuseKeyboard(juce::Component &component) {
+    component.setWantsKeyboardFocus(false);
+    for (auto *child : component.getChildren())
+        refuseKeyboard(*child);
+}
 AdiRootComponent::~AdiRootComponent() {
+    refuseKeyboard(*this);
+    refuseKeyboard(mixViewPanel);   // it may stand in a window of its own
     infoEditor_.onFocusLost = nullptr;
     midiMap_.reset();
     arrangement.dismissPopups();
@@ -3053,9 +3043,11 @@ void AdiRootComponent::refreshHistoryControls() {
     const bool recordingHeld = recordingHoldsHistory();
     const HistoryControlState state{view_.committedGeneration(), recordingHeld,
                                     !recordingHeld && (editHeld() || infoTextChanged()),
-                                    !recordingHeld && pluginEditorStateHeld && pluginEditorStateHeld()};
+                                    !recordingHeld && pluginEditorStateHeld && pluginEditorStateHeld(),
+                                    clipView.hasMarkerDrag()};
     if (historyControlState_ == state)
         return;
+    const bool markerChanged = state.markerDrag != (historyControlState_ && historyControlState_->markerDrag);
     historyControlState_ = state;
     const auto present = [&](BarItem &button, bool redo) {
         const auto [title, enabled] = historyCommandInfo(redo);
@@ -3071,6 +3063,8 @@ void AdiRootComponent::refreshHistoryControls() {
     };
     present(transport.undo, false);
     present(transport.redo, true);
+    if (markerChanged)
+        commands_.manager.commandStatusChanged();
 }
 std::int64_t AdiRootComponent::timelineTick() const noexcept {
     const auto *tempo = reader_->tempo();
@@ -3084,11 +3078,14 @@ bool AdiRootComponent::locate(std::int64_t tick, bool fromInsertMarker) {
     if (!current->tempo || !mailbox_.hasRoom())
         return false;
     const auto command = fromInsertMarker ? TransportMailbox::Command::LocateMarker : TransportMailbox::Command::Locate;
-    const bool posted = mailbox_.post(command, static_cast<std::int64_t>(current->tempo->ticksToSeconds(tick) * rate));
+    const bool posted = mailbox_.post(command, TransportMailbox::locateSample(*current->tempo, tick, rate));
     return posted;
 }
 bool AdiRootComponent::playFrom(std::int64_t tick) {
     const bool start = !mailbox_.desiredPlaying();
+    if (start && audioPlaybackUnavailable)
+        if (const auto why = audioPlaybackUnavailable(); !why.empty())
+            return fail(why);
     if (start && mailbox_.playbackBlocked())
         return fail("Wait for the background render before starting playback.");
     if (!mailbox_.hasRoom(start ? 2 : 1))
@@ -3519,6 +3516,8 @@ bool AdiRootComponent::keyPressed(const juce::KeyPress &key) {
     if (!isEnabled())
         return true;
     if (midiMapMode() && midiMapKey(key))
+        return true;
+    if (key == juce::KeyPress(juce::KeyPress::escapeKey) && clipView.cancelMarkerDrag())
         return true;
     // SC-377: Esc stops a drop whose files are still being read.
     if (capturing_ && key == juce::KeyPress(juce::KeyPress::escapeKey) && cancelCapture) {
@@ -3972,6 +3971,29 @@ bool AdiRootComponent::submitEdits(std::vector<OpRequest> ops, const RackAutoSel
     }
     ops.front().selBefore = session_.advisory();
     return edited(submitter_.submit(std::move(ops)), copiedRacks);
+}
+bool AdiRootComponent::checkSendPaths(const std::vector<std::int64_t> &ids) {
+    try {
+        const auto plan = trackRenderDocument_ ? engine::planGraph(trackRenderDocument_->session().model())
+                                               : engine::planGraph(rows::readModel(editStore()));
+        for (const auto id : ids)
+            if (!sendPlanned(plan, id))
+                return fail(missingSend);
+        return true;
+    } catch (const std::exception &e) {
+        return fail(e.what());
+    }
+}
+bool AdiRootComponent::submitRoutingEdits(std::vector<OpRequest> ops) {
+    if (ops.empty())
+        return true;
+    try {
+        filter_scale::prepare(submitter_.store(), ops);
+    } catch (const std::exception &e) {
+        return fail(e.what());
+    }
+    ops.front().selBefore = session_.advisory();
+    return edited(submitRoutingBatch(submitter_, std::move(ops), validateAudioRouting));
 }
 bool AdiRootComponent::writeControllerPoint(const controllers::Address &address, const controllers::Point &point,
                                             const std::optional<std::int64_t> &expectedHead) {
@@ -5574,7 +5596,7 @@ std::pair<std::string, bool> AdiRootComponent::historyCommandInfo(bool redo) con
     if (infoTextChanged())
         return redo ? std::pair{"Nothing to " + verb, false} : std::pair{verb + " Edit Info Text", true};
     // A held knob edit is the step Undo takes back: its own label once committed, the verb meanwhile.
-    if (clipView.hasToolPreview() || editHeld())
+    if (clipView.hasMarkerDrag() || clipView.hasToolPreview() || editHeld())
         return redo ? std::pair{"Nothing to " + verb, false} : std::pair{verb, true};
     const auto step = redo ? submitter_.nextRedo() : submitter_.nextUndo();
     if (!canUndo(redo))
@@ -5934,6 +5956,7 @@ bool AdiRootComponent::dropMidiFiles(const std::vector<std::pair<std::string, st
         selection.pickedClips.clear();
         arrangement.revealTrack = firstTrack;
         publishSelection();
+        browser.focusInsertedClip();
         return true;
     } catch (const std::exception &exception) {
         return fail(exception.what());
@@ -5982,7 +6005,7 @@ bool AdiRootComponent::quantizeArrangement() {
         }
         if (read.clip->kind != "midi")
             continue;
-        auto edit = quantizeNotes(*read.clip, {}, grid, ClipWindow::of(*read.clip).toSource(0), settings);
+        auto edit = withOverlaps(*read.clip, quantizeNotes(*read.clip, {}, grid, ClipWindow::of(*read.clip).toSource(0), settings));
         if (!edit.refusal.empty())
             return fail(std::move(edit.refusal));
         for (auto &operation : edit.ops)
@@ -5993,6 +6016,36 @@ bool AdiRootComponent::quantizeArrangement() {
 bool AdiRootComponent::dropAudio(const std::string &utf8Path, std::int64_t track, std::int64_t pos,
                                  const std::string &name) {
     return dropAudioFiles({{utf8Path, name}}, track, pos, false);
+}
+bool AdiRootComponent::dropMediaPaths(const juce::StringArray &files, std::int64_t track, std::int64_t pos,
+                                      bool separate, bool lane) {
+    if (files.isEmpty())
+        return false;
+    if (browser.dropLibraryFile(files, track, pos))
+        return true;
+    juce::StringArray audio;
+    std::vector<std::pair<std::string, std::string>> midi;
+    for (const auto &path : files) {
+        // The name through std::filesystem, as for audio: a path written with forward slashes would
+        // otherwise name the clip with the whole path on Windows.
+        if (isMidiFileDrop(path))
+            midi.emplace_back(path.toStdString(), media::pathUtf8(media::pathFromUtf8(path.toStdString()).stem()));
+        else
+            audio.add(path);
+    }
+    const auto current = view_.current();
+    const auto *target = current && track != 0 ? current->findTrack(track) : nullptr;
+    const bool onMidi = target != nullptr && isMidiTrack(*target);
+    if (audio.isEmpty())
+        return dropMidiFiles(midi, track, pos, separate);
+    // Let the audio prompt and worker finish before publishing either half.
+    AppendMidi appendMidi;
+    if (!midi.empty())
+        appendMidi = [owner = juce::Component::SafePointer<AdiRootComponent>(this),
+                      filesToAdd = std::move(midi), targetTrack = onMidi ? track : 0, pos, separate](auto &batch) {
+            return owner && owner->dropMidiFiles(filesToAdd, targetTrack, pos, separate, batch.empty() ? nullptr : &batch);
+        };
+    return dropAudioPaths(audio, appendMidi && onMidi ? 0 : track, pos, separate, lane, appendMidi);
 }
 bool AdiRootComponent::dropAudioPaths(const juce::StringArray &paths, std::int64_t track, std::int64_t pos,
                                      bool separate, bool lane, const AppendMidi &appendMidi) {
@@ -6052,12 +6105,16 @@ bool AdiRootComponent::dropAudioFiles(const std::vector<std::pair<std::string, s
     if (importMaterial && importAsks(commands_.settings())) {
         importPrompt_ = std::make_unique<ImportPrompt>(
             files.size(), last,
-            [this, files, track, pos, separate, appendMidi](std::optional<ImportChoices> answer, bool stopAsking) {
+            [this, files, track, pos, separate, appendMidi, fromList = browser.list.hasKeyboardFocus(true)](
+                std::optional<ImportChoices> answer, bool stopAsking) {
                 // The prompt goes once it is answered (deleted after its own click returns); the drop
                 // goes on with its choices.
                 if (importPrompt_) {
+                    const bool returnToList = fromList && importPrompt_->hasKeyboardFocus(true);
                     removeChildComponent(importPrompt_.get());
                     juce::MessageManager::callAsync([prompt = std::shared_ptr<ImportPrompt>(importPrompt_.release())] {});
+                    if (returnToList)
+                        focusIfShowing(browser.list);
                 }
                 if (!answer) {
                     say("Nothing imported.");
@@ -6133,6 +6190,7 @@ void AdiRootComponent::finishImport(std::int64_t first, std::int64_t onTrack, co
                         sel.end = c->posTicks + c->lengthTicks;
                     }
         publishSelection();
+        browser.focusInsertedClip();
     }
     if (!message.empty())
         say(message);
@@ -6333,6 +6391,7 @@ bool AdiRootComponent::landPlainDrop(const std::vector<std::pair<std::string, st
                     sel.end = c->posTicks + c->lengthTicks;
                 }
     publishSelection();
+    browser.focusInsertedClip();
     return true;
 }
 bool AdiRootComponent::groupTracks(bool ungroup, std::int64_t group) {
@@ -6349,11 +6408,8 @@ bool AdiRootComponent::groupTracks(bool ungroup, std::int64_t group) {
         return fail(std::move(edit.refusal));
     // A new group's own colour in the same step (ADR-0211 d2); ungrouping creates none.
     colourNewTrack(submitter_.store().db(), edit.ops, [this](std::int64_t t) { return arrangement.colourIndex(t); });
-    edit.ops.front().selBefore = session_.advisory();
-    const auto result = submitter_.submit(std::move(edit.ops));
-    if (!result)
-        return fail(result.error);
-    arrangement.followPaused = true;
+    if (!submitRoutingEdits(std::move(edit.ops)))
+        return false;
     arrangement.geometry.selection.track = edit.select;
     arrangement.geometry.selection.toTrack = 0;
     arrangement.geometry.selection.picked.clear();
@@ -6363,12 +6419,13 @@ bool AdiRootComponent::groupTracks(bool ungroup, std::int64_t group) {
     return true;
 }
 bool AdiRootComponent::returnHeardDuringSolo(const engine::TrackNode &track) const {
-    if (reader().soloInPlace() || !reader().anySoloed()) return true;
+    const auto *snapshot = reader().get();
+    if (!snapshot) return true;
     if (trackRenderDocument_) {
         if (const auto *strip = trackRenderDocument_->session().strips().stripFor(track.id))
             return strip->captureControls().audible;
     }
-    return track.soloed;
+    return returnHeard(*snapshot, track);
 }
 
 bool AdiRootComponent::soloTrack(std::int64_t id, bool add) {
@@ -6498,34 +6555,57 @@ std::vector<const rows::Track *> AdiRootComponent::audioOutputSources(const rows
 }
 
 std::vector<std::int64_t> AdiRootComponent::audioOutputChoices(std::int64_t id) const {
-    const auto model = rows::readModel(submitter_.store());
+    auto model = rows::readModel(submitter_.store());
     const auto sources = audioOutputSources(model, id);
     if (sources.empty())
         return {};
     const auto plan = engine::planGraph(model);
     if (!plan.indexOf(id))
         return {};
-    // A destination feeding an eligible source would close a loop.
-    const auto upstream = audioTrackLinks(plan, model, AudioRouteDirection::Upstream);
-    std::vector<const rows::Track *> plannedTracks(plan.nodes.size());
-    for (const auto &track : model.tracks)
-        if (const auto node = plan.indexOf(track.id))
-            plannedTracks[*node] = &track;
-    std::vector<bool> wouldCycle(plan.nodes.size(), false);
-    for (const auto *source : sources) {
-        const auto start = plan.indexOf(source->id);
-        if (!start)
-            continue;
-        const auto visited = reachableAudioTracks(upstream, *start);
-        for (std::size_t node = 0; node < visited.size(); ++node)
-            if (const auto *target = plannedTracks[node]; visited[node] && target && audioDestination(*source, *target))
-                wouldCycle[node] = true;
-    }
+    // A destination is offered when moving the sources there passes what the
+    // commit asks: no cycle, and no track put on a feedback loop through an
+    // Audio From, counting device keys as the ops do.
+    std::int64_t nextRoute = 1;
+    for (const auto &route : model.routing)
+        nextRoute = std::max(nextRoute, route.id + 1);
+    const auto routing = model.routing;
+    std::vector<std::pair<rows::Track *, rows::TrackAudioOutputMode>> moved;
+    for (const auto *source : sources)
+        if (const auto track = std::ranges::find(model.tracks, source->id, &rows::Track::id); track != model.tracks.end())
+            moved.emplace_back(&*track, track->audioOutputMode);
+    std::vector<std::int64_t> targets;
+    for (const auto &target : model.tracks)
+        if (plan.indexOf(target.id) && audioDestination(*sources.front(), target))
+            targets.push_back(target.id);
     std::vector<std::int64_t> choices;
-    for (const auto &target : model.tracks) {
-        const auto index = plan.indexOf(target.id);
-        if (index && !wouldCycle[*index] && audioDestination(*sources.front(), target))
-            choices.push_back(target.id);
+    for (const auto destination : targets) {
+        const auto &target = *std::ranges::find(model.tracks, destination, &rows::Track::id);
+        auto candidate = routing;
+        for (auto &[track, mode] : moved) {
+            track->audioOutputMode = mode;
+            if (!audioDestination(*track, target))
+                continue;
+            track->audioOutputMode = rows::TrackAudioOutputMode::Normal;
+            for (auto &route : candidate)
+                if (route.enabled && route.kind == "main" && route.srcKind == "track" && route.srcId == track->id &&
+                    route.dstKind == "track")
+                    route.enabled = false;
+            if (destination != defaultAudioDestination(model, *track)) {
+                rows::Routing route;
+                route.id = nextRoute;
+                route.srcKind = "track";
+                route.srcId = track->id;
+                route.dstKind = "track";
+                route.dstId = destination;
+                route.kind = "main";
+                candidate.push_back(std::move(route));
+            }
+        }
+        std::swap(model.routing, candidate);
+        const auto after = engine::planGraph(model);
+        std::swap(model.routing, candidate);
+        if (!after.cycle && !engine::addsLoopTrack(plan.loopTracks, after))
+            choices.push_back(destination);
     }
     std::ranges::sort(choices);
     return choices;
@@ -6534,21 +6614,23 @@ std::vector<std::int64_t> AdiRootComponent::audioOutputChoices(std::int64_t id) 
 std::vector<std::int64_t> AdiRootComponent::trackAudioInputChoices(std::int64_t id) const {
     if (!hasTrackAudioInputStorage(submitter_.store()))
         return {};
-    const auto model = rows::readModel(submitter_.store());
+    auto model = rows::readModel(submitter_.store());
     const auto track = std::ranges::find(model.tracks, id, &rows::Track::id);
     if (track == model.tracks.end() || track->kind != "audio")
         return {};
     const auto plan = engine::planGraph(model);
-    const auto receiver = plan.indexOf(id);
-    if (!receiver)
+    if (!plan.indexOf(id))
         return {};
-    // A source fed by the receiver would close a loop when it monitors that source.
-    const auto downstream = reachableAudioTracks(audioTrackLinks(plan, model, AudioRouteDirection::Downstream), *receiver);
-    std::vector<std::int64_t> choices;
+    // A source the op would refuse as a feedback loop is not offered. The op
+    // counts every tap the same, so each tap the menu shows passes or none.
+    std::vector<std::int64_t> sources;
     for (const auto &source : model.tracks)
-        if (const auto index = plan.indexOf(source.id);
-            index && !downstream[*index] && supportsTrackAudioInputSource(source.kind))
-            choices.push_back(source.id);
+        if (source.id != id && plan.indexOf(source.id) && supportsTrackAudioInputSource(source.kind))
+            sources.push_back(source.id);
+    std::vector<std::int64_t> choices;
+    for (const auto source : sources)
+        if (!audioInputAddsLoop(model, plan.loopTracks, id, source))
+            choices.push_back(source);
     std::ranges::sort(choices);
     return choices;
 }
@@ -6838,7 +6920,7 @@ bool AdiRootComponent::beginArrangementRecording(std::int64_t takeStart, bool ro
         return fail("Recording runs in the application, with an audio device.");
     if (!rolling && !mailbox_.hasRoom())
         return fail("Transport command queue is full");
-    const auto insertTick = rolling ? arrangement.geometry.selection.insert : takeStart;
+    const auto insertTick = rolling && mailbox_.desiredPlaying() ? arrangement.geometry.selection.insert : takeStart;
     if (!startRecording(insertTick, rolling, midiOverdub()))
         return false;
     setRecordPending(false);
@@ -6872,7 +6954,9 @@ ExportChoices AdiRootComponent::exportDefaults() const {
         c.lengthTicks = current->transport.loopEndTicks - current->transport.loopStartTicks;
     } else {
         c.startTicks = 0;
-        c.lengthTicks = arrangementEnd();
+        const auto song = arrangementRange();
+        c.lengthTicks = song.length;
+        c.songEnd = song.songEnd;
     }
     if (current && current->sampleRate > 0)
         c.sampleRate = static_cast<int>(current->sampleRate);
@@ -6892,7 +6976,7 @@ ExportRanges AdiRootComponent::exportRanges() const {
         current && current->transport.loopEndTicks > current->transport.loopStartTicks)
         ranges.loop = ExportRange{current->transport.loopStartTicks,
                                   current->transport.loopEndTicks - current->transport.loopStartTicks};
-    ranges.song = ExportRange{0, arrangementEnd()};
+    ranges.song = arrangementRange();
     return ranges;
 }
 void AdiRootComponent::setAutomationMode(bool on) {
@@ -6914,7 +6998,7 @@ std::vector<AutomationTarget> AdiRootComponent::automationChoices(std::int64_t t
         return {};
     const auto published = automationParameters ? automationParameters(track)
                                                 : devices.publication ? devices.publication() : nullptr;
-    auto choices = ::adi::ui::automationChoices(*current, track, published.get());
+    auto choices = ::adi::ui::automationChoices(*current, track, published.get(), 0, grooves.available);
     // The chooser lists the track's own devices. One inside a rack joins them while its lane is the one shown.
     if (const auto shown = state_.automationChoices.find(track);
         published && shown != state_.automationChoices.end() && shown->second.ownerKind == "device" &&
@@ -6946,6 +7030,8 @@ AutomationTarget AdiRootComponent::automationTarget(std::int64_t track) const {
                target.paramRef == chosen.paramRef;
     };
     if (chosen.ownerKind == "track" && chosen.ownerId == track) {
+        if (grooves.available && chosen.paramRef == "grooveAmount" && node->kind == "master")
+            return grooveAmountTarget(track);
         if (chosen.paramRef == "songTempo" && node->kind == "master")
             return songTempoTarget(track);
         if (chosen.paramRef == "pan")
@@ -7089,7 +7175,7 @@ bool sameAutomationLaneOwners(const ParameterPublication *a, const ParameterPubl
 using AutomationCatalog = std::function<const ParameterPublication *(std::int64_t)>;
 std::optional<std::pair<std::int64_t, AutomationTarget>> additionalLaneTarget(
     const engine::Snapshot &snapshot, const ParameterPublication *devices, const engine::AutomationLaneNode &lane,
-    const AutomationCatalog &catalogForTrack = {}) {
+    bool groovePool, const AutomationCatalog &catalogForTrack = {}) {
     auto track = lane.ownerId;
     AutomationTarget target;
     if (lane.ownerKind == "track") {
@@ -7099,6 +7185,9 @@ std::optional<std::pair<std::int64_t, AutomationTarget>> additionalLaneTarget(
             return std::pair{track, panTarget(track)};
         if (lane.paramRef == "mute")
             return std::pair{track, activatorTarget(track)};
+        if (groovePool && lane.paramRef == "grooveAmount")
+            if (const auto *node = snapshot.findTrack(track); node && node->kind == "master")
+                return std::pair{track, grooveAmountTarget(track)};
     } else if (lane.ownerKind == "routing") {
         const auto send = std::find_if(snapshot.sends.begin(), snapshot.sends.end(), [&](const auto &entry) {
             return entry && entry->id == lane.ownerId && entry->sourceKind == "track";
@@ -7187,7 +7276,7 @@ void AdiRootComponent::refreshAdditionalAutomationLanes() {
         for (const auto &lane : snapshot->automationLanes) {
             if (!lane || !lane->visible)
                 continue;
-            auto entry = additionalLaneTarget(*snapshot, published.get(), *lane, catalogForTrack);
+            auto entry = additionalLaneTarget(*snapshot, published.get(), *lane, grooves.available, catalogForTrack);
             if (!entry || !snapshot->findTrack(entry->first))
                 continue;
             auto &trackLanes = additionalAutomationLanes_[entry->first];
@@ -7305,7 +7394,7 @@ bool AdiRootComponent::addAutomatedLanes(std::int64_t track) {
                 return data && !data->clipId && !data->points.empty();
             }))
             continue;
-        const auto target = additionalLaneTarget(*snapshot, published.get(), *lane);
+        const auto target = additionalLaneTarget(*snapshot, published.get(), *lane, grooves.available);
         if (target && target->first == track && envelopeOf(*snapshot, target->second).lane == lane.get()) {
             auto request = automation::setLaneVisible(lane->id, true);
             request.label = "Add Automated Lanes";
@@ -7420,6 +7509,8 @@ double AdiRootComponent::automationCurrent(const AutomationTarget &target) const
             return target.minimum;
         if (isSongTempo(target))
             return current->tempo ? current->tempo->bpmAt(0) : target.defaultValue;
+        if (target.paramRef == "grooveAmount")
+            return grooves.pool().amount;
         if (target.paramRef == "mute")
             return t->muted ? 1.0 : 0.0;
         return target.paramRef == "pan" ? t->pan : t->volumeDb;
@@ -7441,6 +7532,29 @@ double AdiRootComponent::automationCurrent(const AutomationTarget &target) const
                     return r.playing;
         }
     return target.defaultValue;
+}
+double AdiRootComponent::automationPlaying(const AutomationTarget &target) const {
+    const auto current = view_.current();
+    if (!current)
+        return target.minimum;
+    if (target.ownerKind == "track" || target.ownerKind == "routing") {
+        if (isSongTempo(target))
+            return current->tempo ? current->tempo->bpmAt(timelineTick()) : target.defaultValue;
+        if (const auto played = followedLane(*current, target.ownerKind, target.ownerId, target.paramRef, timelineTick());
+            played.value)
+            return *played.value;
+    } else if (target.paramRef == kDeviceActivatorParamRef) {
+        if (const auto published = devices.publication ? devices.publication() : nullptr)
+            if (const auto *d = publishedDevice(*published, target.ownerId)) {
+                if (!d->playingEnabled.has_value()) {
+                    const auto played = followedLane(*current, target.ownerKind, target.ownerId, target.paramRef, timelineTick());
+                    if (played.value)
+                        return *played.value;
+                }
+                return d->enabledNow() ? 1.0 : 0.0;
+            }
+    }
+    return automationCurrent(target);
 }
 // SC-547: Main displays the tempo map. Replace only touched rows and keep the row id on a move.
 // The projected point with id zero, if present, is the engine's implicit start, never a row to remove.
@@ -8110,6 +8224,7 @@ bool AdiRootComponent::restoreHistory(const std::function<History::Result()> &re
         return true;
     if (!result.ok)
         return fail(result.error.empty() ? "That step could not be restored." : result.error);
+    clipView.cancelMarkerDrag();
     arrangement.followPaused = true; // as an undo pauses it
     if (afterEdit)
         afterEdit();
@@ -8272,17 +8387,25 @@ bool AdiRootComponent::linkLoopToSelection() {
         return true;
     return setLoopRange({std::min(sel.start, sel.end), std::max(sel.start, sel.end)});
 }
-std::int64_t AdiRootComponent::arrangementEnd() const {
+ExportRange AdiRootComponent::arrangementRange() const {
     const auto current = view_.current();
-    std::int64_t end = 0;
     if (!current)
-        return end;
+        return {};
+    SongEnd end;
     for (const auto &t : current->tracks)
         for (const auto &c : t->clips)
-            end = std::max(end, c->posTicks + c->lengthTicks);
+            if (current->tempo)
+                end.include(*c);
+            else
+                end.ticks = std::max(end.ticks, c->posTicks + c->lengthTicks);
     for (const auto &l : locatorsOf(*current))
-        end = std::max(end, l.pos);
-    return end;
+        end.ticks = std::max(end.ticks, l.pos);
+    if (end.ns == 0 || !current->tempo)
+        return {0, end.ticks};
+    return {0, end.position(*current->tempo, current->sampleRate), end};
+}
+std::int64_t AdiRootComponent::arrangementEnd() const {
+    return arrangementRange().length;
 }
 bool AdiRootComponent::jumpTo(std::int64_t tick) {
     // While playing, playback jumps there (manual 6.4); while stopped, the insert marker goes there.
@@ -8458,11 +8581,32 @@ bool AdiRootComponent::activateTrack(std::int64_t id, bool withSelection) {
     const auto current = view_.current();
     if (!current)
         return fail("Deactivating needs an open project.");
-    auto edit = activateTracks(current->tracks, id,
-                               withSelection ? arrangement.geometry.selectedTracks(reader()) : std::vector<std::int64_t>{});
+    const auto selected =
+        withSelection ? arrangement.geometry.selectedTracks(reader()) : std::vector<std::int64_t>{};
+    const auto played = followedLane(*current, "track", id, "mute", timelineTick());
+    const auto clickedMuted = played.value ? std::optional<bool>(*played.value >= 0.5) : std::nullopt;
+    auto edit = activateTracks(current->tracks, id, selected, clickedMuted);
     if (!edit.refusal.empty())
         return fail(std::move(edit.refusal));
-    return edit.ops.empty() || submitEdits(std::move(edit.ops));
+    if (!edit.ops.empty() && !submitEdits(std::move(edit.ops)))
+        return false;
+    // When the desired state already matches the saved mute bit, refresh sees
+    // no baseline change; explicitly override any followed mute lane on the acted tracks.
+    const bool together =
+        selected.size() > 1 && std::find(selected.begin(), selected.end(), id) != selected.end();
+    bool ok = true;
+    if (overrideLane) {
+        for (const auto &k : current->tracks) {
+            if (!k || k->kind == "master")
+                continue;
+            if (!(together ? std::find(selected.begin(), selected.end(), k->id) != selected.end() : k->id == id))
+                continue;
+            const auto *lane = laneOf(*current, "track", k->id, "mute");
+            if (lane && !lane->overridden && !overrideLane(lane->id))
+                ok = false;
+        }
+    }
+    return ok;
 }
 bool AdiRootComponent::insertMeter(std::int64_t pos, const std::string &text) {
     const auto current = view_.current();
@@ -8650,7 +8794,7 @@ bool AdiRootComponent::moveTracks(std::int64_t dragged, TrackDrop to) {
     auto edit = ::adi::ui::moveTracks(current->tracks, ids, to);
     if (!edit.refusal.empty())
         return fail(std::move(edit.refusal));
-    return edit.ops.empty() || submitEdits(std::move(edit.ops));
+    return submitRoutingEdits(std::move(edit.ops));
 }
 bool AdiRootComponent::nudgeSelectedTracks(bool down) {
     const auto current = view_.current();
@@ -8812,8 +8956,10 @@ bool AdiRootComponent::command(int id) {
     if (newerProjectEdit(*this, id))
         return fail(kNewerProjectReason);
     // SC-243: menu and remapped Delete bypass the tool controls' own reset keys.
-    if (id == AppCommands::DeleteTrack && midiToolsFocused(clipView))
+    if (id == AppCommands::DeleteTrack && (midiToolsFocused(clipView) || toolWindowFocused(*this)))
         return false;
+    if (id == AppCommands::DeleteTrack && grooves.isShowing() && grooves.hasKeyboardFocus(true))
+        return grooves.removeSelected();
     if ((mixViewPanel.stack.hasToolbarFocus() || mixViewPanel.hasAnalyzerControlFocus() ||
          mixViewPanel.hasChannelControlFocus()) && deviceOrTrackEditCommand(id))
         return false;
@@ -8834,6 +8980,11 @@ bool AdiRootComponent::command(int id) {
             return fail(kRecordingHistoryMessage);
         if (!takingBackOwnStep_ && !commitInfoText())
             return false;
+        // Undo the uncommitted preview without touching the preceding step or the redo chain.
+        if (!takingBackOwnStep_ && clipView.hasMarkerDrag()) {
+            if (id == AppCommands::Redo) return false;
+            return clipView.cancelMarkerDrag();
+        }
         if (clipView.hasToolPreview()) {
             if (id == AppCommands::Redo) return false;
             clipView.cancelTool();
@@ -8937,53 +9088,51 @@ bool AdiRootComponent::command(int id) {
             const auto &clip = *read.clip;
             const auto window = ClipWindow::of(clip);
             const auto loopLen = clip.loopEnabled ? loopLengthOf(clip) : std::int64_t{0};
-            const bool loopedPastEnd = target.range && clip.loopEnabled && loopLen > 0 &&
-                                       window.toSource(target.range->second) > clip.loopStartTicks + loopLen;
-            if (loopedPastEnd) {
-                const auto srcFrom = window.toSource(target.range->first);
-                const auto loopStart = clip.loopStartTicks;
-                const auto loopEnd = loopStart + loopLen;
-                const auto keepFrom = std::min(srcFrom, loopStart);
-                const auto keepTo = loopEnd;
-                const auto newStart = srcFrom < loopStart ? srcFrom : loopStart + (srcFrom - loopStart) % loopLen;
-                if (keepFrom < 0 || newStart < 0 || keepTo <= newStart)
-                    return fail("Select a valid range inside the looped clip.");
-                auto edit = cropNotes(clip, keepFrom, keepTo, true);
-                if (!edit.refusal.empty())
-                    return fail(std::move(edit.refusal));
-                cropEnvelopes(edit, controllers::readLanes(editStore(), clip.id), keepFrom, keepTo);
-                if (!edit.refusal.empty())
-                    return fail(std::move(edit.refusal));
-                auto combined = withOverlaps(clip, std::move(edit));
-                const auto currentEnd = endMarkerOf(clip);
-                const auto addMarker = [&](const char *type, std::int64_t ticks) {
-                    combined.ops.push_back(note_edits_detail::op(type, {{"id", clip.id}, {"ticks", ticks}}, cropLabel));
-                };
-                if (newStart >= currentEnd)
-                    addMarker("clip.setEndMarker", keepTo);
-                if (newStart != clip.startMarkerTicks)
-                    addMarker("clip.setStartMarker", newStart);
-                if (newStart < currentEnd && keepTo != currentEnd)
-                    addMarker("clip.setEndMarker", keepTo);
+            const auto loopEnd = clip.loopStartTicks + loopLen;
+            const auto from = target.range ? window.toSource(target.range->first)
+                                           : clip.loopEnabled ? clip.loopStartTicks : clip.startMarkerTicks;
+            const auto to = target.range ? window.toSource(target.range->second)
+                                         : clip.loopEnabled ? loopEnd : endMarkerOf(clip);
+            // A selection reaching into a later pass needs the complete
+            // loop, including any selected lead-in. Only the start wraps.
+            const bool wrapped = target.range && loopLen > 0 && to > loopEnd;
+            const auto keepFrom = wrapped ? std::min(from, clip.loopStartTicks) : from;
+            const auto keepTo = wrapped ? loopEnd : to;
+            const auto newStart = wrapped && from >= clip.loopStartTicks
+                                      ? clip.loopStartTicks + (from - clip.loopStartTicks) % loopLen : from;
+            if (keepFrom < 0 || newStart < 0 || keepTo <= newStart)
+                return fail("Select a valid range inside the clip.");
+            auto edit = cropNotes(clip, keepFrom, keepTo, target.range || clip.loopEnabled);
+            if (!edit.refusal.empty())
+                return fail(std::move(edit.refusal));
+            cropEnvelopes(edit, controllers::readLanes(editStore(), clip.id), keepFrom, keepTo);
+            if (!edit.refusal.empty())
+                return fail(std::move(edit.refusal));
+            auto combined = withOverlaps(clip, std::move(edit));
+            const auto currentEnd = endMarkerOf(clip);
+            const auto addMarker = [&](const char *type, std::int64_t ticks) {
+                combined.ops.push_back(note_edits_detail::op(type, {{"id", clip.id}, {"ticks", ticks}}, cropLabel));
+            };
+            if (newStart >= currentEnd)
+                addMarker("clip.setEndMarker", keepTo);
+            if (newStart != clip.startMarkerTicks)
+                addMarker("clip.setStartMarker", newStart);
+            if (newStart < currentEnd && keepTo != currentEnd)
+                addMarker("clip.setEndMarker", keepTo);
+            if (target.range) {
+                if (clip.loopEnabled && !wrapped) {
+                    auto loop = setClipLoop(clip, keepFrom, keepTo - keepFrom);
+                    if (!loop.refusal.empty())
+                        return fail(std::move(loop.refusal));
+                    for (auto &request : loop.ops)
+                        combined.ops.push_back(std::move(request));
+                }
                 const auto newLen = target.range->second - target.range->first;
                 if (target.range->first != window.pos || newLen != window.length) {
                     combined.ops.push_back(note_edits_detail::op(
                         "clip.resize", {{"id", clip.id}, {"pos", target.range->first}, {"length", newLen}}, cropLabel));
                 }
-                for (auto &op : combined.ops) {
-                    op.label = cropLabel;
-                    midiOps.push_back(std::move(op));
-                }
-                continue;
             }
-            const auto from = target.range ? window.toSource(target.range->first)
-                                           : clip.loopEnabled ? clip.loopStartTicks : clip.startMarkerTicks;
-            const auto to = target.range ? window.toSource(target.range->second)
-                                         : clip.loopEnabled ? clip.loopStartTicks + loopLengthOf(clip) : endMarkerOf(clip);
-            auto edit = cropNotes(clip, from, to, target.range || clip.loopEnabled);
-            if (!edit.refusal.empty())
-                return fail(std::move(edit.refusal));
-            auto combined = withOverlaps(clip, std::move(edit));
             for (auto &op : combined.ops) {
                 op.label = cropLabel;
                 midiOps.push_back(std::move(op));
@@ -9098,6 +9247,9 @@ bool AdiRootComponent::command(int id) {
             return fail("Select a clip or a range of time first.");
         if (isRecording())
             return fail("Stop recording before playing the selection.");
+        if (audioPlaybackUnavailable)
+            if (const auto why = audioPlaybackUnavailable(); !why.empty())
+                return fail(why);
         if (mailbox_.playbackBlocked())
             return fail("Wait for the background render before starting playback.");
         if (!mailbox_.hasRoom())
@@ -9110,6 +9262,9 @@ bool AdiRootComponent::command(int id) {
             return fail(result.error);
         if (!mailbox_.post(TransportMailbox::Command::PlaySelection, range->first, range->second))
             return fail("The transport could not start selection playback.");
+        ++recordingStartIntent_;
+        setRecordPending(false);
+        setRecordingPermissionPending(false);
         break;
     }
     case AppCommands::PlayStop:
@@ -9122,6 +9277,9 @@ bool AdiRootComponent::command(int id) {
         const bool rewind = id == AppCommands::Stop && !wasPlaying;
         const bool play = id != AppCommands::Stop && !wasPlaying;
         const bool fromMarker = play && id == AppCommands::PlayStop;
+        if (play && audioPlaybackUnavailable)
+            if (const auto why = audioPlaybackUnavailable(); !why.empty())
+                return fail(why);
         if (play && mailbox_.playbackBlocked())
             return fail("Wait for the background render before starting playback.");
         // Stop clears a waiting request even if the driver cannot accept another command.
@@ -9156,9 +9314,14 @@ bool AdiRootComponent::command(int id) {
         if (!result)
             return fail(result.error);
         // Continue keeps the exact stopped sample owned by the driver's mailbox.
-        if (continuingRecording && (!inputReady || !beginArrangementRecording(timelineTick(), true))) {
-            recordStartRefused = true;
-            setRecordPending(false);
+        if (continuingRecording) {
+            const auto current = view_.current();
+            const double rate = mailbox_.sampleRate() > 0 ? mailbox_.sampleRate() : reader().sampleRate();
+            const auto resume = current && current->tempo ? mailbox_.continueTick(*current->tempo, rate) : timelineTick();
+            if (!inputReady || !beginArrangementRecording(resume, true)) {
+                recordStartRefused = true;
+                setRecordPending(false);
+            }
         }
         if (fromMarker)
             locate(playStartTick());

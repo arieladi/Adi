@@ -29,6 +29,17 @@ public:
     void set(const std::string&,std::int64_t,std::optional<Payload>);
     void setKey(const std::string&,const Payload& key,std::optional<Payload>);
     [[nodiscard]] Payload changes()const;
+    // Inspect one table without building an Undo packet for every staged row.
+    // References are borrowed only for the visit. The visitor must not edit this plan.
+    template<class Visitor>
+    void visitChanges(const std::string& table, Visitor visit) const {
+        const Payload absent;
+        for (auto it = rows_.lower_bound({table,{}}); it != rows_.end() && it->first.first == table; ++it) {
+            const auto& change = it->second;
+            if (change.before == change.after) continue;
+            visit(change.key, change.before ? *change.before : absent, change.after ? *change.after : absent);
+        }
+    }
 private:
     struct Change {Payload key;std::optional<Payload> before,after;};
     SQLite::Database& db_;

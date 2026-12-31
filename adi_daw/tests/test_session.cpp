@@ -12,9 +12,12 @@
 // a real VST3 behind the loader -- is `adi_play`, and it is checked by ear.
 
 #include "temp_directory.hpp"
+#include "older_minor_fixture.hpp"
+#include "wait_for_event.hpp"
 #include "midi_destinations_fixture.hpp"
 #include "chain_mix_fixture.hpp"
 
+#include "adi/engine/audio_recording.hpp"
 #include "adi/engine/midi_hardware.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/engine/session.hpp"
@@ -36,7 +39,9 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -78,6 +83,8 @@ public:
     [[nodiscard]] std::int64_t tailSamples() const noexcept override { return 0; }
 
     void prepare(double sampleRate, std::int32_t maxFrames) override {
+        if (std::exchange(failNextPrepare, false))
+            throw std::runtime_error("transient prepare failure");
         ++prepares;
         lastRate = sampleRate;
         lastFrames = maxFrames;
@@ -138,6 +145,7 @@ public:
     std::map<std::string, double> values;
     std::vector<engine::RouteChoice> routes;
     bool acceptRoutes = true;
+    bool failNextPrepare = false;
     bool wantsClock = false, sawPlaying = false, sawRecording = false; // SC-333
 
 private:
@@ -403,6 +411,148 @@ void testRateChangeKeepsThePlace() {
     eqi(s.transport().position(), std::llround(4.01 * 96000.0), "a block size change alone moves nothing");
     s.prepare(48000.0, 256);
     eqi(s.transport().position(), std::llround(4.01 * 48000.0), "and back down, still 4.01 s");
+}
+
+void testUnsupportedFormatSilencesAndPreservesState() {
+    const adi::test::TempDirectory scratch("session", "unsupported-rate");
+    section("unsupported hardware rate silences playback, preserves state, and settles recording");
+    auto store = makeProject(scratch.path() / "p.adi");
+    if (!store) return;
+    Loader loader;
+    ToneNode tone(0.5f);
+    Session s;
+    s.setSourcesFor([&](std::int64_t id) {
+        return id == 1 ? std::vector<Node*>{&tone} : std::vector<Node*>{};
+    });
+    SessionSpec spec;
+    spec.sampleRate = 48000.0;
+    spec.maxFrames = 512;
+    check(s.load(*store, loader.fn(), spec), "load: " + s.error());
+    const auto origin = static_cast<std::int64_t>(4.0 * 48000.0);
+    s.transport().locate(origin);
+    s.transport().play();
+    {
+        Out o(512);
+        AudioIo io = makeIo(o, 512);
+        s.process(io);
+        check(o.first() == 0.25f, "plays normally at 48 kHz before switching to an unsupported rate");
+    }
+    const auto beforeSwitch = s.transport().position();
+    // Switching to 16 kHz / 512 samples must silence output rather than playing the 48 kHz graph
+    // at one-third speed, and must keep spec_ and transport_.position() at their last valid rate.
+    s.prepare(16000.0, 512);
+    check(s.spec().sampleRate == 48000.0 && s.transport().position() == beforeSwitch,
+          "refused 16 kHz prepare preserves the last working format and position");
+    {
+        Out o(512);
+        std::fill(o.l.begin(), o.l.end(), 1.0f);
+        std::fill(o.r.begin(), o.r.end(), 1.0f);
+        AudioIo io = makeIo(o, 512);
+        s.process(io);
+        check(o.first() == 0.0f && o.last() == 0.0f && s.transport().position() == beforeSwitch,
+              "callbacks at 16 kHz write silence and do not advance transport on the stale 48 kHz graph");
+    }
+    // Repeating the same refused rate must not turn live again via the same-format shortcut.
+    s.prepare(16000.0, 512);
+    s.processDropout(512, 128);
+    eqi(s.transport().position(), beforeSwitch, "a repeated refusal cannot advance the clock through a dropout");
+    // An edit can publish another graph before the device recovers.
+    (void)s.rebuild();
+    Out muted(128);
+    s.process(makeIo(muted, 128));
+    check(muted.first() == 0.0f && muted.r.back() == 0.0f && s.transport().position() == beforeSwitch,
+          "an owner rebuild while the driver still has a refused rate cannot unmute the old format");
+    // Returning to a supported rate restores audio and scales time from the preserved 48 kHz position.
+    s.prepare(96000.0, 512);
+    check(s.spec().sampleRate == 96000.0,
+          "recovering to 96 kHz rebuilds and resumes live playback");
+    eqi(s.transport().position(), beforeSwitch * 2, "recovery scales the preserved 48 kHz position cleanly to 96 kHz");
+    {
+        Out o(512);
+        AudioIo io = makeIo(o, 512);
+        s.process(io);
+        check(o.first() == 0.25f, "audio plays again once a supported rate returns");
+    }
+    // Switching mid-recording to an unsupported rate (16 kHz / 512) or oversized buffer (48 kHz / 8192)
+    // must still acknowledge the stopped recorder snapshot so poll(false) finishes instead of hanging.
+    s.prepare(48000.0, 512);
+    check(s.setSelectionArmedTrack(2), "arm audio track 2 for mid-recording format refusal check");
+    std::int64_t streamTime = 0;
+    const auto verifyMidRecordingRefusal = [&](double badRate, std::int32_t badFrames, const char* label) {
+        AudioRecordingSpec rec;
+        rec.workFolder = scratch.path();
+        rec.sampleRate = 48000;
+        rec.maxFrames = 512;
+        rec.ringFrames = 48000;
+        rec.targets = {{2, {0, 1}}};
+        std::string recErr;
+        check(s.startRecording(rec, recErr), std::string("start recording before ") + label + ": " + recErr);
+        std::array<float, 512> inL{}, inR{};
+        inL.fill(0.25f);
+        inR.fill(-0.25f);
+        const float* inPtrs[]{inL.data(), inR.data()};
+        Out o(512);
+        AudioIo io = makeIo(o, 512);
+        io.in = inPtrs;
+        io.numIn = 2;
+        io.streamTimeSamples = streamTime;
+        s.process(io);
+        streamTime += 512;
+        s.prepare(badRate, badFrames);
+        check(s.spec().sampleRate == 48000.0 && s.spec().maxFrames == 512,
+              std::string("mid-recording ") + label + " keeps the last usable device format");
+        Out badOut(badFrames);
+        AudioIo badIo = makeIo(badOut, badFrames);
+        badIo.streamTimeSamples = streamTime;
+        s.process(badIo);
+        streamTime += badFrames;
+        std::optional<AudioRecordingResult> settled;
+        (void)adi::test::waitForEvent("refused-format recording settle", [&] {
+            settled = s.recording().poll(false);
+            return settled.has_value();
+        });
+        check(settled.has_value() && settled->frames == 512,
+              std::string("mid-recording ") + label + " settles poll(false) cleanly with the captured frames");
+        if (settled) (void)settled->discard();
+        s.prepare(48000.0, 512);
+        Out recovered(512);
+        s.process(makeIo(recovered, 512));
+        check(recovered.first() == 0.25f, std::string("recovers playback after ") + label);
+    };
+    verifyMidRecordingRefusal(16000.0, 512, "16 kHz / 512");
+    verifyMidRecordingRefusal(48000.0, 8192, "48 kHz / 8192");
+}
+
+void testSameFormatRebuildRecoversAfterPrepareFailure() {
+    const adi::test::TempDirectory scratch("session", "same-format-recovery");
+    section("SC-860 -- a same-format rebuild recovers after a transient prepare failure");
+    auto store = makeProject(scratch.path() / "p.adi");
+    if (!store) return;
+    Loader loader;
+    ToneNode tone(0.5f);
+    Session s;
+    s.setSourcesFor([&](std::int64_t id) {
+        return id == 1 ? std::vector<Node*>{&tone} : std::vector<Node*>{};
+    });
+    SessionSpec spec;
+    spec.sampleRate = 48000.0;
+    spec.maxFrames = 512;
+    check(s.load(*store, loader.fn(), spec), "load: " + s.error());
+    check(!loader.made.empty(), "loaded test device");
+    if (loader.made.empty()) return;
+    s.transport().play();
+    s.release();
+    loader.made[0]->failNextPrepare = true;
+    s.prepare(48000.0, 512);
+    check(!s.deviceFormatReady(), "transient prepare failure keeps released graph muted");
+    Out silent(512);
+    s.process(makeIo(silent, 512));
+    check(silent.first() == 0.0f, "muted while rebuild failed");
+    check(s.rebuild() && s.deviceFormatReady(),
+          "SC-860: subsequent rebuild at the matching supported rate restores deviceFormatReady");
+    Out audible(512);
+    s.process(makeIo(audible, 512));
+    check(audible.first() == 0.25f, "SC-860: audio plays again after same-format rebuild succeeds");
 }
 
 void testBlockSizeChangesWithoutReload() {
@@ -1328,13 +1478,17 @@ void testLegacyTrackOutputs() {
         "(1,'audio','Default',0),(2,'audio','Routed',0),(3,'audio','Bus',0),(9,'master','Main',0);"
         "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,gain_db) VALUES"
         "(10,'track',2,'track',3,'main',0),(11,'track',1,'hw_out',2,'main',0);");
+    // The song as 1.30 saved it: no routing table.
+    test::reshapeAsMinor(song->db(), 30);
     song.reset();
     for (bool readOnly : {true, false}) {
         song = Store::open(path, status, readOnly);
         if (!song) { check(false, "SC-628: reopen original song"); return; }
-        check(!hasTrackAudioOutputStorage(*song) &&
+        // Read-only it stays 1.30; for writing it is upgraded to 1.31.
+        check(hasTrackAudioOutputStorage(*song) == !readOnly &&
+              song->upgradedFromMinor() == (readOnly ? std::nullopt : std::optional<int>{30}) &&
               song->db().execAndGet("SELECT count(*) FROM routing").getInt() == 2,
-              "SC-628: original routing rows are untouched before 1.31");
+              "SC-628: original routing rows are untouched, before 1.31 and by the upgrade to it");
         ToneNode direct(0.125f), routed(0.25f);
         Loader loader;
         Session session;
@@ -1362,10 +1516,28 @@ void testLegacyTrackOutputs() {
 void testTrackAudioOutputModes() {
     section("SC-277 -- Sends Only and Ext. Out keep the saved routes");
     const test::TempDirectory scratch{"session", "track-output-modes"};
+    const auto path = scratch.path() / "song.adi";
     StoreError status{};
-    auto store = Store::createEmpty(scratch.path() / "song.adi", status);
-    check(store != nullptr, "create staged output-mode fixture");
+    auto store = Store::createEmpty(path, status);
+    check(store != nullptr, "create output-mode fixture");
     if (!store) return;
+    {
+        // A song saved before 1.31 has no routing table; the edit is refused
+        // there, and opening the song for writing upgrades it.
+        const std::array<std::int64_t, 1> track{1};
+        test::reshapeAsMinor(store->db(), 30);
+        store->db().exec("INSERT INTO tracks(id,kind,name) VALUES(1,'audio','Source')");
+        check(!hasTrackAudioOutputStorage(*store) &&
+                  !prepareTrackAudioOutputMode(*store, track, rows::TrackAudioOutputMode::ExtOut, "ext:stereo:3").ok &&
+                  prepareTrackAudioOutputMode(*store, track, rows::TrackAudioOutputMode::Normal).ok,
+              "a 1.30 song keeps Normal audio routing");
+        store->db().exec("DELETE FROM tracks");
+        store.reset();
+        store = Store::open(path, status);
+        check(store && !store->readOnly() && store->upgradedFromMinor() == 30 && hasTrackAudioOutputStorage(*store),
+              "opening the 1.30 song for writing upgrades it to 1.31 with the routing tables");
+        if (!store) return;
+    }
     store->db().exec(
         "INSERT INTO tracks(id,kind,name,monitor_mode) VALUES"
         "(1,'audio','Source',0),(3,'audio','Receiver',0),(4,'return','Return',0),"
@@ -1385,14 +1557,6 @@ void testTrackAudioOutputModes() {
     using rows::TrackAudioOutputMode;
     const std::array<std::int64_t, 2> externalSources{1, 5};
     const std::array<std::int64_t, 1> audioSource{1};
-    check(!hasTrackAudioOutputStorage(*store) &&
-              !prepareTrackAudioOutputMode(*store, audioSource, TrackAudioOutputMode::ExtOut, "ext:stereo:3").ok &&
-              prepareTrackAudioOutputMode(*store, audioSource, TrackAudioOutputMode::Normal).ok,
-          "projects without the staged table keep Normal audio routing");
-    std::ifstream schema(ADI_TRACK_ROUTING_SCHEMA, std::ios::binary);
-    check(static_cast<bool>(schema), "open staged output mode schema");
-    if (!schema) return;
-    store->db().exec(std::string{std::istreambuf_iterator<char>(schema), std::istreambuf_iterator<char>()});
     const auto external = prepareTrackAudioOutputMode(*store, externalSources, TrackAudioOutputMode::ExtOut, "ext:stereo:3");
     const bool suppressed = external.ok && journal.commit(external.requests).ok;
     check(suppressed, "save Ext. Out before loading the Session");
@@ -1465,7 +1629,65 @@ void testTrackAudioOutputModes() {
     const auto source = std::ranges::find(loop.tracks, 1, &rows::Track::id);
     if (source != loop.tracks.end()) source->audioInput = rows::TrackAudioInput{3, Tap::PostMixer};
     check(source != loop.tracks.end() && !session.validateRouting(loop, reason),
-          "staged Audio From preflight refuses a feedback loop");
+          "Audio From preflight refuses a feedback loop");
+    // An agent's op has no session to ask. Its plan refuses the same loop,
+    // and passes the routing the preflight passes.
+    const auto agent = journal.commit(setTrackAudioInput(1, rows::TrackAudioInput{3, Tap::PostMixer}));
+    const auto kept = rows::readModel(*store);
+    const auto first = std::ranges::find(kept.tracks, 1, &rows::Track::id);
+    check(planGraph(loop).cycleWithInputs && !agent.ok && agent.error.find("loop") != std::string::npos &&
+              first != kept.tracks.end() && !first->audioInput,
+          "the Audio From op refuses that loop too, and stores nothing: " + agent.error);
+    check(!planGraph(kept).cycleWithInputs && session.validateRouting(kept, reason),
+          "the op's plan and the preflight both pass the legal routing");
+
+    // Schema 1.31, step test c: the routed song saves, closes and opens again,
+    // plays the same, and Undo and Redo work after the reopen.
+    check(monitor(true), "switch the receiver back to Monitor In");
+    render(0.5f, "before closing, Sends Only plays the return and the receiver hears its tap");
+    session.release();
+    check(store->close(), "the routed song closes");
+    store.reset();
+    store = Store::open(path, status);
+    check(store && !store->readOnly() && !store->upgradedFromMinor(), "the routed song opens again for writing");
+    if (!store) return;
+    Session reopened;
+    reopened.setSourcesFor([&](std::int64_t id) {
+        return id == 1 ? std::vector<Node*>{&tone} : std::vector<Node*>{};
+    });
+    if (!reopened.load(*store, loader.fn(), SessionSpec{2, 48000, 128})) {
+        check(false, reopened.error());
+        return;
+    }
+    reopened.transport().play();
+    Out again(128);
+    auto ioAgain = makeIo(again, 128);
+    const auto play = [&](float expected, const char* message) {
+        for (int block = 0; block < 3; ++block) {
+            reopened.process(ioAgain);
+            ioAgain.streamTimeSamples += ioAgain.frames;
+        }
+        check(again.last() == expected, message);
+    };
+    play(0.5f, "after reopening, the source reaches the receiver and Sends Only still feeds the return");
+    History afterReopen(*store);
+    check(afterReopen.undo().ok && reopened.refresh(*store), "Undo the Audio From after reopening");
+    play(0.25f, "Undo after reopening clears the receiver's tap; the return still plays");
+    check(afterReopen.redo().ok && reopened.refresh(*store), "Redo the Audio From after reopening");
+    play(0.5f, "Redo brings the tap back");
+    OpRequest deletion;
+    deletion.opType = "track.delete";
+    deletion.payload = {{"id", 1}};
+    check(OpJournal(*store).commit(deletion).ok && reopened.refresh(*store) &&
+              store->db().execAndGet("SELECT count(*) FROM track_inputs").getInt() == 0,
+          "deleting the source track clears the receiver's route");
+    play(0.f, "with the source gone nothing plays");
+    check(afterReopen.undo().ok && reopened.refresh(*store) &&
+              store->db().execAndGet("SELECT count(*) FROM track_inputs WHERE track_id=3 AND source_track_id=1 "
+                                     "AND tap='post_fx'").getInt() == 1,
+          "Undo brings the source track and the receiver's route back");
+    play(0.5f, "and both paths play again");
+    reopened.release();
 }
 
 int main() {
@@ -1478,6 +1700,8 @@ int main() {
     rack_fixture::testRackSelectorLeavesFade();
     testBlockSizeChangesWithoutReload();
     testRateChangeKeepsThePlace();
+    testUnsupportedFormatSilencesAndPreservesState();
+    testSameFormatRebuildRecoversAfterPrepareFailure();
     testRefreshFollowsTheRows();
     testStateAndTheMirror();
     testAProjectWithoutAMasterIsRefusedNotCrashed();

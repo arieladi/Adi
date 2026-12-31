@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/bounce_commands.hpp"
 #include "adi/audio/io_audit.hpp"
+#include "adi/bounce_routing.hpp"
+#include "adi/blob.hpp"
+#include "adi/device_param_ref.hpp"
 #include "adi/store_rows.hpp"
 #include "adi/media/media_ops.hpp"
 #include <algorithm>
@@ -9,6 +12,7 @@
 #include <tuple>
 #include "adi/render/admitted_render.hpp"
 #include "adi/edit_time.hpp"
+#include "adi/engine/plan.hpp"
 #include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/freeze_commands.hpp"
 #include "adi/freeze_groups.hpp"
@@ -93,6 +97,78 @@ void copySends(SQLite::Database &db, std::vector<OpRequest> &prefix, const Track
         add(prefix, "routing.connect", std::move(route));
     }
 }
+// Only the private render copy may change. Keep solos within the source
+// and its MIDI To feeds, whose notes otherwise stop at the sender's strip.
+void isolateBounce(Store &store, render::Control &control, const rows::Model &model,
+                   std::set<std::int64_t> tracks, std::int64_t group,
+                   const std::vector<std::int64_t> &omit) {
+    // A live Group is tapped after its strip. Capture the bus before
+    // its own mute, enclosing group mutes and outside solos, retaining the mix inside the Group.
+    std::vector<std::int64_t> unmuteGroups, ancestorMuteLanes, outsideSolos;
+    if (group) {
+        std::map<std::int64_t, const rows::Track *> byId;
+        for (const auto &track : model.tracks)
+            byId[track.id] = &track;
+        std::set<std::int64_t> ancestors, seen;
+        for (std::optional<std::int64_t> cur = group; cur && seen.insert(*cur).second;) {
+            const auto it = byId.find(*cur);
+            if (it == byId.end()) break;
+            if (it->second->muted) unmuteGroups.push_back(*cur);
+            if (*cur != group) ancestors.insert(*cur);
+            cur = it->second->parentId;
+        }
+        for (const auto &lane : model.automationLanes) {
+            if (lane.enabled && lane.ownerKind == "track" && lane.paramRef == "mute" &&
+                ancestors.contains(lane.ownerId))
+                ancestorMuteLanes.push_back(lane.id);
+        }
+    }
+    if (std::ranges::any_of(model.tracks, &rows::Track::soloed)) {
+        const auto original = tracks.size();
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (const auto &track : model.tracks)
+                if (track.midiTrackOutput && tracks.contains(track.midiTrackOutput->destination) &&
+                    tracks.insert(track.id).second)
+                    changed = true;
+        }
+        if (group || tracks.size() != original)
+            for (const auto &track : model.tracks)
+                if (track.soloed && !tracks.contains(track.id))
+                    outsideSolos.push_back(track.id);
+    }
+    if (omit.empty() && unmuteGroups.empty() && ancestorMuteLanes.empty() && outsideSolos.empty())
+        return;
+    control.pinnedProject = render::PinnedProject::capture(store);
+    SQLite::Database copy(media::pathUtf8(control.pinnedProject->path()), SQLite::OPEN_READWRITE);
+    const auto update = [&](const char *sql, const std::vector<std::int64_t> &ids) {
+        if (ids.empty()) return;
+        SQLite::Statement statement(copy, sql);
+        for (const auto id : ids) {
+            statement.bind(1, id);
+            statement.exec();
+            statement.reset();
+        }
+    };
+    update("UPDATE tracks SET muted=0 WHERE id=?", unmuteGroups);
+    update("UPDATE automation_lanes SET enabled=0 WHERE id=?", ancestorMuteLanes);
+    update("UPDATE tracks SET soloed=0 WHERE id=?", outsideSolos);
+    // Skipped clips must not feed a later selected clip's effects.
+    update("UPDATE clips SET muted=1 WHERE id=?", omit);
+}
+void isolateTrack(Store &store, render::Control &control, std::int64_t source, bool group) {
+    if (control.pinnedProject) return;
+    if (!group) {
+        if (!store.db().tableExists("midi_track_outputs")) return;
+        SQLite::Statement sender(store.db(), "SELECT 1 FROM midi_track_outputs WHERE destination_track_id=? "
+                                             "AND EXISTS(SELECT 1 FROM tracks WHERE soloed=1)");
+        sender.bind(1, source);
+        if (!sender.executeStep()) return;
+    }
+    const auto model = rows::readModel(store);
+    auto tracks = group ? freeze::groupMembers(model, source) : std::set<std::int64_t>{source};
+    isolateBounce(store, control, model, std::move(tracks), group ? source : 0, {});
+}
 } // namespace
 bool TrackBounce::ready() const noexcept {
     return data_ && !data_->committed && data_->material.edit.ok && error_.empty();
@@ -113,6 +189,7 @@ TrackBounce prepareBounceToNewTrack(Store &store, const TrackBounceOptions &opti
             throw std::invalid_argument("invalid Bounce to New Track render range/rate");
         std::optional<std::int64_t> head;
         std::vector<OpRequest> prefix, silence;
+        bool liveGroup = false;
         std::string name;
         {
             SQLite::Transaction capture(store.db(), SQLite::TransactionBehavior::DEFERRED);
@@ -131,6 +208,7 @@ TrackBounce prepareBounceToNewTrack(Store &store, const TrackBounceOptions &opti
                 (!options.copyMixerSettings && source.getColumn(6).getInt() != 0))
                 throw std::runtime_error(
                     "bounce source is missing, locked, frozen or not a regular track/group");
+            liveGroup = source.getColumn(0).getString() == "group" && source.getColumn(6).getInt() == 0;
             name = options.name.empty() ? source.getColumn(1).getString() + " (Bounce)" : options.name;
             const Payload parent =
                 source.getColumn(2).isNull() ? Payload(nullptr) : Payload(source.getColumn(2).getInt64());
@@ -185,8 +263,21 @@ TrackBounce prepareBounceToNewTrack(Store &store, const TrackBounceOptions &opti
                 if (route.executeStep())
                     throw std::runtime_error("bounce source has multiple explicit Main destinations");
             }
-            if (options.copyMixerSettings)
+            if (options.copyMixerSettings) {
                 copySends(store.db(), prefix, options);
+                // The bounce plays where the source played: Sends Only or Ext.
+                // Out bypass the Main destination copied above (SC-628).
+                if (store.db().tableExists("track_outputs")) {
+                    SQLite::Statement output(store.db(), "SELECT mode,output_ref FROM track_outputs WHERE track_id=?");
+                    output.bind(1, options.sourceTrack);
+                    if (output.executeStep()) {
+                        Payload mode{{"id", options.newTrack}, {"mode", output.getColumn(0).getString()}};
+                        if (!output.getColumn(1).isNull())
+                            mode["ref"] = output.getColumn(1).getString();
+                        add(prefix, "routing.setTrackAudioOutputMode", std::move(mode));
+                    }
+                }
+            }
             if (options.muteOriginal) {
                 // Frozen and group output is not the sum of clips on the root track.
                 if (!options.copyMixerSettings || source.getColumn(0).getString() == "group" || source.getColumn(6).getInt() != 0) {
@@ -216,6 +307,7 @@ TrackBounce prepareBounceToNewTrack(Store &store, const TrackBounceOptions &opti
             }
             capture.commit();
         }
+        isolateTrack(store, control, options.sourceTrack, liveGroup);
         BounceOptions bounce;
         bounce.job = options.job;
         bounce.job.source = {options.sourceTrack,
@@ -259,8 +351,10 @@ TrackBounce prepareBounceSelection(Store &store, const TrackBounceOptions &setti
         const auto sample = [rate](std::int64_t time) {
             return static_cast<std::int64_t>(std::llround(static_cast<double>(time)*rate/1.e9));
         };
-        const auto begin = ns(range.begin), end = ns(range.end);
-        if (!std::isfinite(rate) || rate<8000 || rate>768000 || begin<0 || end<=begin || sample(begin)>=sample(end))
+        const auto begin = ns(range.begin);
+        auto end = ns(range.end);
+        if (!std::isfinite(rate) || rate<8000 || rate>768000 || begin<0 || end<=begin ||
+            (picked.empty() && sample(begin)>=sample(end)))
             throw std::runtime_error("invalid Bounce selection");
 
         struct Piece {
@@ -302,6 +396,10 @@ TrackBounce prepareBounceSelection(Store &store, const TrackBounceOptions &setti
             const auto start = clip.timeBase ? *clip.posNs : clock.nanos(*clip.posTicks);
             const auto last = clip.timeBase ? edit::addTime(start,*clip.lengthNs)
                                             : clock.nanos(edit::addTime(*clip.posTicks,*clip.lengthTicks));
+            // A whole clip pick carries its projected end tick. Recover the
+            // exact linear end without widening a user's time selection.
+            if (!selected.empty() && clip.timeBase && !range.end.base && last > end && clock.ticks(last) == range.end.value)
+                end = last;
             const bool left = sample(start)<sample(begin), right = sample(last)>sample(end);
             // Muting the cache also silences clips completely outside the selection.
             if (frozenSource && (left || right)) uncovered.insert(frozenSource);
@@ -314,6 +412,7 @@ TrackBounce prepareBounceSelection(Store &store, const TrackBounceOptions &setti
             pieces[source].push_back({clip.id,left ? begin : start,right ? end : last,clip.name,left,frozenSource});
         }
         if (pieces.empty()) throw std::runtime_error("no active clips to bounce");
+        isolateBounce(store, control, model, std::move(tracks), frozen.contains(group) ? 0 : group, omit);
         std::erase_if(model.tracks,[&](const auto &track) { return !pieces.contains(track.id); });
         for (const auto &track : model.tracks) {
             for (const auto &piece : pieces.at(track.id))
@@ -330,18 +429,6 @@ TrackBounce prepareBounceSelection(Store &store, const TrackBounceOptions &setti
                 const auto shown = control.shownNames.find(track.id);
                 throw std::runtime_error("Track \""+(shown == control.shownNames.end() ? track.name : shown->second)+
                                          "\" cannot be bounced because it has no audio output.");
-            }
-        }
-        // Isolate disjoint picks before processing effects so a skipped clip
-        // cannot feed a delay or compressor on the next selected one.
-        if (!omit.empty()) {
-            control.pinnedProject = render::PinnedProject::capture(store);
-            SQLite::Database copy(media::pathUtf8(control.pinnedProject->path()),SQLite::OPEN_READWRITE);
-            SQLite::Statement silence(copy,"UPDATE clips SET muted=1 WHERE id=?");
-            for (const auto id : omit) {
-                silence.bind(1,id);
-                silence.exec();
-                silence.reset();
             }
         }
         auto data = std::make_shared<TrackBounce::Data>();
@@ -498,7 +585,16 @@ TrackBounce prepareBounceInPlace(Store &store, const InPlaceBounceOptions &optio
             SQLite::Statement incoming(store.db(), "SELECT 1 FROM routing WHERE dst_kind='track' AND "
                                                    "dst_id=? AND kind IN ('main','send') LIMIT 1");
             incoming.bind(1, options.sourceTrack);
-            if (incoming.executeStep())
+            // A plug-in output heard on Monitor In reaches the render. Kept
+            // live beside the baked clip, it would play twice.
+            bool monitoredInput = false;
+            if (store.db().tableExists("track_inputs")) {
+                SQLite::Statement input(store.db(), "SELECT 1 FROM track_inputs i JOIN tracks t ON t.id=i.track_id "
+                                                    "WHERE i.track_id=? AND i.tap='plugin_output' AND t.monitor_mode=1");
+                input.bind(1, options.sourceTrack);
+                monitoredInput = input.executeStep();
+            }
+            if (incoming.executeStep() || monitoredInput)
                 throw std::runtime_error("Bounce in Place cannot retain live incoming audio while replacing "
                                          "its baked mix; use Bounce to New Track");
             edit::TimeMap time(store.db());
@@ -520,27 +616,88 @@ TrackBounce prepareBounceInPlace(Store &store, const InPlaceBounceOptions &optio
                         "Bounce in Place range must include every clip and the requested tail; use the "
                         "range-bounce producer for material edits");
             }
-            SQLite::Statement devices(store.db(),
-                                      "SELECT d.id,d.enabled FROM devices d JOIN device_chains c ON c.id=d.chain_id "
-                                      "WHERE c.track_id=? ORDER BY c.ord,c.id,d.ord,d.id");
+            bool bakesAudioProcessing = false;
+            SQLite::Statement devices(
+                store.db(),
+                "WITH RECURSIVE instruments(id) AS ("
+                " SELECT d.id FROM devices d LEFT JOIN plugin_refs r ON r.id=d.plugin_ref_id"
+                " WHERE d.rack_kind IN ('instrument','drum') OR r.subtype='instrument'"
+                " UNION"
+                " SELECT p.id FROM instruments i JOIN devices d ON d.id=i.id"
+                " JOIN device_chains c ON c.id=d.chain_id"
+                " JOIN devices p ON p.id=c.parent_device_id"
+                " WHERE p.is_rack=1 AND p.rack_kind IS NULL) "
+                "SELECT d.id,d.enabled,"
+                "CASE WHEN i.id IS NOT NULL THEN 'instrument' ELSE COALESCE(NULLIF(p.subtype,''),d.rack_kind,'') END "
+                "FROM devices d JOIN device_chains c ON c.id=d.chain_id "
+                "LEFT JOIN plugin_refs p ON p.id=d.plugin_ref_id "
+                "LEFT JOIN instruments i ON i.id=d.id "
+                "WHERE c.track_id=? ORDER BY c.ord,c.id,d.ord,d.id");
+            SQLite::Statement activator(store.db(),
+                "SELECT a.id,d.clip_id FROM automation_lanes a JOIN automation_data d ON d.lane_id=a.id "
+                "WHERE a.owner_kind='device' AND a.owner_id=? AND a.enabled=1 AND a.param_ref=? "
+                "AND a.value_domain='enum' ORDER BY a.id");
             devices.bind(1, options.sourceTrack);
             while (devices.executeStep()) {
                 const auto id = devices.getColumn(0).getInt64();
+                const bool enabled = devices.getColumn(1).getInt() != 0;
+                const auto subtype = devices.getColumn(2).getString();
+                if (subtype != "instrument" && subtype != "drum" && subtype != "midi_effect") {
+                    bakesAudioProcessing |= enabled;
+                    // The activator is stepped and overrides manual bypass. A parked
+                    // insert must stay off even where its automation would turn it on.
+                    activator.bind(1, id);
+                    activator.bind(2, std::string(kDeviceActivatorParamRef));
+                    std::set<std::int64_t> active;
+                    while (activator.executeStep()) {
+                        const auto lane = activator.getColumn(0).getInt64();
+                        if (active.contains(lane)) continue;
+                        std::optional<std::int64_t> clip;
+                        if (!activator.getColumn(1).isNull()) clip = activator.getColumn(1).getInt64();
+                        const auto bytes = store.getAutomationData(lane, clip);
+                        if (!bytes) throw std::runtime_error("Cannot read Device Activator automation");
+                        const StreamReader<AutomationPoint> points(*bytes, FourCC::Automation);
+                        if (!points.ok()) throw std::runtime_error("Invalid Device Activator automation");
+                        for (std::uint32_t i = 0; i < points.count(); ++i)
+                            if (const auto point = points.at(i); point && point->value >= 0.5) {
+                                active.insert(lane);
+                                break;
+                            }
+                    }
+                    activator.reset();
+                    bakesAudioProcessing |= !active.empty();
+                    if (!options.replaceDevices)
+                        for (const auto lane : active)
+                            add(devicesAfterBounce, "automation.setLaneEnabled", {{"id", lane}, {"value", false}});
+                }
                 if (options.replaceDevices)
                     add(devicesAfterBounce, "device.remove", {{"id", id}});
-                else if (devices.getColumn(1).getInt() != 0)
+                else if (enabled)
                     add(devicesAfterBounce, "device.setEnabled", {{"id", id}, {"enabled", false}});
             }
             SQLite::Statement gain(store.db(), "SELECT input_gain_db FROM mixer_strip WHERE track_id=?");
             gain.bind(1, options.sourceTrack);
-            if (gain.executeStep() && gain.getColumn(0).getDouble() != 0)
+            if (gain.executeStep() && gain.getColumn(0).getDouble() != 0) {
+                bakesAudioProcessing = true;
                 add(devicesAfterBounce, "mixer.setInputGain", {{"id", options.sourceTrack}, {"db", 0.0}});
+            }
+            {
+                const auto plan = engine::planGraph(rows::readModel(store));
+                if (bakesAudioProcessing && hasPreFxListener(plan, options.sourceTrack, options.replaceDevices))
+                    throw std::runtime_error(
+                        "Bounce in Place would change a Pre FX send, sidechain or Audio From. Change its tap first.");
+                // The instrument goes even with no insert to bake.
+                if (hasPluginOutputListener(plan, options.sourceTrack))
+                    throw std::runtime_error("Bounce in Place would silence an Audio From that hears this track's "
+                                             "plug-in output. Change that Audio From first.");
+            }
             if (track.getColumn(4).getInt() != 0)
                 add(devicesAfterBounce, "track.setArm", {{"id", options.sourceTrack}, {"armed", false}});
             add(devicesAfterBounce, "session.clearTrackArmOverrides",
                 {{"id", options.sourceTrack}, {"armed", false}});
             capture.commit();
         }
+        isolateTrack(store, control, options.sourceTrack, false);
         BounceOptions bounce;
         bounce.job = options.job;
         bounce.job.source = {options.sourceTrack, engine::OfflineTap::PreFader};

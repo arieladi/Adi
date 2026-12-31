@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/freeze_commands.hpp"
 #include "adi/audio/io_audit.hpp"
+#include "adi/bounce_routing.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/edit_rows.hpp"
 #include "adi/edit_time.hpp"
@@ -254,6 +255,10 @@ CommitResult commitFreeze(Store &store, FreezeEdit &prepared, std::uint64_t gene
     options.beforeCommit = [&](SQLite::Database &db, std::int64_t txn, std::string &error) {
         if (previous && !previous(db, txn, error))
             return false;
+        if (store.projectFileMoved()) {
+            error = kProjectMoved;
+            return false;
+        }
         for (std::size_t i = 0; i < files->files.size(); ++i) {
             if (files->capture.cancelled()) {
                 error = "freeze publication cancelled";
@@ -418,12 +423,18 @@ CommitResult flatten(Store &store, std::int64_t track, std::int64_t clip, Actor 
         if (duration >= static_cast<long double>(std::numeric_limits<std::int64_t>::max()))
             throw std::runtime_error("Frozen duration exceeds the supported timeline range");
         const auto mediaRow = media::mediaRow(store.db(), mediaId);
-        if (cache.at("pre_media_id") != mediaId) {
+        {
             const auto plan = engine::planGraph(rows::readModel(store));
-            if (std::ranges::any_of(plan.edges, [&](const auto &edge) {
-                    return edge.tap == engine::Tap::PreFx && plan.nodes[edge.from].trackId == track;
-                }))
-                throw std::runtime_error("Flatten would change a Pre FX send or sidechain. Change its tap first.");
+            // One rule with Bounce in Place: a Pre FX send, sidechain or Audio
+            // From hears the dry track. A key on a device that goes with the
+            // chain goes with it.
+            if (cache.at("pre_media_id") != mediaId && hasPreFxListener(plan, track, true))
+                throw std::runtime_error(
+                    "Flatten would change a Pre FX send, sidechain or Audio From. Change its tap first.");
+            // Flatten removes every device, the instrument too.
+            if (hasPluginOutputListener(plan, track))
+                throw std::runtime_error("Flatten would silence an Audio From that hears this track's plug-in "
+                                         "output. Change that Audio From first.");
         }
         if (edit::row(store.db(), "clips", clip))
             throw std::runtime_error("Flatten clip ID is already in use");
