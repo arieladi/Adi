@@ -44,6 +44,7 @@
 #include <chrono>
 #include <filesystem>
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <span>
@@ -1606,6 +1607,8 @@ juce::StringArray launchArguments(const juce::String &commandLine);
 // WTS-01: a test launch (--smoke-output, --control-test): an instance of its own, never the running
 // copy's, which keeps its window out of the foreground and reports to stderr.
 bool isTestLaunch(const juce::String &commandLine);
+juce::File forwardedLaunch(const juce::String &commandLine, const juce::File &directory,
+                           std::initializer_list<juce::Component::SafePointer<juce::Component>> windows);
 // SC-664: JUCE's native window backends. A headless peer may offer none.
 int windowRenderer(const juce::StringArray &engines, bool accelerated);
 // SC-100, ADR-0258 d7: with files.projectsFolder unset, projects live where the user can see them,

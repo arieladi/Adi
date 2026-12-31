@@ -10086,6 +10086,31 @@ bool isTestLaunch(const juce::String &commandLine) {
             return true;
     return false;
 }
+juce::File forwardedLaunch(const juce::String &commandLine, const juce::File &directory,
+                           std::initializer_list<juce::Component::SafePointer<juce::Component>> windows) {
+    if (isTestLaunch(commandLine))
+        return {};
+    // Raising one window can dismiss another. Check each safe pointer at use,
+    // with the current modal last so it remains above the windows it blocks.
+    for (const auto &safe : windows) {
+        auto *window = safe.getComponent();
+        if (!window)
+            continue;
+        auto *doc = dynamic_cast<juce::DocumentWindow *>(window);
+        if (doc && doc->isMinimised())
+            doc->setMinimised(false);
+        if (safe && safe->isVisible())
+            safe->toFront(true);
+    }
+    for (const auto &argument : launchArguments(commandLine))
+        if (!argument.startsWithChar('-')) {
+            const auto file = directory.getChildFile(argument);
+            if (file.existsAsFile())
+                return file;
+            break;
+        }
+    return {};
+}
 int windowRenderer(const juce::StringArray &engines, bool accelerated) {
     if (accelerated)
         for (const auto *name : {"Direct2D", "CoreGraphics Renderer"})

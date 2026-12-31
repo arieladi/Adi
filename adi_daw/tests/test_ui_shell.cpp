@@ -58867,6 +58867,40 @@ void launchIsolation(AppCommands &commands) {
     window.quiet = true;
     window.setVisible(true);
     check(window.isVisible() && !window.hasKeyboardFocus(true), "a quiet window shows and takes no focus");
+    {
+        const juce::File folder(juce::String::fromUTF8(media::pathUtf8(temp.path()).c_str()));
+        UiPeerRoot peer;
+        peer.setSize(600, 400);
+        peer.setVisible(true);
+        peer.addToDesktop(0);
+        juce::Component song, settings, hidden, modal, cover;
+        for (auto *child : {&song, &settings, &hidden, &modal, &cover}) {
+            peer.addChildComponent(child);
+            child->setBounds(0, 0, 120, 80);
+        }
+        const auto above = [&](juce::Component &top, juce::Component &other) {
+            return peer.getIndexOfChildComponent(&top) > peer.getIndexOfChildComponent(&other);
+        };
+        song.setVisible(true);
+        cover.setVisible(true);
+        const auto forward = [&](const juce::String &line) {
+            return forwardedLaunch(line, folder, {&song, &settings, nullptr, &hidden, &modal});
+        };
+        for (const auto &line : juce::StringArray{"", "--no-audio", "missing.adi"}) {
+            cover.toFront(false);
+            check(forward(line) == juce::File{} && above(song, cover) && !hidden.isVisible(),
+                  "SC-927: a second ordinary launch with no song raises the existing song only");
+        }
+        settings.setVisible(true);
+        modal.setVisible(true);
+        cover.toFront(false);
+        check(forward("quiet.adi --smoke-output out.png") == juce::File{} && above(cover, modal) && above(cover, song),
+              "SC-927: test launches neither raise windows nor open a project");
+        check(forward("quiet.adi") == folder.getChildFile("quiet.adi") && above(modal, settings) &&
+                  above(settings, song) && above(song, cover) && !hidden.isVisible(),
+              "SC-927: opening a song on second launch brings a shown modal above Settings and the song");
+        peer.removeFromDesktop();
+    }
     commands.detach(window.root());
     window.setVisible(false);
     document->release();

@@ -2267,14 +2267,14 @@ class AdiApplication final : public juce::JUCEApplication,
         }), true);
     }
 
-    void openProject(const juce::File &file, bool create) {
+    void openProject(const juce::File &file, bool create, bool alreadyRaised = false) {
         if (pluginStateQuit_.pending())
             return;
         if (document_ && !quitAfterExport_ && !projectSave_ && !projectOpen_ && !installingDocument_ &&
             ProjectDocument::isAlreadyOpen(document_->store().path(), document_->store().readOnly(),
                                            projectPlugins_.holdOff->scope != PluginHoldOff::Scope::None,
                                            pathFromUtf8(file.getFullPathName().toStdString()), create)) {
-            if (window_ && !testLaunch()) {
+            if (window_ && !alreadyRaised && !testLaunch()) {
                 if (window_->isMinimised())
                     window_->setMinimised(false);
                 window_->toFront(true);
@@ -2623,15 +2623,15 @@ class AdiApplication final : public juce::JUCEApplication,
     }
     void anotherInstanceStarted(const juce::String &commandLine) override {
         // A test launch runs on its own (WTS-01); should one reach here, it opens nothing.
-        if (isTestLaunch(commandLine))
+        if (testLaunch())
             return;
-        for (const auto &argument : launchArguments(commandLine))
-            if (!argument.startsWithChar('-')) {
-                const auto file = juce::File::getCurrentWorkingDirectory().getChildFile(argument);
-                if (file.existsAsFile())
-                    openProject(file, false);
-                return;
-            }
+        const auto project = forwardedLaunch(commandLine, juce::File::getCurrentWorkingDirectory(),
+            {window_.get(), settingsWindow_.get(), openProgress_.get(), saveProgress_.get(), exportWindow_.get(),
+             recordingRecoveryPrompt_.getComponent(), startupPrompt_.getComponent(), backupPrompt_.getComponent(),
+             exportStopPrompt_.getComponent(), snapshotPrompt_.getComponent(), presetPrompt_.getComponent(),
+             juce::Component::getCurrentlyModalComponent()});
+        if (project != juce::File{})
+            openProject(project, false, true);
     }
 
   private:
