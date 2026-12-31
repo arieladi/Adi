@@ -243,6 +243,7 @@ void Sampler::playLayer(const engine::NodeIo &io, OneShot &engine, const Zone &z
         events.push(e);
     }
     double select = initial[params_.size() - 1], selectMod = modulation_[params_.size() - 1];
+    const engine::Event *lostData = nullptr;
     bool notes = false;  // a note-on this layer takes this block
     for (const auto &input : io.events) {
         auto e = input;
@@ -280,6 +281,9 @@ void Sampler::playLayer(const engine::NodeIo &io, OneShot &engine, const Zone &z
         // If a release cannot fit, discard this layer's segment and queued
         // onsets together so none of those onsets can get stuck.
         if (!events.push(e)) {
+            if (!lostData && mpeAllowed_ && e.type == engine::EventType::Controller &&
+                e.paramId == 6 && (e.channel == 0 || e.channel == 15))
+                lostData = &input;
             if (e.type == engine::EventType::NoteOff ||
                 (e.type == engine::EventType::Controller &&
                  ((e.paramId == 64 && e.value < .5) || e.paramId == 120 || e.paramId == 123))) {
@@ -288,6 +292,22 @@ void Sampler::playLayer(const engine::NodeIo &io, OneShot &engine, const Zone &z
             }
         } else if (e.type == engine::EventType::NoteOn) {
             notes = true;  // a velocity-0 note-on still reaches the engine
+        }
+    }
+    if (lostData) {
+        // CC6 also sets unrelated parameters. Only replay the controller
+        // history on overflow, including dropped RPN selectors in this block.
+        auto state = midiChannels_;
+        for (const auto &e : io.events) {
+            if (e.type != engine::EventType::Controller || (e.channel != 0 && e.channel != 15))
+                continue;
+            const auto &master = state[e.channel];
+            if (&e >= lostData && e.paramId == 6 && std::isfinite(e.value) &&
+                master.rpnMsb == 0 && master.rpnLsb == 6) {
+                engine.resetVoices();
+                return;
+            }
+            OneShot::rememberMidiControl(state, e);
         }
     }
     float *channels[]{scratch_.data(), scratch_.data() + maxFrames_};

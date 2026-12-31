@@ -2462,6 +2462,26 @@ void instrumentMpeMasterControls(DeviceInstance& source,const std::filesystem::p
                   blocked->setMpeOutputZone(MpeOutputZone{}) &&
                   blocked->mpeOutputZone()==MpeOutputZone{},
               "OneShot mpeOutputZone() round-trips default and custom zones");
+        // Switching to Plain or shrinking mpeOutputZone while a member voice is master-sustained releases it.
+        for(const bool toPlain:{true,false}) {
+            auto live=load("org.adidaw.builtin.oneshot");
+            check(configureShot(*live) && live->setExpressionRoute(RouteChoice::MpeMidi) &&
+                      live->setMpeOutputZone(MpeOutputZone{false,7}),
+                  "configure OneShot with explicit MPE zone before live route/zone change");
+            const std::array<Event,3> hold{{{0,EventType::NoteOn,2,60,67,0,1},
+                                            {4,EventType::Controller,0,0,0,64,1},
+                                            {8,EventType::NoteOff,2,60,67,0,0}}};
+            io.events={hold.data(),static_cast<std::int32_t>(hold.size())};
+            live->process(io);
+            check(peak(57,64)>.05,"member ch 2 stays sustained by master ch 0 before zone change");
+            if(toPlain) check(live->setExpressionRoute(RouteChoice::Plain),"switch OneShot to Plain route");
+            else check(live->setMpeOutputZone(MpeOutputZone{false,1}),"shrink OneShot MPE zone to 1 member");
+            io.events={};
+            live->process(io);
+            check(peak(57,64)==0,
+                  toPlain ? "switching OneShot to Plain releases master-sustained member voice"
+                          : "shrinking OneShot MPE zone releases removed master-sustained member voice");
+        }
         auto delay=load("org.adidaw.builtin.delay");
         check(!delay->mpeOutputZone().has_value() && !delay->setMpeOutputZone(MpeOutputZone{true,7}),
               "non-typed-MIDI built-ins return nullopt from mpeOutputZone()");

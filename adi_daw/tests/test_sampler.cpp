@@ -195,6 +195,44 @@ void midiControllers() {
         check(std::all_of(l.begin(), l.end(), [](float v) { return v == 0.f; }),
               "Sampler retires sounding voices when an all-off event cannot fit");
     }
+    // A full layer queue must also not orphan a master-sustained voice when an MCM zone shrink arrives.
+    {
+        const auto capacity = std::max(S::kEventCapacity,
+            static_cast<std::size_t>(engine::Graph::deriveEventCapacity(48000, 64, 32)));
+        const engine::Event sustain[]{
+            {0, cc, 0, 0, 0, 101, 0},
+            {0, cc, 0, 0, 0, 100, 6. / 127.},
+            {0, cc, 0, 0, 0, 6, 7. / 127.},
+            {0, engine::EventType::NoteOn, 2, 60, 2, 0, 1},
+            {4, cc, 0, 0, 0, 64, 1},
+            {8, engine::EventType::NoteOff, 2, 60, 2, 0, 0},
+        };
+        SlotArray slots{};
+        slots[2] = {prepared.get(), 1};
+        std::array<float, 64> l{}, r{};
+        float *out[]{l.data(), r.data()};
+        engine::NodeIo io{};
+        io.out = out;
+        io.channels = 2;
+        io.frames = 64;
+        io.events = {sustain, 6};
+        d.processSlots(io, slots);
+        check(l.back() > 0.f, "Sampler member ch 2 is sustained by MCM master ch 0 before queue overflow");
+        std::vector<engine::Event> full(capacity + 2, {0, cc, 3, 0, 0, 1, 0});
+        // Data Entry for a different RPN cannot release any note.
+        full.front() = {0, cc, 0, 0, 0, 100, 0};
+        full.back() = {0, cc, 0, 0, 0, 6, 0};
+        io.events = {full.data(), static_cast<std::int32_t>(full.size())};
+        d.processSlots(io, slots);
+        check(l.back() > 0.f, "Sampler ignores overflow of unrelated Data Entry");
+        full[full.size() - 2] = {0, cc, 0, 0, 0, 100, 6. / 127.};
+        io.events = {full.data(), static_cast<std::int32_t>(full.size())};
+        d.processSlots(io, slots);
+        io.events = {};
+        d.processSlots(io, slots);
+        check(std::all_of(l.begin(), l.end(), [](float v) { return v == 0.f; }),
+              "Sampler retires master-sustained voices when an MCM zone disable overflows the layer queue");
+    }
 }
 void slotMode() {
     using S = device::Sampler;

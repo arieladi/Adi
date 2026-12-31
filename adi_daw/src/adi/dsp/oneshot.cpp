@@ -608,8 +608,11 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
     // order, and the block is silence (a voice's filter is its own, so an
     // idle OneShot has no tail). The Sampler runs 32 of these a block.
     bool sounding = false;
-    for (const auto &v : voices_)
+    for (auto &v : voices_) {
+        if (v.active && v.sustained && !channelSustained(v.channel))
+            releaseVoice(v, p);
         sounding = sounding || v.active;
+    }
     bool noteComing = false;
     if (s)
         for (int k = 0; k < io.events.count; ++k)
