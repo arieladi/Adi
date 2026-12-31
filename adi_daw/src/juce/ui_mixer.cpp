@@ -2642,9 +2642,9 @@ std::unique_ptr<juce::Slider> MixerStrip::makeSend(std::size_t index) {
     // the mouse lets go (its row and id come with the commit).
     knob->onDragStart = [this, index, control = knob.get()] {
         dragging_ = true;
-        cancelled_ = false;
         if (control->isDiscreteEdit())
             return;
+        cancelled_ = false;
         focusIfShowing(*this);
         const auto current = panel_.root.current();
         if (current && index < returns_.size())
@@ -2747,7 +2747,7 @@ bool MixerStrip::keyPressed(const juce::KeyPress &key) {
                     stopped = true;
         if (stopped)
             cancelled_ = false;
-        else if (wasLive)
+        if (wasLive && !stopped)
             cancelled_ = true;
         if (wasLive && alive)
             frame(true);

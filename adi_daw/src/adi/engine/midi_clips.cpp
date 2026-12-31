@@ -160,8 +160,8 @@ public:
     std::int64_t launchTrack = 0;
     std::uint16_t pitchChase = 0;
     std::atomic<const std::span<const std::int64_t>*> recordingTracks{nullptr};
-    static_assert(std::atomic<const std::span<const std::int64_t>*>::is_always_lock_free);
     [[nodiscard]] bool mutedForRecording() const noexcept {
+        static_assert(std::atomic<const std::span<const std::int64_t>*>::is_always_lock_free);
         const auto* tracks = recordingTracks.load(std::memory_order_acquire);
         if (!tracks || tracks->empty())
             return false;
@@ -1475,8 +1475,10 @@ std::uint64_t MidiClips::droppedControllers() const noexcept {
 }
 void MidiClips::muteWhileRecording(std::int64_t track,
                                    const std::span<const std::int64_t>& recordingTracks) noexcept {
-    if (const auto found = impl_->tracks.find(track); found != impl_->tracks.end())
-        found->second->recordingTracks.store(&recordingTracks, std::memory_order_release);
+    if (const auto found = impl_->tracks.find(track); found != impl_->tracks.end()) {
+        if (found->second->recordingTracks.load(std::memory_order_relaxed) != &recordingTracks)
+            found->second->recordingTracks.store(&recordingTracks, std::memory_order_release);
+    }
 }
 std::vector<Node*> MidiClips::sourcesFor(std::int64_t id){const auto i=impl_->tracks.find(id);return i==impl_->tracks.end()?std::vector<Node*>{}:std::vector<Node*>{i->second.get()};}
 std::shared_ptr<std::uint16_t> MidiClips::pitchChaseFor(std::int64_t track) const noexcept {

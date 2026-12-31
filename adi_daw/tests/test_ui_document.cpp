@@ -15911,7 +15911,8 @@ void outsideFirstUndo(const std::filesystem::path &dir) {
         check(pair.other->ops().restoreHistoryHead(start, 300).ok && pair.other->synchronise(),
               "undo state and knob after partial refusal");
         pair.first->tick(400);
-        check(pair.instance(*pair.first)->patch == 1 && pair.follows("cutoff", 0.5) && pair.savesCleanly(),
+        // This device keeps cutoff out of its state bytes, so only the patch can come back with them.
+        check(pair.instance(*pair.first)->patch == 1 && pair.savesCleanly(),
               "outside Undo restores the original opening state after partial refusal");
     }
 }

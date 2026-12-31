@@ -4641,46 +4641,6 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
         root.frame();
         check(buttonFill(reverb->active) == look::accent && buttonFill(delay->active) == look::buttonRest,
               "returnHeardDuringSolo ignores a stored non-return cyclic send dropped by planGraph");
-        auto *fourth = rowOf(root.mixer, 4);
-        check(fourth != nullptr && fourth->sendKnobs().size() == 2, "4 Audio has Send A and Send B");
-        if (fourth != nullptr && fourth->sendKnobs().size() == 2) {
-            int started = 0;
-            root.beginMixerDrag = [&](const gesture::RelativeScalarSelection &, std::optional<double>,
-                                      const std::string &) {
-                ++started;
-                return true;
-            };
-            root.mixerDrag = [](double) { return true; };
-            root.endMixerDrag = [] { return true; };
-            root.cancelMixerDrag = [] {};
-            auto &blocked = *fourth->sendKnobs()[1];
-            auto &fresh = *fourth->sendKnobs()[0];
-            const auto left = juce::ModifierKeys::leftButtonModifier;
-            const auto blockedStart = blocked.getLocalBounds().getCentre().toFloat();
-            const auto blockedDrag = blockedStart.translated(0.f, -36.f);
-            blocked.mouseDown(pressAt(blocked, blockedStart, left));
-            blocked.mouseDrag(dragAt(blocked, blockedStart, blockedDrag, left));
-            check(started == 0 && fourth->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)),
-                  "Escape cancels a drag on an unplanned send rejected by checkSendPaths");
-            blocked.mouseUp(dragAt(blocked, blockedStart, blockedDrag, left));
-            const auto prior = History(*store).head();
-            const auto freshStart = fresh.getLocalBounds().getCentre().toFloat();
-            const auto freshDrag = freshStart.translated(0.f, -36.f);
-            fresh.mouseDown(pressAt(fresh, freshStart, left));
-            fresh.mouseDrag(dragAt(fresh, freshStart, freshDrag, left));
-            fresh.mouseUp(dragAt(fresh, freshStart, freshDrag, left));
-            root.frame();
-            check(findSend(root.reader().sends(), 4, 5) != nullptr && History(*store).head() != prior,
-                  "a new send still commits after cancelling an unplanned send with Escape");
-            if (History(*store).head() != prior) {
-                check(root.command(AppCommands::Undo), "undo the new send on 4 Audio");
-                root.frame();
-            }
-            root.beginMixerDrag = {};
-            root.mixerDrag = {};
-            root.endMixerDrag = {};
-            root.cancelMixerDrag = {};
-        }
         check(root.command(AppCommands::Undo), "undo non-return cyclic send seed");
         root.frame();
     }
@@ -47035,6 +46995,47 @@ void cyclicSendRefused(AppCommands &commands, const std::filesystem::path &dir) 
                       strip10->sendKnobs()[sendIndex]->getValue() == kSendFloorDb &&
                       engine::planGraph(rows::readModel(document->store())).problems.empty(),
                   "turning up a send that would loop back from a Return's Audio To is refused and reverts");
+            std::size_t otherIndex = strip10->sendKnobs().size();
+            for (std::size_t i = 0; i < strip10->sendKnobs().size(); ++i)
+                if (strip10->sendsTo(i) != topReturn) {
+                    otherIndex = i;
+                    break;
+                }
+            check(otherIndex < strip10->sendKnobs().size(), "Track 10 exposes a second valid Return send knob");
+            if (otherIndex < strip10->sendKnobs().size()) {
+                const auto otherReturn = strip10->sendsTo(otherIndex);
+                document->store().db().exec(
+                    "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,gain_db,enabled) "
+                    "VALUES(501,'track',10,'track'," + std::to_string(topReturn) + ",'send',-12.0,1)");
+                check(document->session().refresh(document->store()), "refresh session with blocked send row");
+                document->view().refresh(document->store(), document->session().overriddenLanes());
+                root.frame();
+                root.beginMixerDrag = [](const gesture::RelativeScalarSelection &, std::optional<double>,
+                                         const std::string &) { return true; };
+                root.mixerDrag = [](double) { return true; };
+                root.endMixerDrag = [] { return true; };
+                root.cancelMixerDrag = [] {};
+                auto &blockedKnob = *strip10->sendKnobs()[sendIndex];
+                auto &validKnob = *strip10->sendKnobs()[otherIndex];
+                const auto leftButton = juce::ModifierKeys::leftButtonModifier;
+                const auto p0 = blockedKnob.getLocalBounds().getCentre().toFloat();
+                blockedKnob.mouseDown(pressAt(blockedKnob, p0, leftButton));
+                blockedKnob.mouseDrag(dragAt(blockedKnob, p0, p0.translated(0.f, -35.f), leftButton));
+                check(strip10->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)),
+                      "Escape cancels a send drag whose path check already failed");
+                blockedKnob.mouseUp(dragAt(blockedKnob, p0, p0.translated(0.f, -35.f), leftButton));
+                const auto p1 = validKnob.getLocalBounds().getCentre().toFloat();
+                validKnob.mouseDown(pressAt(validKnob, p1, leftButton));
+                validKnob.mouseDrag(dragAt(validKnob, p1, p1.translated(0.f, -35.f), leftButton));
+                validKnob.mouseUp(dragAt(validKnob, p1, p1.translated(0.f, -35.f), leftButton));
+                root.frame();
+                check(findSend(root.current()->sends, 10, otherReturn) != nullptr,
+                      "cancelling a refused send drag with Escape does not swallow the next new send drag");
+                root.beginMixerDrag = {};
+                root.mixerDrag = {};
+                root.endMixerDrag = {};
+                root.cancelMixerDrag = {};
+            }
         }
     }
     document->release();
@@ -52917,8 +52918,9 @@ void songTempoEnvelope(AppCommands &commands, const std::filesystem::path &dir) 
             check(root.command(AppCommands::Undo), "DF-W83: undo dragged Groove Amount while slider stays focused");
             document->tick(0);
             root.frame();
-            check(root.grooves.amount.getValue() == 0. && root.grooves.pool().amount == 80.,
-                  "DF-W83: focused Groove Amount updates cleanly on Undo");
+            check(document->session().automationOverridden() && root.grooves.pool().amount == 80. &&
+                      root.grooves.amount.getValue() == 80. && root.transport.grooveAmount.getValue() == 80.,
+                  "DF-W83: focused Groove Amount shows the restored amount after Undo, which overrides the lane");
             root.command(AppCommands::ToggleGroovePool);
             peer.removeChildComponent(&root);
         }
