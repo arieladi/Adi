@@ -2370,6 +2370,9 @@ bool ProjectDocument::capturePluginState(std::optional<std::int64_t> deviceId) {
         return false;
     return capturePluginStateImpl(deviceId, !deviceId);
 }
+bool ProjectDocument::keepUnnamedInPlace() {
+    return capturePluginState();
+}
 bool ProjectDocument::beginPluginEditorState(std::int64_t deviceId) {
     if (refuseDuringExport()) return false;
     return capturePluginStateImpl(deviceId, false, nullptr, engine::ParamOps::EditorCapture::Open);

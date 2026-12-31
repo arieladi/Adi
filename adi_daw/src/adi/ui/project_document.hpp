@@ -186,6 +186,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     // Save, Export and Quit keep stored state for an unreadable plug-in and
     // mark it stale. A hard storage failure is reported separately in error().
     bool capturePluginState(std::optional<std::int64_t> deviceId = {});
+    bool keepUnnamedInPlace();
     bool beginPluginEditorState(std::int64_t deviceId);
     bool endPluginEditorState(std::int64_t deviceId);
     void abandonPluginEditorState(std::int64_t deviceId) noexcept;

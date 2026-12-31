@@ -4542,7 +4542,7 @@ class AdiApplication final : public juce::JUCEApplication,
     // its folder and its media, and stops being unnamed, so closing it no longer discards it or
     // removes its folder. Plug-in states are written into the file as a save does.
     void keepUnnamedProjectInPlace(const juce::File &file) {
-        if (!document_->capturePluginState()) {
+        if (!document_->keepUnnamedInPlace()) {
             root_->say(document_->error());
             return;
         }

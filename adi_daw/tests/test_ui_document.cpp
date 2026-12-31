@@ -16193,19 +16193,79 @@ void midiRecoveryAfterMove() {
     doc->release();
 #endif
 }
+void siblingPendingTakeProtectsUnnamedSource(const std::filesystem::path &dir, const std::filesystem::path &exe) {
+    namespace fs = std::filesystem;
+    std::string error;
+    const auto project = dir / "sibling-pending" / "Untitled" / "Untitled.adi";
+    fs::create_directories(project.parent_path());
+    const auto work1 = dir / "sibling-pending-work1";
+    const auto work2 = dir / "sibling-pending-work2";
+    const auto child1 = scan::runProcess(exe, {"--crash-midi-take", "new-midi",
+                                               media::pathUtf8(project), media::pathUtf8(work1)});
+    const auto child2 = scan::runProcess(exe, {"--crash-midi-take", "midi-linear",
+                                               media::pathUtf8(project), media::pathUtf8(work2)});
+    check(child1.status == scan::ProcessStatus::Exited && child1.exitCode == 37 &&
+              child2.status == scan::ProcessStatus::Exited && child2.exitCode == 37,
+          "two interrupted takes crashed on the same unnamed song");
+    if (child1.exitCode != 37 || child2.exitCode != 37)
+        return;
+    const auto findIn = [](const fs::path &folder) -> std::optional<engine::recording_recovery::LaunchTake> {
+        const auto root = fs::canonical(folder);
+        for (const auto &take : recording::discoverInterrupted()) {
+            std::error_code ec;
+            if (fs::canonical(take.directory.parent_path(), ec) == root && !ec)
+                return take;
+        }
+        return std::nullopt;
+    };
+    const auto take1 = findIn(work1);
+    const auto take2 = findIn(work2);
+    check(take1 && take2, "launch discovery finds both interrupted takes for the same unnamed song");
+    if (!take1 || !take2)
+        return;
+    check(!take1->untitledSource && !take2->untitledSource,
+          "launch discovery clears untitledSource while another take is still pending for the same song");
+    auto doc = ui::ProjectDocument::open(project, false, {}, error);
+    check(doc && !doc->untitledAtOpen(false, &*take1),
+          "reopening for the first of two pending takes does not restore first Save");
+    if (!doc)
+        return;
+    check(doc->startTakeRecovery(*take1) && doc->settleRecording(),
+          "recovering the first pending take succeeds");
+    const auto named = dir / "sibling-pending-saved" / "Saved.adi";
+    fs::create_directories(named.parent_path());
+    check(doc->saveAs(named, true), "saving after the first take writes the new file");
+    doc.reset();
+    check(fs::is_regular_file(project) && findIn(work2).has_value(),
+          "the original unnamed song stays on disk so the second pending take stays recoverable");
+    auto retry = ui::ProjectDocument::open(project, false, {}, error);
+    check(retry && retry->startTakeRecovery(*take2) && retry->settleRecording(),
+          "the second pending take recovers against the preserved unnamed song");
+    const auto second = retry ? retry->takeLanded() : std::nullopt;
+    check(second && second->ok, "the second pending take lands cleanly");
+    engine::recording_recovery::forgetLaunchTake(take2->recordingId);
+}
 int crashMidiTakeChild(std::string_view mode, const std::filesystem::path &project,
                        const std::filesystem::path &workFolder) {
     std::string error;
-    const bool create = mode == "new-midi" || mode == "new-mixed";
+    const bool keepInPlace = mode == "new-midi-keep-in-place";
+    const bool create = mode == "new-midi" || mode == "new-mixed" || keepInPlace;
+    const bool staleUntitled = mode == "reopened-midi";
     auto doc = ui::ProjectDocument::open(project, create, {}, error);
     if (!doc) {
         std::fprintf(stderr, "crashMidiTakeChild open failed: %s\n", error.c_str());
         return 2;
     }
     doc->enableRecordingRecovery();
-    const auto unnamed = doc->untitledAtOpen(create, nullptr);
+    auto unnamed = doc->untitledAtOpen(create, nullptr);
     if (unnamed.has_value() != create)
         return 9;
+    if (staleUntitled) {
+        std::error_code idError;
+        unnamed = media::readFileIdentity(project, idError);
+        if (!unnamed)
+            return 10;
+    }
     const bool mixed = mode == "mixed-linear" || mode == "new-mixed";
     const bool liveReference = mode == "midi-loop-live";
     const bool quantized = liveReference || mode == "midi-loop-quantized";
@@ -16335,8 +16395,184 @@ int crashMidiTakeChild(std::string_view mode, const std::filesystem::path &proje
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
     }
+    if (keepInPlace && !doc->keepUnnamedInPlace()) {
+        std::fprintf(stderr, "crashMidiTakeChild keepUnnamedInPlace failed: %s\n", doc->error().c_str());
+        return 11;
+    }
     // Simulate an immediate process crash before Stop: no destructors, no stopRecording().
     std::_Exit(37);
+}
+
+void mixedRefusedAudioKeepsUnnamedSource(const std::filesystem::path &dir, const std::filesystem::path &exe) {
+    namespace fs = std::filesystem;
+    std::string error;
+    const auto project = dir / "audio-refused-unnamed" / "Untitled" / "Untitled.adi";
+    fs::create_directories(project.parent_path());
+    const auto workFolder = dir / "audio-refused-unnamed-work";
+    const auto child = scan::runProcess(exe, {"--crash-midi-take", "new-mixed",
+                                              media::pathUtf8(project), media::pathUtf8(workFolder)});
+    check(child.status == scan::ProcessStatus::Exited && child.exitCode == 37,
+          "mixed recovery refusal fixture crashed mid-take");
+    if (child.status != scan::ProcessStatus::Exited || child.exitCode != 37)
+        return;
+    const auto root = fs::canonical(workFolder);
+    std::optional<engine::recording_recovery::LaunchTake> found;
+    for (const auto &take : recording::discoverInterrupted()) {
+        std::error_code ec;
+        if (fs::canonical(take.directory.parent_path(), ec) == root && !ec) {
+            found = take;
+            break;
+        }
+    }
+    check(found && found->untitledSource, "launch discovery found interrupted mixed take on unnamed song");
+    if (!found)
+        return;
+    // Block Samples/Recorded so audio staging fails (as on a full drive) while MIDI still lands.
+    const auto blocker = project.parent_path() / "Samples";
+    {
+        std::ofstream out(blocker, std::ios::binary);
+        out << "block";
+    }
+    auto doc = ui::ProjectDocument::open(project, false, {}, error);
+    check(doc != nullptr, "reopen unnamed song for partial mixed recovery");
+    if (!doc)
+        return;
+    check(doc->startTakeRecovery(*found) && doc->settleRecording(),
+          "partial mixed recovery runs and settles");
+    const auto landed = doc->takeLanded();
+    check(landed && landed->ok && landed->audioRefused,
+          "mixed recovery lands MIDI and refuses audio when recording folder cannot be staged");
+    const auto named = dir / "audio-refused-unnamed-saved" / "Saved.adi";
+    fs::create_directories(named.parent_path());
+    check(doc->saveAs(named, true), "first Save writes the song to another location");
+    doc.reset();
+    check(fs::is_regular_file(project),
+          "first Save after audio-refused recovery keeps the original unnamed project for later audio retry");
+    std::error_code ec;
+    fs::remove(blocker, ec);
+    auto retry = ui::ProjectDocument::open(project, false, {}, error);
+    check(retry && recording::recoverInterrupted(retry->store(), workFolder, found->directory).status ==
+                       recording::RecoveryStatus::Ready,
+          "unrecovered audio take remains recoverable against the preserved unnamed project");
+    engine::recording_recovery::forgetLaunchTake(found->recordingId);
+}
+
+void savedInPlaceProtectsUnnamedSource(const std::filesystem::path &dir, const std::filesystem::path &exe) {
+    namespace fs = std::filesystem;
+    const auto findIn = [](const fs::path &folder) -> std::optional<engine::recording_recovery::LaunchTake> {
+        if (!fs::is_directory(folder))
+            return std::nullopt;
+        const auto root = fs::canonical(folder);
+        for (const auto &take : recording::discoverInterrupted()) {
+            std::error_code ec;
+            if (fs::canonical(take.directory.parent_path(), ec) == root && !ec)
+                return take;
+        }
+        return std::nullopt;
+    };
+    std::string error;
+    // Path A: unnamed song saved in place during a live recording that later crashes.
+    {
+        const auto project = dir / "keep-in-place-live" / "Untitled" / "Untitled.adi";
+        fs::create_directories(project.parent_path());
+        const auto workFolder = dir / "keep-in-place-live-work";
+        const auto child = scan::runProcess(exe, {"--crash-midi-take", "new-midi-keep-in-place",
+                                                  media::pathUtf8(project), media::pathUtf8(workFolder)});
+        check(child.status == scan::ProcessStatus::Exited && child.exitCode == 37,
+              "in-place save during live recording crashed mid-take");
+        if (child.status == scan::ProcessStatus::Exited && child.exitCode == 37) {
+            const auto found = findIn(workFolder);
+            check(found.has_value(), "launch discovery finds interrupted take after in-place save");
+            if (found) {
+                auto doc = ui::ProjectDocument::open(project, false, {}, error);
+                check(doc != nullptr, "reopen song saved in place before crash");
+                if (doc) {
+                    check(!doc->untitledAtOpen(false, &*found),
+                          "saving an unnamed song in place during recording prevents crash recovery from restoring first Save");
+                    check(doc->startTakeRecovery(*found) && doc->settleRecording(),
+                          "recovering take onto song saved in place succeeds");
+                    const auto landed = doc->takeLanded();
+                    check(landed && landed->ok, "recovered take lands cleanly onto song saved in place");
+                    const auto named = dir / "keep-in-place-live-saved" / "Saved.adi";
+                    fs::create_directories(named.parent_path());
+                    check(doc->saveAs(named, true), "later Save As writes a new file");
+                    doc.reset();
+                    check(fs::is_regular_file(project),
+                          "later Save As keeps the unnamed song that was saved in place before the crash");
+                }
+                engine::recording_recovery::forgetLaunchTake(found->recordingId);
+            }
+        }
+    }
+    // Path B: unnamed song saved in place while startup recovery is already in flight.
+    {
+        const auto project = dir / "keep-in-place-recovery" / "Untitled" / "Untitled.adi";
+        fs::create_directories(project.parent_path());
+        const auto workFolder = dir / "keep-in-place-recovery-work";
+        const auto child = scan::runProcess(exe, {"--crash-midi-take", "new-midi",
+                                                  media::pathUtf8(project), media::pathUtf8(workFolder)});
+        check(child.status == scan::ProcessStatus::Exited && child.exitCode == 37,
+              "unnamed recording crashed before in-flight recovery keep-in-place check");
+        if (child.status == scan::ProcessStatus::Exited && child.exitCode == 37) {
+            const auto found = findIn(workFolder);
+            check(found && found->untitledSource, "launch discovery finds unnamed take for in-flight keep-in-place check");
+            if (found) {
+                auto doc = ui::ProjectDocument::open(project, false, {}, error);
+                check(doc && doc->untitledAtOpen(false, &*found).has_value(),
+                      "reopen unnamed song before in-flight keep-in-place save");
+                if (doc) {
+                    check(doc->startTakeRecovery(*found), "start startup recovery before keeping in place");
+                    check(doc->keepUnnamedInPlace(),
+                          "saving an unnamed song in place succeeds while startup recovery is running");
+                    check(doc->settleRecording(), "in-flight startup recovery settles after keeping in place");
+                    const auto landed = doc->takeLanded();
+                    check(landed && landed->ok, "in-flight startup recovery still lands cleanly");
+                    const auto named = dir / "keep-in-place-recovery-saved" / "Saved.adi";
+                    fs::create_directories(named.parent_path());
+                    check(doc->saveAs(named, true), "Save As after in-flight keep-in-place writes a new file");
+                    doc.reset();
+                    check(fs::is_regular_file(project),
+                          "saving in place while startup recovery runs prevents adoption on later Save As");
+                }
+                engine::recording_recovery::forgetLaunchTake(found->recordingId);
+            }
+        }
+    }
+    // Path C: untouched song saved in place is not discarded on close, and templates do not inherit the mark.
+    {
+        const auto project = dir / "keep-in-place-close" / "Untitled" / "Untitled.adi";
+        fs::create_directories(project.parent_path());
+        auto doc = ui::ProjectDocument::open(project, true, {}, error);
+        check(doc != nullptr, "create fresh unnamed song for in-place close check");
+        if (doc) {
+            const auto identity = doc->untitledAtOpen(true, nullptr);
+            check(identity.has_value() && doc->keepUnnamedInPlace(),
+                  "saving a fresh unnamed song in place succeeds");
+            check(!doc->mayDiscardUntitled(),
+                  "a song saved in place can no longer be discarded on close");
+            const auto templateFile = dir / "keep-in-place-template" / "Template.adi";
+            fs::create_directories(templateFile.parent_path());
+            const auto savedTemplate =
+                doc->store().saveCopy(templateFile, StoreFileCollision::Fail, StoreCopyPolicy::projectTemplate);
+            check(savedTemplate.ok, "saving a kept-in-place song as a template succeeds");
+            if (savedTemplate.ok) {
+                StoreError openError{};
+                auto tmpl = Store::open(templateFile, openError, true);
+                std::unique_ptr<Store> fromTemplate;
+                const auto childProject = dir / "keep-in-place-from-template" / "Untitled" / "Untitled.adi";
+                fs::create_directories(childProject.parent_path());
+                const auto createdFromTemplate = tmpl ? tmpl->createFromTemplate(childProject, fromTemplate)
+                                                      : StoreFileResult{};
+                check(createdFromTemplate.ok && fromTemplate &&
+                          fromTemplate->db().execAndGet(
+                              "SELECT EXISTS(SELECT 1 FROM adi_meta WHERE key='untitled.saved_in_place')").getInt() == 0,
+                      "a new song created from a template does not inherit the saved-in-place mark");
+            }
+            doc.reset();
+            check(identity && !discardUntouchedProject(project, *identity) && fs::is_regular_file(project),
+                  "an untouched song saved in place is not discarded on close");
+        }
+    }
 }
 
 void recoveredUnnamedStaysOnClose(const std::filesystem::path &dir) {
@@ -16378,6 +16614,8 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
     recoveredUnnamedStaysOnClose(dir);
     namespace fs = std::filesystem;
     const auto exe = fs::canonical(executable);
+    mixedRefusedAudioKeepsUnnamedSource(dir, exe);
+    savedInPlaceProtectsUnnamedSource(dir, exe);
     const auto findTakeIn = [](const fs::path &workFolder) -> std::optional<engine::recording_recovery::LaunchTake> {
         if (!fs::is_directory(workFolder))
             return std::nullopt;
@@ -16617,6 +16855,7 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
             }
         }
     };
+    siblingPendingTakeProtectsUnnamedSource(dir, exe);
     runCase("midi-linear", "sc680-midi-linear", false, false, false);
     runCase("midi-drop", "sc680-midi-drop", false, false, false);
     runCase("mixed-linear", "sc680-mixed-linear", true, false, false);
@@ -16629,6 +16868,27 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
     runCase("named-midi", "sc743-named-midi", false, false, false);
     runCase("new-midi", "sc1734-deferred", false, false, false, false, false, true);
     runCase("midi-loop-quantized", "sc680-quantized", false, true, false);
+    {
+        const auto project = dir / "unadopted-record" / "Untitled" / "Untitled.adi";
+        fs::create_directories(project.parent_path());
+        std::string error;
+        {
+            auto created = ui::ProjectDocument::open(project, true, {}, error);
+            check(created != nullptr, "create unnamed song for unadopted recording check");
+        }
+        const auto workFolder = dir / "unadopted-record-work";
+        const auto child = scan::runProcess(exe, {"--crash-midi-take", "reopened-midi",
+                                                  media::pathUtf8(project), media::pathUtf8(workFolder)});
+        check(child.status == scan::ProcessStatus::Exited && child.exitCode == 37,
+              "unadopted reopened song crashed mid-recording");
+        if (child.status == scan::ProcessStatus::Exited && child.exitCode == 37) {
+            const auto found = findTakeIn(workFolder);
+            check(found && !found->untitledSource,
+                  "recording on an unadopted reopened song never registers untitledSource");
+            if (found)
+                engine::recording_recovery::forgetLaunchTake(found->recordingId);
+        }
+    }
 }
 
 void recordingBoundaries(const std::filesystem::path &dir) {
