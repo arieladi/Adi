@@ -164,6 +164,46 @@ void listeningSwitchHistory() {
                                        "('12','57','63','64','65','66')").getInt()==6,
           "saving after live audition preserves old storage and history");
 }
+void listeningSwitchAfterOutsideRecall() {
+    test::TempDirectory temp("mix_document", "audition-outside");
+    const auto path = temp.path() / "mix.adi";
+    std::string error;
+    auto first = ui::ProjectDocument::open(path, true, device::withBuiltinDevices(), error);
+    if (!first || !first->addMixFunction(mix::Function::Limiter, 2)) {
+        check(false, "insert the limiter for outside audition check");
+        return;
+    }
+    auto second = ui::ProjectDocument::open(path, false, device::withBuiltinDevices(), error);
+    first->tick(0);
+    const auto shown = first->parameterFeed().current();
+    const auto row = std::ranges::find_if(*shown, [](const auto& d) { return d.uid == "org.adidaw.mix.limiter"; });
+    if (!second || row == shown->end() || !second->session().instanceFor(row->id)) {
+        check(false, "both windows host the limiter for outside audition check");
+        return;
+    }
+    const auto id = row->id;
+    second->tick(0);
+    check(second->requirePluginState() &&
+              second->store().db().execAndGet(
+                  "SELECT count(*) FROM plugin_state WHERE device_id=" + std::to_string(id)).getInt() == 1,
+          "second window writes initial limiter state");
+    first->tick(10);
+    check(second->ops().undo().ok && second->synchronise(), "second window undoes initial limiter state");
+    first->tick(20);
+    check(first->store().db().execAndGet(
+              "SELECT count(*) FROM plugin_state WHERE device_id=" + std::to_string(id)).getInt() == 0,
+          "outside undo cleared plugin_state before audition");
+    using K = engine::ParamEventKind;
+    for (const auto kind : {K::Begin, K::Value, K::End})
+        check(first->parameterGesture(id, "12", kind, kind == K::Begin ? 0.0 : 1.0),
+              "enable Removed Signal after outside state recall");
+    const auto headBefore = OpJournal(first->store()).headSeq();
+    check(first->requirePluginState(), "save while Removed Signal is on after outside recall");
+    check(OpJournal(first->store()).headSeq() == headBefore &&
+              first->store().db().execAndGet(
+                  "SELECT count(*) FROM plugin_state WHERE device_id=" + std::to_string(id)).getInt() == 0,
+          "saving with only a live listening switch active after outside recall adds no state op or Undo step");
+}
 void outsideMixAutomation(mix::Function kind, std::uint32_t automated, const std::string& other, bool local) {
     test::TempDirectory temp("mix_document", "outside-mix-automation");
     const auto path = temp.path() / "project.adi";
@@ -976,6 +1016,7 @@ int main() {
     }
     replaceHighestFunction();
     listeningSwitchHistory();
+    listeningSwitchAfterOutsideRecall();
     observeLimiterReduction();
     replaceRetainedDeviceFromPicker();
     createAfterHighestRemoval(DeviceCreation::Paste, "paste-after-removal");

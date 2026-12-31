@@ -330,7 +330,10 @@ struct ParamOps::Runtime final : SessionRuntimeClient, std::enable_shared_from_t
         return live.parameters.size() == committed.parameters.size() &&
             std::ranges::all_of(live.parameters, [&](const auto& entry) {
                 const auto prior = committed.parameters.find(entry.first);
-                return prior != committed.parameters.end() && std::fabs(entry.second - prior->second) <= tolerance_;
+                if (prior == committed.parameters.end()) return false;
+                if (live.listeningOnly.contains(entry.first) || committed.listeningOnly.contains(entry.first))
+                    return true;
+                return std::fabs(entry.second - prior->second) <= tolerance_;
             });
     }
     using ControlEdits = std::vector<std::pair<std::string, double>>;
@@ -2732,12 +2735,12 @@ void ParamOps::followOutsideEdits(const Store& store, std::int64_t nowMs, const 
             missingOpening(attached.recorded.parameters, saved.parameters, knobs)) continue;
         for (const auto& [key, value] : attached.committed.parameters)
             if (!attached.recorded.parameters.contains(key) && saved.parameters.contains(key))
-                knobs[key] = value;
+                knobs.try_emplace(key, value);
         // Internal devices skip the live snapshot above. Their committed
         // image includes the opening bytes of empty sample slots.
         for (const auto& [role, bytes] : internal ? attached.committed.roles : live.roles)
             if (!attached.recorded.stateRoles.contains(role) && saved.stateRoles.contains(role))
-                states[role] = bytes;
+                states.try_emplace(role, bytes);
         bool accepted = true;
         // Replacing a built-in sample leaves the knobs untouched.
         bool stateLoaded = false;

@@ -374,6 +374,16 @@ void sessionGroove(bool resident, bool sourcesOnly = false, bool complexMode = f
         const auto changed = readClipProject(*store,rows::readModel(*store),true);
         require(!sameStoredLaunchSources(*active,*changed) && !sameLaunchSource(*active,*changed),
                 "a slot media edit invalidates both Session source comparisons");
+        db.exec("INSERT INTO clip_grooves VALUES(101,1)");
+        const auto groovedModel = rows::readModel(*store);
+        const auto grooved = readClipProject(*store,groovedModel,true);
+        require(!sameStoredLaunchSources(*changed,*grooved) && !sameLaunchSource(*changed,*grooved) &&
+                !sameStoredWarpSource(*changed,*grooved,101),
+                "assigning a groove to a Session slot under Main groove automation invalidates Session sources");
+        const auto groovedManual = reprojectClipGrooves(grooved,groovedModel,rate,{1});
+        require(!sameStoredLaunchSources(*grooved,*groovedManual) && !sameLaunchSource(*grooved,*groovedManual) &&
+                !sameStoredWarpSource(*grooved,*groovedManual,101),
+                "overriding Main groove automation when a Session slot uses a groove invalidates Session sources");
         return;
     }
     db.exec("INSERT INTO clip_grooves VALUES(101,1)");

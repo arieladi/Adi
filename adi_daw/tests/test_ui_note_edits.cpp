@@ -831,6 +831,12 @@ void overlaps() {
         const auto tooLate = withOverlaps(q, quantizeNotes(q, {1}, 4, 0));
         check(!tooLate.refusal.empty() && tooLate.ops.empty(),
               "quantize refuses a snap past the last representable tick before comparing tails");
+        q.notes = {note(1, 60, beat / 8, beat / 2), note(2, 60, beat / 4, 2 * beat), note(3, 60, beat, beat / 2)};
+        const auto dupKeepsUnselected = withOverlaps(q, quantizeNotes(q, {1, 2}, beat, 0));
+        check(dupKeepsUnselected.ops.size() == 2 && dupKeepsUnselected.ops[0].opType == "note.quantize" &&
+                  dupKeepsUnselected.ops[1].opType == "note.delete" &&
+                  dupKeepsUnselected.ops[1].payload.at("note") == std::uint64_t{2},
+              "a duplicate note discarded by quantize does not erase an unselected note past the survivor's end");
     }
 }
 
@@ -1218,6 +1224,42 @@ void noteFilters() {
 }
 
 void clipTime() {
+    {
+        controllers::ReadResult lanes;
+        lanes.ok = true;
+        lanes.lanes.push_back({10, 7, 0, 1,
+                               {{1, beat, 0.0, 0.0f, 1, 0}, {2, 2 * beat, 1.0, 0.0f, 0, 0}},
+                               {},
+                               {}});
+        NoteEdit envEdit;
+        deleteTimeEnvelopes(envEdit, lanes, beat, 2 * beat);
+        const auto written = std::find_if(envEdit.ops.begin(), envEdit.ops.end(),
+                                          [](const OpRequest &r) { return r.opType == "cc.write"; });
+        check(written != envEdit.ops.end() && written->payload.at("points").size() == 2 &&
+                  written->payload.at("points")[0].at("time") == beat &&
+                  written->payload.at("points")[0].at("value") == 0.0 &&
+                  written->payload.at("points")[1].at("time") == beat &&
+                  written->payload.at("points")[1].at("value") == 1.0,
+              "Delete Time preserves the held opening controller value before a late first breakpoint");
+        controllers::ReadResult stepLanes;
+        stepLanes.ok = true;
+        stepLanes.lanes.push_back({11, 7, 0, 1,
+                                   {{1, beat, 0.0, 0.0f, 0, 0},
+                                    {2, beat, 1.0, 0.0f, 1, 0},
+                                    {3, 2 * beat, 0.0, 0.0f, 0, 0}},
+                                   {},
+                                   {}});
+        NoteEdit insEdit;
+        insertTimeEnvelopes(insEdit, stepLanes, beat, 2 * beat);
+        const auto insWritten = std::find_if(insEdit.ops.begin(), insEdit.ops.end(),
+                                             [](const OpRequest &r) { return r.opType == "cc.write"; });
+        check(insWritten != insEdit.ops.end() && insWritten->payload.at("points").size() == 3 &&
+                  insWritten->payload.at("points")[0].at("time") == 2 * beat &&
+                  insWritten->payload.at("points")[0].at("value") == 0.0 &&
+                  insWritten->payload.at("points")[1].at("time") == 2 * beat &&
+                  insWritten->payload.at("points")[1].at("value") == 1.0,
+              "Insert Time preserves the held opening value before a vertical step at the first breakpoint");
+    }
     ClipDetails c;
     c.id = 7;
     c.kind = "midi";
@@ -1293,6 +1335,43 @@ void clipTime() {
     ClipDetails audio = c;
     audio.kind = "audio";
     check(!cropNotes(audio, 0, beat, true).refusal.empty() && !deleteTime(audio, 0, beat).refusal.empty(), "an audio clip refuses them");
+    {
+        controllers::ReadResult oddS;
+        oddS.ok = true;
+        const auto span = 2 * beat + 1;
+        oddS.lanes.push_back({12, 7, 0, 11,
+                              {{1, 0, 0.0, 0.9f, static_cast<std::uint8_t>(engine::CurveShape::SCurve), 0},
+                               {2, span, 1.0, 0.0f, 0, 0}},
+                              {},
+                              {}});
+        NoteEdit envEdit;
+        insertTimeEnvelopes(envEdit, oddS, beat, 2 * beat);
+        const auto written = std::find_if(envEdit.ops.begin(), envEdit.ops.end(),
+                                          [](const OpRequest &r) { return r.opType == "cc.write"; });
+        bool hasLogTail = false;
+        double tailAtQuarter = -1.0;
+        if (written != envEdit.ops.end()) {
+            const auto &pts = written->payload.at("points");
+            for (std::size_t i = 0; i + 1 < pts.size(); ++i) {
+                const auto t0 = pts[i].at("time").get<std::int64_t>();
+                const auto t1 = pts[i + 1].at("time").get<std::int64_t>();
+                const auto curve = pts[i].at("curve").get<std::uint8_t>();
+                if (t0 >= 2 * beat && curve == static_cast<std::uint8_t>(engine::CurveShape::Log))
+                    hasLogTail = true;
+                const auto probe = 2 * beat + beat / 2;
+                if (t0 <= probe && probe < t1) {
+                    const double x = static_cast<double>(probe - t0) / static_cast<double>(t1 - t0);
+                    tailAtQuarter = engine::curveValue(pts[i].at("value").get<double>(),
+                                                       pts[i + 1].at("value").get<double>(), x, curve,
+                                                       pts[i].at("tension").get<float>());
+                }
+            }
+        }
+        const double expected = engine::curveValue(0.0, 1.0, static_cast<double>(beat + beat / 2) / static_cast<double>(span),
+                                                   static_cast<std::uint8_t>(engine::CurveShape::SCurve), 0.9f);
+        check(hasLogTail && std::abs(tailAtQuarter - expected) < 1e-5,
+              "Insert Time at the integer midpoint of an odd-length S-curve preserves its logarithmic upper half");
+    }
 }
 
 void intervals() {

@@ -81,10 +81,13 @@ void GroovePoolView::frame() {
             break;
         }
     }
-    if (!amount.isMouseButtonDown(true) && !amount.hasKeyboardFocus(true) && amount.getValue() != shown)
+    const auto editing = [](const ValueSlider& slider) {
+        return slider.isMouseButtonDown(true) || slider.isValueDragging() ||
+               (slider.hasKeyboardFocus(true) && !slider.hasKeyboardFocus(false));
+    };
+    if (!editing(amount) && amount.getValue() != shown)
         amount.setValue(shown, juce::dontSendNotification);
-    if (!bar.grooveAmount.isMouseButtonDown(true) && !bar.grooveAmount.hasKeyboardFocus(true) &&
-        bar.grooveAmount.getValue() != shown)
+    if (!editing(bar.grooveAmount) && bar.grooveAmount.getValue() != shown)
         bar.grooveAmount.setValue(shown, juce::dontSendNotification);
 }
 bool GroovePoolView::setAmount(double value) {
