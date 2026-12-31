@@ -985,16 +985,17 @@ Payload captureUnwarpedTempoLengths(SQLite::Database& db, const Payload& p, bool
 
     engine::TempoMap before, after;
     const auto position = detail::signedInteger(p.at("pos"));
-    SQLite::Statement points(db, "SELECT pos_ticks,bpm,curve FROM tempo_map ORDER BY pos_ticks,id");
+    SQLite::Statement points(db, "SELECT pos_ticks,bpm,curve,tension FROM tempo_map ORDER BY pos_ticks,id");
     while (points.executeStep()) {
-        const engine::TempoEvent event{points.getColumn(0).getInt64(),points.getColumn(1).getDouble(),
-                                       points.getColumn(2).getInt()};
+        const engine::TempoEvent event{points.getColumn(0).getInt64(), points.getColumn(1).getDouble(),
+                                       points.getColumn(2).getInt(), points.getColumn(3).getDouble()};
         before.events.push_back(event);
         if (event.posTicks != position) after.events.push_back(event);
     }
     if (insert) {
         const auto at = std::ranges::lower_bound(after.events, position, {}, &engine::TempoEvent::posTicks);
-        after.events.insert(at, engine::TempoEvent{position, p.at("bpm").get<double>(), p.value("curve", 0)});
+        after.events.insert(at, engine::TempoEvent{position, p.at("bpm").get<double>(), p.value("curve", 0),
+                                                   p.value("tension", 0.)});
     }
     for (auto* map : {&before, &after})
         if (map->events.empty() || map->events.front().posTicks > 0)
