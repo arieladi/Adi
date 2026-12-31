@@ -942,3 +942,15 @@ Beside SC-455, the saved readable frequencies disagree with the controls. For th
 The extra history steps previously seen on OneShot recur. After Undo Delete Track on the source, close and reopen. Undo reads "Glue Compressor: state", then "Gate: state", then the last S/C Mix edit. The first two steps left the routes and indicated Glue gain and mix unchanged. The journal has a separate pair of loadState and two setParam operations per device on the new history branch. The EQ song likewise acquired "EQ: state" at close.
 
 Window check limit: the Mix Function picker refused window activation twice. I backed up the disposable study and stopped only that process. Used a separate song with EQ and its second band already present for the graph check.
+
+## Chance, MIDI tool resets and unreadable layout labels · Codex work seat · 31 December 2026
+
+Main a191e7a88 in the window. Staged note variations and controller layouts on a copy.
+
+| Row | Result | What I saw |
+| --- | --- | --- |
+| SC-230 | Works for the paths tried | E3 at velocity 100. Show both lanes. Slip one pixel down on the Chance marker at 100%. No history entry. Type 8, Up, 4, 2. The new entry started at 4 and the stored note stayed at 100% until Enter set 42%. Drag to the bottom, get 0%. Undo restored 42%. Drag the Deviation field to -6, Undo, Redo, close and open. Select E3 again. Velocity 100, Chance 42% and deviation -6 all returned. The modified drag on the velocity marker itself was checked by the suite. |
+| SC-243 | Works | Velocity Shaper with Auto Apply off. Set Maximum 62, Minimum 56. Delete on Minimum restored 1 and left 62. Set Maximum 79, Backspace there restored 127. Delete on Division reset Grid to 1/16. Drag first interior point 9 pixels right and 43 up. It landed there with no edit until Apply. Velocity became 127 and one Undo restored 100, keeping Chance and deviation. Euclidean with Auto Apply on, 1/8 then Delete reset to 1/16 and refreshed the preview. Escape canceled it. No note or clip lost. Escape and Undo during a held drag were checked by the suite. |
+| SC-242 | Works partly | With 7-EDO and staged 1.37 and 1.51, 1 MIDI > All Keys > Custom Controller Layout > ellipsis opened Configure MIDI Layout. The saved defaults include Skip Every 1 and Octave Every 12. The dark boxes are legible. In the default dark theme the headings and seven field labels are nearly invisible on pale grey. The dialog would not accept window activation here even on retry. Backed up and stopped only the study. The paste checks for -3, 1.1 and 03 are from routingChooserMenus, not a completed paste by hand. |
+
+SC-242 reproduction above at 1200 by 720. In src/juce/ui_mixer.cpp:1813-1822 the dialog uses the default light grey background and takes the application look. The labels in src/juce/ui_midi_layout.hpp:76-85 use the light text assigned at src/juce/ui_look.cpp:44. I recommend painting the editor background with the theme panel colour and checking both dark and light. The same launch options are still in ab05b07d4. This is a finding for a later group, outside my first five claims.
