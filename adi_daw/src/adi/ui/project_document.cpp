@@ -1099,10 +1099,18 @@ ProjectDocument::ProjectDocument(std::unique_ptr<Store> s, std::string name)
         reason = error_;
         return false;
     });
-    ops_.prepareProjectRedo([this](std::string &reason) { return freezeStepAllowed(true, reason); });
+    ops_.prepareProjectRedo([this](std::string &reason) {
+        if (!freezeStepAllowed(true, reason)) return false;
+        if (settlePluginEditors()) return true;
+        reason = error_;
+        return false;
+    });
     ops_.prepareProjectHistoryJump(
         [this](std::optional<std::int64_t> targetSeq, std::optional<std::int64_t> snapshotId, std::string &reason) {
-            return freezeHistoryJumpAllowed(targetSeq, snapshotId, reason);
+            if (!freezeHistoryJumpAllowed(targetSeq, snapshotId, reason)) return false;
+            if (settlePluginEditors()) return true;
+            reason = error_;
+            return false;
         });
     ops_.landHeldEdits([this](std::string &reason) {
         if (landHeldEdits()) return true;

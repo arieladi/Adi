@@ -3838,6 +3838,61 @@ void pluginWindowStateUndo(const std::filesystem::path &dir) {
             check(false, "HI-07: open a real document editor state scope before Undo");
         }
     }
+    if (auto doc = start("redo-jump-snap-open.adi")) {
+        const auto id = fixtureId(*doc);
+        const auto changePatch = [&](std::uint8_t value) {
+            auto *instance = live(*doc, id);
+            if (!instance) return false;
+            instance->patch = value;
+            return true;
+        };
+        // The document delivers pending live state on the next tick, as in the Undo helper above.
+        const auto navigate = [&](const History::Result &result) {
+            const bool ok = result.ok && doc->synchronise();
+            doc->tick(1);
+            if (!ok) std::printf("SC-1264 navigation failed: %s\n", result.error.c_str());
+            return ok;
+        };
+        const auto snapBefore = doc->takeSnapshot("Baseline Patch 1", 100, 0);
+        OpRequest rename1;
+        rename1.opType = "project.setName";
+        rename1.payload = {{"name", "Step One"}};
+        const auto step1 = doc->ops().submit(rename1);
+        check(live(*doc, id) && snapBefore.ok && step1.ok && doc->synchronise(),
+              "settle open editor: prepare snapshot and step 1");
+        if (live(*doc, id) && snapBefore.ok && step1.ok) {
+            const auto seq1 = History(doc->store()).head();
+            OpRequest rename2;
+            rename2.opType = "project.setName";
+            rename2.payload = {{"name", "Step Two"}};
+            check(doc->ops().submit(rename2).ok && doc->synchronise() && begin(*doc, id),
+                  "settle open editor: commit step 2 and open editor");
+            // 1. In-memory Undo History jump (restoreHistoryHead) settles open editor edit instead of leaking it.
+            check(changePatch(37), "SC-1264: edit the current live plug-in instance");
+            check(navigate(doc->ops().restoreHistoryHead(seq1, 200)) && patch(*doc, id) == 1,
+                  "settle open editor: restoreHistoryHead settles open editor and restores step 1 patch");
+            check(redo(*doc) && redo(*doc) && patch(*doc, id) == 37,
+                  "settle open editor: Redo after jump replays Step Two and recovers the settled open-editor edit");
+            // 2. In-memory Snapshot revert (revertSnapshot) settles open editor edit cleanly.
+            check(changePatch(48), "SC-1264: edit the current live plug-in instance");
+            check(navigate(doc->ops().revertSnapshot(snapBefore.id, 300)) && patch(*doc, id) == 1,
+                  "settle open editor: revertSnapshot settles open editor and restores snapshot patch 1");
+            // 3. OpSubmitter::restore(txnId) settles open editor edit and re-reads forked timeline cleanly.
+            check(navigate(doc->ops().restoreHistoryHead(seq1, 400)),
+                  "settle open editor: return to step 1 before testing Redo and restore(txnId)");
+            const auto redoBeforeEdit = doc->ops().nextRedo();
+            check(redoBeforeEdit.has_value(), "settle open editor: step 1 has an available Redo step");
+            check(changePatch(59), "SC-1264: edit the current live plug-in instance");
+            const auto redoBlocked = doc->ops().redo();
+            check(!redoBlocked.ok && patch(*doc, id) == 59 && doc->synchronise(),
+                  "settle open editor: Redo keeps the open editor change to patch 59");
+            if (redoBeforeEdit) {
+                check(changePatch(63), "SC-1264: edit the current live plug-in instance");
+                check(navigate(doc->ops().restore(redoBeforeEdit->txnId)) && patch(*doc, id) == 1,
+                      "settle open editor: OpSubmitter::restore settles open editor and switches cleanly to forked target");
+            }
+        }
+    }
     if (auto doc = start("copy-open.adi")) {
         const auto id = fixtureId(*doc);
         auto *plugin = live(*doc, id);
