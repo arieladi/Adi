@@ -1127,6 +1127,7 @@ Faults and small gaps found by checking ADI against the Live 12 public manual (c
 | SC-1617 | Selecting a recorded clip uses a take lane only when that clip has one. | A | **Done on branch** | `AdiRootComponent::selectClip` and `test_ui_shell.cpp` | recording | 1 | beside SC-1306 |
 | SC-1618 | Changing a clip in the Arrangement keeps the Session input monitor on the right source. | A | **Done on branch** | `gesture_preview.cpp` and `test_gesture_playback.cpp` | engine | 1 | beside SC-1221 |
 | SC-1619 | Loop recording over a clip with its own automation keeps the previous take available. Undo restores the original automation. | A | **Done on branch** | `clip_edit::cloneImage` and `test_recording_commands.cpp` | recording | 1 | beside SC-1300 |
+| SC-1620 | Recording uses the new monitor delay after it stops a take audition. | A | **Done on branch** | `ProjectDocument::startRecording` and `test_ui_document.cpp` | recording | 1 | beside SC-1303 |
 
 ### MIDI clips and Note Editor, 30 December 2026
 

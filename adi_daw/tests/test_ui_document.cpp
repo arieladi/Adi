@@ -7890,6 +7890,76 @@ void recordClearsTakeAudition(const std::filesystem::path &dir) {
     check(settled && landed && landed->ok && !doc->session().auditionedTakeLane(4) &&
               doc->session().auditionedTakeLane(20) == 32,
           "after landing the new take, playback stays on the main lane for the recorded track");
+    {
+        std::string warpedError;
+        auto warpedDoc = ui::ProjectDocument::open(dir / "record-audition-delay.adi", true, {}, warpedError);
+        check(warpedDoc != nullptr, "open a project to verify recording delay after clearing warped take audition");
+        if (warpedDoc) {
+            const auto warpedPath = dir / "warped-take.wav";
+            {
+                std::vector<float> samples(48000, 0.25f);
+                audio::WavWriter writer(warpedPath, 48000, 1, audio::WavFormat::Float32);
+                writer.write(samples.data(), 48000);
+                writer.close();
+            }
+            OpRequest importOp;
+            const auto imported = media::prepareImport(warpedDoc->store(), warpedPath, 1, 0, importOp);
+            OpRequest armTrack;
+            armTrack.opType = "track.setArm";
+            armTrack.payload = {{"id", 4}, {"armed", true}};
+            std::vector<OpRequest> warpedSetup;
+            warpedSetup.push_back(std::move(importOp));
+            warpedSetup.push_back(std::move(armTrack));
+            warpedSetup.push_back(createTakeLane(warpedDoc->store(), 41, 4, "Warped Take"));
+            check(imported.ok && warpedDoc->ops().submit(std::move(warpedSetup)).ok,
+                  "prepare armed track and take lane for warped audition latency check");
+            const std::array<WarpMarker, 2> markers{{{0, 0}, {48000, 2 * textproj::kPPQ}}};
+            const auto warp = audio::writeWarpMap(markers, 48000);
+            check(static_cast<bool>(warp), "build warp map for warped take audition latency check");
+            warpedDoc->store().db().exec(
+                "INSERT INTO clips(id,track_id,lane_id,kind,name,time_base,pos_ticks,length_ticks) "
+                "VALUES(90,4,41,'audio','Warped',0,0,11531520);"
+                "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames,warp_enabled,warp_mode) "
+                "VALUES(90," + std::to_string(imported.mediaId) + ",0,48000,1,'complex')");
+            SQLite::Statement attachWarp(warpedDoc->store().db(),
+                                         "UPDATE audio_clips SET warp_markers=? WHERE clip_id=90");
+            attachWarp.bind(1, warp.bytes.data(), static_cast<int>(warp.bytes.size()));
+            attachWarp.exec();
+            warpedDoc->view().refresh(warpedDoc->store());
+            check(warpedDoc->synchronise(), "synchronise warped take fixture");
+            warpedDoc->prepare(48000, blockFrames);
+            check(warpedDoc->session().auditionTakeLane(warpedDoc->store(), 4, 41),
+                  "audition complex-warped take lane introducing graph latency");
+            const auto *beforeGraph = warpedDoc->session().graph().currentGraph();
+            const auto auditionLatency = beforeGraph ? beforeGraph->latencySamples() : 0;
+            check(auditionLatency > 0, "complex-warped take lane introduces non-zero graph latency while auditioned");
+            const bool warpedStarted = warpedDoc->startRecording(0, 1, false, 0);
+            const auto *afterGraph = warpedDoc->session().graph().currentGraph();
+            check(warpedStarted && afterGraph && afterGraph->latencySamples() == 0,
+                  "clearing the warped take audition restores zero main-lane graph latency before recording");
+            if (warpedStarted) {
+                for (int frame = 0; frame < 8 * blockFrames; frame += blockFrames) {
+                    io.streamTimeSamples = frame;
+                    warpedDoc->process(io);
+                }
+                warpedDoc->release();
+                const bool warpedSettled = warpedDoc->settleRecording();
+                const auto warpedLanded = warpedDoc->takeLanded();
+                std::int64_t landedOffset = -1;
+                if (warpedLanded && warpedLanded->ok && !warpedLanded->clips.empty()) {
+                    SQLite::Statement row(warpedDoc->store().db(),
+                                          "SELECT src_start_frames FROM audio_clips WHERE clip_id=?");
+                    row.bind(1, warpedLanded->clips.front());
+                    if (row.executeStep())
+                        landedOffset = row.getColumn(0).getInt64();
+                }
+                check(warpedSettled && warpedLanded && warpedLanded->ok && landedOffset == 0,
+                      "recording after clearing a delayed take audition uses post-clear zero song delay");
+            } else {
+                warpedDoc->release();
+            }
+        }
+    }
 }
 // A loop recording is corrected for the device's round trip, as a linear take is (SC-22). What the
 // player heard at a moment of a pass reaches the input the round trip later, so each pass's take
