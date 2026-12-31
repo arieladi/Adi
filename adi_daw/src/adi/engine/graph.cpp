@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <map>
 #include <random>
 #include <type_traits>
@@ -822,6 +823,21 @@ bool loopEdge(const Node* from, const Node* to) noexcept {
     return (from != nullptr && from->closesFeedback()) || (to != nullptr && to->closesFeedback());
 }
 
+// With compensation off, a main input can sound before the last input
+// arrives. Neither a sidechain nor a feedback edge sets the offline trim.
+struct FirstArrival {
+    std::optional<std::int64_t> earliest;
+    void include(const Node* from, const Node* to, std::int32_t arrival, std::int32_t latency) noexcept {
+        if (loopEdge(from, to)) return;
+        const auto ready = static_cast<std::int64_t>(arrival) + latency;
+        if (!earliest || ready < *earliest) earliest = ready;
+    }
+    std::int32_t samples() const noexcept {
+        return static_cast<std::int32_t>((std::clamp)(earliest.value_or(0), std::int64_t{0},
+            static_cast<std::int64_t>((std::numeric_limits<std::int32_t>::max)())));
+    }
+};
+
 }  // namespace
 
 void Graph::computeCompensation() {
@@ -837,15 +853,20 @@ void Graph::computeCompensation() {
     //
     // Walking `order_` means every input's arrival is already final when it is
     // read. That is what the topological order is for, beyond scheduling.
+    std::vector<std::int32_t> minArrival(slots_.size());
     for (NodeId id : order_) {
         Slot& s = slots_[static_cast<std::size_t>(id)];
         std::int64_t latest = 0;
+        FirstArrival first;
         for (NodeId in : s.inputs) {
             const Slot& u = slots_[static_cast<std::size_t>(in)];
             const std::int64_t ready = static_cast<std::int64_t>(u.arrival) +
                 reports[static_cast<std::size_t>(in)].samples;
             if (ready > latest) latest = ready;
+            const auto i = static_cast<std::size_t>(in);
+            first.include(u.node, s.node, minArrival[i], reports[i].samples);
         }
+        minArrival[static_cast<std::size_t>(id)] = first.samples();
         // ADR-0058 decision 5: a sidechain is compensated WITH the rest, not
         // apart from it. A compressor whose key arrives early ducks early,
         // which is the same defect as a misaligned kick and harder to hear.
@@ -897,11 +918,14 @@ void Graph::computeCompensation() {
         slotLatency_ = std::vector<std::atomic<std::int32_t>>(slots_.size());
     if (slotArrival_.size() != slots_.size())
         slotArrival_ = std::vector<std::atomic<std::int32_t>>(slots_.size());
+    if (slotMinArrival_.size() != slots_.size())
+        slotMinArrival_ = std::vector<std::atomic<std::int32_t>>(slots_.size());
     if (slotLatencyKnown_.size() != slots_.size())
         slotLatencyKnown_ = std::vector<std::atomic<bool>>(slots_.size());
     for (std::size_t i = 0; i < slots_.size(); ++i) {
         slotLatency_[i].store(reports[i].samples, std::memory_order_relaxed);
         slotArrival_[i].store(slots_[i].arrival, std::memory_order_relaxed);
+        slotMinArrival_[i].store(minArrival[i], std::memory_order_relaxed);
         slotLatencyKnown_[i].store(reports[i].known, std::memory_order_relaxed);
     }
     const auto output = static_cast<std::size_t>(output_);
@@ -918,7 +942,8 @@ void Graph::preparePdcStorage() {
         for(auto& d:s.sideDelays)pdcLines_.push_back(&d);
     }
     const auto declarations=2*n+pdcLines_.size();
-    const auto cells=declarations+n+1;
+    const auto minArrivals=declarations+n;
+    const auto cells=minArrivals+n+1;
     pdcPending_=std::vector<std::atomic<std::int32_t>>(cells);
     pdcOwner_.resize(cells);pdcCandidate_.resize(cells);pdcScratch_.resize(cells);
     pdcActiveLatency_.resize(n);pdcActiveArrival_.resize(n);
@@ -926,6 +951,7 @@ void Graph::preparePdcStorage() {
         pdcOwner_[i]=pdcActiveLatency_[i]=slotLatency_[i].load(std::memory_order_relaxed);
         pdcOwner_[n+i]=pdcActiveArrival_[i]=slotArrival_[i].load(std::memory_order_relaxed);
         pdcOwner_[declarations+i]=slotLatencyKnown_[i].load(std::memory_order_relaxed) ? 1 : 0;
+        pdcOwner_[minArrivals+i]=slotMinArrival_[i].load(std::memory_order_relaxed);
     }
     for(std::size_t i=0;i<pdcLines_.size();++i)pdcOwner_[2*n+i]=pdcLines_[i]->delay();
     pdcOwner_.back()=graphLatency_.load(std::memory_order_relaxed);
@@ -938,6 +964,7 @@ bool Graph::computePdcOwner() noexcept {
     const auto n=slots_.size();
     // Main-thread-only SDK calls: one answer per node for the complete plan.
     const auto declarations = 2*n+pdcLines_.size();
+    const auto minArrivals = declarations + n;
     for (std::size_t i = 0; i < n; ++i) {
         const auto report = slots_[i].latencyReport();
         pdcOwner_[i] = report.samples;
@@ -945,19 +972,23 @@ bool Graph::computePdcOwner() noexcept {
     }
     bool allFit = true;
     for (NodeId id : order_) {
-        Slot& s = slots_[static_cast<std::size_t>(id)];
+        const auto idx = static_cast<std::size_t>(id);
+        Slot& s = slots_[idx];
         std::int64_t latest = 0;
+        FirstArrival first;
         for (NodeId in : s.inputs) {
             const auto i=static_cast<std::size_t>(in);
             const std::int64_t ready=static_cast<std::int64_t>(pdcOwner_[n+i])+pdcOwner_[i];
             if (ready > latest) latest = ready;
+            first.include(slots_[i].node, s.node, pdcOwner_[minArrivals+i], pdcOwner_[i]);
         }
         for (NodeId in : s.sidechains) {
             const auto i=static_cast<std::size_t>(in);
             const std::int64_t ready=static_cast<std::int64_t>(pdcOwner_[n+i])+pdcOwner_[i];
             if (ready > latest) latest = ready;
         }
-        s.arrival=pdcOwner_[n+static_cast<std::size_t>(id)]=static_cast<std::int32_t>(latest);
+        s.arrival=pdcOwner_[n+idx]=static_cast<std::int32_t>(latest);
+        pdcOwner_[minArrivals+idx]=first.samples();
     }
     std::size_t line=0;
     const auto target=[&](std::int32_t d) {
@@ -1016,10 +1047,12 @@ void Graph::pinPhysicalPdc(std::uint64_t block) noexcept {
     for(std::size_t i=0;i<pdcLines_.size();++i)pdcLines_[i]->applyGraphTarget(pdcCandidate_[2*n+i]);
     appliedLatencySequence_.fetch_add(1, std::memory_order_acq_rel);
     const auto declarations = 2*n+pdcLines_.size();
+    const auto minArrivals = declarations + n;
     for(std::size_t i=0;i<n;++i) {
         pdcActiveLatency_[i]=pdcCandidate_[i];pdcActiveArrival_[i]=pdcCandidate_[n+i];
         slotLatency_[i].store(pdcActiveLatency_[i],std::memory_order_release);
         slotArrival_[i].store(pdcActiveArrival_[i],std::memory_order_release);
+        slotMinArrival_[i].store(pdcCandidate_[minArrivals+i],std::memory_order_release);
         slotLatencyKnown_[i].store(pdcCandidate_[declarations+i] != 0, std::memory_order_release);
     }
     appliedLatencySequence_.fetch_add(1, std::memory_order_release);
@@ -2483,6 +2516,23 @@ std::optional<std::int64_t> Graph::outputLatencyOf(NodeId id) const noexcept {
     const auto i = static_cast<std::size_t>(id);
     return static_cast<std::int64_t>(slotArrival_[i].load(std::memory_order_relaxed)) +
            static_cast<std::int64_t>(slotLatency_[i].load(std::memory_order_relaxed));
+}
+
+std::optional<std::int64_t> Graph::offlineOutputLatencyOf(NodeId id) const noexcept {
+    if (!ok_ || !prepared_ || id < 0 || static_cast<std::size_t>(id) >= slotLatency_.size())
+        return std::nullopt;
+    const auto i = static_cast<std::size_t>(id);
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const auto version = appliedLatencySequence_.load(std::memory_order_acquire);
+        if (version & 1) continue;
+        const auto& arrivals = delayCompensation_ ? slotArrival_ : slotMinArrival_;
+        const std::int64_t arrival = arrivals[i].load(std::memory_order_relaxed);
+        const std::int64_t own = slotLatency_[i].load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (appliedLatencySequence_.load(std::memory_order_acquire) == version)
+            return arrival + own;
+    }
+    return std::nullopt;
 }
 
 std::optional<PathLatency> Graph::pathLatencyBetween(NodeId from, NodeId to, NodeId last) const noexcept {

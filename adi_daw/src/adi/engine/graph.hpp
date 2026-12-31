@@ -1187,6 +1187,10 @@ public:
     void addHardwareOutput(NodeId, int packed, bool mono, const AudioIo&) const noexcept;
     /// Cached arrival + node latency, at the same output point. No device call.
     [[nodiscard]] std::optional<std::int64_t> outputLatencyOf(NodeId) const noexcept;
+    /// Offline render output latency: arrival + own latency with PDC on,
+    /// or earliest non-loop main-input arrival + own latency with PDC off.
+    /// Reads one coherent applied PDC generation; incomplete publications return empty.
+    [[nodiscard]] std::optional<std::int64_t> offlineOutputLatencyOf(NodeId) const noexcept;
     /// Difference between two output points in one applied PDC generation.
     /// An incomplete retap publication gives no reading for this query.
     /// When supplied, `last` bounds the range of nodes whose declarations
@@ -1576,10 +1580,12 @@ private:
     std::vector<std::atomic<std::int32_t>> slotLatency_;
     /// Each slot's applied arrival, likewise.
     std::vector<std::atomic<std::int32_t>> slotArrival_;
+    /// Earliest non-loop main-input path arrival for uncompensated offline taps, likewise.
+    std::vector<std::atomic<std::int32_t>> slotMinArrival_;
     std::vector<std::atomic<bool>> slotLatencyKnown_;
     std::atomic<std::uint64_t> appliedLatencySequence_{0};
     // One owner writer publishes atomic scalar cells under an even/odd sequence.
-    // Layout: node latencies, arrivals, every main/side/dry target, declaration flags, graph latency.
+    // Layout: node latencies, arrivals, every main/side/dry target, declaration flags, min arrivals, graph latency.
     std::vector<std::atomic<std::int32_t>> pdcPending_;
     std::vector<std::int32_t> pdcOwner_,pdcCandidate_,pdcScratch_,pdcActiveLatency_,pdcActiveArrival_;
     std::vector<DelayLine*> pdcLines_;

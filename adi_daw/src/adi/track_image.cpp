@@ -379,6 +379,51 @@ void restoreImage(SQLite::Database& db, const std::string& rootTable, std::int64
 Payload captureTrack(SQLite::Database& db,std::int64_t root) {
     const Catalog catalog(db);Image image(db,catalog);image.collect("tracks",root);return image.encode(root);
 }
+Payload captureTrackForAudioConversion(SQLite::Database& db,std::int64_t root) {
+    const Catalog catalog(db);
+    Image image(db,catalog);
+    image.collect("tracks",root);
+    std::set<std::int64_t> slottedClips;
+    for(const auto& [identity,row]:image.rows) {
+        (void)identity;
+        if(row.table=="clip_slots" && row.after.is_null() && !row.before.at("clip_id").is_null())
+            slottedClips.insert(signedInteger(row.before.at("clip_id")));
+    }
+    // Collect native delete effects once for the unwanted clips. A lane
+    // with audio or an unrelated empty lane must survive the conversion.
+    Image dropped(db,catalog);
+    std::set<std::int64_t> midiLanes, keptLanes;
+    for(const auto& [identity,row]:image.rows) {
+        (void)identity;
+        if(row.table!="clips" || !row.after.is_null() || signedInteger(row.before.at("track_id"))!=root)continue;
+        const auto id=signedInteger(row.before.at("id"));
+        const bool midi=row.before.at("kind")=="midi";
+        const auto& lane=row.before.at("lane_id");
+        if(!lane.is_null())(midi?midiLanes:keptLanes).insert(signedInteger(lane));
+        if(midi && (!lane.is_null() || slottedClips.contains(id)))dropped.collect("clips",id);
+    }
+    for(const auto& [identity,row]:image.rows) {
+        (void)identity;
+        if(row.table!="lanes" || row.before.at("kind")!="take")continue;
+        const auto id=signedInteger(row.before.at("id"));
+        if(midiLanes.contains(id) && !keptLanes.contains(id))dropped.collect("lanes",id);
+    }
+    // Keep surviving SET NULL rows, including the slot and its Stop button.
+    // The original delete inverse still holds the complete image for Undo.
+    for(const auto& [id,row]:dropped.rows) {
+        const auto found=image.rows.find(id);
+        if(found==image.rows.end())continue;
+        if(row.after.is_null()) {
+            image.rows.erase(found);
+        } else {
+            for(auto it=row.after.begin();it!=row.after.end();++it)
+                if(it.value().is_null() && !row.before.at(it.key()).is_null())
+                    found->second.before[it.key()]=nullptr;
+            if(found->second.before==found->second.after)image.rows.erase(found);
+        }
+    }
+    return image.encode(root);
+}
 namespace {
 Identity identityOf(const std::string &table, const Payload &id) {
     return {table, Payload{{"id", id}}.dump()};

@@ -724,7 +724,6 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
         // The GUI publishes both preview and committed generations through here.
         // Keep auxiliary edges when an ordinary edit replaces the playing graph.
         options.keyTapFor=[owner, layout](std::int64_t track,Tap tap)->std::optional<Node*> {
-            if(tap==Tap::PreFx && owner->frozenSources_.contains(track))return std::nullopt;
             return owner->tapFor(track,tap,layout->devices);
         };
         options.keyDeviceFor=[owner](std::int64_t device)->Node* {

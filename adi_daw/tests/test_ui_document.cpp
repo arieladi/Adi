@@ -4270,6 +4270,41 @@ void devicePresetRoundTrip(const std::filesystem::path &dir) {
           "a single Undo removes the loaded preset and its device");
     check(target->ops().redo().ok && target->synchronise() && samePreset(),
           "a single Redo restores the stored parameters and embedded sample on that device");
+    check(renderNote(*target) == expectedAudio, "replayed preset is active after Redo");
+    target->tick(1);
+    // Duplicate in place would add a second instrument to one chain. Paste
+    // onto the other MIDI track in the same project instead.
+    DeviceCopy copied;
+    constexpr std::int64_t destination = 3;
+    const bool pasted = target->copyDevice(loaded, copied) && target->pasteDevice(copied, destination, {});
+    check(pasted, pasted ? "copy a portable preset to the second MIDI track" : target->error().c_str());
+    if (pasted) {
+        const auto pastedId = target->store().db().execAndGet(
+            "SELECT d.id FROM devices d JOIN device_chains c ON c.id=d.chain_id WHERE c.track_id=3").getInt64();
+        const auto available = [&] {
+            const auto view = target->view().current();
+            return std::any_of(view->sampleSlots.begin(), view->sampleSlots.end(), [&](const auto &slot) {
+                return slot && slot->deviceId == pastedId && slot->slot == 1 && !slot->empty && !slot->missing &&
+                       !slot->mediaId && !slot->filePresent;
+            });
+        };
+        {
+            SQLite::Statement hintRow(target->store().db(),
+                                      "SELECT format_hint FROM plugin_state WHERE device_id=? AND stream_role='sample:1'");
+            hintRow.bind(1, pastedId);
+            check(hintRow.executeStep() && hintRow.getColumn(0).getString() == device::kPresetSampleStateHint,
+                  "a pasted embedded sample keeps its portable preset format hint");
+        }
+        const auto *pastedDevice = target->session().instanceFor(pastedId);
+        check(available(), "a pasted embedded sample is available without an external source file");
+        const auto *loadedDevice = target->session().instanceFor(loaded);
+        const auto sampleBytes = loadedDevice ? loadedDevice->saveState("sample:1") : std::vector<std::uint8_t>{};
+        check(pastedDevice && !sampleBytes.empty() && pastedDevice->saveState("sample:1") == sampleBytes,
+              "the pasted instrument has the original sample bytes");
+        check(target->ops().undo().ok && target->synchronise() && !available() &&
+                  target->ops().redo().ok && target->synchronise() && available(),
+              "Undo and Redo remove and restore the pasted embedded sample");
+    }
     target->release();
 
     auto recall = ui::ProjectDocument::open(dir / "preset-hot-swap.adi", true, device::withBuiltinDevices(), error);
@@ -16630,6 +16665,12 @@ int main(int argc, char **argv) {
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
 #endif
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc == 2 && std::string_view(argv[1]) == "--embedded-preset-only") {
+        test::TempDirectory temp("ui_document", "embedded-preset");
+        devicePresetRoundTrip(temp.path());
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--sc09-render-only") {
         test::TempDirectory dir("ui_document", "sc09-render");
         overriddenAutomationInOfflineRenders(dir.path());
