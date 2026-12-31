@@ -13,7 +13,8 @@
 // - Time. A port stamps an event with the high-resolution clock in ms. At each block the feed anchors
 //   that clock to the block's first stream sample and plays what arrived during the last block's span
 //   one block later at the same offset within the block, so the gaps between notes are kept. An event
-//   older than that lands on the block's first sample; none is ever put before an earlier one.
+//   older than that plays on the block's first sample. For monitored recording we also report how
+//   far playback moved forward, so a late batch can retain its original spacing.
 // - The device restarting its sample clock (a new device, rate or buffer) invalidates the anchor and the
 //   parsers' held notes (`restart`); the application then resets the session's input, as the session's
 //   contract asks of a producer whose clock restarts.
@@ -116,7 +117,8 @@ class MidiInputFeed {
 
     // Audio thread, once per device callback, before the document processes the block that starts at
     // stream sample `blockStart` and lasts `frames` at `sampleRate`; `nowMs` is the ports' clock now.
-    // `enqueue(streamSample, event, inputSample, portKey)` returns whether the session took it. Returns how many it took.
+    // enqueue(streamSample, event, inputSample, portKey, lateFrames) returns whether the session took it.
+    // Sinks that only need playback can omit lateFrames. Returns how many events the session took.
     template <class Enqueue>
     std::size_t pump(std::int64_t blockStart, std::int32_t frames, double sampleRate, double nowMs, Enqueue &&enqueue) noexcept {
         return pump(blockStart, frames, sampleRate, nowMs, std::forward<Enqueue>(enqueue), []() noexcept {});
@@ -226,8 +228,10 @@ class MidiInputFeed {
                     std::llround(std::remainder(e.timeMs - nowMs, 4294967296.0) * sampleRate / 1000.0));
                 sample = inputSample + frames;
             }
+            const auto intended = sample;
             sample = std::clamp(sample, std::max(first, last_), lastSample);
             inputSample = std::clamp(inputSample, std::int64_t{0}, sample);
+            const auto lateFrames = sample - std::clamp(intended, inputSample, sample);
             Out out{};
             if (computerEvent) {
                 out.events[0] = *computerEvent;
@@ -250,7 +254,10 @@ class MidiInputFeed {
                         ev.noteId = (static_cast<std::uint64_t>(e.port + 1) << 40) | (ev.noteId & ((std::uint64_t{1} << 40) - 1));
                 }
                 const bool accepted = [&] {
-                    if constexpr (std::is_invocable_v<Enqueue &, std::int64_t, const engine::Event &, std::int64_t, std::uint64_t>)
+                    if constexpr (std::is_invocable_v<Enqueue &, std::int64_t, const engine::Event &, std::int64_t,
+                                                      std::uint64_t, std::int64_t>)
+                        return enqueue(sample, ev, inputSample, input.portKey, lateFrames);
+                    else if constexpr (std::is_invocable_v<Enqueue &, std::int64_t, const engine::Event &, std::int64_t, std::uint64_t>)
                         return enqueue(sample, ev, inputSample, buffer_[i].portKey);
                     else
                         return enqueue(sample, ev, inputSample);

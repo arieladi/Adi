@@ -137,8 +137,8 @@ class LiveMidiProcessor final : public engine::BlockProcessor {
             auto &session = document_->session();
             feed_.pump(io.streamTimeSamples, io.frames, rate_, started,
                        [&session](std::int64_t sample, const engine::Event &event, std::int64_t inputSample,
-                                  std::uint64_t port) noexcept {
-                           return session.enqueueMidiInput(sample, event, inputSample, port);
+                                  std::uint64_t port, std::int64_t lateFrames) noexcept {
+                           return session.enqueueMidiInput(sample, event, inputSample, port, lateFrames);
                        }, [&session]() noexcept { session.resetMidiInput(); });
             if (output_) {
                 MidiOutputFeed::Block output(*output_, io.streamTimeSamples, started, rate_);
