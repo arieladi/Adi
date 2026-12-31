@@ -3971,6 +3971,7 @@ CLAIMED SC-1587, core-2, 31 December 2026. codex/control-day-review Keep concurr
 CLAIMED SC-1588, core-2, 31 December 2026. codex/control-day-review Protect marker instructions on deletion. changeset, planned +38/-0 plus register.
 CLAIMED SC-1589, core-2, 31 December 2026. codex/control-day-review Cache proposals and resolutions consistently. control_mcp, planned +10/-1 plus register.
 CLAIMED SC-1590, core-2, 31 December 2026. codex/control-day-review Honor agent tool deadlines. app_control, planned +31/-3 plus register.
+CLAIMED SC-1591, core-2, 31 December 2026. codex/control-day-review Match the local listener address family. app_control, planned +13/-7 plus register.
 
 ## Browser categories · l-builder-d · 31 December 2026
 
