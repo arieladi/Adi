@@ -1898,6 +1898,7 @@ void Session::prepareInputMonitors(TimingView& timing, const rows::Model& model,
         if (armedAuto || armedOff)
             clips.muteWhileRecording(track.id, recordingAudioTracks_);
         if (!inputOnly && !armedAuto) continue;
+        if (inputOnly) clips.useMonitoredInput(track.id);
         const auto binding = monitorInputs_.find(track.id);
         if (!track.audioInput && binding == monitorInputs_.end()) continue;
         const auto channels = track.audioInput ? std::nullopt
@@ -1906,7 +1907,6 @@ void Session::prepareInputMonitors(TimingView& timing, const rows::Model& model,
         auto ranges = armedAuto ? clips.arrangementRanges(track.id) : std::vector<ClipPlayback::SampleRange>{};
         timing.inputMonitors->tracks.emplace(track.id, std::make_unique<InputMonitors::Source>(
             *timing.inputMonitors, transport_, recordingAudioTracks_, track.id, channels, std::move(ranges)));
-        if (inputOnly) clips.useMonitoredInput(track.id);
     }
 }
 
@@ -2546,8 +2546,7 @@ std::shared_ptr<ClipPlayback> Session::pollExternalSources(const std::shared_ptr
         // The same tracks prepareInputMonitors will serve on this candidate.
         if (timing->spec.performanceState && !timing->spec.exporting) {
             for (const auto& track : model_.tracks) {
-                if (inputMonitorEligible(track) && track.monitorMode == 1 &&
-                    (track.audioInput || monitorInputs_.contains(track.id)))
+                if (inputMonitorEligible(track) && track.monitorMode == 1)
                     monitored.push_back(track.id);
             }
         }

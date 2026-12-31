@@ -291,6 +291,22 @@ void liveInputMonitoring() {
         checkTail(punchedOff, "SC-738: Off restores the old clip at Punch Out during compensated capture");
         change("transport.setPunch", {{"in",false},{"out",false}});
         check(f.session.setAudioMonitorInputs({}), "disconnect all runtime inputs");
+        change("track.setArm", {{"id",1},{"armed",false}});
+        change("track.setInput", {{"id",1},{"input","resampling"}});
+        change("track.setMonitorMode", {{"id",1},{"mode",1}});
+        const auto resamplingIn = render(true);
+        check(std::all_of(resamplingIn.begin(), resamplingIn.end(), [](double sample) { return sample == 0.; }),
+              "Monitor In with Resampling suppresses Arrangement clips during playback");
+        change("track.setInput", {{"id",1},{"input",nullptr}});
+        const auto noInputIn = render(true);
+        check(std::all_of(noInputIn.begin(), noInputIn.end(), [](double sample) { return sample == 0.; }),
+              "Monitor In with No Input suppresses Arrangement clips during playback");
+        change("track.setInput", {{"id",1},{"input","ext:stereo:1"}});
+        const auto unboundExtIn = render(true);
+        check(std::all_of(unboundExtIn.begin(), unboundExtIn.end(), [](double sample) { return sample == 0.; }),
+              "Monitor In with an unbound external input suppresses Arrangement clips");
+        change("track.setMonitorMode", {{"id",1},{"mode",0}});
+        check(render(true) == off, "leaving Monitor In restores Arrangement clip playback");
     }
 }
 void placement() {
