@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "test_groups.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/controller_lanes.hpp"
 #include "adi/clip_commands.hpp"
@@ -321,12 +322,19 @@ void grooveRandomShortNotes() {
     check(heard(),"SC-240: every short note still plays after Commit Groove");
 }
 void grooveRandomLoop() {
-    const auto render = [] {
+    const auto render = [](bool automated = false) {
         Fixture f;
         constexpr auto beat = textproj::kPPQ;
         f.clip(1,beat/4,beat/5,4*beat);
         f.store->db().exec("UPDATE clips SET loop_enabled=1,loop_start_ticks=0,loop_len_ticks=5765760");
         assignRandomGroove(f);
+        if (automated) {
+            f.store->db().exec("INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,value_domain,unit,min_value,max_value) "
+                               "VALUES(1,'track',9,'grooveAmount','real','%',0,130); INSERT OR REPLACE INTO groove_global VALUES(1,0)");
+            const std::array<AutomationPoint,1> points{{{0,100.,0,1,0,0,1}}};
+            const auto data = writeStream<AutomationPoint>(FourCC::Automation,points,1,StreamFlags::SortedByTime);
+            if (!f.store->putAutomationData(1,std::nullopt,data)) throw std::runtime_error("random amount lane");
+        }
         f.load();
         while (f.clock<96000) f.render(512,{},nullptr,true);
         std::vector<std::int64_t> edges;
@@ -342,6 +350,10 @@ void grooveRandomLoop() {
           std::equal(pass.begin()+2,pass.begin()+6,pass.begin()+4),
           "SC-240: first pass differs, all later passes repeat both edges");
     check(pass!=render(),"SC-240: another isolated render draws a new performance");
+    const auto automated = render(true);
+    check(automated.size()==8 && (automated[0]!=automated[2] || automated[1]!=automated[3]) &&
+          std::equal(automated.begin()+2,automated.begin()+6,automated.begin()+4),
+          "DF-W83: automated Random keeps distinct first and repeat draws and the later laps agree");
 }
 void grooveHistory() {
     const auto& swings = groove::swings();
@@ -403,6 +415,131 @@ void grooveHistory() {
           history.undo().ok && pool().forClip(1) && history.redo().ok && pool().patterns.empty(),
           "SC-228: removing a groove clears its assignment and Undo restores both");
 }
+void sessionGrooveAmount(bool benchmark = false, bool moving = true) {
+    constexpr auto beat = textproj::kPPQ;
+    constexpr auto grid = beat / 4;
+    Fixture f(48000, 64);
+    auto& db = f.store->db();
+    test::applyGrooves(db);
+    test::seedSessionMarker(db);
+    db.exec("INSERT INTO scenes(id,ord,name) VALUES(100,0,'Groove');"
+            "INSERT INTO groove_global VALUES(1,0)");
+    NoteRecord hit{};
+    hit.start_ticks = grid + grid / 4;
+    hit.dur_ticks = grid / 2;
+    hit.note_id = 1;
+    hit.vel_on = 47;
+    hit.key = 36;
+    hit.probability = 10000;
+    const auto data = writeStream<NoteRecord>(FourCC::Notes, std::vector<NoteRecord>{hit});
+    SQLite::Statement grooveRow(db, "INSERT INTO groove_pool(id,name,length_ticks,base_ticks,quantize,velocity,data)"
+                                    " VALUES(1,'Late',?,?,100,100,?)");
+    grooveRow.bind(1, static_cast<std::int64_t>(2 * grid));
+    grooveRow.bind(2, static_cast<std::int64_t>(grid));
+    grooveRow.bind(3, data.data(), static_cast<int>(data.size()));
+    grooveRow.exec();
+    const int tracks = benchmark ? 24 : 1;
+    std::vector<LaunchRequest> requests;
+    for (int i = 0; i < tracks; ++i) {
+        const auto id = i ? 100 + i : 1;
+        const auto key = std::to_string(id);
+        if (i)
+            db.exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES("+key+",'midi','Slot',"+key+");"
+                    "INSERT INTO device_chains(id,track_id) VALUES("+key+","+key+");"
+                    "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES("+key+","+key+",0,1,'Recorder')");
+        f.clip(id, grid + 24024, 480480, beat);
+        db.exec("UPDATE clips SET track_id="+key+",loop_enabled=1,loop_start_ticks=0,loop_len_ticks=5765760 WHERE id="+key+";"
+                "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES("+key+",100,"+key+");"
+                "INSERT INTO clip_launch(clip_id,launch_quant) VALUES("+key+",8);"
+                "INSERT INTO clip_grooves VALUES("+key+",1)");
+        LaunchRequest request;
+        request.track = request.clip = id;
+        request.scene = 100;
+        requests.push_back(request);
+    }
+    if (!benchmark) {
+        f.clip(2,grid+24024,480480,beat,61);
+        db.exec("UPDATE groove_global SET amount=50;"
+                "INSERT INTO scenes(id,ord,name) VALUES(101,1,'Legato');"
+                "UPDATE clips SET loop_enabled=1,loop_start_ticks=0,loop_len_ticks=5765760 WHERE id=2;"
+                "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(1,101,2);"
+                "INSERT INTO clip_launch(clip_id,launch_quant,legato) VALUES(2,1,1);"
+                "INSERT INTO clip_grooves VALUES(2,1)");
+    }
+    if (moving) {
+        db.exec("INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,value_domain,unit,min_value,max_value) "
+                "VALUES(1,'track',9,'grooveAmount','real','%',0,130)");
+        std::vector<AutomationPoint> points;
+        for (int i = 1; i <= 32; ++i) {
+            const auto attack = i * beat + grid + 24024;
+            for (const auto delta : {-24024,0,24024})
+                points.push_back({attack + delta, delta == 0 && i % 2 ? 130. : 0.,0,1,0,0,points.size()+1});
+        }
+        const auto lane = writeStream<AutomationPoint>(FourCC::Automation, points, 1, StreamFlags::SortedByTime);
+        if (!f.store->putAutomationData(1, std::nullopt, lane)) throw std::runtime_error("slot groove automation");
+    }
+    f.load();
+    f.clock = 23888;
+    f.session.transport().locate(f.clock);
+    f.render();
+    for (auto& request : requests) request.incarnation = f.session.launchIncarnation();
+    check(f.session.postLaunchGesture(requests), "DF-W83: launch grooved slots");
+    const auto before = allocations.load();
+    if (benchmark) {
+        for (int i=0; i<512; ++i) f.render();
+        std::array<double, 4096> times{};
+        for (auto& t : times) {
+            const auto start = std::chrono::steady_clock::now();
+            f.render();
+            t = std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-start).count();
+        }
+        std::ranges::sort(times);
+        std::printf("Session %d tracks, moving=%d p50 %.3f us p99 %.3f us max %.3f us, events %zu\n",
+                    tracks, moving, times[times.size()/2], times[times.size()*99/100], times.back(), f.instrument->count);
+        check(f.instrument->count > 20, "Session benchmark plays launched notes");
+    } else {
+        while (f.clock < 119900) f.render();
+        const auto& heard = f.instrument->heard;
+        check(f.instrument->count == 12 && f.instrument->balance() == 0,
+              "DF-W83: four Session laps each own one tuned attack and release");
+        for (std::size_t i = 0; i < 4; ++i) {
+            const auto& on = heard[3*i];
+            const auto& off = heard[3*i+2];
+            const auto expected = static_cast<std::int64_t>(i+1)*24000 + (i%2 ? 6000 : 7950);
+            check(on.e.type == EventType::NoteOn && on.clock == expected &&
+                  on.e.value == (i%2 ? 93. : 33.)/127 && off.e.type == EventType::NoteOff &&
+                  off.e.noteId == on.e.noteId && off.clock == expected+2000,
+                  "DF-W83: Session follows Main at each original attack, including the launch offset");
+        }
+    }
+    check(allocations.load()==before,"DF-W83: Session groove playback does not allocate");
+    if (benchmark) return;
+    const auto through = [&](std::int64_t frame) {
+        while (f.clock<frame) f.render(static_cast<int>(std::min<std::int64_t>(64,frame-f.clock)));
+    };
+    auto& heard = f.instrument->heard;
+    check(f.session.postLaunchGesture(requests),"relaunch on the next beat");
+    through(128500);
+    check(f.instrument->count==14 && heard[12].clock==127950,"relaunch follows the fifth beat");
+    requests[0].scene=101;
+    requests[0].clip=2;
+    check(f.session.postLaunchGesture(requests),"pass a sounding note into a Legato slot");
+    through(175980);
+    check(f.instrument->count==23 && heard[14].clock==128500 && heard[14].e.type==EventType::NoteOff &&
+          heard[15].clock==128500 && heard[15].e.type==EventType::NoteOn &&
+          heard[17].clock==129950 && heard[17].e.noteId==heard[15].e.noteId &&
+          heard[18].clock==150000 && heard[21].clock==175950 && f.instrument->balance()==1,
+          "Legato chases a shifted attack once, then follows the song across the seam");
+    check(f.session.overrideAutomationLane(1),"override while a shifted note is held");
+    through(207000);
+    check(f.instrument->count==27 && heard[23].e.noteId==heard[21].e.noteId &&
+          heard[23].clock==177950 && heard[24].clock==198750 && f.instrument->balance()==0,
+          "an override keeps the sounding duration without retriggering, then takes the manual amount");
+    check(f.session.reenableAutomation(1),"restore Main groove while the Legato run continues");
+    through(228000);
+    check(f.instrument->count==30 && heard[27].clock==223950 && f.instrument->balance()==0,
+          "the next lap returns to Main groove with no extra notes");
+}
 void groovePlayback() {
     constexpr auto grid = textproj::kPPQ / 4;
     Fixture f;
@@ -443,6 +580,53 @@ void groovePlayback() {
     db.exec("UPDATE groove_global SET amount=0");
     f.refresh();
     hear(6000, 93, "SC-228: global zero leaves only straight quantize");
+    // The original attack is at frame 6200, not at the clip-local 6100, the
+    // quantized 6100, or the delayed 8050. The next loop falls outside the peak.
+    db.exec("UPDATE clips SET pos_ticks=48048,content_offset_ticks=24024 WHERE id=1;"
+            "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,value_domain,unit,min_value,max_value) "
+            "VALUES(1,'track',9,'grooveAmount','real','%',0,130)");
+    std::array<AutomationPoint, 3> amounts{};
+    for (std::size_t i = 0; i < amounts.size(); ++i) {
+        amounts[i].time = grid + static_cast<std::int64_t>(i + 1) * 24024;
+        amounts[i].value = i == 1 ? 130. : 0.;
+        amounts[i].point_id = i + 1;
+    }
+    const auto lane = writeStream<AutomationPoint>(FourCC::Automation, amounts, 1, StreamFlags::SortedByTime);
+    if (!f.store->putAutomationData(1, std::nullopt, lane)) throw std::runtime_error("groove automation fixture");
+    f.refresh();
+    hear(8050, 33, "DF-W83: Main samples 130 percent at the original song tick, including clip position and offset");
+    f.session.prepare(96000, f.block);
+    f.session.transport().locate(0);
+    f.instrument->count = 0;
+    const auto at96 = f.clock;
+    while (f.clock < at96 + 21600) f.render();
+    check(f.instrument->count == 3 && f.instrument->heard[0].clock == at96 + 16100 &&
+          f.instrument->heard[0].e.value == 33. / 127,
+          "DF-W83: changing the device rate keeps groove automation at the same musical tick");
+    f.session.prepare(48000, f.block);
+    hear(8050, 33, "DF-W83: returning to the first rate preserves Main's envelope");
+    db.exec("UPDATE groove_global SET amount=50");
+    f.refresh();
+    check(f.session.overriddenLanes().contains(1), "DF-W83: moving Amount lights Re-Enable Automation");
+    hear(6850, 70, "DF-W83: moving the pool slider overrides Main for played notes");
+    check(f.session.reenableAutomation(1) && !f.session.automationOverridden(),
+          "DF-W83: the groove lane can be re-enabled");
+    hear(8050, 33, "DF-W83: re-enabling returns to the envelope without a song edit");
+    db.exec("UPDATE clips SET loop_enabled=1,loop_len_ticks=2882880 WHERE id=1");
+    f.refresh();
+    f.session.transport().locate(0);
+    f.instrument->count = 0;
+    const auto begin = f.clock;
+    while (f.clock < begin + 21300) f.render();
+    const auto& events = f.instrument->heard;
+    check(f.instrument->count == 6 && events[0].clock == begin + 8050 && events[0].e.value == 33. / 127 &&
+          events[3].clock == begin + 18100 && events[3].e.value == 93. / 127,
+          "DF-W83: a repeated note reads Main again at its own unshifted song tick");
+    db.exec("UPDATE clips SET loop_enabled=0,loop_len_ticks=NULL WHERE id=1;"
+            "UPDATE automation_lanes SET enabled=0 WHERE id=1;UPDATE groove_global SET amount=50");
+    f.refresh();
+    hear(6850, 70, "DF-W83: disabling the lane returns to the current Groove Pool amount");
+    db.exec("UPDATE clips SET pos_ticks=0,content_offset_ticks=0 WHERE id=1");
     db.exec("DELETE FROM clip_grooves");
     f.refresh();
     hear(6100, 93, "SC-228: None restores the original performance");
@@ -2442,6 +2626,45 @@ void chaseControlsPitchProgramSwitch() {
     }
 }
 void chaseNotesSwitch(){
+    for (const bool chase : {false, true}) {
+        Fixture slot(48000, 64);
+        slot.clip(11, 0, 36036);
+        auto& db = slot.store->db();
+        db.exec("INSERT INTO scenes(id,ord,name) VALUES(100,0,'One');"
+                "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(1,100,11);"
+                "INSERT INTO clip_launch(clip_id,launch_quant) VALUES(11,8);"
+                "UPDATE clips SET loop_enabled=1,loop_start_ticks=12012,loop_len_ticks=48048,"
+                "content_offset_ticks=24024 WHERE id=11");
+        test::seedSessionMarker(db);
+        slot.load();
+        slot.session.setChaseMidiNotes(chase);
+        slot.clock = 23888;
+        slot.session.transport().locate(slot.clock);
+        slot.render();
+        LaunchRequest launch;
+        launch.kind = LaunchRequestKind::SlotPress;
+        launch.track = 1;
+        launch.scene = 100;
+        launch.clip = 11;
+        launch.incarnation = slot.session.launchIncarnation();
+        check(slot.session.postLaunchGesture(std::array{launch}), "SC-232: launch a slot inside a held note");
+        const auto before = allocations.load();
+        while (slot.clock < 24280)
+            slot.render();
+        int launches = 0, wraps = 0;
+        for (const auto& heard : std::span(slot.instrument->heard).first(slot.instrument->count)) {
+            if (heard.e.type != EventType::NoteOn)
+                continue;
+            if (heard.clock == 24000)
+                ++launches;
+            if (heard.clock == 24150)
+                ++wraps;
+        }
+        check(launches == (chase ? 1 : 0) && wraps == (chase ? 1 : 0) &&
+                  slot.instrument->balance() == 0 && allocations.load() == before,
+              chase ? "SC-232: Session chases a held note at launch and loop entry without allocating"
+                    : "SC-232: Session leaves a held note silent at launch and loop entry with Chase off");
+    }
     const auto ons=[](const Fixture& f,std::size_t from){
         int n=0;
         for(std::size_t i=from;i<f.instrument->count;++i)if(f.instrument->heard[i].e.type==EventType::NoteOn)++n;
@@ -4051,7 +4274,8 @@ void storedSessionMidiPitchBend() {
 
 int main(int argc,char** argv){
     std::setvbuf(stdout,nullptr,_IONBF,0);const std::string only=argc>1?argv[1]:"all";
-    try { if (only == "all" || only == "variation") {
+    test::Groups groups(argc, argv, checks, only);
+    try { if (groups.begin("notes", "variation")) {
         noteVariationHistory();
         velocityDeviationEdits();
         variationPlayback(false);
@@ -4064,75 +4288,98 @@ int main(int argc,char** argv){
         variationCopies();
     } }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "tuning") { liveTuning(); controllerLayouts(); } }
+    try { if (groups.begin("notes", "tuning")) { liveTuning(); controllerLayouts(); } }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "program") clipPrograms(); }
+    try { if (groups.begin("notes", "program")) clipPrograms(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "groove") { groovePlayback(); grooveHistory(); grooveCommit(); grooveExtract(); grooveRandomCommit(); grooveRandomShortNotes(); grooveRandomLoop(); } }
+    try { if (only == "session-cost") { sessionGrooveAmount(true,false); sessionGrooveAmount(true,true); }
+          if (groups.begin("notes", "groove")) { sessionGrooveAmount(); groovePlayback(); grooveHistory(); grooveCommit(); grooveExtract(); grooveRandomCommit(); grooveRandomShortNotes(); grooveRandomLoop(); } }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "meter") armedMidiMeter();
-          if (only == "all" || only == "effect") monitoredNoteEffect(); }
+    try { if (groups.begin("notes", "meter")) armedMidiMeter();
+          if (groups.begin("notes", "effect")) monitoredNoteEffect(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "unavailable") unavailableClip(); }
+    try { if (groups.begin("notes", "unavailable")) unavailableClip(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "signed") signedOrigins(); }
+    try { if (groups.begin("notes", "signed")) signedOrigins(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "take-lanes") takeLanePlayback(); }
+    try { if (groups.begin("notes", "take-lanes")) takeLanePlayback(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "expression-capacity") sessionExpressionCapacity(); }
+    try { if (groups.begin("notes", "expression-capacity")) sessionExpressionCapacity(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "coherence") coherentSessionExpression(); }
+    try { if (groups.begin("notes", "coherence")) coherentSessionExpression(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if(only=="all" || only=="expression")sessionExpression(); }
+    try { if (groups.begin("notes", "expression")) sessionExpression(); }
     catch(const std::exception& e) {check(false,e.what());}
-    try { if (only == "all" || only == "live-input") liveInput(); }
+    try { if (groups.begin("inputs", "live-input")) liveInput(); }
     catch (const std::exception& e) { check(false, e.what()); }
     try {
-        if (only == "all" || only == "hardware") {
+        if (groups.begin("inputs", "hardware")) {
             hardwareMidiOutput(EventFlow::Consume);
             hardwareMidiOutput(EventFlow::Stop);
         }
     }
     catch (const std::exception& error) { check(false, error.what()); }
-    try { if (only == "all" || only == "destinations") { midiTrackDestinations(); liveMidiTrackDestinations(); } }
+    try { if (groups.begin("inputs", "destinations")) { midiTrackDestinations(); liveMidiTrackDestinations(); } }
     catch (const std::exception& error) { check(false, error.what()); }
-    try { if (only == "all" || only == "hardware-mute") hardwareMidiMuteAutomation(); }
+    try { if (groups.begin("inputs", "hardware-mute")) hardwareMidiMuteAutomation(); }
     catch (const std::exception& error) { check(false, error.what()); }
-    try { if (only == "all" || only == "hardware" || only == "hardware-mpe") hardwareMpeOutput(); }
+    try { if (groups.begin("inputs", "hardware-mpe") || only == "hardware") hardwareMpeOutput(); }
     catch (const std::exception& error) { check(false, error.what()); }
-    try { if (only == "all" || only == "monitor") midiMonitoring(); }
+    try { if (groups.begin("inputs", "monitor")) midiMonitoring(); }
     catch (const std::exception& e) { check(false,e.what()); }
-    try { if (only == "all" || only == "play-quantize") livePlayQuantize(); }
+    try { if (groups.begin("inputs", "play-quantize")) livePlayQuantize(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "play-quantize-ramp") livePlayQuantizeRamp(); }
+    try { if (groups.begin("inputs", "play-quantize-ramp")) livePlayQuantizeRamp(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "note-preview") noteEditorAudition(); }
+    try { if (groups.begin("inputs", "note-preview")) noteEditorAudition(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "driver-capture") driverMidiCapture(); }
+    const bool driverCaptureSelected = groups.begin("inputs", "driver-capture");
+    try { if (driverCaptureSelected) driverMidiCapture(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "driver-capture") midiCaptureOutlastsAStalledOwner(); }
+    try { if (driverCaptureSelected) midiCaptureOutlastsAStalledOwner(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "driver-capture") midiCaptureKeepsANoteHeldAtTheStart(); }
+    try { if (driverCaptureSelected) midiCaptureKeepsANoteHeldAtTheStart(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "driver-capture") midiControllerStreamOutlastsAStalledOwner(); }
+    try { if (driverCaptureSelected) midiControllerStreamOutlastsAStalledOwner(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "tempo-ramp") musicalRamp(); }
+    try { if (groups.begin("engine", "tempo-ramp")) musicalRamp(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "pitch-bend") sessionPitchBend(); }
+    const bool pitchBendSelected = groups.begin("engine", "pitch-bend");
+    try { if (pitchBendSelected) sessionPitchBend(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "pitch-bend") livePitchBendOwnership(); }
+    try { if (pitchBendSelected) livePitchBendOwnership(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try{if(only=="all"||only=="split")twoPointSplits();if(only=="all"||only=="controllers")sessionControllers();if(only=="all"||only=="active")activeFlag();if(only=="all"||only=="markers")sourceMarkers();if(only=="all"||only=="placement")placement();if(only=="all"||only=="cleanup")cleanup();if(only=="all"||only=="musical")musical();if(only=="all"||only=="pending")pendingRelease();if(only=="all"||only=="concurrent")concurrentPublication();if(only=="all"||only=="capacity")capacity();if(only=="all"||only=="overflow")overflowRelease();if(only=="all"||only=="ns"){nanosecondEnd();trimSourcePrefix();}if(only=="all"||only=="maximum")maximumLocate();if(only=="all"||only=="entry")loopEntry();if(only=="all"||only=="chase-notes")chaseNotesSwitch();if(only=="all"||only=="chase-controls")chaseControlsPitchProgramSwitch();if(only=="all"||only=="loop-edit")loopEditKeepsHeldNotes();if(only=="all"||only=="held")heldNote();}catch(const std::exception& e){check(false,e.what());}
-    try { if (only == "all" || only == "knot-clock") expressionKnotFollowsNoteClock(); }
+    try {
+        if (groups.begin("engine", "split")) twoPointSplits();
+        if (groups.begin("engine", "controllers")) sessionControllers();
+        if (groups.begin("engine", "active")) activeFlag();
+        if (groups.begin("engine", "markers")) sourceMarkers();
+        if (groups.begin("engine", "placement")) placement();
+        if (groups.begin("engine", "cleanup")) cleanup();
+        if (groups.begin("engine", "musical")) musical();
+        if (groups.begin("engine", "pending")) pendingRelease();
+        if (groups.begin("engine", "concurrent")) concurrentPublication();
+        if (groups.begin("engine", "capacity")) capacity();
+        if (groups.begin("engine", "overflow")) overflowRelease();
+        if (groups.begin("engine", "ns")) {nanosecondEnd();trimSourcePrefix();}
+        if (groups.begin("engine", "maximum")) maximumLocate();
+        if (groups.begin("engine", "entry")) loopEntry();
+        if (groups.begin("engine", "chase-notes")) chaseNotesSwitch();
+        if (groups.begin("engine", "chase-controls")) chaseControlsPitchProgramSwitch();
+        if (groups.begin("engine", "loop-edit")) loopEditKeepsHeldNotes();
+        if (groups.begin("engine", "held")) heldNote();
+    } catch(const std::exception& e){check(false,e.what());}
+    try { if (groups.begin("session", "knot-clock")) expressionKnotFollowsNoteClock(); }
     catch (const std::exception& e) { check(false,e.what()); }
-    try { if (only == "all" || only == "session-slots") storedSessionSlots(); }
+    try { if (groups.begin("session", "session-slots")) storedSessionSlots(); }
     catch (const std::exception& e) { check(false,e.what()); }
-    try { if (only == "all" || only == "session-slot-pitch") storedSessionMidiPitchBend(); }
+    try { if (groups.begin("session", "session-slot-pitch")) storedSessionMidiPitchBend(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "session-curves") storedSessionMidiCurves(); }
+    try { if (groups.begin("session", "session-curves")) storedSessionMidiCurves(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only=="all" || only=="stored") storedSplitClock(); }
+    try { if (groups.begin("session", "stored")) storedSplitClock(); }
     catch(const std::exception& e) { check(false,e.what()); }
+    if (!groups.complete()) return 2;
     check(allocations.load()==0,"MIDI callback allocates nothing");check(audio::callbackFileIo.load()==0,"MIDI callback performs no file I/O");
     std::printf("%s -- %d checks, %d failure(s)\n",failures?"FAIL":"PASS",checks,failures);return failures?1:0;
 }

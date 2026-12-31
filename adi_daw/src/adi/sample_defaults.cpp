@@ -6,6 +6,7 @@
 #include "adi/edit_time.hpp"
 #include "adi/edit_plan.hpp"
 #include "adi/audio/io_audit.hpp"
+#include "adi/audio/warp.hpp"
 #include "adi/audio/warp_map.hpp"
 #include "adi/engine/warp_projection.hpp"
 #include "adi/media/media_ops.hpp"
@@ -158,8 +159,7 @@ void applySampleDefaults(Store& store,Payload& image,const SampleSettings& s,dou
     std::string error;if(library::validateSampleSettings(s,error)!=library::SampleSettingsProblem::None)throw std::runtime_error(error);
     auto& root=image.at("row");auto& source=image.at("children").at("audio_clips").at(0);edit::TimeMap time(store.db());
     const auto origin=root.at("time_base")==0?integer(root.at("pos_ticks")):time.ticks(integer(root.at("pos_ns")));const auto beginNs=root.at("time_base")==0?time.nanos(origin):integer(root.at("pos_ns"));
-    const auto naturalNs=edit::nanosFromSeconds(static_cast<double>(s.sourceLength)/s.sampleRate);
-    std::int64_t durationNs=naturalNs,tickSpan=0;
+    std::int64_t durationNs=0,tickSpan=0;
     if(s.warpEnabled) {
         if(s.sourceLength>0x7fffffff || referenceRate<44100 || referenceRate!=std::floor(referenceRate))throw std::runtime_error("saved Warp is outside native preparation bounds");
         const auto map=audio::readWarpMap(*s.warpMarkers,s.sourceLength);if(!map)throw std::runtime_error("invalid saved Warp map");
@@ -170,6 +170,9 @@ void applySampleDefaults(Store& store,Payload& image,const SampleSettings& s,dou
         const auto anchors=engine::projectWarpAnchors(map.markers,tempo,origin-s.contentOffsetTicks,referenceRate);if(anchors.empty() || !anchors.back().outputFrame || anchors.back().outputFrame>0x7fffffffULL)throw std::runtime_error("saved Warp output exceeds native bounds");
         root["time_base"]=0;root["pos_ticks"]=origin;root["pos_ns"]=nullptr;root["length_ticks"]=tickSpan;root["length_ns"]=nullptr;
     }else {
+        const auto rate=audio::pitchedSampleRate(static_cast<double>(s.sampleRate),s.transposeSemis);
+        if(rate<=0)throw std::runtime_error("invalid saved unwarped pitch");
+        const auto naturalNs=edit::nanosFromSeconds(static_cast<double>(s.sourceLength)/rate);
         const auto offset=(s.contentOffsetNs?*s.contentOffsetNs:nanos(time.durationSeconds(origin,s.contentOffsetTicks),referenceRate));
         auto end=std::min(naturalNs,s.sourceEndNs.value_or(naturalNs));if(s.endMarkerTicks && !s.sourceEndNs)end=std::min(end,nanos(time.durationSeconds(origin,*s.endMarkerTicks),referenceRate));
         std::optional<std::int64_t> loopBegin,loopEnd;

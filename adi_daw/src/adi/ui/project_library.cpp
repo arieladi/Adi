@@ -3,10 +3,22 @@
 #include "adi/store.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
+#include <cctype>
 #include <set>
 #include <system_error>
 
 namespace adi::ui {
+namespace {
+bool isAudioMediaFormat(std::string format) {
+    std::transform(format.begin(), format.end(), format.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    for (const char *audio : {"wav", "aiff", "flac", "mp3", "ogg", "m4a", "aac"})
+        if (format == audio)
+            return true;
+    return false;
+}
+} // namespace
+
 std::shared_ptr<const BrowserLibrarySnapshot> ProjectLibrary::update(const Store &store) {
     auto source = appliedSource(store);
     const auto sequence = source.sequence();
@@ -17,12 +29,13 @@ std::shared_ptr<const BrowserLibrarySnapshot> ProjectLibrary::update(const Store
     try {
         namespace fs = std::filesystem;
         decltype(assets_) assets;
-        SQLite::Statement query(store.db(), "SELECT rel_path, orig_name FROM media_files "
+        SQLite::Statement query(store.db(), "SELECT rel_path, orig_name, format FROM media_files "
                                            "WHERE embedded = 0 AND rel_path IS NOT NULL ORDER BY id");
         while (query.executeStep()) {
             const auto path = media::pathFromUtf8(query.getColumn(0).getString()).lexically_normal();
+            const auto format = query.getColumn(2).isNull() ? std::string{} : query.getColumn(2).getString();
             if (!path.empty() && !path.has_root_path() && *path.begin() != ".." &&
-                libraryFileKind(path) == LibraryFile::Kind::Audio)
+                (libraryFileKind(path) == LibraryFile::Kind::Audio || isAudioMediaFormat(format)))
                 assets.emplace_back(path, query.getColumn(1).getString());
         }
         if (!sameProject || assets != assets_ || !snapshot_->listing().error.empty()) {

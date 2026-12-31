@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "temp_directory.hpp"
+#include "decode_test_cache.hpp"
+#include "adi/audio/decode.hpp"
 #include "adi/audio/warp.hpp"
 #include "adi/audio/warp_map.hpp"
 #include "adi/audio/transients.hpp"
@@ -7,6 +9,7 @@
 #include <limits>
 #include "adi/audio/wav_file.hpp"
 #include "adi/audio/io_audit.hpp"
+#include "adi/media/blake3.hpp"
 #include "adi/media/publish_file.hpp"
 #include <algorithm>
 #include <atomic>
@@ -14,11 +17,13 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <new>
 #include <numbers>
 #include <stop_token>
 #include <thread>
 #include <type_traits>
+#include <utility>
 static_assert(!std::is_default_constructible_v<adi::audio::PreparedWarp> && !std::is_copy_constructible_v<adi::audio::PreparedWarp>);
 namespace {std::atomic<unsigned> callbackAllocations{0};}
 namespace {
@@ -409,11 +414,62 @@ void restoredMtimeKeepsDistinctWarpResults() {
     check(retained == original && read(*retained->prepared) == originalPcm,
         "the original task still exposes its pinned PCM to the earlier consumer");
 }
+void decodeCancellation() {
+    test::TempDirectory temporary{"warp", "decode-cancel"};
+    const auto encoded = temporary.path() / "source-8bit.wav";
+    test::writeDecodeFixture(encoded, 4096);
+    const auto hash = media::blake3File(encoded).hex;
+    const auto cached = [&] {
+        for (const auto& entry : audio::defaultDecodeCache().entries())
+            if (entry.hash == hash)
+                return true;
+        return false;
+    };
+    std::stop_source stop;
+    int checkpoints = 0;
+    bool cancelled = false;
+    {
+        test::ScopedCheckpoint guard([&] { ++checkpoints; stop.request_stop(); });
+        try {
+            const auto unexpected = audio::playableFile(encoded, stop.get_token());
+            audio::defaultDecodeCache().release(unexpected);
+        } catch (const audio::DecodeError& e) {
+            cancelled = e.problem() == audio::DecodeProblem::Cancelled;
+        }
+    }
+    check(cancelled && checkpoints == 1 && !cached(),
+          "playableFile interrupts mid-decode when stop_token fires");
+    // Keep the Warp assertion independent of the preceding direct call.
+    if (cached()) {
+        auto& cache = audio::defaultDecodeCache();
+        const auto saved = cache.limits();
+        cache.setLimits({0, 0});
+        cache.trim();
+        cache.setLimits(saved);
+    }
+    std::stop_source warpStop;
+    int warpCheckpoints = 0;
+    audio::WarpRenderPlan plan;
+    plan.source = encoded;
+    plan.workFolder = temporary.path() / "work";
+    plan.sourceFrames = 4096;
+    plan.anchors = {{0, 0}, {4096, 4096}};
+    plan.mode = audio::WarpMode::RePitch;
+    audio::WarpResult warpResult;
+    {
+        test::ScopedCheckpoint guard([&] { ++warpCheckpoints; warpStop.request_stop(); });
+        warpResult = audio::prepareWarp(plan, warpStop.get_token());
+    }
+    check(warpResult.error == audio::WarpError::Cancelled && warpCheckpoints == 1 && !cached(),
+          "prepareWarp interrupts non-native decoding mid-decode and maps Cancelled cleanly");
+}
 }
 int main() {
+    test::TempDirectory home{"warp", "home"};
+    test::useDecodeTestHome(home.path());
     try {
         markerCodec();renderModes();rePitch();nativeModesAndOnsets();renderTempoPitchMatrix();formants();
-        guardsAndLifetime();restoredMtimeKeepsDistinctWarpResults();
+        guardsAndLifetime();restoredMtimeKeepsDistinctWarpResults();decodeCancellation();
     } catch(const std::exception& error) {
         check(false,error.what());
     }

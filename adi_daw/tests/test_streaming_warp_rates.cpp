@@ -5,6 +5,8 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <limits>
 #include <numbers>
 #include <vector>
 
@@ -173,6 +175,58 @@ bool unusedPcm() {
     return beatsPassed && textureOk && output[0] == 0.25f && !input.readOutsideRange;
 }
 
+// The paged reader offers interleaved spans, sometimes ending in the
+// middle of a filter window. Compare each channel to single-sample reads
+// for unity, fractional and capped kernels, including partial output buses.
+bool rePitchPageParity() {
+    constexpr std::int64_t frames = 4096;
+    const std::array markers{WarpMarker{0, 0}, WarpMarker{frames, frames}};
+    WarpRenderPlan plan;
+    plan.mode = WarpMode::RePitch;
+    plan.sourceFrames = frames;
+    struct Pages {
+        std::vector<float> data;
+        std::uint16_t channels;
+        std::uint32_t runs = 0;
+        static float sample(void* ctx, std::int64_t frame, std::uint16_t ch) noexcept {
+            const auto& p = *static_cast<Pages*>(ctx);
+            return p.data[static_cast<std::size_t>(frame) * p.channels + ch];
+        }
+        static WarpStreamPcm page(void* ctx, std::int64_t frame) noexcept {
+            auto& p = *static_cast<Pages*>(ctx);
+            ++p.runs;
+            const auto n = std::min<std::int64_t>(frames - frame, 37 - frame % 37);
+            return {p.data.data() + static_cast<std::size_t>(frame) * p.channels,
+                    static_cast<std::uint32_t>(n)};
+        }
+    };
+    for (std::uint16_t channels = 1; channels <= 3; ++channels) {
+        Pages pages{std::vector<float>(static_cast<std::size_t>(frames) * channels), channels};
+        for (std::size_t i = 0; i < pages.data.size(); ++i)
+            pages.data[i] = static_cast<float>(std::sin(.033 * static_cast<double>(i)));
+        pages.data[43] = std::numeric_limits<float>::infinity();
+        pages.data[91] = std::numeric_limits<float>::quiet_NaN();
+        const StreamingWarp player(plan, markers, outputRate, channels);
+        for (const double stride : {0.75, 1.0, 1.321, 5.125}) {
+            const Clock clock{stride};
+            for (std::size_t width = 1; width <= channels; ++width) {
+                for (std::int64_t frame = 0; static_cast<double>(frame) * stride < frames; frame += 41) {
+                    std::array<float, 3> a{}, b{};
+                    if (!player.renderFrame(frame, {&pages, Pages::sample}, clock.callbacks(),
+                                            std::span(a).first(width)) ||
+                        !player.renderFrame(frame, {&pages, Pages::sample, Pages::page}, clock.callbacks(),
+                                            std::span(b).first(width)) ||
+                        std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) != 0)
+                        return false;
+                }
+            }
+        }
+        if (!pages.runs) return false;
+    }
+    std::puts("Re-Pitch page and scalar results match byte for byte");
+    return true;
+}
+
 bool rePitchRatios() {
     const std::array markers{WarpMarker{0, 0}, WarpMarker{1200, 1200}};
     WarpRenderPlan plan;
@@ -303,6 +357,7 @@ int main() {
     passed &= defaultBeatsTail();
     passed &= collapsedBeatsSlices();
     passed &= unusedPcm();
+    passed &= rePitchPageParity();
     passed &= rePitchRatios();
     passed &= rePitchReadAhead();
     passed &= rePitchTapCap();

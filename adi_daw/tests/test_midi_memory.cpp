@@ -63,6 +63,13 @@ void wrapAndIsolation() {
     const auto held=out;
     for(std::uint64_t i=11;i<30;++i)push(memory,note(i+1),static_cast<std::int64_t>(i));
     check(held.events.front().event.noteId==9 && held.events.back().event.noteId==11,"later producer wrap cannot mutate returned Capture history");
+    MidiMemory rolling(1,2,44100,NoteChannelBase::Zero,2);
+    rolling.setListening(true,false);
+    auto release = note();
+    release.type = EventType::NoteOff;
+    check(push(rolling,note(),0) && push(rolling,release,1) && rolling.hasCapturableEventsAfter(0) &&
+              push(rolling,release,2) && !rolling.hasCapturableEventsAfter(0) && rolling.hasEventsAfter(0),
+          "SC-58: a rolling history stops offering Capture when the last attack leaves the buffer");
     MidiMemory other(3,4,768000,NoteChannelBase::One,2);other.setListening(false,true);auto e=note();e.channel=16;
     check(push(other,e,0) && other.snapshot(out,error) && out.inputId==3 && out.trackId==4 && out.noteChannels==NoteChannelBase::One &&
         out.events[0].event.channel==16,"independent inputs explicitly preserve one-based parser note channels");

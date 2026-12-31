@@ -1224,7 +1224,13 @@ void BrowserPanel::pollLibraryTransfer() {
                     break;
                 }
             }
-            root_.placeLibraryItem(*item, job->track, job->tick);
+            // A project track has no selected clip. Its edit commands belong to the headers.
+            if (root_.placeLibraryItem(*item, job->track, job->tick) && list.hasKeyboardFocus(true)) {
+                if (item->clip)
+                    focusIfShowing(root_.arrangement.canvas);
+                else
+                    focusIfShowing(root_.arrangement.headers);
+            }
         } else {
             const SafePointer<BrowserPanel> alive(this);
             revealExported(job->path);
@@ -1237,7 +1243,8 @@ void BrowserPanel::pollLibraryTransfer() {
 }
 bool AdiRootComponent::placeLibraryItem(const library::Item &item, std::int64_t track, std::int64_t tick) {
     try {
-        auto transfer = library::prepare(editStore(), item, track, tick, retainedDeviceId ? retainedDeviceId() : 0, editRate());
+        auto transfer = library::prepare(editStore(), item, track, tick, retainedDeviceId ? retainedDeviceId() : 0,
+                                         editRate(), importChoicesFrom(commands_.settings()).copyIn);
         transfer.requests.front().selBefore = session_.advisory();
         const auto placed = transfer.track, clip = transfer.clip;
         const bool omittedVariations = transfer.omittedVariations;
@@ -2623,6 +2630,11 @@ bool BrowserPanel::loadHotSwap(const Row &row) {
     if (row.file && row.file->isSample())
         return swapChoice({Kind::Sample, {}, {}, row.file->path});
     return false;
+}
+void BrowserPanel::focusInsertedClip() {
+    // SC-105: an import can finish after the user has moved on to another control.
+    if (list.hasKeyboardFocus(true))
+        focusIfShowing(root_.arrangement.canvas);
 }
 bool BrowserPanel::load(int row) {
     if (row < 0 || row >= static_cast<int>(rows_.size()))

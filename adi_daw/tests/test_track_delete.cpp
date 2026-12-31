@@ -923,6 +923,9 @@ void libraryClipTransfer() {
     const auto redone = History(*into).redo();
     check(redone.ok && digestProject(*into).text == after, "SC-143: Redo restores the exact import: " + redone.error);
     check(digestProject(*from).text == source, "SC-143: the source song remains untouched");
+    check(db.execAndGet("SELECT count(*) FROM media_files WHERE orig_name='Voice.wav' "
+                        "AND rel_path LIKE 'audio/%' AND abs_path_hint IS NULL").getInt() == 1,
+          "PD-17: a Browser clip brings its audio into the destination song");
     libraryTrackSave(*from, folder.path() / "Tracks" / "Voice.adi");
     libraryTrackImport(*from, folder.path() / "Import.adi");
     const auto destination = folder.path() / "Clips" / "Verse.clip.adi";

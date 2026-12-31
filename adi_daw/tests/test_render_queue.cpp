@@ -9,6 +9,7 @@
 #include <iterator>
 #include "temp_directory.hpp"
 #include "adi/render/queue.hpp"
+#include "adi/ui/export_choices.hpp"
 #include "adi/render/background_budget.hpp"
 #include "adi/render/freeze_capture.hpp"
 #include "adi/render/heavy_job.hpp"
@@ -215,6 +216,69 @@ void precisionAndIsolation() {
     const auto frozen=renderMasterWav(job,loader,control);
     check(matches(read(frozen,866),137) && progressCalls>1,"direct render freezes caller-owned job and callbacks");
     check(f.noStage(),"isolated renders clean stages");
+}
+void exportRateAdmission() {
+    Fixture f;
+    for (const auto* type : {"WAV", "AIFF"}) {
+        for (const int hz : {22050, 32000, 44100, 48000}) {
+            ui::ExportChoices simple;
+            simple.fileType = type;
+            simple.lengthTicks = 1000;
+            simple.sampleRate = hz;
+            ui::ExportFormat card;
+            card.container = type;
+            card.sampleRate = hz;
+            const bool allowed = hz >= 44100;
+            check(ui::exportRefusals(simple).empty() == allowed, "simple PCM choices respect the playback minimum");
+            check(ui::exportFormatRefusal(card).empty() == allowed, "advanced PCM cards respect the playback minimum");
+            card.sampleRate = 0;
+            check(ui::exportFormatRefusal(card, hz).empty() == allowed, "the project rate follows the same limit");
+            auto job = f.job("rate-check");
+            job.container = ui::exportContainer(simple);
+            job.session.sampleRate = hz;
+            job.encoding.format = audio::WavFormat::Pcm24;
+            Queue queue;
+            bool admitted = false;
+            try {
+                (void)queue.add(job);
+                admitted = true;
+            } catch (const std::invalid_argument&) {}
+            check(admitted == allowed, "render queue rejects unplayable PCM rates at admission");
+            if (!allowed) {
+                const auto result = renderWav(job, {});
+                check(result.state == JobState::Failed && result.error.find("44100") != std::string::npos &&
+                          result.output.empty() && f.noStage(), "low rate fails before building a playback session");
+            }
+        }
+    }
+    if (flacExportAvailable()) {
+        for (const int hz : {705600, 768000}) {
+            ui::ExportChoices flac;
+            flac.fileType = "FLAC";
+            flac.lengthTicks = 1000;
+            flac.sampleRate = hz;
+            ui::ExportFormat card;
+            card.container = "FLAC";
+            card.sampleRate = hz;
+            check(!ui::exportRefusals(flac).empty() && !ui::exportFormatRefusal(card).empty(),
+                  "FLAC refuses rates above 655350 Hz before export");
+            card.sampleRate = 0;
+            check(!ui::exportFormatRefusal(card, hz).empty(), "FLAC refuses project rates above 655350 Hz");
+            auto job = f.job("flac-high-rate");
+            job.container = PcmContainer::Flac;
+            job.session.sampleRate = hz;
+            job.encoding.format = audio::WavFormat::Pcm24;
+            Queue queue;
+            bool admitted = false;
+            try {
+                (void)queue.add(job);
+                admitted = true;
+            } catch (const std::invalid_argument&) {}
+            const auto result = renderWav(job, {});
+            check(!admitted && result.state == JobState::Failed && result.error.find("655350") != std::string::npos &&
+                      result.output.empty() && f.noStage(), "FLAC above 655350 Hz fails at admission without staging");
+        }
+    }
 }
 void sampleRateConversion() {
     Fixture f;
@@ -2673,7 +2737,7 @@ int main(int argc, char** argv) {
             backgroundBatchSnapshot();
         } else if (argc == 2 && std::string_view(argv[1]) == "--background-disk-only") {
             backgroundDiskAdmission();
-        } else {ranges(); largeSongExportSpeed(20); precisionAndIsolation(); sampleRateConversion(); cancellationAndFailures(); missingSources(); offlineRouteAdmission(); foregroundRealtimeAdmission(); queueEdits(); queueStopsBeforeBatchCommit(); queueStopsBeforeBatchCommit(true); registryCancelsStandaloneWavWithCallerToken(); cancellationAtFinalPublication(); queueCancelDeliveryBoundary(); deferredStageKeepsOnlyFinalPcm(); latencyChanges(); coherentRevision(); queuedRevisionRegions(); revisionAfterUndo(); directStems(); groupStems(); multichannelStem(); regionStems(); externalOutputExport(); returnStem(); invalidStemSources(); pcmExports(); flacExports(); cbrMp3Delivery(); encodedExportCancellation(); aiffExports(); hostOwnerLifecycle(); stagedOfflineDevices(); sharedHeavyJobAdmission(); normalizedRenders(); backgroundDiskAdmission(); namesAndValidation(); finalNamesAndCaseCollisions(); singleWavDestination(); collisionModes(); foldedCollisionNames(); identityBoundReplace(); publicationResults(); stageCleanupResults(); runManifests(); mediaIdentities();}
+        } else {ranges(); largeSongExportSpeed(20); precisionAndIsolation(); exportRateAdmission(); sampleRateConversion(); cancellationAndFailures(); missingSources(); offlineRouteAdmission(); foregroundRealtimeAdmission(); queueEdits(); queueStopsBeforeBatchCommit(); queueStopsBeforeBatchCommit(true); registryCancelsStandaloneWavWithCallerToken(); cancellationAtFinalPublication(); queueCancelDeliveryBoundary(); deferredStageKeepsOnlyFinalPcm(); latencyChanges(); coherentRevision(); queuedRevisionRegions(); revisionAfterUndo(); directStems(); groupStems(); multichannelStem(); regionStems(); externalOutputExport(); returnStem(); invalidStemSources(); pcmExports(); flacExports(); cbrMp3Delivery(); encodedExportCancellation(); aiffExports(); hostOwnerLifecycle(); stagedOfflineDevices(); sharedHeavyJobAdmission(); normalizedRenders(); backgroundDiskAdmission(); namesAndValidation(); finalNamesAndCaseCollisions(); singleWavDestination(); collisionModes(); foldedCollisionNames(); identityBoundReplace(); publicationResults(); stageCleanupResults(); runManifests(); mediaIdentities();}
     }
     catch(const std::exception& e) {check(false,e.what());}
     std::printf("%s -- %d checks, %d failure(s)\n",failures ? "FAIL" : "PASS",checks,failures);

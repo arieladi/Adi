@@ -136,7 +136,8 @@ std::shared_ptr<const ParameterPublication> ParameterFeed::describeForAutomation
                 const auto *descriptor = instance->paramAt(index);
                 if (descriptor && (descriptor->automatable || data.pluginTouch)) {
                     const bool modifiable = data.available && !descriptor->missing &&
-                                            (descriptor->automatable || descriptor->configurable);
+                                            (descriptor->automatable || descriptor->configurable ||
+                                             instance->listeningOnlyParam(descriptor->id));
                     data.declared.push_back(declarationOf(*descriptor, modifiable));
                     data.defaults.emplace(descriptor->id, descriptor->defaultValue.normalized);
                 }
@@ -285,7 +286,9 @@ void ParameterFeed::publish(engine::Session &session, std::uint64_t modelRevisio
                                         const std::optional<std::string> &ref, panel::Record &record) {
                 record.missing = descriptor.missing || !data.available;
                 record.playing = instance->getParam(descriptor.id).normalized;
-                const auto saved = saved_.find({row.id, descriptor.id});
+                const auto saved = instance->listeningOnlyParam(descriptor.id)
+                                       ? saved_.end()
+                                       : saved_.find({row.id, descriptor.id});
                 record.stored = saved == saved_.end() ? record.playing : saved->second;
                 if (record.missing) record.playing = record.stored;
                 record.automated = record.overridden = false;
@@ -322,7 +325,8 @@ void ParameterFeed::publish(engine::Session &session, std::uint64_t modelRevisio
                         cache.descriptors.push_back(*descriptor);
                         cache.automationRefs.push_back(engine::automationParamRef(instance->identity().format, descriptor->id));
                         metadata->declared.push_back(declarationOf(*descriptor,
-                            (descriptor->automatable || descriptor->configurable) && !descriptor->missing && data.available));
+                            (descriptor->automatable || descriptor->configurable ||
+                             instance->listeningOnlyParam(descriptor->id)) && !descriptor->missing && data.available));
                         metadata->defaults[descriptor->id] = descriptor->defaultValue.normalized;
                         if (!descriptor->groupId.empty())
                             metadata->groups[descriptor->id] = {descriptor->groupId, descriptor->groupName,
@@ -387,7 +391,8 @@ void ParameterFeed::publish(engine::Session &session, std::uint64_t modelRevisio
                         if (!descriptor) continue;
                         tables.descriptors.push_back(*descriptor);
                         metadata->declared.push_back(declarationOf(*descriptor,
-                            (descriptor->automatable || descriptor->configurable) && !descriptor->missing && data.available));
+                            (descriptor->automatable || descriptor->configurable ||
+                             instance->listeningOnlyParam(descriptor->id)) && !descriptor->missing && data.available));
                         metadata->defaults[descriptor->id] = descriptor->defaultValue.normalized;
                         if (!descriptor->groupId.empty())
                             metadata->groups[descriptor->id] = {descriptor->groupId, descriptor->groupName,
@@ -429,7 +434,8 @@ void ParameterFeed::publish(engine::Session &session, std::uint64_t modelRevisio
                     if (descriptor->shape == device::ParamShape::Menu) record.choiceLabels = descriptor->choiceLabels;
                     if (builtin) {
                         data.resolved.entries.push_back({record.id, record.missing});
-                        if ((descriptor->automatable || descriptor->configurable) && !record.missing)
+                        if ((descriptor->automatable || descriptor->configurable ||
+                             instance->listeningOnlyParam(descriptor->id)) && !record.missing)
                             ++data.resolved.modifiableCount;
                     }
                     data.records.push_back(std::move(record));
