@@ -4009,8 +4009,8 @@ void devicePresetRoundTrip(const std::filesystem::path &dir) {
         }
         const auto *pastedDevice = target->session().instanceFor(pastedId);
         check(available(), "a pasted embedded sample is available without an external source file");
-        const auto *original = target->session().instanceFor(loaded);
-        const auto sampleBytes = original ? original->saveState("sample:1") : std::vector<std::uint8_t>{};
+        const auto *loadedDevice = target->session().instanceFor(loaded);
+        const auto sampleBytes = loadedDevice ? loadedDevice->saveState("sample:1") : std::vector<std::uint8_t>{};
         check(pastedDevice && !sampleBytes.empty() && pastedDevice->saveState("sample:1") == sampleBytes,
               "the pasted instrument has the original sample bytes");
         check(target->ops().undo().ok && target->synchronise() && !available() &&
