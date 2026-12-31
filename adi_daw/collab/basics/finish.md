@@ -4078,3 +4078,19 @@ SC-927 · launchIsolation · planned 95, final +74 / -11. A second launch raises
 Counts are per repair commit. After merging main ab05b07d4 the total is +709 / -86, including the register. All eight failed first. Ten pictures checked offscreen. No song format or audio callback changes.
 
 For win: codex/two-songs at e6eef05ddbedec3292dd4a1f56d2e4218d6d0096 is ready. Windows full pass, six validators, 444 core (optional FFmpeg loudness skipped), 18 UI, 4 export and 4 plug-in programs with no failures, plus all 24 extra GUI targets. Check same-file Undo, independent startup markers, cancellation, display changes, hidden drafts and modal order. The merge with codex/sc772-automation-editing at c2791cd49 conflicts in test_ui_shell.cpp even on main alone. Keep both test groups. Take recovery at 2158a706a merges cleanly.
+
+## Plug-in and Session review for landing 41 · core-2 · 31 December 2026
+
+CLAIMED SC-1610, core-2, 31 December 2026. codex/plugins-day-review Recover audio after MIDI-only placement. ui_document, planned +50/-17 plus register.
+CLAIMED SC-1611, core-2, 31 December 2026. codex/plugins-day-review Ignore obsolete parameters on outside edits. param_live_replay, planned +46/-7 plus register.
+CLAIMED SC-1612, core-2, 31 December 2026. codex/plugins-day-review Publish consistent latency and monitoring times. cue_monitor, planned +58/-3 plus register.
+CLAIMED SC-1613, core-2, 31 December 2026. codex/plugins-day-review Retain expression across interrupted recording passes. ui_document, planned +63/-2 plus register.
+CLAIMED SC-1614, core-2, 31 December 2026. codex/plugins-day-review Read parameters after format changes. param_live_replay, planned +49/-25 plus register.
+CLAIMED SC-1615, core-2, 31 December 2026. codex/plugins-day-review Avoid clock-dependent Warp media changes. warp, planned +10/-4 plus register.
+CLAIMED SC-1616, core-2, 31 December 2026. codex/plugins-day-review Check outside Undo with partial device state. param_live_replay, planned +36/-4 plus register.
+CLAIMED SC-1617, core-2, 31 December 2026. codex/session-day-review Handle optional take lanes when selecting clips. ui_shell, planned +5/-5 plus register.
+CLAIMED SC-1618, core-2, 31 December 2026. codex/session-day-review Prepare launch audio before input monitoring. gesture_playback, planned +126/-4 plus register.
+CLAIMED SC-1619, core-2, 31 December 2026. codex/session-day-review Keep copied take automation references valid. recording_commands, planned +56/-0 plus register.
+CLAIMED SC-1620, core-2, 31 December 2026. codex/session-day-review Refresh latency when recording clears audition. ui_document, planned +94/-0 plus register.
+CLAIMED SC-1621, core-2, 31 December 2026. codex/session-day-review Keep held notes during a late graph change. gesture_playback, planned +82/-5 plus register.
+CLAIMED SC-1622, core-2, 31 December 2026. codex/session-day-review Wait for launch audio readiness. launch_audio_runtime, planned +9/-12 plus register.
