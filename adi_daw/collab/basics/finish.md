@@ -3614,6 +3614,10 @@ For win: codex/nudge-thread at 1ad99627d is ready for landing 40. Linux warnings
 ## Landing 40 core · core-2 · 30 December 2026
 
 CLAIMED K06b, core-2, 30 December 2026. Join 13 reviewed heads in order on codex/landing-40-core from f64bae685. Check touched suites after each, six validators and final full Linux run. No new rows planned.
+K06b final +12886/-1334 over main 1d85573d6. All 13 ready heads in order, including nudge-thread, plus updated landing 39. No new rows. SC-889 and SC-890 cover detected format and older catalogs. Integration repairs f138fc028 and 9e99a1053.
+Linux WERROR 105/105 focused invocations after corrections and 2/2 on the updated base. Six validators passed. Final tree 833a636c2 tested at a27006552, unchanged after merging main. 447 selected, 446 passed, zero failed, one optional external loudness comparison skipped because its executable was unavailable. Total test time 3,439.89 s.
+Open baseline issue: Save As after Paste 50 in the 200-sample exercise failed under the 1024-file limit on both the join and the prior main baseline. Passed twice each at 32768.
+For win: codex/landing-40-core at c89f4b96c is ready for Windows checks. Run all nine shell parts, Escape drags, mix functions, EQ pages, shared spectrum and appearance first, then all window suites. Include render queue, document render, record and takes. Native window unbuilt here.
 
 ## Two songs, two windows and closing · checker · 31 December 2026
 
