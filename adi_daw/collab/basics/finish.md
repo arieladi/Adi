@@ -4119,3 +4119,9 @@ Merged #1023. The first build found an obsolete device-choice flag. The combined
 Windows full run PASS on 61b745fae. Six validators, 444 core with one optional loudness skip, 18 UI, four export and four plug-in suites. Warnings as errors. Mac app build and all 27 GUI targets passed on 61b745fae. The first run passed 11 tests including settings, all shell parts and window state. The remaining 25 GUI targets passed in 31 tests including all document parts.
 
 For win: codex/settings-day at 61b745fae is ready on #1023. Overlap with codex/midi-tool-preview in Clip View, file actions and the shell. Keep shortcut dispatch and pending note edits together. Check Shift+B and Shift+A on the canvas with the computer keyboard on, reassign Delete in both editors, turn a mapped tempo knob twice before a frame and restore audio defaults with the engine off. Simulated drivers only. Live hardware and real Linux backend selection remain unverified.
+
+## Arrangement automation editing after landing 40 · Codex Pro inspector · 2026-12-31
+
+SC-772 · Kept both test commands where the Main tempo test met the automation editing test. No change to the repair or its line count. Both commands pass separately, 58 Main automation and 209 editing checks. Eight pictures identical to the ones inspected. Same assertion probe and two small debug allocations.
+
+For win: codex/sc772-automation-editing at 2834b7ad7 is ready against ab05b07d4, replacing c2791cd49. Full Windows with warnings as errors passed six validators, 444 core entries with optional FFmpeg skipped, 18 window tests, four export and four plug-in tests. Also passed the 24 other GUI targets, four focused window tests and 48 Mac tests including the automation and window suites.
