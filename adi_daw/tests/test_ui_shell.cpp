@@ -19480,6 +19480,17 @@ void midiLearnModes(const std::filesystem::path &dir) {
     check(refused == 1 && !document->session().overriddenLanes().contains(91),
           "refusing the bound drag does not override the mapped mixer lane");
     root.beginBoundDrag = acceptBoundDrag;
+    const auto beforeTurn = History(store).head();
+    input(32, pan() < 0 ? 110 : 17);
+    const auto heldPreview = document->view().current();
+    check(document->mixerDragging() && heldPreview && heldPreview->findAutomationLane(91) &&
+              heldPreview->findAutomationLane(91)->overridden && !document->session().overriddenLanes().contains(91),
+          "SC-1608: an accepted turn on a newly created pan lane suspends only the preview");
+    root.settleRemoteMidi();
+    check(!document->mixerDragging() && document->session().overriddenLanes().contains(91),
+          "SC-1608: the new pan lane is overridden when the mapped turn settles");
+    check(document->ops().undo().ok && document->synchronise() && History(store).head() == beforeTurn,
+          "SC-1608: one undo restores the pan before the accepted turn");
     check(document->ops().undo().ok && document->synchronise() && !document->view().current()->findAutomationLane(91),
           "remove the refused-turn pan lane before testing pickup");
     root.frame();
@@ -19590,7 +19601,11 @@ void midiLearnModes(const std::filesystem::path &dir) {
                     devSpec.paramRef = std::string(kDeviceActivatorParamRef);
                     devSpec.paramName = "Device Activator";
                     devSpec.valueDomain = "enum";
+                    auto earlierLane = devSpec;
+                    earlierLane.id = 950;
+                    earlierLane.enabled = false;
                     std::vector<OpRequest> devOps;
+                    devOps.push_back(automation::createLane(earlierLane));
                     devOps.push_back(automation::createLane(devSpec));
                     devOps.push_back(automation::writePoints(
                         953, 953, nullptr,
@@ -19598,6 +19613,21 @@ void midiLearnModes(const std::filesystem::path &dir) {
                     check(devDoc->ops().submit(std::move(devOps)).ok && devDoc->synchronise(),
                           "MIDI map: seed automated-off Device Activator lane");
                     devDoc->prepare(48000, 64);
+                    devDoc->tick(0);
+                    devRoot.frame();
+                    const auto beforeBlock = devDoc->parameterFeed().current();
+                    const auto *earlyDevice = beforeBlock ? publishedDevice(*beforeBlock, 77) : nullptr;
+                    check(earlyDevice && earlyDevice->enabled && !earlyDevice->playingEnabled.has_value(),
+                          "SC-1607: saved Device Activator is on with no audio block yet");
+                    if (earlyDevice) {
+                        const auto earlyTarget = deviceActivatorTarget(*earlyDevice);
+                        const auto earlySnapshot = devRoot.current();
+                        const auto *earlyLane = envelopeOf(*earlySnapshot, earlyTarget).lane;
+                        check(earlyLane && earlyLane->id == 953,
+                              "SC-1607: a disabled earlier Activator lane cannot hide the active lane");
+                        check(devRoot.automationPlaying(earlyTarget) == 0.0,
+                              "SC-1608: mapped Device Activator follows its lane before the first block");
+                    }
                     engine::AudioIo devIo;
                     devIo.frames = 64;
                     devIo.numOut = 2;

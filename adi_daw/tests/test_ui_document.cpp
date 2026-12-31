@@ -11063,6 +11063,32 @@ void mixerDragHeard(const std::filesystem::path &dir) {
         doc->cancelMixerDrag(902);
         check(!doc->mixerDragging() && std::abs(doc->view().current()->findTrack(8)->pan - .5) < 1e-6,
               "SC-1609: cancelling the remaining turn restores the saved pan");
+        enum class FinishTurn { Cancel, Refuse, Commit };
+        for (const auto finish : {FinishTurn::Cancel, FinishTurn::Refuse, FinishTurn::Commit}) {
+            check(doc->beginMixerDrag(fader, -6.0, "Change Track Volume", 901) &&
+                      doc->beginMixerDrag(pan, -0.8, "Change Track Panning", 902),
+                  "SC-1609: two controls held before cancellation or refusal");
+            OpRequest rename;
+            rename.opType = "track.rename";
+            rename.payload = {{"id", 4}, {"name", finish == FinishTurn::Refuse ? "Retry" : "Change"}};
+            rename.label = "Rename Track";
+            check(doc->ops().submit(rename).ok && doc->mixerDrag(-0.8, 902) && panHeld(),
+                  "SC-1609: the open pan is visible after a separate edit");
+            if (finish == FinishTurn::Refuse) {
+                doc->store().db().exec("CREATE TEMP TRIGGER refuse_fader BEFORE INSERT ON main.ops "
+                                       "WHEN NEW.op_type='mixer.setVolume' BEGIN SELECT RAISE(ABORT,'refused fader'); END");
+                const bool committed = doc->endMixerDrag(901);
+                doc->store().db().exec("DROP TRIGGER refuse_fader");
+                check(!committed && std::abs(storedDb() + 17.0) < 1e-6, "SC-1609: the fader commit was refused");
+                check(panHeld(), "SC-1609: a refused fader leaves the held pan in preview");
+            } else if (finish == FinishTurn::Cancel) {
+                doc->cancelMixerDrag(901);
+                check(panHeld(), "SC-1609: cancelling a fader leaves the held pan in preview");
+            } else {
+                check(doc->endMixerDrag(901) && panHeld(), "SC-1609: a commit after an edit keeps the other turn in preview");
+            }
+            doc->cancelMixerDrag(902);
+        }
     }
     doc->release();
 }
