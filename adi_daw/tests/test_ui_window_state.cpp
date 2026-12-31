@@ -545,8 +545,8 @@ void midiPortsReconcileDisplaced() {
               midiPortSwitches(*movedPads, "in:1").track &&
               !midiPortSwitches(*movedPads, "in:1").mpe,
           "reconcileMidiPorts moves Pads onto in:1 without leaking Keys' MPE switch");
-    const auto keysBack = movedPads ? reconcileMidiPorts(*movedPads, {{"in:1", "Pads"}, {"in:2", "Keys"}})
-                                    : std::nullopt;
+    const std::vector<MidiPortListing> padsAndKeys = {{"in:1", "Pads"}, {"in:2", "Keys"}};
+    const auto keysBack = movedPads ? reconcileMidiPorts(*movedPads, padsAndKeys) : std::nullopt;
     check(keysBack && settings::validate(*row, *keysBack, why) &&
               midiPortSwitches(*keysBack, "in:2").track &&
               midiPortSwitches(*keysBack, "in:2").mpe &&
@@ -555,19 +555,20 @@ void midiPortsReconcileDisplaced() {
           "Keys reclaims its parked record when plugged back in on in:2");
     // A brand-new input arriving on Keys' reused identifier receives trackForNewInputs while parking Keys.
     settings::Value onlyKeys = {{"in:1", {{"track", true}, {"mpe", true}, {"name", "Keys"}}}};
-    const auto seeded = reconcileMidiPorts(onlyKeys, {{"in:1", "New Controller"}}, true);
+    const std::vector<MidiPortListing> controller = {{"in:1", "New Controller"}};
+    const auto seeded = reconcileMidiPorts(onlyKeys, controller, true);
     check(seeded && settings::validate(*row, *seeded, why) &&
               midiPortSwitches(*seeded, "in:1").track &&
               !midiPortSwitches(*seeded, "in:1").mpe,
           "SC-52: a brand-new input on a reused identifier receives trackForNewInputs");
-    const auto keysAfterSeed =
-        seeded ? reconcileMidiPorts(*seeded, {{"in:1", "New Controller"}, {"in:2", "Keys"}}, true) : std::nullopt;
+    const std::vector<MidiPortListing> controllerAndKeys = {{"in:1", "New Controller"}, {"in:2", "Keys"}};
+    const auto keysAfterSeed = seeded ? reconcileMidiPorts(*seeded, controllerAndKeys, true) : std::nullopt;
     check(keysAfterSeed && midiPortSwitches(*keysAfterSeed, "in:2").track &&
               midiPortSwitches(*keysAfterSeed, "in:2").mpe,
           "SC-52: parking the displaced record preserves Keys when it later returns");
-    const auto off = reconcileMidiPorts(onlyKeys, {{"in:1", "New Controller"}}, false);
+    const auto off = reconcileMidiPorts(onlyKeys, controller, false);
     check(off && off->at("in:1").value("track", true) == false &&
-              !reconcileMidiPorts(*off, {{"in:1", "New Controller"}}, true),
+              !reconcileMidiPorts(*off, controller, true),
           "SC-869: an explicit off default survives refresh even on a reused identifier");
 }
 void remoteMidiLearn() {
