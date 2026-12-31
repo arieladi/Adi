@@ -1080,14 +1080,21 @@ RecoveryTake prepareInterrupted(Store& store,const fs::path& recordingRoot,const
         bool hasAudioStart = !owned.plan.targets.empty() && fs::exists(ownedDirectory / "start.json");
         std::optional<RecoveredMidi> midiRecovered;
         if(owned.plan.midi) {
-            auto journal = engine::recording_recovery::readMidiJournal(ownedDirectory, owned.plan.recordingId);
-            const bool hasEvents = std::any_of(journal.records.begin(), journal.records.end(), [](const auto& rec) {
-                return rec.kind == engine::recording_recovery::MidiJournalRecord::Kind::NoteOn ||
-                       rec.kind == engine::recording_recovery::MidiJournalRecord::Kind::Controller;
-            });
-            if(hasEvents) {
-                midiRecovered = RecoveredMidi{*owned.plan.midi, std::move(journal), owned.plan.recordingId,
-                                              owned.plan.projectUuid, ownedDirectory, owned.plan.sampleRate, {}, false};
+            try {
+                auto journal = engine::recording_recovery::readMidiJournal(ownedDirectory, owned.plan.recordingId);
+                const bool hasEvents = std::any_of(journal.records.begin(), journal.records.end(), [](const auto& rec) {
+                    return rec.kind == engine::recording_recovery::MidiJournalRecord::Kind::NoteOn ||
+                           rec.kind == engine::recording_recovery::MidiJournalRecord::Kind::Controller;
+                });
+                if(hasEvents) {
+                    midiRecovered = RecoveredMidi{*owned.plan.midi, std::move(journal), owned.plan.recordingId,
+                                                  owned.plan.projectUuid, ownedDirectory, owned.plan.sampleRate, {}, false};
+                }
+            } catch(const std::exception& unreadable) {
+                if(!hasAudioStart)throw;
+                const auto warning=std::string("The MIDI recorded beside this take could not be recovered (")+
+                                   unreadable.what()+").";
+                owned.warning=owned.warning.empty()?warning:owned.warning+" "+warning;
             }
         }
         // A crash before the first audio block reached the disk leaves only empty files. The launch

@@ -655,7 +655,14 @@ std::vector<LaunchTake> findLaunchTakes() {
                             }
                         }
                     }
-                    const bool hasMidi=take.plan.midi.has_value() && hasRecoverableMidi(target,id);
+                    bool hasMidi=false;
+                    if(take.plan.midi.has_value()) {
+                        try {
+                            hasMidi=hasRecoverableMidi(target,id);
+                        } catch(const std::exception&) {
+                            if(!hasAudio)throw;
+                        }
+                    }
                     if(!hasAudio && !hasMidi)continue;
                     auto& item=result.emplace_back(LaunchTake{target,take.plan.sourceProject,take.plan.projectUuid,id,{}});
                     for(const auto& track:take.plan.targets)item.tracks.push_back(track.trackId);
@@ -881,6 +888,17 @@ void appendMidiRecords(const fs::path& directory, std::string_view recordingId,
     const auto owned = checkedDirectory(directory);
     if (!hexId(recordingId))
         refuse("invalid MIDI journal recording ID");
+    std::size_t existingBytes = 0;
+    {
+        const auto journalPath = owned / "midi.jsonl";
+        if (!absent(journalPath)) {
+            ordinary(journalPath, false);
+            const auto size = fs::file_size(journalPath);
+            if (size >= maxMidiJournalBytes)
+                return;
+            existingBytes = static_cast<std::size_t>(size);
+        }
+    }
     std::string payload;
     for (const auto& rec : records) {
         Json line{{"schema", 1}, {"recordingId", std::string(recordingId)}};
@@ -939,9 +957,19 @@ void appendMidiRecords(const fs::path& directory, std::string_view recordingId,
             line["val"] = rec.cc.value;
             break;
         }
-        payload += line.dump();
+        const auto encoded = line.dump();
+        const auto room = maxMidiJournalBytes - existingBytes - payload.size();
+        // A partial last line marks truncation without changing the format.
+        // Fill the unused tail once so smaller records cannot follow the gap.
+        if (encoded.size() >= room) {
+            payload.append(room, ' ');
+            break;
+        }
+        payload += encoded;
         payload.push_back('\n');
     }
+    if (payload.empty())
+        return;
     const auto path = owned / "midi.jsonl";
     NativeFile file;
 #if defined(_WIN32)
@@ -1016,11 +1044,13 @@ RecoveredMidiJournal readMidiJournal(const fs::path& directory, std::string_view
 #endif
         if (count == 0)
             break;
-        if (count > maxMidiJournalBytes - content.size())
-            refuse("MIDI journal exceeds its byte limit");
-        content.append(buffer.data(), count);
+        const auto room = maxMidiJournalBytes - content.size();
+        content.append(buffer.data(), std::min<std::size_t>(room, count));
+        if (content.size() == maxMidiJournalBytes) break;
     }
     RecoveredMidiJournal result;
+    // At the limit even a complete final line may have later records omitted.
+    result.truncatedTail = content.size() == maxMidiJournalBytes;
     std::size_t pos = 0;
     while (pos < content.size()) {
         const auto nl = content.find('\n', pos);
