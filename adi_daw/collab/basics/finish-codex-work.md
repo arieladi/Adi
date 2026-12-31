@@ -913,3 +913,16 @@ Main a191e7a88 in the window. The installed instrument is a local two-control te
 Beside SC-09, the frozen track calls both disabled controls "(missing)" and hides the pad. Undo Freeze brings back their original labels. The values stayed put. See src/adi/ui/parameter_feed.cpp:215-219 (a parked instance is unavailable), src/adi/panel.cpp:70 (no declaration counts as missing) and src/juce/ui_devices.cpp:195-202. A frozen card could keep the saved labels disabled without calling the parameters missing.
 
 Claim after checking the other logs: codex-work/plugin-label beside SC-151. When the device name is empty use the saved plug-in name for the card and the issue. Preserve an explicit device name and the numbered fallback when both names are empty. The feed reads only the device name at src/adi/ui/parameter_feed.cpp:191-198, the card prints it at src/juce/ui_devices.cpp:2379 and src/adi/engine/session.cpp:162-165 leaves the issue without a name for src/juce/ui_shell.cpp:1949-1955. This is my fifth small claim for after the walk.
+
+## Arm on plug-in outputs and the MIDI To menu · Codex work seat · 31 December 2026
+
+Main a191e7a88 in the window, using the staged routing tables on disposable copies.
+
+| Row | Result | What I saw |
+| --- | --- | --- |
+| SC-691 | Works for the visible arm | Voice and Guitar both on Auto from the same auxiliary plug-in output of Drums (Monitor In), both with the same four-second clip. Arm Guitar exclusively. Verified the song still stores Voice armed and Guitar disarmed, the opposite of their buttons. With the instrument loaded, Voice froze. Guitar refused Freeze and Bounce Track in Place with "Drums monitors live MIDI input." Disarm Guitar and Bounce in Place completed. Undo, Redo, reopen a copy. Frozen Voice and bounced Guitar returned. Their eight-second files matched byte for byte, peak 0.161. Export for the two receivers was checked by shownArmRenders. |
+| SC-277 | Works for the menu paths tried | With Voice frozen, Mixer > In/Out > second MIDI strip > MIDI To > Drums > Channel 8 refused a frozen source change. Unfreeze Voice and repeat. Drums / 8 appeared. Undo cleared only that route. Redo restored it. Open the menu and click the first strip. The menu closed with both receivers and the sender unchanged. Reopening kept Drums / 8. The strip being rebound underneath an open menu, including hardware and zone picks, was covered by routingChooserMenus. I could not force that exact timing by hand. |
+
+Beside SC-691, repeat with the instrument unavailable. The armed receiver still gives the live MIDI reason. The disarmed receiver passes that check, then Freeze fails with "freeze requires a fully resolved project" followed by an internal device number, placeholder, decision number and a truncated reason. See src/adi/render/freeze_capture.cpp:320 and :368-372. This later check covers the entire song.
+
+QUESTION FOR WIN: Should a missing plug-in outside the sources the freeze actually needs prevent Freeze? I recommend checking the same dependencies as Export when safe. At minimum show the plug-in name and rescan instruction in place of internal details.
