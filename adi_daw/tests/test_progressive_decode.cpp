@@ -565,6 +565,46 @@ void conversionAndLoop() {
     check(refused && callbackFileIo.load()==io && allocations.load()==allocated+cost.allocated && frees.load()==freed+cost.freed,"asynchronous diagnostic snapshot refuses callbacks without allocation, free, locking or I/O");
     reference.release(wav);
 }
+void deletedCacheFileRedecodesOnReopen(bool saved) {
+    test::TempDirectory temp{"progressive",saved ? "deleted_saved" : "deleted_hashed"};
+    DecodeCache cache(temp.path()/"cache",{1ULL<<30,0},cacheHooks());
+    ProgressiveDecoder decoder(cache);
+    const auto source=fixture(ADI_DECODE_FIXTURES,"tone16.flac");
+    const auto info=inspectPcm(source);
+    const auto hash=media::blake3File(source);
+    check(info.frames && hash,"inspect and hash FLAC for cache cleanup");
+    if(!info.frames || !hash)return;
+    DecodeCache reference(temp.path()/"reference",{1ULL<<30,0},cacheHooks());
+    const auto refPath=reference.playable(source);
+    const auto expected=pcm(refPath);
+    reference.release(refPath);
+    const auto target=cache.folder()/(hash.hex+".wav");
+    const auto complete=[&](const auto& file){
+        return file && wait([&]{return file->snapshot().status!=ProgressiveStatus::Pending;}) &&
+               file->snapshot().status==ProgressiveStatus::Complete && fs::is_regular_file(target);
+    };
+    {
+        auto original=decoder.open(source);
+        check(complete(original),"initial progressive decode publishes the cached WAV");
+        if(!original || original->snapshot().status!=ProgressiveStatus::Complete)return;
+        std::error_code ec;
+        check(fs::remove(target,ec) && !ec,"remove the cached WAV while its lease stays alive");
+        auto next=saved ? decoder.openSaved(source,info,hash.hex) : decoder.open(source);
+        check(next && next!=original,saved ? "openSaved replaces the deleted WAV lease" : "open replaces the deleted WAV lease");
+        const bool restored=complete(next);
+        check(restored,saved ? "openSaved re-decodes the missing WAV" : "open re-decodes the missing WAV");
+        if(restored) {
+            std::vector<float> samples(expected.size());
+            check(next->read(0,samples)==ProgressiveRead::Frames && samples==expected,
+                  "the replacement lease reads the exact reference PCM");
+        }
+    }
+    check(wait([&]{const auto entries=cache.entries();return entries.empty() || entries[0].pins==0;}),
+          "dropping original and replacement leases releases every cache pin");
+    cache.setLimits({0,0});
+    cache.trim();
+    check(!fs::exists(target),"the replacement file evicts after its leases expire");
+}
 void nativeAac() {
     // The fixture is encoded here: a platform that decodes AAC but has no sample-exact encoder (Windows 10's
     // Media Foundation, SC-376) skips, as the NI Stems suite does.
@@ -579,4 +619,4 @@ void nativeAac() {
     session(movie,"aac_session");
 }
 }
-int main(){try{prefix();savedHashesOnSessionOpen();changedSavedSourceDimensions();damagedSavedCacheDimensions();headerBounds();cancellationAndFailure();poolBounds();publication();conversionAndLoop();session(fixture(ADI_PCM_EXTRA_FIXTURES,"long.ogg"),"ogg_session");nativeAac();}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{prefix();savedHashesOnSessionOpen();changedSavedSourceDimensions();damagedSavedCacheDimensions();headerBounds();cancellationAndFailure();poolBounds();publication();conversionAndLoop();deletedCacheFileRedecodesOnReopen(true);deletedCacheFileRedecodesOnReopen(false);session(fixture(ADI_PCM_EXTRA_FIXTURES,"long.ogg"),"ogg_session");nativeAac();}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
