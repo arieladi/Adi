@@ -26,12 +26,13 @@ inline bool sameParam(std::string_view ownerKind, std::string_view laneRef, std:
 } // namespace automation_override_detail
 // The lane of `ownerKind` #`ownerId`'s `paramRef` that the engine plays, or null: a track's "volume",
 // "pan", "panLeft" or "panRight" and a send's "gain_db" (owned by its routing row) in real units, a
-// device's parameter in normalized units. As the engine's binders (`bindStripAutomation`,
+// device's parameter in normalized units or its Activator in enum units. As the engine's binders (`bindStripAutomation`,
 // `bindDeviceAutomation`), a disabled lane or one in another domain is skipped, and of two that remain
 // the first plays: that is the lane a manual change overrides.
 inline const engine::AutomationLaneNode *laneOf(const engine::Snapshot &snapshot, std::string_view ownerKind,
                                                 std::int64_t ownerId, std::string_view paramRef) noexcept {
-    const std::string_view domain = ownerKind == "device" ? "normalized" : "real";
+    const std::string_view domain = ownerKind != "device" ? "real" :
+                                    paramRef == kDeviceActivatorParamRef ? "enum" : "normalized";
     const bool activator = ownerKind == "track" && paramRef == "mute";
     for (const auto &lane : snapshot.automationLanes)
         if (lane && lane->enabled && (activator || lane->valueDomain == domain) && lane->ownerKind == ownerKind &&

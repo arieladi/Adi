@@ -5035,8 +5035,11 @@ bool DeviceChainStrip::action(const std::string &op, Payload p) {
 bool DeviceChainStrip::setEnabledExpected(const DevicePanelData &expected, bool enabled) {
     const auto safe = SafePointer<DeviceChainStrip>(this);
     const auto id = expected.id;
+    // The playback value is absent before the first block and while the lane is overridden.
+    const auto snapshot = root.current();
     const bool removeNative = !enabled && expected.enabled && !expected.playingEnabled.has_value() &&
-                              !expected.plugin && mix::functionForUid(expected.uid);
+                              !expected.plugin && mix::functionForUid(expected.uid) &&
+                              !(snapshot && laneOf(*snapshot, "device", id, kDeviceActivatorParamRef));
     // Retain the click's operation and identity before revalidation can
     // replace the publication or destroy its panel.
     DevicePanelData identity;
