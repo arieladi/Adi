@@ -4145,3 +4145,19 @@ For win: codex/sc772-automation-editing at 2834b7ad7 is ready against ab05b07d4,
 ## MIDI tool edits · Codex Pro inspector · 2026-12-31
 
 CLAIMED SC-774, inspector, 2026-12-31 · Check Reset with a live preview, Redo after cancelling a preview, Velocity Shaper note selection with a time range and breakpoint hit testing, and hidden Swing in Quantize Settings. Live 12 §11.1, §11.2.7 and §11.2.12. Plan 65 source and 115 test lines.
+
+## Notes and takes · core-1 · 31 December 2026
+
+CLAIMED SC-1640, core-1, 31 December 2026. Plan 225 lines on codex/notes-and-takes.
+CLAIMED SC-1641, core-1, 31 December 2026. Plan 45 lines on codex/notes-and-takes.
+CLAIMED SC-1642, core-1, 31 December 2026. Plan 55 lines on codex/notes-and-takes.
+CLAIMED SC-1643, core-1, 31 December 2026. Plan 195 lines on codex/notes-and-takes.
+CLAIMED SC-1644, core-1, 31 December 2026. Plan 65 lines on codex/notes-and-takes.
+CLAIMED SC-1645, core-1, 31 December 2026. Plan 355 lines on codex/notes-and-takes.
+CLAIMED SC-1646, core-1, 31 December 2026. Plan 155 lines on codex/notes-and-takes.
+CLAIMED SC-1647, core-1, 31 December 2026. Plan 145 lines on codex/notes-and-takes.
+CLAIMED SC-1648, core-1, 31 December 2026. Plan 60 lines on codex/notes-and-takes.
+CLAIMED SC-1649, core-1, 31 December 2026. Plan 125 lines on codex/notes-and-takes.
+CLAIMED SC-1650, core-1, 31 December 2026. Plan 50 lines on codex/notes-and-takes.
+CLAIMED SC-1651, core-1, 31 December 2026. Plan 305 lines on codex/notes-and-takes.
+CLAIMED SC-1652, core-1, 31 December 2026. Plan 80 lines on codex/notes-and-takes.
