@@ -666,6 +666,13 @@ bool prepareOverdub(Store& store, const MidiLinearTake& take, Payload& image, cl
                     throw std::runtime_error(error);
                 highestNoteId = std::max(highestNoteId, note->id);
             }
+            if (captured.ok) {
+                const auto& existing = notes::detail::SnapshotAccess::get(captured)->captured;
+                for (const auto& row : existing.expressionRows)
+                    highestNoteId = std::max(
+                        highestNoteId,
+                        notes::detail::expressionNoteId(row.at("note_id").get<std::int64_t>()));
+            }
             if (captured.ok && highestNoteId <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) - take.notes.size()) {
                 std::map<std::uint64_t, std::uint64_t> remap;
                 auto& children = image.at("children");
@@ -718,6 +725,7 @@ bool prepareOverdub(Store& store, const MidiLinearTake& take, Payload& image, cl
         landing = {clipId, 0, {}, false};
         return true;
     }
+    ids.reserve("clips", take.clip);
     const auto lane = ids.next("lanes");
     auto laneOp = createTakeLane(store, lane, take.track, "Overdub Take");
     laneOp.label = label;
