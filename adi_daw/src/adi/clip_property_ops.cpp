@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/clip_property_ops.hpp"
+#include "adi/audio/warp_map.hpp"
 #include "adi/json_reader.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/engine/snapshot.hpp"
@@ -8,6 +9,8 @@
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <span>
 #include <limits>
 #include <stdexcept>
 
@@ -373,6 +376,24 @@ bool loop(OpContext& context, const Payload& payload, std::string& error) {
             if (!length || *length <= 0) throw std::runtime_error("Loop needs a positive length");
             validTick(*length);
             if (begin < 0 || begin > tickLimit-*length) throw std::runtime_error("Loop end out of range");
+        }
+        if (!context.replay && length && (on || payload.contains("start") || payload.contains("length"))) {
+            SQLite::Statement warp(context.db,
+                "SELECT src_len_frames,warp_markers FROM audio_clips WHERE clip_id=? AND warp_enabled<>0");
+            warp.bind(1, id(payload));
+            if (warp.executeStep()) {
+                const auto frames = warp.getColumn(0).getInt64();
+                const auto blob = warp.getColumn(1);
+                if (frames > 0 && !blob.isNull() && blob.getBytes() > 0) {
+                    const auto* data = static_cast<const std::byte*>(blob.getBlob());
+                    const auto map = audio::readWarpMap(
+                        std::span<const std::byte>{data, static_cast<std::size_t>(blob.getBytes())},
+                        static_cast<std::uint64_t>(frames));
+                    if (map && !map.markers.empty() && *length > 0 &&
+                        (*length > map.markers.back().tick || begin > map.markers.back().tick - *length))
+                        throw std::runtime_error("Loop extends past the end of the warped sample.");
+                }
+            }
         }
         SQLite::Statement update(context.db,"UPDATE clips SET loop_enabled=?,loop_start_ticks=?,loop_len_ticks=? WHERE id=?");
         update.bind(1,on ? 1 : 0); update.bind(2,begin);

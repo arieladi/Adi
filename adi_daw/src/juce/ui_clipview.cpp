@@ -7749,10 +7749,21 @@ bool ClipViewPanel::setFieldHere(Field field) {
     const auto at = root.playing() ? root.timelineTick() : root.arrangement.geometry.selection.insert;
     const auto here = audio() ? (!root.playing() && sample.insert() ? *sample.insert() : sample.sourceTick(at))
                               : ClipWindow::of(d).toSource(at);
-    if (field == Field::Position)
-        return commit(setClipLoop(d, here, loopLengthOf(d), true));
-    if (field == Field::Length)
-        return commit(setClipLoop(d, d.loopStartTicks, d.loopEnabled ? here - d.loopStartTicks : loopLengthOf(d), true));
+    const auto warpedEnd = node_ && node_->audio && node_->audio->warpEnabled && sample.sourceEnd_ > 0
+                               ? sample.sourceEnd_
+                               : std::int64_t{0};
+    if (field == Field::Position) {
+        auto length = loopLengthOf(d);
+        if (warpedEnd > 0 && here >= 0 && here < warpedEnd)
+            length = std::min(length, warpedEnd - here);
+        return commit(setClipLoop(d, here, length, true));
+    }
+    if (field == Field::Length) {
+        auto length = d.loopEnabled ? here - d.loopStartTicks : loopLengthOf(d);
+        if (warpedEnd > 0 && d.loopStartTicks >= 0 && d.loopStartTicks < warpedEnd)
+            length = std::min(length, warpedEnd - d.loopStartTicks);
+        return commit(setClipLoop(d, d.loopStartTicks, length, true));
+    }
     return setField(field, here);
 }
 std::vector<std::int64_t> ClipViewPanel::shownClips() const {
@@ -8290,11 +8301,18 @@ std::int64_t ClipViewPanel::adjustedTicks(Field field, int part, int steps) cons
     const std::int64_t beat = meter_.denominator == 0 ? 0 : textproj::kWhole / meter_.denominator;
     const std::int64_t unit = part == 0 ? meter_.barTicks() : part == 1 ? beat : textproj::kPPQ / 4;
     const auto tick = fieldTicks(field), delta = steps * unit;
-    if (delta > 0 && tick > std::numeric_limits<std::int64_t>::max() - delta)
-        return std::numeric_limits<std::int64_t>::max();
-    if (delta < 0 && tick < std::numeric_limits<std::int64_t>::min() - delta)
-        return std::numeric_limits<std::int64_t>::min();
-    return tick + delta;
+    const auto next = delta > 0 && tick > std::numeric_limits<std::int64_t>::max() - delta
+                          ? std::numeric_limits<std::int64_t>::max()
+                          : delta < 0 && tick < std::numeric_limits<std::int64_t>::min() - delta
+                                ? std::numeric_limits<std::int64_t>::min()
+                                : tick + delta;
+    if (details_ && node_ && node_->audio && node_->audio->warpEnabled && sample.sourceEnd_ > 0) {
+        if (field == Field::Position)
+            return std::clamp<std::int64_t>(next, 0, std::max<std::int64_t>(0, sample.sourceEnd_ - loopLengthOf(*details_)));
+        if (field == Field::Length)
+            return std::clamp<std::int64_t>(next, 1, std::max<std::int64_t>(1, sample.sourceEnd_ - details_->loopStartTicks));
+    }
+    return next;
 }
 std::int64_t ClipViewPanel::adjustedMilliseconds(Field field, int part, int steps) const noexcept {
     constexpr std::int64_t units[] = {60000, 1000, 1};
@@ -8392,9 +8410,19 @@ bool ClipViewPanel::resetField(Field field) {
     case Field::Start: return setField(field, 0);
     case Field::End:
         return setField(field, audio() ? sample.sourceEnd_ : details_->startMarkerTicks + details_->lengthTicks.value_or(0));
-    case Field::Position: return setField(field, details_->startMarkerTicks);
-    case Field::Length:
-        return setField(field, std::max<std::int64_t>(1, endMarkerOf(*details_) - details_->loopStartTicks));
+    case Field::Position: {
+        auto length = loopLengthOf(*details_);
+        if (node_ && node_->audio && node_->audio->warpEnabled && sample.sourceEnd_ > 0 &&
+            details_->startMarkerTicks >= 0 && details_->startMarkerTicks < sample.sourceEnd_)
+            length = std::min(length, sample.sourceEnd_ - details_->startMarkerTicks);
+        return commit(setClipLoop(*details_, details_->startMarkerTicks, length));
+    }
+    case Field::Length: {
+        auto finish = endMarkerOf(*details_);
+        if (node_ && node_->audio && node_->audio->warpEnabled && sample.sourceEnd_ > 0)
+            finish = std::min(finish, sample.sourceEnd_);
+        return setField(field, std::max<std::int64_t>(1, finish - details_->loopStartTicks));
+    }
     case Field::Signature: {
         const auto inherit = [](const engine::ClipDetails &clip) {
             TrackEdit edit;

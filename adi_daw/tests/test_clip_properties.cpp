@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "temp_directory.hpp"
+#include "adi/audio/warp_map.hpp"
+#include "adi/audio/wav_file.hpp"
 #include "adi/clip_commands.hpp"
+#include "adi/engine/clip_playback.hpp"
+#include "adi/media/blake3.hpp"
 #include "adi/digest.hpp"
 #include "adi/engine/clip_details.hpp"
 #include "adi/history.hpp"
 #include "adi/ops.hpp"
 #include "adi/store.hpp"
 #include "adi/store_rows.hpp"
+#include "adi/textproj.hpp"
 #include "adi/textproj_store.hpp"
 #include "adi/track_image.hpp"
 
@@ -18,6 +23,7 @@
 #include <iterator>
 #include <limits>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 using namespace adi;
@@ -284,9 +290,82 @@ void retainedClocks() {
           db.execAndGet("SELECT hex(future) FROM clip_playback_details").getString()==exact,"clip deletion inverse carries optional playback details exactly");
 }
 
+void warpedLoopBounds() {
+    Fixture f("warped_loop");
+    constexpr std::int64_t q = textproj::kPPQ;
+    constexpr std::int64_t bar = 4 * q;
+    constexpr std::uint32_t frames = 96000;
+    const auto wav = f.temp.path() / "loop.wav";
+    {
+        std::vector<float> pcm(static_cast<std::size_t>(frames) * 2, 0.25f);
+        audio::WavWriter writer(wav, 48000, 2, audio::WavFormat::Float32);
+        writer.write(pcm.data(), frames);
+        writer.close();
+    }
+    const auto hash = media::blake3File(wav);
+    check(static_cast<bool>(hash), "hash warped loop fixture");
+    if (!hash) return;
+    auto& db = f.db();
+    db.exec("INSERT INTO tracks(id,kind,name) VALUES(2,'audio','Loop')");
+    SQLite::Statement fileRow(db, "INSERT INTO media_files(id,hash_blake3,rel_path,format,sample_rate,channels,frames) "
+                                "VALUES(1,?,'loop.wav','wav',48000,2,?)");
+    fileRow.bind(1, hash.hex);
+    fileRow.bind(2, static_cast<std::int64_t>(frames));
+    fileRow.exec();
+    SQLite::Statement clip(db, "INSERT INTO clips(id,track_id,kind,name,pos_ticks,length_ticks,loop_enabled,loop_start_ticks,loop_len_ticks) "
+                               "VALUES(2,2,'audio','Loop',0,?,1,0,?)");
+    clip.bind(1, bar);
+    clip.bind(2, bar);
+    clip.exec();
+    const auto map = audio::writeWarpMap(std::vector<WarpMarker>{{0, 0}, {static_cast<std::int64_t>(frames), bar}}, frames);
+    check(static_cast<bool>(map), "write warped loop map");
+    if (!map) return;
+    SQLite::Statement audioRow(db, "INSERT INTO audio_clips(clip_id,media_id,src_len_frames,warp_enabled,warp_mode,warp_markers) "
+                                   "VALUES(2,1,?,1,'re-pitch',?)");
+    audioRow.bind(1, static_cast<std::int64_t>(frames));
+    audioRow.bind(2, map.bytes.data(), static_cast<int>(map.bytes.size()));
+    audioRow.exec();
+
+    const auto playable = [&] {
+        engine::Transport transport;
+        const auto model = rows::readModel(*f.store);
+        engine::ClipPlayback playback(engine::readClipProject(*f.store, model), transport, 48000, 2, 512, nullptr, true);
+        return playback.fatalProblems().empty() && !playback.clipUnavailable(2);
+    };
+    check(playable(), "warped clip with full-sample loop plays cleanly");
+
+    const auto before = state(*f.store);
+    const auto count = OpJournal(*f.store).count();
+    const std::array<OpRequest, 3> outOfBounds = {
+        request("clip.setLoop", {{"id", 2}, {"on", true}, {"start", q}, {"length", bar}}),
+        request("clip.setLoop", {{"id", 2}, {"on", true}, {"start", 0}, {"length", bar + 1}}),
+        request("clip.setLoop", {{"id", 2}, {"on", false}, {"start", 2 * q}, {"length", 3 * q}}),
+    };
+    for (const auto& op : outOfBounds)
+        check(!OpJournal(*f.store).commit(op).ok && state(*f.store) == before && OpJournal(*f.store).count() == count,
+              "warped clip refuses loop bounds past the end of its Warp map");
+    check(playable(), "refused loop edits leave warped clip playable");
+
+    roundTrip(*f.store, "clip.setLoop", {{"id", 2}, {"on", true}, {"start", q}, {"length", 3 * q}});
+    check(playable(), "in-bounds warped loop commits, plays, and round-trips through undo/redo");
+
+    SQLite::Statement corrupt(db, "UPDATE clips SET loop_start_ticks=?,loop_len_ticks=? WHERE id=2");
+    corrupt.bind(1, q);
+    corrupt.bind(2, bar);
+    corrupt.exec();
+    roundTrip(*f.store, "clip.setLoop", {{"id", 2}, {"on", false}});
+    check(playable(), "a malformed imported warped loop can still be switched off");
+
+    const auto* loopOp = OpRegistry::instance().find("clip.setLoop");
+    OpContext replayCtx{*f.store, db, OpReplayMetadata{"clip.setLoop", {}, false, false}};
+    std::string replayErr;
+    check(loopOp && loopOp->apply(replayCtx, {{"id", 2}, {"on", true}, {"start", q}, {"length", bar}}, replayErr),
+          "historical pre-fix warped loop entries still replay during Undo/Redo branch moves");
+}
+
 } // namespace
 int main() {
-    try { valuesAndUndo();validation();rememberedScale();extensionsAndDelete();migrationAndLinear();retainedClocks(); }
+    try { valuesAndUndo();validation();rememberedScale();extensionsAndDelete();migrationAndLinear();retainedClocks();warpedLoopBounds(); }
     catch(const std::exception& error){check(false,std::string("exception: ")+error.what());}
     std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;
 }
