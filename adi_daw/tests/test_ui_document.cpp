@@ -14185,7 +14185,7 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
         return std::nullopt;
     };
     const auto runCase = [&](const char *mode, const char *slug, bool mixed, bool loop, bool corruptTail,
-                             bool emptyAudio = false) {
+                             bool emptyAudio = false, bool instrument = false) {
         std::string error;
         const auto project = dir / (std::string(slug) + ".adi");
         const auto workFolder = dir / (std::string(slug) + "-work");
@@ -14194,6 +14194,9 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
             check(init != nullptr, "SC-680: create project for crash recovery");
             if (!init)
                 return;
+            if (instrument)
+                check(init->store().db().exec("UPDATE tracks SET kind='instrument' WHERE id=2") == 1,
+                      "SC-735: the child records on an instrument track");
         }
         const auto child = scan::runProcess(exe, {"--crash-midi-take", mode, media::pathUtf8(project), media::pathUtf8(workFolder)});
         check(child.status == scan::ProcessStatus::Exited && child.exitCode == 37,
@@ -14243,10 +14246,24 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
             return;
         const auto clipsBefore = doc->store().db().execAndGet("SELECT count(*) FROM clips").getInt();
         const auto undoBefore = doc->ops().nextUndo() ? doc->ops().nextUndo()->txnId : 0;
+        if (mixed && !emptyAudio && !instrument) {
+            SQLite::Transaction freeze(doc->store().db());
+            doc->store().db().exec("UPDATE tracks SET frozen=1,record_armed=0 WHERE id=2");
+            const auto blocked = recording::recoverInterrupted(doc->store(), workFolder, found->directory);
+            check(blocked.status == recording::RecoveryStatus::Refused && !blocked.midi && !blocked.capture.recovered() &&
+                      blocked.error.find("recording track 2 ") != std::string::npos,
+                  "SC-735: a frozen MIDI target blocks the whole mixed recovery before audio staging");
+        }
         check(doc->startTakeRecovery(*found) && doc->settleRecording(),
               "SC-680: Recover Interrupted Recording runs and settles");
         const auto landed = doc->takeLanded();
         const int expectedClips = mixed && !emptyAudio ? 2 : 1;
+        if (instrument)
+            check(landed && landed->ok &&
+                      doc->store().db().execAndGet("SELECT count(*) FROM clips c JOIN tracks t ON t.id=c.track_id "
+                                                    "WHERE t.id=2 AND t.kind='instrument' AND c.kind='midi'").getInt() == 1,
+                  mixed ? "SC-735: mixed recovery restores the instrument part alongside the audio"
+                        : "SC-735: MIDI recovery places the interrupted instrument part");
         const int clipsAfter = doc->store().db().execAndGet("SELECT count(*) FROM clips").getInt();
         check(landed && landed->ok && clipsAfter == clipsBefore + expectedClips,
               (std::string(mixed ? "SC-680: mixed recovery places both audio and MIDI clips"
@@ -14312,6 +14329,8 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
     runCase("mixed-linear", "sc680-mixed-linear", true, false, false);
     runCase("mixed-linear", "sc680-mixed-empty-audio", true, false, false, true);
     runCase("midi-loop", "sc680-midi-loop", false, true, true);
+    runCase("midi-linear", "sc735-instrument", false, false, false, false, true);
+    runCase("mixed-linear", "sc735-mixed-instrument", true, false, false, false, true);
 }
 
 static bool documentLifetime(test::TempDirectory &temp);

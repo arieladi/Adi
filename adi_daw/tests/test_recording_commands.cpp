@@ -2190,6 +2190,28 @@ void recoverInterruptedLoop() {
           "an interrupted recording cannot be attached to another project");
     check(recording::recoverInterrupted(*f.store,root,original.parent_path()/".."/"recordings"/original.filename()).status==
           recording::RecoveryStatus::Refused,"a parent traversal is rejected before reading its plan");
+    // SC-735. The second target must be checked before staging even the first WAV.
+    const auto refusedBeforeStaging=[&](const char* what) {
+        const auto take=recording::recoverInterrupted(*f.store,root,original);
+        check(take.status==recording::RecoveryStatus::Refused && !take.capture.recovered() &&
+              take.error.find("recording track 22")!=std::string::npos,what);
+    };
+    {
+        SQLite::Transaction change(f.store->db());
+        f.store->db().exec("UPDATE tracks SET frozen=1,record_armed=0 WHERE id=22");
+        refusedBeforeStaging("SC-735: refuse a frozen audio target before repairing the stale WAV header");
+    }
+    {
+        auto& db=f.store->db();
+        SQLite::Transaction change(db);
+        db.exec("INSERT INTO tracks(id,kind,name,frozen) VALUES(23,'group','Frozen bus',1);"
+                "UPDATE tracks SET parent_id=23,record_armed=0 WHERE id=22");
+        const auto members=encodePayload(Payload::array({{{"id",22},{"armed",1}}}));
+        SQLite::Statement group(db,"INSERT INTO frozen_groups(track_id,members) VALUES(23,?)");
+        group.bind(1,members.data(),static_cast<int>(members.size()));
+        group.exec();
+        refusedBeforeStaging("SC-735: a member of a frozen group is protected even with its own frozen flag clear");
+    }
     auto recovered=recording::recoverInterrupted(*f.store,root,original);
     check(recovered.status==recording::RecoveryStatus::Ready && recovered.capture.recovered(),
           recovered.error.empty()?"reopen a stale-header recorder take from its plan":recovered.error.c_str());

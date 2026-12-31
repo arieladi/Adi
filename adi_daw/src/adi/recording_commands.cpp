@@ -127,17 +127,32 @@ bool hasReceipt(const SQLite::Database& db,const std::string& id) {
     query.bind(1,receiptKey(id));
     return query.executeStep();
 }
-bool isRecordingDestination(const SQLite::Database& db,std::int64_t id) {
-    SQLite::Statement track(db,"SELECT kind,locked FROM tracks WHERE id=?");
-    track.bind(1,id);
-    if(!track.executeStep() || track.getColumn(1).getInt()!=0)return false;
-    const auto kind=track.getColumn(0).getString();
-    return kind=="audio" || kind=="midi";
-}
 struct Read {
     std::optional<SQLite::Transaction> transaction;
     explicit Read(SQLite::Database& db){if(sqlite3_get_autocommit(db.getHandle())!=0)transaction.emplace(db,SQLite::TransactionBehavior::DEFERRED);}
 };
+// Check the entire take on one snapshot before staging any files. Frozen group
+// members keep their own frozen flag clear, so read the stored membership too.
+void checkRecordingDestinations(SQLite::Database& db,const engine::recording_recovery::TakePlan& plan) {
+    Read snapshot(db);
+    std::set<std::int64_t> frozen;
+    for(const auto& [root,members]:freeze::groups(db)) {
+        frozen.insert(root);
+        for(const auto& member:members)frozen.insert(member.id);
+    }
+    SQLite::Statement track(db,"SELECT kind FROM tracks WHERE id=? AND locked=0 AND frozen=0");
+    const auto require=[&](std::int64_t id,bool midi) {
+        track.reset();
+        track.bind(1,id);
+        if(!frozen.contains(id) && track.executeStep()) {
+            const auto kind=track.getColumn(0).getString();
+            if(kind=="midi" || (midi ? kind=="instrument" : kind=="audio"))return;
+        }
+        throw std::runtime_error("recording track "+std::to_string(id)+" no longer accepts a take");
+    };
+    for(const auto& target:plan.targets)require(target.trackId,false);
+    if(plan.midi)for(const auto& target:plan.midi->tracks)require(target.trackId,true);
+}
 std::string recordingStem(std::string name) {
     // Leave room before the 200-byte portable limit for a device-name prefix,
     // a space, all digits of a uint64_t ordinal, and ".wav".
@@ -1059,16 +1074,7 @@ RecoveryTake prepareInterrupted(Store& store,const fs::path& recordingRoot,const
             result.status=RecoveryStatus::AlreadyPlaced;
             return result;
         }
-        for(const auto& target:owned.plan.targets) {
-            if(!isRecordingDestination(store.db(),target.trackId))
-                throw std::runtime_error("recording track "+std::to_string(target.trackId)+" no longer accepts a take");
-        }
-        if(owned.plan.midi) {
-            for(const auto& mt:owned.plan.midi->tracks) {
-                if(!isRecordingDestination(store.db(),mt.trackId))
-                    throw std::runtime_error("recording track "+std::to_string(mt.trackId)+" no longer accepts a take");
-            }
-        }
+        checkRecordingDestinations(store.db(),owned.plan);
         bool hasAudioStart = !owned.plan.targets.empty() && fs::exists(ownedDirectory / "start.json");
         std::optional<RecoveredMidi> midiRecovered;
         if(owned.plan.midi) {
