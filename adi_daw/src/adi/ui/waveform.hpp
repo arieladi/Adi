@@ -422,8 +422,8 @@ inline double warpedWaveformFrame(std::span<const WarpMarker> markers, double ti
                static_cast<double>(right->sourceFrame - a.sourceFrame) / static_cast<double>(right->tick - a.tick);
 }
 // Convert Arrangement ticks into file frames using the clip's source clock.
-// Loop bounds repeat in elapsed render time, as in ClipPlayback, including
-// when later repeats play across a change of project tempo.
+// Streaming Warp repeats in musical ticks. Physical loops and prepared
+// audio repeat in elapsed seconds. Keep every wrap and selection on that clock.
 class ClipSourceMap {
   public:
     struct FrameSpan {
@@ -482,8 +482,8 @@ class ClipSourceMap {
 
     // The Sample Editor's source ruler is musical for Warp and physical otherwise.
     std::optional<LoopPosition> repeatedPositionAt(std::int64_t tick) const {
-        if (const auto seconds = repeatedClockAt(tick))
-            return loopPosition(*seconds);
+        if (const auto value = repeatedClockAt(tick))
+            return loopPosition(*value);
         return {};
     }
 
@@ -550,7 +550,11 @@ class ClipSourceMap {
             return std::numeric_limits<double>::infinity();
         return timelineSeconds(origin + ticks) - timelineSeconds(origin);
     }
-    double clockAt(std::int64_t tick) const { return offsetSeconds_ + (timelineSeconds(tick) - startSeconds_); }
+    double clockAt(std::int64_t tick) const {
+        if (loopInTicks_)
+            return static_cast<double>(tick) - static_cast<double>(warpOrigin_);
+        return offsetSeconds_ + (timelineSeconds(tick) - startSeconds_);
+    }
     std::optional<double> repeatedClockAt(std::int64_t tick) const {
         const auto repeat = repeatAt(tick);
         if (repeat < 1.)
@@ -561,11 +565,15 @@ class ClipSourceMap {
         return std::clamp(clockAt(tick) - repeat * loopLength_, loopStart_, loopStart_ + loopLength_);
     }
 
-    LoopPosition loopPosition(double seconds) const {
-        LoopPosition position{seconds, std::nullopt};
+    LoopPosition loopPosition(double value) const {
+        if (loopInTicks_) {
+            const auto ticks = value >= static_cast<double>(std::numeric_limits<std::int64_t>::max())
+                                   ? std::numeric_limits<std::int64_t>::max() : static_cast<std::int64_t>(value);
+            return {secondsFrom(warpOrigin_, ticks), value};
+        }
         if (!markers().empty())
-            position.warpTicks = sourceTickAt(seconds);
-        return position;
+            return {value, sourceTickAt(value)};
+        return {value, std::nullopt};
     }
     double sourceTickAt(double seconds) const {
         const auto absolute = warpOriginSeconds_ + seconds;
@@ -590,7 +598,8 @@ class ClipSourceMap {
         if (!map.empty()) {
             if (!wrapped && (offsetTicks_ < 0 || offsetTicks_ >= map.back().tick - into))
                 return std::nullopt;
-            const auto ticks = wrapped ? sourceTickAt(*wrapped) : static_cast<double>(offsetTicks_ + into);
+            const auto ticks = wrapped ? (loopInTicks_ ? *wrapped : sourceTickAt(*wrapped))
+                                       : static_cast<double>(offsetTicks_ + into);
             frame = warpedWaveformFrame(map, ticks, audio_.reverse);
         } else {
             frame = (wrapped ? *wrapped : clockAt(tick)) * rate_;
@@ -609,6 +618,8 @@ class ClipSourceMap {
         const double cycles = (clockAt(tick) - loopStart_) / loopLength_;
         if (!std::isfinite(cycles) || cycles <= 0.)
             return 0.;
+        if (loopInTicks_)
+            return std::floor(cycles);
         // Keep exact musical boundaries on the next pass through roundoff in the tempo conversion.
         const double error = std::numeric_limits<double>::epsilon() * cycles * 8.;
         return std::floor(cycles + error);
@@ -646,14 +657,23 @@ class ClipSourceMap {
         if (!(beginSeconds >= 0. && endSeconds > beginSeconds && beginFrame != endFrame &&
               std::min(beginFrame, endFrame) >= 0. && std::max(beginFrame, endFrame) <= static_cast<double>(audio_.sourceLengthFrames)))
             return;
-        loopStart_ = beginSeconds;
-        loopLength_ = endSeconds - beginSeconds;
+        if (!map.empty()) {
+            // SC-728: WarpClipPlayer and WarpR3Pages start a new lap at the same beat
+            // even as the tempo changes. Reversed R3 modes still use a prepared render.
+            const auto mode = audio::parseWarpMode(audio_.warpMode);
+            const bool r3 = mode == audio::WarpMode::Tones || mode == audio::WarpMode::Complex ||
+                            mode == audio::WarpMode::ComplexPro;
+            loopInTicks_ = r3 ? !audio_.reverse : audio_.formantShift == 0.;
+        }
+        loopStart_ = loopInTicks_ ? static_cast<double>(start) : beginSeconds;
+        loopLength_ = loopInTicks_ ? static_cast<double>(length) : endSeconds - beginSeconds;
         loopFirstFrame_ = static_cast<double>(audio_.sourceStartFrames) + beginFrame;
         loopLastFrame_ = static_cast<double>(audio_.sourceStartFrames) + endFrame;
     }
 
     std::int64_t pos_, offsetTicks_, warpOrigin_ = 0;
     double rate_, startSeconds_ = 0., offsetSeconds_ = 0., warpOriginSeconds_ = 0.;
+    bool loopInTicks_ = false;
     double loopStart_ = 0., loopLength_ = 0., loopFirstFrame_ = 0., loopLastFrame_ = 0.;
     const engine::TempoMap *tempo_;
     const engine::AudioClipSource &audio_;

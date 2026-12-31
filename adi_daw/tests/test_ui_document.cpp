@@ -12456,6 +12456,16 @@ void waveformLoopRepeats(const std::filesystem::path &dir) {
               "the boundary pixel reads only the source tail and head it plays and marks the repeat");
         check(!map.framesAcross(3 * beat / 2, 7 * beat / 4).repeats,
               "pixels away from a loop boundary have no repeat mark");
+        auto complex = clip;
+        complex.audio->warpMode = "complex";
+        const auto complexFrame = [&] {
+            return ui::ClipSourceMap(complex, snapshot->tempo.get(), 48000).frameAt(7 * beat / 2);
+        };
+        const auto forward = complexFrame();
+        complex.audio->reverse = true;
+        const auto prepared = complexFrame();
+        check(forward && near(*forward, 36100) && prepared && near(*prepared, 72099),
+              "SC-728: a forward Complex loop streams in ticks, a reversed render keeps its physical loop");
         const auto middle = map.framesAcross(13 * beat / 4, 15 * beat / 4);
         check(!middle.repeats && near(middle.first.from, 30100) && near(middle.first.to, 42100),
               "SC-728: waveform, volume and fade previews have no false seam halfway through a slower beat");
