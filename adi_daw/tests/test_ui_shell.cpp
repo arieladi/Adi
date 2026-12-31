@@ -38019,6 +38019,10 @@ void sampleEditorMouse(AppCommands &commands, settings::AppSettings &settings, c
                 };
                 seek(48000, changeAt + beat / 4, "SC-1743: streaming scrub advances by a quarter beat");
                 seek(96000, changeAt + beat / 8, "SC-1743: prepared scrub advances by a quarter of the original loop");
+                scrub(4 * beat);
+                check(driver.playing() && std::llabs(driver.position() -
+                          std::llround(root.reader().tempo()->ticksToSeconds(changeAt) * 96000.)) <= 1,
+                      "SC-1743: clicking the prepared loop start reaches the cut itself");
             }
         }
     }

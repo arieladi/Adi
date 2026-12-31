@@ -4420,39 +4420,44 @@ bool SampleEditor::playFromSource(std::int64_t tick) {
         return refuse();
 
     const auto start = startMarker();
-    auto targetSource = tick;
+    const auto *tempo = panel.root.reader().tempo();
+    std::optional<std::int64_t> repeated;
     if (clip->loopEnabled) {
         const auto first = clip->loopStartTicks;
         const auto length = loopLengthOf(*clip);
         if (first < 0 || length <= 0 || first > std::numeric_limits<std::int64_t>::max() - length || tick >= first + length)
             return refuse();
         if (tick < start && tick >= first && node->audio->warpEnabled) {
-            // Find the first arranged occurrence of a point before the Start
-            // marker but inside a repeating warped loop.
-            const auto earlier = start - tick;
-            const auto wraps = earlier / length + (earlier % length != 0 ? 1 : 0);
-            if (wraps > (std::numeric_limits<std::int64_t>::max() - tick) / length)
-                return refuse();
-            targetSource += wraps * length;
+            const auto rate = node->audio->mediaInfo ? node->audio->mediaInfo->sampleRate.value_or(0) : 0;
+            const ClipSourceMap source(*node, tempo, static_cast<double>(rate), panel.root.editRate(),
+                                       std::span<const WarpMarker>(markers_));
+            repeated = source.preparedLoopTarget(tick);
+            if (!repeated) {
+                const auto earlier = (start - tick) % length;
+                const auto ahead = earlier == 0 ? 0 : length - earlier;
+                if (ahead > std::numeric_limits<std::int64_t>::max() - node->posTicks)
+                    return refuse();
+                repeated = node->posTicks + ahead;
+            }
         }
     } else if (tick >= endMarker()) {
         return refuse();
     }
-    if (targetSource < start)
-        return refuse();
-
     auto target = node->posTicks;
-    const auto *tempo = panel.root.reader().tempo();
-    if (!node->audio->warpEnabled && node->contentOffsetNs && tempo && targetSource != start) {
-        if (targetSource > std::numeric_limits<std::int64_t>::max() - node->posTicks)
+    if (repeated) {
+        target = *repeated;
+    } else if (tick < start) {
+        return refuse();
+    } else if (!node->audio->warpEnabled && node->contentOffsetNs && tempo && tick != start) {
+        if (tick > std::numeric_limits<std::int64_t>::max() - node->posTicks)
             return refuse();
-        const auto seconds = tempo->ticksToSeconds(node->posTicks + targetSource) -
+        const auto seconds = tempo->ticksToSeconds(node->posTicks + tick) -
                              static_cast<double>(*node->contentOffsetNs) * 1e-9;
         target = tempo->secondsToTicks(seconds);
     } else {
-        if (start < 0 && targetSource > std::numeric_limits<std::int64_t>::max() + start)
+        if (start < 0 && tick > std::numeric_limits<std::int64_t>::max() + start)
             return refuse();
-        const auto elapsed = targetSource - start;
+        const auto elapsed = tick - start;
         if (elapsed > std::numeric_limits<std::int64_t>::max() - target)
             return refuse();
         target += elapsed;

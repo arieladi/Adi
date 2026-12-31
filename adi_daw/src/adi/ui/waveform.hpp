@@ -489,6 +489,22 @@ class ClipSourceMap {
         return {};
     }
 
+    // SC-1743: invert the prepared clock for a click in a loop before a split Start.
+    // Its next occurrence can be less than a musical lap away after a tempo change.
+    std::optional<std::int64_t> preparedLoopTarget(std::int64_t sourceTick) const {
+        if (loopInTicks_ || !tempo_ || !(loopLength_ > 0.) || markers().empty() ||
+            sourceTick < 0 || sourceTick >= offsetTicks_)
+            return {};
+        const auto point = secondsFrom(warpOrigin_, sourceTick);
+        const auto laps = (offsetSeconds_ - point) / loopLength_;
+        if (!std::isfinite(laps) || laps < 0.)
+            return {};
+        // A point exactly at the cut belongs at Start, even after a rounding error.
+        const auto noise = 8. * std::numeric_limits<double>::epsilon() * std::max(1., laps);
+        const auto wait = std::max(0., std::ceil(laps - noise) - laps) * loopLength_;
+        return std::max(pos_, tempo_->secondsToTicks(startSeconds_ + wait));
+    }
+
     // The continuous source-ruler interval covering the audible selection [first, last).
     std::optional<RepeatedRange> repeatedRangeAcross(std::int64_t first, std::int64_t last) const {
         const auto lastRepeat = repeatAt(last);
