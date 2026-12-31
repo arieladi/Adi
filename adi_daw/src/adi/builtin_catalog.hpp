@@ -109,6 +109,7 @@ DeviceRole deviceRole(std::string_view subtype) noexcept;
 std::vector<ChainDevice> deviceChainOrder(const SQLite::Database&, std::int64_t chain);
 std::size_t deviceInsertPosition(std::span<const ChainDevice>, DeviceRole, std::size_t requested);
 std::int64_t deviceChainOwner(const SQLite::Database&, std::int64_t chain);
+void requireDeviceInsertChain(const SQLite::Database&, std::int64_t chain, DeviceRole);
 void requireDeviceInsertTrack(const SQLite::Database&, std::int64_t track,
                               DeviceRole = DeviceRole::AudioEffect, std::string_view deviceName = {});
 }

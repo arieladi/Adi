@@ -233,6 +233,8 @@ PreparedDevicePaste preparePaste(Store &store, std::span<const DeviceCopy> copie
             capture("plugin_refs", id);
 
         result.chainId = chain;
+        for (const auto role : roles)
+            detail::requireDeviceInsertChain(db, chain, role);
         const auto order = detail::deviceChainOrder(db, chain);
         auto requested = order.size();
         if (before) {

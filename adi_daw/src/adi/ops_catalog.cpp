@@ -3271,12 +3271,45 @@ bool deviceRemoveInverse(OpContext& c, const Payload& p, Payload& inv, std::stri
 
 // --- device.move ------------------------------------------------------------
 
+// A plug-in output belongs to a specific device, unlike ordinary track taps.
+// Record the receivers in the inverse so old moves replay without changing routes.
+Payload movedPluginOutputs(OpContext& c, std::int64_t device, std::int64_t chain) {
+    auto changes = Payload::array();
+    if (!hasTrackAudioInputStorage(c.store)) return changes;
+    SQLite::Statement routes(c.db,
+        "SELECT i.track_id,i.source_track_id,t.id,t.kind FROM track_inputs i "
+        "JOIN devices d ON d.id=i.source_device_id "
+        "JOIN device_chains dest ON dest.id=? LEFT JOIN tracks t ON t.id=dest.track_id "
+        "WHERE i.tap='plugin_output' AND i.source_device_id=? AND d.chain_id<>dest.id ORDER BY i.track_id");
+    routes.bind(1, chain);
+    routes.bind(2, device);
+    while (routes.executeStep()) {
+        const auto receiver = routes.getColumn(0).getInt64();
+        const auto from = routes.getColumn(1).getInt64();
+        if (routes.getColumn(2).isNull() || !supportsTrackAudioInputSource(routes.getColumn(3).getString()))
+            throw std::runtime_error("Disconnect the plug-in outputs before moving this device into a rack or non-source track.");
+        const auto to = routes.getColumn(2).getInt64();
+        if (receiver == to)
+            throw std::runtime_error("A device cannot move onto a track recording its own output.");
+        if (from != to) changes.push_back({{"receiver", receiver}, {"from", from}, {"to", to}});
+    }
+    return changes;
+}
+
 bool deviceMoveApply(OpContext& c, const Payload& p, std::string& err) {
     try {
         const auto id = deviceInteger(p, "id");
         const auto chain = deviceInteger(p, "chain");
         // Replay also covers old cyclic moves and the edits that repaired them.
         if (!c.replay) requireDeviceMoveDestination(c.db, id, chain);
+        const bool undo = c.replay && c.replay->asInverse;
+        Payload routes;
+        if (!c.replay) routes = movedPluginOutputs(c, id, chain);
+        else if (undo) routes = p.value("_pluginOutputs", Payload::array());
+        else if (c.replay->hasInverse && hasTrackAudioInputStorage(c.store)) {
+            if (const auto recorded = recordedRoutingInverse(c, "device.move"))
+                routes = recorded->value("_pluginOutputs", Payload::array());
+        }
         const ReturnDeviceName source(c.db, 0, id);
         const ReturnDeviceName destination(c.db, chain);
         SQLite::Statement st(c.db,
@@ -3285,6 +3318,15 @@ bool deviceMoveApply(OpContext& c, const Payload& p, std::string& err) {
         st.bind(2, p.at("ord").get<std::int64_t>());
         st.bind(3, id);
         if (st.exec() == 0) { err = "no such device"; return false; }
+        for (const auto& route : routes) {
+            SQLite::Statement update(c.db, "UPDATE track_inputs SET source_track_id=? WHERE track_id=? "
+                "AND tap='plugin_output' AND source_device_id=? AND source_track_id=?");
+            update.bind(1, detail::signedInteger(route.at(undo ? "from" : "to")));
+            update.bind(2, detail::signedInteger(route.at("receiver")));
+            update.bind(3, id);
+            update.bind(4, detail::signedInteger(route.at(undo ? "to" : "from")));
+            if (update.exec() != 1) throw std::runtime_error("The plug-in output route changed before the move.");
+        }
         source.follow(c.db);
         if (source.track != destination.track) destination.follow(c.db);
         return true;
@@ -3301,6 +3343,8 @@ bool deviceMoveInverse(OpContext& c, const Payload& p, Payload& inv, std::string
         inv["id"]    = id;
         inv["chain"] = st.getColumn(0).getInt64();
         inv["ord"]   = st.getColumn(1).getInt64();
+        auto routes = movedPluginOutputs(c, id, deviceInteger(p, "chain"));
+        if (!routes.empty()) inv["_pluginOutputs"] = std::move(routes);
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
 }
