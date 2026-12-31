@@ -12564,7 +12564,7 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
         editMaterialSelection(!erase);
         return true;
     }
-    return view.root.keyPressed(k);
+    return view.root.keyPressed(pressed);
 }
 bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
 #if JUCE_MAC

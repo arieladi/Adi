@@ -1802,7 +1802,7 @@ bool AppCommands::key(const juce::KeyPress &pressed, AdiRootComponent &root, boo
         mappings->findCommandForKeyPress(juce::KeyPress('m', pressed.getModifiers(), 0)) == ComputerMidiKeyboard)
         id = ComputerMidiKeyboard;
     if (id == ComputerMidiKeyboard)
-        return allowComputerMidi && root.pressComputerMidiToggle(physical);
+        return allowComputerMidi && root.pressComputerMidiToggle(computerMidiToggleKey(physical, pressed.getKeyCode()));
     // SC-368: a user-assigned key taps once per press, even if the keyboard repeats.
     if (id == TapTempo) {
         if (root.tapKey_ == key.getKeyCode() && root.input.down(key.getKeyCode()))
@@ -1819,10 +1819,10 @@ bool AppCommands::key(const juce::KeyPress &pressed, AdiRootComponent &root, boo
             return root.command(id);
     }
     if ((id == CompareSwitch || id == CompareCopy) &&
-        (!root.devices.comparisonTarget() || (root.transport.keyboard.getToggleState() && key == juce::KeyPress('p'))))
+        (!root.devices.comparisonTarget() || (root.transport.keyboard.getToggleState() && pressed == juce::KeyPress('p'))))
         return false;
     if (id == HotSwap && (!root.devices.hasHotSwapContext() ||
-                         (root.transport.keyboard.getToggleState() && key == juce::KeyPress('q'))))
+                         (root.transport.keyboard.getToggleState() && pressed == juce::KeyPress('q'))))
         return false;
     if (id >= ToggleFavorite && id <= ToggleCollectionGray)
         return false;
@@ -3602,11 +3602,10 @@ bool AdiRootComponent::playComputerMidiKey(const juce::KeyPress &key) {
     return true;
 }
 juce::KeyPress AdiRootComponent::computerMidiShortcut(const juce::KeyPress &key) const {
-    if (computerMidiEnabled_ && key.getModifiers().getRawFlags() == juce::ModifierKeys::shiftModifier &&
-        ComputerMidiKeyboard::recognizes(computerMidiKeyCode(key)) &&
-        commands_.manager.getKeyMappings()->findCommandForKeyPress(key) == 0 && canUseComputerMidiKeys())
-        return juce::KeyPress(key.getKeyCode());
-    return key;
+    if (!computerMidiEnabled_ || key.getModifiers().getRawFlags() != juce::ModifierKeys::shiftModifier ||
+        commands_.manager.getKeyMappings()->findCommandForKeyPress(key) != 0 || !canUseComputerMidiKeys())
+        return key;
+    return computerMidiShiftedKey(key, computerMidiKeyCode(key));
 }
 bool AdiRootComponent::pressComputerMidiToggle(int key) {
     if (!canUseComputerMidiKeys())

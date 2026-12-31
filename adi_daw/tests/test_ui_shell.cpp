@@ -123,6 +123,7 @@
 #endif
 #include <windows.h>
 #endif
+#include "../src/juce/ui_computer_midi_keys.hpp"
 namespace {
 thread_local bool audit = false;
 std::atomic<unsigned> allocations{0};
@@ -20558,6 +20559,15 @@ void deviceCompareCommands(AppCommands &commands, const std::filesystem::path &d
     root.transport.keyboard.setToggleState(true, juce::dontSendNotification);
     check(!commands.key(key, root, false), "SC-298: plain P is reserved for an enabled Computer MIDI Keyboard");
     root.transport.keyboard.setToggleState(false, juce::dontSendNotification);
+    check(root.command(AppCommands::ComputerMidiKeyboard) && root.computerMidiEnabled(),
+          "enable Computer MIDI Keyboard to verify Shift+P compare switch");
+    check(!commands.key(key, root) && panel.title.getButtonText() == a,
+          "bare P stays blocked while Computer MIDI Keyboard is active");
+    check(commands.key(juce::KeyPress('p', juce::ModifierKeys::shiftModifier, 0), root),
+          "Shift+P switches A/B compare while Computer MIDI Keyboard is active");
+    root.frame();
+    check(panel.title.getButtonText() == a + " (B)", "Shift+P updates the device title to side B");
+    root.command(AppCommands::ComputerMidiKeyboard);
     commands.detach(root);
 }
 
@@ -41025,6 +41035,14 @@ void deviceClipboard(AppCommands &commands, const std::filesystem::path &dir) {
         root.transport.keyboard.setToggleState(true, juce::dontSendNotification);
         check(!commands.key(defaultKey, root) && !swapped, "the Computer MIDI Keyboard keeps plain Q");
         root.transport.keyboard.setToggleState(false, juce::dontSendNotification);
+        check(root.command(AppCommands::ComputerMidiKeyboard) && root.computerMidiEnabled(),
+              "enable Computer MIDI Keyboard to verify Shift+Q Hot-Swap");
+        check(!commands.key(defaultKey, root) && !swapped &&
+                  commands.key(juce::KeyPress('q', juce::ModifierKeys::shiftModifier, 0), root) &&
+                  swapped && swapped->id == device.id,
+              "Shift+Q opens Hot-Swap while bare Q stays reserved for Computer MIDI Keyboard");
+        swapped.reset();
+        root.command(AppCommands::ComputerMidiKeyboard);
         const juce::KeyPress quitKey('q', juce::ModifierKeys::commandModifier, 0);
 #if !JUCE_MAC
         check(mapping->findCommandForKeyPress(quitKey) == AppCommands::Quit, "Ctrl+Q remains assigned to Quit");
@@ -46905,8 +46923,73 @@ void computerMidiKeyboard(AppCommands &commands, const std::filesystem::path &di
     up('f');
     check(canvas.keyPressed(juce::KeyPress('f', juce::ModifierKeys::shiftModifier, 0)) && canvas.showFades &&
               root.computerMidiShortcut(juce::KeyPress('s', juce::ModifierKeys::shiftModifier, 0)) == juce::KeyPress('s') &&
+              root.computerMidiShortcut(juce::KeyPress('b', juce::ModifierKeys::shiftModifier, 0)) == juce::KeyPress('b') &&
+              root.computerMidiShortcut(juce::KeyPress('p', juce::ModifierKeys::shiftModifier, 0)) == juce::KeyPress('p') &&
+              root.computerMidiShortcut(juce::KeyPress('q', juce::ModifierKeys::shiftModifier, 0)) == juce::KeyPress('q') &&
               events.size() == 10,
-          "Shift keeps the Arrangement and application shortcuts available without playing notes");
+          "Shift keeps the Arrangement and application shortcuts (including B, P and Q) available without playing notes");
+    {
+        // Non-Latin Shift shortcut codes resolve through their physical US-row letter.
+        const auto shift = juce::ModifierKeys::shiftModifier;
+        check(computerMidiShiftedKey(juce::KeyPress(0x0424, shift, 0x0424), 'f') == juce::KeyPress('f') &&
+                  computerMidiShiftedKey(juce::KeyPress(0x0417, shift, 0x0417), 'p') == juce::KeyPress('p') &&
+                  computerMidiToggleKey(0, ';') == ';' && computerMidiToggleKey('m', ';') == 'm',
+              "non-Latin Shift chords map through physical keys and non-letter toggles keep their key code");
+        const bool drawBefore = root.drawMode();
+        check(!commands.key(juce::KeyPress('b'), root) && root.drawMode() == drawBefore,
+              "bare B is suppressed while Computer MIDI Keyboard is on");
+        check(commands.key(juce::KeyPress('b', juce::ModifierKeys::shiftModifier, 0), root) &&
+                  root.drawMode() != drawBefore,
+              "Shift+B still toggles Draw Mode while Computer MIDI Keyboard is on");
+        root.letGoUnseen();
+        root.command(AppCommands::DrawMode);
+        check(canvas.keyPressed(juce::KeyPress('b', shift, 0)) && root.drawMode() != drawBefore,
+              "SC-1027: Shift+B toggles Draw Mode when the Arrangement canvas has focus");
+        root.letGoUnseen();
+        root.command(AppCommands::DrawMode);
+        const bool autoBefore = root.automationMode();
+        check(canvas.keyPressed(juce::KeyPress('a', shift, 0)) && root.automationMode() != autoBefore &&
+                  events.size() == 10,
+              "SC-1027: Shift+A toggles Automation Mode from the Arrangement canvas without playing a note");
+        root.command(AppCommands::AutomationMode);
+        // Remapping Computer MIDI Keyboard to a printable non-A-Z character key (where Windows
+        // scan-code lookup yields 0) or a function key still deduplicates OS key repeats.
+        auto *mappings = commands.manager.getKeyMappings();
+        const auto semi = juce::KeyPress(';', 0, ';');
+        const auto f8 = juce::KeyPress(juce::KeyPress::F8Key, 0, 0);
+        bool heldDown = true;
+        int trackedKey = ';';
+        auto prevKeyDown = std::move(root.input.keyDown);
+        root.input.keyDown = [&](int k) { return k == trackedKey ? heldDown : prevKeyDown(k); };
+        mappings->clearAllKeyPresses(AppCommands::ComputerMidiKeyboard);
+        mappings->addKeyPress(AppCommands::ComputerMidiKeyboard, semi);
+        check(commands.key(semi, root) && !root.computerMidiEnabled() &&
+                  commands.key(semi, root) && !root.computerMidiEnabled(),
+              "remapped printable non-letter Computer MIDI toggle ignores OS key repeats while held");
+        heldDown = false;
+        root.keyStateChanged(false);
+        heldDown = true;
+        check(commands.key(semi, root) && root.computerMidiEnabled(),
+              "releasing and re-pressing remapped printable Computer MIDI toggle turns it back on");
+        heldDown = false;
+        root.keyStateChanged(false);
+        trackedKey = juce::KeyPress::F8Key;
+        heldDown = true;
+        mappings->clearAllKeyPresses(AppCommands::ComputerMidiKeyboard);
+        mappings->addKeyPress(AppCommands::ComputerMidiKeyboard, f8);
+        check(commands.key(f8, root) && !root.computerMidiEnabled() &&
+                  commands.key(f8, root) && !root.computerMidiEnabled(),
+              "remapped function-key Computer MIDI toggle ignores OS key repeats while held");
+        heldDown = false;
+        root.keyStateChanged(false);
+        heldDown = true;
+        check(commands.key(f8, root) && root.computerMidiEnabled(),
+              "releasing and re-pressing remapped function-key Computer MIDI toggle turns it back on");
+        heldDown = false;
+        root.keyStateChanged(false);
+        root.input.keyDown = std::move(prevKeyDown);
+        mappings->resetToDefaultMappings();
+    }
     const bool pluginToggle = commands.key(juce::KeyPress('m'), root, false);
     (void)commands.key(juce::KeyPress('w'), root, false);
     check(!pluginToggle && root.computerMidiEnabled() && events.size() == 10,
