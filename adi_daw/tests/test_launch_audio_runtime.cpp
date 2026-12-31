@@ -2,6 +2,7 @@
 #define ADI_TEST_COUNT_REPLACED_DELETE
 #include "replace_operator_new.hpp"
 #include "temp_directory.hpp"
+#include "wait_for_event.hpp"
 
 #include "adi/audio/io_audit.hpp"
 #include "adi/audio/wav_file.hpp"
@@ -18,11 +19,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
-#include <thread>
 
 namespace {
 std::atomic<unsigned> allocations{0}, releases{0};
@@ -592,16 +591,14 @@ void monitorAutoAndRecordingWithSession() {
     renderAndCheck(64, 0.5f + 0.0625f, "Arrangement recording must suppress Session audio playback on armed tracks");
     session.recording().stop();
     renderAndCheck(64, 0.5f + 0.125f, "stopping recording restores Session audio playback cleanly");
-    bool discarded = false;
-    for (int attempt = 0; attempt < 5000; ++attempt) {
-        if (auto taken = session.recording().poll()) {
-            (void)taken->discard();
-            discarded = true;
-            break;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    require(discarded, "recording finishes and discards cleanly after stop");
+    require(test::waitForEvent("Session recording discard", [&] {
+                if (auto taken = session.recording().poll()) {
+                    (void)taken->discard();
+                    return true;
+                }
+                return false;
+            }),
+            "recording finishes and discards cleanly after stop");
     require(matched, "Monitor Auto chooses the right source in every block");
 }
 } // namespace
