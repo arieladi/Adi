@@ -4287,3 +4287,20 @@ The test alone for SC-753 failed nine checks on Windows at 1dc90afd4 and Mac at 
 Windows place 5, d2cc58406, warnings as errors. First whole run failed. Six validators, four export and four plug-in checks passed. Core reported 444 entries with ten failures (adi_undo_walk_budget_tests, adi_ui_document_tests_record, adi_ui_document_tests_takes, adi_ui_document_tests_large, adi_recording_commands_tests, adi_ui_document_tests_render, adi_streaming_warp_playback_tests_steady, adi_auto_fade_renders_tests, adi_automation_recording_tests, adi_render_queue_tests), optional FFmpeg skipped. Window reported 18 entries with two failures (adi_ui_document_tests_large, adi_ui_document_tests_render). The Undo walk timed out at 600 seconds. After DONE each of those twelve entries passed three consecutive isolated runs in its original build tree with a 1200-second limit, 36/36 on d2cc58406.
 Landing note for SC-1009 in codex/instruments-day. Keep both the silent-release retirement in MidiNotes::handle and the Latch edge handling, including both tests near noteLength().
 For win: codex/midi-latch-and-arrivals at d2cc58406 is ready over ab05b07d4.
+
+## Exports, backups and history · core-1 · 31 December 2026
+
+CLAIMED SC-1660, core-1, 31 December 2026. Plan 150 lines on codex/files-and-exports.
+CLAIMED SC-1661, core-1, 31 December 2026. Plan 235 lines on codex/files-and-exports.
+CLAIMED SC-1662, core-1, 31 December 2026. Plan 310 lines on codex/files-and-exports.
+CLAIMED SC-1663, core-1, 31 December 2026. Plan 210 lines on codex/files-and-exports.
+CLAIMED SC-1664, core-1, 31 December 2026. Plan 260 lines on codex/files-and-exports.
+CLAIMED SC-1665, core-1, 31 December 2026. Plan 185 lines on codex/files-and-exports.
+CLAIMED SC-1666, core-1, 31 December 2026. Plan 80 lines on codex/files-and-exports.
+CLAIMED SC-1667, core-1, 31 December 2026. Plan 85 lines on codex/files-and-exports.
+CLAIMED SC-1668, core-1, 31 December 2026. Plan 330 lines on codex/files-and-exports.
+CLAIMED SC-1669, core-1, 31 December 2026. Plan 125 lines on codex/files-and-exports.
+CLAIMED SC-1670, core-1, 31 December 2026. Plan 200 lines on codex/files-and-exports.
+CLAIMED SC-1671, core-1, 31 December 2026. Plan 110 lines on codex/files-and-exports.
+CLAIMED SC-1672, core-1, 31 December 2026. Plan 40 lines on codex/files-and-exports.
+CLAIMED SC-1673, core-1, 31 December 2026. Plan 160 lines on codex/files-and-exports.
