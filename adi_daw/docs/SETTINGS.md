@@ -258,6 +258,18 @@ decoder's own.
   when recording is 10 ms (behind a switch since ADR-0203), the rate cap is
   6000 ops a minute (ADR-0203; it was 600), and the freeze tail is 4 s.
 
+### Keeping imported samples with a song (PD-17)
+
+`files.copyImportedMedia` starts at `always`. The import prompt opens with Copy
+checked. Choose `never` to use large libraries in place. Choose `ask` to decide
+on each Arrangement drop. A drop answer leaves `ask` set unless you turn off
+the prompt. Imports without a prompt use files in place for `ask`.
+Saved choices survive updates. Opening a song leaves its paths alone.
+
+An unnamed song keeps its copies in its temporary folder until the first
+save. Save As and Save a Copy can still point at a previous folder. Run
+Collect All and Save in the destination before moving that folder.
+
 ## 8. The v1.0 rulings (ADR-0203)
 
 The director's rulings on Master Reference v1.0, applied to the registry.
@@ -270,7 +282,7 @@ the behaviour, Live's is the default and the other way stays the option.
 maximum 10,000 → 100,000); `record.warpDetectTempoChanges` off → on (Live's
 Auto-Warp); `lookfeel.zoomOnSelection` off → on; `record.discardIncompleteTakes`
 on → off; `library.maxResults` 10,000 → 0, which is unlimited (0 is now
-legal); `files.copyImportedMedia` ask → never; `lookfeel.wheelChangesParameters`
+legal); `files.copyImportedMedia` ask → never (later changed to always by ADR-0272 d2), `lookfeel.wheelChangesParameters`
 not in scrollable areas → never. `lookfeel.autoTrackColor` is Live's switch
 (on) instead of Cubase's five modes. `agent.asyncServices` gains `builtin`,
 the default: stem separation runs built in, in its own process (ADR-0064 d4

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "test_groups.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/controller_lanes.hpp"
 #include "adi/clip_commands.hpp"
@@ -4051,7 +4052,8 @@ void storedSessionMidiPitchBend() {
 
 int main(int argc,char** argv){
     std::setvbuf(stdout,nullptr,_IONBF,0);const std::string only=argc>1?argv[1]:"all";
-    try { if (only == "all" || only == "variation") {
+    test::Groups groups(argc, argv, checks, only);
+    try { if (groups.begin("notes", "variation")) {
         noteVariationHistory();
         velocityDeviationEdits();
         variationPlayback(false);
@@ -4064,75 +4066,97 @@ int main(int argc,char** argv){
         variationCopies();
     } }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "tuning") { liveTuning(); controllerLayouts(); } }
+    try { if (groups.begin("notes", "tuning")) { liveTuning(); controllerLayouts(); } }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "program") clipPrograms(); }
+    try { if (groups.begin("notes", "program")) clipPrograms(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "groove") { groovePlayback(); grooveHistory(); grooveCommit(); grooveExtract(); grooveRandomCommit(); grooveRandomShortNotes(); grooveRandomLoop(); } }
+    try { if (groups.begin("notes", "groove")) { groovePlayback(); grooveHistory(); grooveCommit(); grooveExtract(); grooveRandomCommit(); grooveRandomShortNotes(); grooveRandomLoop(); } }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "meter") armedMidiMeter();
-          if (only == "all" || only == "effect") monitoredNoteEffect(); }
+    try { if (groups.begin("notes", "meter")) armedMidiMeter();
+          if (groups.begin("notes", "effect")) monitoredNoteEffect(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "unavailable") unavailableClip(); }
+    try { if (groups.begin("notes", "unavailable")) unavailableClip(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "signed") signedOrigins(); }
+    try { if (groups.begin("notes", "signed")) signedOrigins(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "take-lanes") takeLanePlayback(); }
+    try { if (groups.begin("notes", "take-lanes")) takeLanePlayback(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "expression-capacity") sessionExpressionCapacity(); }
+    try { if (groups.begin("notes", "expression-capacity")) sessionExpressionCapacity(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "coherence") coherentSessionExpression(); }
+    try { if (groups.begin("notes", "coherence")) coherentSessionExpression(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if(only=="all" || only=="expression")sessionExpression(); }
+    try { if (groups.begin("notes", "expression")) sessionExpression(); }
     catch(const std::exception& e) {check(false,e.what());}
-    try { if (only == "all" || only == "live-input") liveInput(); }
+    try { if (groups.begin("inputs", "live-input")) liveInput(); }
     catch (const std::exception& e) { check(false, e.what()); }
     try {
-        if (only == "all" || only == "hardware") {
+        if (groups.begin("inputs", "hardware")) {
             hardwareMidiOutput(EventFlow::Consume);
             hardwareMidiOutput(EventFlow::Stop);
         }
     }
     catch (const std::exception& error) { check(false, error.what()); }
-    try { if (only == "all" || only == "destinations") { midiTrackDestinations(); liveMidiTrackDestinations(); } }
+    try { if (groups.begin("inputs", "destinations")) { midiTrackDestinations(); liveMidiTrackDestinations(); } }
     catch (const std::exception& error) { check(false, error.what()); }
-    try { if (only == "all" || only == "hardware-mute") hardwareMidiMuteAutomation(); }
+    try { if (groups.begin("inputs", "hardware-mute")) hardwareMidiMuteAutomation(); }
     catch (const std::exception& error) { check(false, error.what()); }
-    try { if (only == "all" || only == "hardware" || only == "hardware-mpe") hardwareMpeOutput(); }
+    try { if (groups.begin("inputs", "hardware-mpe") || only == "hardware") hardwareMpeOutput(); }
     catch (const std::exception& error) { check(false, error.what()); }
-    try { if (only == "all" || only == "monitor") midiMonitoring(); }
+    try { if (groups.begin("inputs", "monitor")) midiMonitoring(); }
     catch (const std::exception& e) { check(false,e.what()); }
-    try { if (only == "all" || only == "play-quantize") livePlayQuantize(); }
+    try { if (groups.begin("inputs", "play-quantize")) livePlayQuantize(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "play-quantize-ramp") livePlayQuantizeRamp(); }
+    try { if (groups.begin("inputs", "play-quantize-ramp")) livePlayQuantizeRamp(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "note-preview") noteEditorAudition(); }
+    try { if (groups.begin("inputs", "note-preview")) noteEditorAudition(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "driver-capture") driverMidiCapture(); }
+    const bool driverCaptureSelected = groups.begin("inputs", "driver-capture");
+    try { if (driverCaptureSelected) driverMidiCapture(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "driver-capture") midiCaptureOutlastsAStalledOwner(); }
+    try { if (driverCaptureSelected) midiCaptureOutlastsAStalledOwner(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "driver-capture") midiCaptureKeepsANoteHeldAtTheStart(); }
+    try { if (driverCaptureSelected) midiCaptureKeepsANoteHeldAtTheStart(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "driver-capture") midiControllerStreamOutlastsAStalledOwner(); }
+    try { if (driverCaptureSelected) midiControllerStreamOutlastsAStalledOwner(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "tempo-ramp") musicalRamp(); }
+    try { if (groups.begin("engine", "tempo-ramp")) musicalRamp(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "pitch-bend") sessionPitchBend(); }
+    const bool pitchBendSelected = groups.begin("engine", "pitch-bend");
+    try { if (pitchBendSelected) sessionPitchBend(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "pitch-bend") livePitchBendOwnership(); }
+    try { if (pitchBendSelected) livePitchBendOwnership(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try{if(only=="all"||only=="split")twoPointSplits();if(only=="all"||only=="controllers")sessionControllers();if(only=="all"||only=="active")activeFlag();if(only=="all"||only=="markers")sourceMarkers();if(only=="all"||only=="placement")placement();if(only=="all"||only=="cleanup")cleanup();if(only=="all"||only=="musical")musical();if(only=="all"||only=="pending")pendingRelease();if(only=="all"||only=="concurrent")concurrentPublication();if(only=="all"||only=="capacity")capacity();if(only=="all"||only=="overflow")overflowRelease();if(only=="all"||only=="ns"){nanosecondEnd();trimSourcePrefix();}if(only=="all"||only=="maximum")maximumLocate();if(only=="all"||only=="entry")loopEntry();if(only=="all"||only=="chase-notes")chaseNotesSwitch();if(only=="all"||only=="chase-controls")chaseControlsPitchProgramSwitch();if(only=="all"||only=="loop-edit")loopEditKeepsHeldNotes();if(only=="all"||only=="held")heldNote();}catch(const std::exception& e){check(false,e.what());}
-    try { if (only == "all" || only == "knot-clock") expressionKnotFollowsNoteClock(); }
+    try {
+        if (groups.begin("engine", "split")) twoPointSplits();
+        if (groups.begin("engine", "controllers")) sessionControllers();
+        if (groups.begin("engine", "active")) activeFlag();
+        if (groups.begin("engine", "markers")) sourceMarkers();
+        if (groups.begin("engine", "placement")) placement();
+        if (groups.begin("engine", "cleanup")) cleanup();
+        if (groups.begin("engine", "musical")) musical();
+        if (groups.begin("engine", "pending")) pendingRelease();
+        if (groups.begin("engine", "concurrent")) concurrentPublication();
+        if (groups.begin("engine", "capacity")) capacity();
+        if (groups.begin("engine", "overflow")) overflowRelease();
+        if (groups.begin("engine", "ns")) {nanosecondEnd();trimSourcePrefix();}
+        if (groups.begin("engine", "maximum")) maximumLocate();
+        if (groups.begin("engine", "entry")) loopEntry();
+        if (groups.begin("engine", "chase-notes")) chaseNotesSwitch();
+        if (groups.begin("engine", "chase-controls")) chaseControlsPitchProgramSwitch();
+        if (groups.begin("engine", "loop-edit")) loopEditKeepsHeldNotes();
+        if (groups.begin("engine", "held")) heldNote();
+    } catch(const std::exception& e){check(false,e.what());}
+    try { if (groups.begin("session", "knot-clock")) expressionKnotFollowsNoteClock(); }
     catch (const std::exception& e) { check(false,e.what()); }
-    try { if (only == "all" || only == "session-slots") storedSessionSlots(); }
+    try { if (groups.begin("session", "session-slots")) storedSessionSlots(); }
     catch (const std::exception& e) { check(false,e.what()); }
-    try { if (only == "all" || only == "session-slot-pitch") storedSessionMidiPitchBend(); }
+    try { if (groups.begin("session", "session-slot-pitch")) storedSessionMidiPitchBend(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "session-curves") storedSessionMidiCurves(); }
+    try { if (groups.begin("session", "session-curves")) storedSessionMidiCurves(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only=="all" || only=="stored") storedSplitClock(); }
+    try { if (groups.begin("session", "stored")) storedSplitClock(); }
     catch(const std::exception& e) { check(false,e.what()); }
+    if (!groups.complete()) return 2;
     check(allocations.load()==0,"MIDI callback allocates nothing");check(audio::callbackFileIo.load()==0,"MIDI callback performs no file I/O");
     std::printf("%s -- %d checks, %d failure(s)\n",failures?"FAIL":"PASS",checks,failures);return failures?1:0;
 }

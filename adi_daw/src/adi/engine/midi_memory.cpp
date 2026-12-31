@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/engine/midi_memory.hpp"
 #include "adi/audio/io_audit.hpp"
+#include "adi/midi_capture.hpp"
 #include "adi/controller_data.hpp"
 #include <algorithm>
 #include <cmath>
@@ -15,11 +16,12 @@ MidiMemory::MidiMemory(std::int64_t inputId,std::int64_t trackId,std::uint32_t s
        (base!=NoteChannelBase::Zero && base!=NoteChannelBase::One))throw std::invalid_argument("invalid MIDI memory identity, format or capacity");
     slots_=std::make_unique<Slot[]>(capacity);
 }
-void MidiMemory::reset(std::int64_t at) noexcept {++epoch_;first_=next_;lastEvent_=-1;end_=floor_=at;}
+void MidiMemory::reset(std::int64_t at) noexcept {++epoch_;first_=next_;capturable_=first_;lastEvent_=-1;end_=floor_=at;}
 void MidiMemory::publish() noexcept {
     const auto begin=std::max(first_,next_>capacity_?next_-capacity_:0);
     revision_.fetch_add(1);
     publishedEpoch_.store(epoch_);publishedFirst_.store(begin);publishedNext_.store(next_);
+    publishedCapturable_.store(capturable_);
     publishedEnd_.store(end_);publishedTruncated_.store(begin>first_);
     revision_.fetch_add(1);
 }
@@ -51,6 +53,7 @@ bool MidiMemory::push(const Event& event,std::int64_t sample,float tuningCents) 
     if(owned) {
         slot.epoch=epoch_;slot.value={sample,next_,event,tuningCents};slot.state.store(Ready,std::memory_order_release);
         ++next_;lastEvent_=sample;end_=std::max(end_,sample+1);
+        if(capture::canStartCapture(event))capturable_=next_;
         copied_.store(copied_.load(std::memory_order_relaxed)+1,std::memory_order_relaxed);
     } else {
         ++next_;reset(sample+1);dropped_.store(dropped_.load(std::memory_order_relaxed)+1,std::memory_order_relaxed);

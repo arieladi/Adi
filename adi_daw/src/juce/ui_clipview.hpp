@@ -55,6 +55,7 @@ class NoteEditor final : public juce::Component {
     void focusGained(FocusChangeType) override;
     void paint(juce::Graphics &) override;
     void resized() override;
+    void visibilityChanged() override;
     void mouseWheelMove(const juce::MouseEvent &, const juce::MouseWheelDetails &) override;
     void mouseMagnify(const juce::MouseEvent &, float factor) override;
     // Editing (manual 10.4 to 10.6): a double-click adds a note or deletes the one under it; a
@@ -259,6 +260,8 @@ class NoteEditor final : public juce::Component {
     enum class RulerPart { None, LoopStart, LoopEnd, Loop, StartMarker, EndMarker };
     RulerPart rulerPartAt(juce::Point<int>) const noexcept;
     RulerPart rulerSelection() const noexcept { return picked_; }
+    bool hasRulerDrag() const noexcept;
+    bool cancelRulerDrag();
     // Where a marker stands in the ruler, as shown: the Start marker, or the End marker.
     int markerX(bool end) const noexcept;
     // The time selection (manual 10.5.2): from the insert marker to where a drag across empty space,
@@ -396,7 +399,9 @@ class NoteEditor final : public juce::Component {
     void beginVelocityDrag(bool byNote);
     void velocityDrag();
     void laneDrawStroke(const juce::ModifierKeys &);
-    RulerPart picked_ = RulerPart::None, rulerDrag_ = RulerPart::None;
+    RulerPart picked_ = RulerPart::None, rulerDrag_ = RulerPart::None, priorPicked_ = RulerPart::None;
+    std::int64_t rulerClip_ = 0;
+    std::uint64_t rulerGeneration_ = 0;
     // While a ruler handle is held: the loop's start and length, or the marker, in the clip's ticks.
     std::optional<std::pair<std::int64_t, std::int64_t>> loopPreview_;
     std::optional<std::int64_t> markerPreview_;
@@ -478,10 +483,13 @@ class SampleEditor final : public juce::Component {
     void dismissPopups();
     void paint(juce::Graphics &) override;
     void resized() override;
+    void visibilityChanged() override;
     bool keyPressed(const juce::KeyPress &) override;
     bool command(int id);
     bool canQuantize() const noexcept;
     bool hasSelectedWarpMarker() const noexcept;
+    bool hasMarkerDrag() const noexcept;
+    bool cancelMarkerDrag();
     bool deleteWarpMarker();
     juce::PopupMenu warpContextMenu();
     bool chooseWarpContextItem(int);
@@ -513,6 +521,7 @@ class SampleEditor final : public juce::Component {
     std::int64_t sourceEnd_ = 0, downTick_ = 0, original_ = 0, preview_ = 0;
     std::uint64_t waveformsSeen_ = 0;
     std::int64_t gestureClip_ = 0;
+    std::uint64_t dragGeneration_ = 0;
     Drag drag_ = Drag::None;
     juce::Point<int> last_;
     bool pressMoved_ = false; // the press has moved past the shared drag threshold (movedPastSlop)
@@ -521,7 +530,8 @@ class SampleEditor final : public juce::Component {
     std::optional<std::int64_t> wheelZoomAnchor() const noexcept;
     std::vector<WarpMarker> markers_;
     std::optional<std::int64_t> selectedWarpFrame_, warpContextTick_;
-    bool markerRegionSelected_ = false;
+    bool markerRegionSelected_ = false, priorRegionSelected_ = false;
+    bool markerPressed() const noexcept;
     juce::Rectangle<int> warpMarkerArea() const noexcept;
     const WarpMarker *warpMarkerAt(int x) const noexcept;
     std::shared_ptr<const std::vector<std::uint64_t>> transients();
@@ -635,6 +645,12 @@ class ClipViewPanel final : public juce::Component,
     juce::Rectangle<int> midiToolBox() const noexcept;
     MidiToolPanel* midiTools() const noexcept { return midiTools_.get(); }
     bool hasToolPreview() const noexcept;
+    bool hasMarkerDrag() const noexcept { return notes.hasRulerDrag() || sample.hasMarkerDrag(); }
+    bool cancelMarkerDrag() {
+        const bool cancelledNotes = notes.cancelRulerDrag();
+        const bool cancelledSample = sample.cancelMarkerDrag();
+        return cancelledNotes || cancelledSample;
+    }
     void cancelTool();
     bool finishTool();
     // Add Interval: the size, in semitones, or in the scale's degrees while the clip's Scale Mode is on.
