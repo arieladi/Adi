@@ -3873,3 +3873,13 @@ Windows with warnings as errors, final head. Six validators, all 18 window cases
 ## Sample Editor keys · Codex Pro inspector · 2026-12-31
 
 CLAIMED SC-770, inspector, 2026-12-31 · Live 12 §§9.2.3 and 41.11. Check Z and the fit keys in the Sample Editor, marker navigation and movement, and Delete for a time selection without touching the clip or its fixed anchors. Plan 110 source and 95 test lines. Check interaction with pending SC-764.
+
+## First plug-in window placement · l-builder-d · 31 December 2026
+
+SC-428 · `firstPluginFits` in `pluginWindows`. Planned 5 source and 40 test lines. Final source +25/-9 and tests +33. The first frame now fits on the chosen display at its own size. If it exceeds the work area the title bar and Close button stay reachable. Saved positions are unchanged.
+
+The focused run failed 16 checks before the fix and passed all 13,387 after it. On main through #1022, the full run with warnings as errors passed all six validators, the core run (444 listed, one optional skip), all nine shell parts, six of seven document parts, seams, window state, four export probes and four plug-in checks. The render part stalled preparing Freeze in SC-700 for 30 seconds, then passed three complete runs alone on the same commit. All 27 GUI targets are covered, including the 24 additional targets. Native Windows export passed too. The earlier pre-merge progressive decode failure passed three times alone and in the merged run.
+
+Both formats of both frozen editor builds passed all 40 off-screen placements with simulated work areas at 100, 125, 150, 175 and 200 percent on one and two screens. At 150 percent the measured 1268 by 654 frame starts 12 across and 18 down within 1280 by 672 logical pixels. Oversized frames at 175 and 200 percent keep their size and reachable controls.
+
+For win: codex/plugin-window-fits at 1062ba85f0e234867aba1e9d50686579354ae7f4 is ready
