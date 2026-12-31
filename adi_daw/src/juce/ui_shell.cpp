@@ -9582,9 +9582,8 @@ bool AdiRootComponent::command(int id) {
             return deleteLocator(arrangement.selectedLocator);
         if (arrangement.selectedMeter >= 0)
             return deleteMeter(arrangement.selectedMeter);
-        if (arrangement.canvas.hasKeyboardFocus(true) &&
-            (arrangement.canvas.selectedFade() || (automationMode() && arrangement.canvas.chosenAutomationPoint())))
-            return arrangement.canvas.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey));
+        if (arrangement.canvas.hasKeyboardFocus(true) && arrangement.canvas.deleteSelectedHandle())
+            return true;
         if (const auto &sel = arrangement.geometry.selection; sel.clip != 0 || sel.start != sel.end)
             return arrangement.canvas.editMaterialSelection(false);
         if (arrangement.canvas.hasKeyboardFocus(true))

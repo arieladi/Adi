@@ -6170,7 +6170,8 @@ void TrackHeaderList::focusLost(FocusChangeType) {
 bool TrackHeaderList::keyPressed(const juce::KeyPress &key) {
     if (key == juce::KeyPress(juce::KeyPress::F10Key, juce::ModifierKeys::shiftModifier, 0))
         return view.selectionMenu(true);
-    if (key == juce::KeyPress::deleteKey || key == juce::KeyPress::backspaceKey)
+    if (view.root.commands().manager.getKeyMappings()->findCommandForKeyPress(
+            view.root.computerMidiShortcut(key)) == AppCommands::DeleteTrack)
         return view.root.keyPressed(key);
     const auto code = key.getKeyCode();
     const auto &selection = view.geometry.selection;
@@ -12201,7 +12202,8 @@ bool ArrangementCanvas::automationKeyPressed(const juce::KeyPress &key) {
         return true;
     }
 
-    if (code == juce::KeyPress::deleteKey && keyboardAutomationDraft_ && !keyboardAutomationDraft_->address.point) {
+    if (keyboardAutomationDraft_ && !keyboardAutomationDraft_->address.point &&
+        view.root.commands().manager.getKeyMappings()->findCommandForKeyPress(key) == AppCommands::DeleteTrack) {
         keyboardAutomationDraft_.reset();
         repaint();
         return true;
@@ -12239,6 +12241,54 @@ bool ArrangementCanvas::automationKeyPressed(const juce::KeyPress &key) {
     return false;
 }
 
+bool ArrangementCanvas::deleteSelectedHandle() {
+    // Delete takes the chosen breakpoint away (Automation Mode).
+    if (chosenPoint_ && !view.geometry.foldedTracks.contains(chosenPoint_->track) && view.root.automationMode() &&
+        !view.loopSelected && view.selectedLocator == 0 && view.selectedMeter < 0) {
+        const auto chosen = *chosenPoint_;
+        chosenPoint_.reset();
+        if (automationPickIsCurrent(chosen))
+            view.root.deleteAutomationPoint(chosen.track, chosen.target, chosen.point);
+        repaint();
+        return true;
+    }
+    const auto &sel = view.geometry.selection;
+    // Delete with a fade's handle chosen deletes that fade (manual 6.8): to nothing, or back to the
+    // 4 ms default fade while Create Fades on Clip Edges is on (ADR-0283 d9; off by default, ADR-0132 d6).
+    if (selectedFade_) {
+        // Only while that fade's clip is still what is chosen, nothing else is (a locator, a marker,
+        // the brace), and the fade has a length; else Delete is the selection's, as without one.
+        const auto h = *selectedFade_;
+        selectedFade_.reset();
+        const engine::ClipNode *clip = nullptr;
+        for (const auto &b : clipBodies())
+            if (b.clip->id == h.clip)
+                clip = b.clip;
+        const bool stillChosen = clip != nullptr && sel.clip == h.clip && !view.loopSelected && view.selectedLocator == 0 &&
+                                 view.selectedMeter < 0;
+        // With the switch on, a fade of no length is the default fade's too: Delete restores it.
+        const bool edgeFades = stillChosen && edit_plan::capturePolicy(view.root.commandSettings()).edgeFades;
+        if (stillChosen && (edgeFades || (h.in ? clip->fadeInTicks : clip->fadeOutTicks) > 0)) {
+            if (edgeFades) {
+                auto prepared = clip_edit::prepareDefaultFade(view.root.editStore(), h.clip, h.in);
+                // Already the default: nothing changes, and the key is still the fade's, not the clip's.
+                if (prepared.ok && (prepared.requests.empty() || view.root.commitEdit(std::move(prepared)))) {
+                    view.changed();
+                    return true;
+                }
+            } else if (const auto current = view.root.current()) {
+                auto edit = dragFades(current->tracks, {h.clip}, h.in, std::int64_t{0}, std::nullopt);
+                for (auto &op : edit.ops)
+                    op.label = "Delete Fade";
+                if (!edit.ops.empty() && view.root.submitEdits(std::move(edit.ops))) {
+                    view.changed();
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
 bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
     const auto command = view.root.commands().manager.getKeyMappings()->findCommandForKeyPress(pressed);
     if (command == AppCommands::ShowTakeLanes || command == AppCommands::InsertTakeLane)
@@ -12326,18 +12376,11 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
     }
     if (automationKeyPressed(k))
         return true;
-    // Delete or Backspace takes the chosen breakpoint away (Automation Mode).
-    if (chosenPoint_ && !view.geometry.foldedTracks.contains(chosenPoint_->track) && view.root.automationMode() &&
-        !view.loopSelected && view.selectedLocator == 0 &&
-        view.selectedMeter < 0 && (code == juce::KeyPress::deleteKey || code == juce::KeyPress::backspaceKey) &&
-        !mods.isAnyModifierKeyDown()) {
-        const auto chosen = *chosenPoint_;
-        chosenPoint_.reset();
-        if (automationPickIsCurrent(chosen))
-            view.root.deleteAutomationPoint(chosen.track, chosen.target, chosen.point);
-        repaint();
+    const auto mapped = view.root.commands().manager.getKeyMappings()->findCommandForKeyPress(k);
+    const bool isDelete = mapped == AppCommands::DeleteTrack;
+    const bool isDeactivate = mapped == AppCommands::DeactivateSelected;
+    if (isDelete && deleteSelectedHandle())
         return true;
-    }
     auto &sel = view.geometry.selection;
     // F held shows every audio clip's fade handles (manual 6.8).
     if ((code == 'f' || code == 'F') && !mods.isAnyModifierKeyDown()) {
@@ -12346,41 +12389,6 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
             repaint();
         }
         return true;
-    }
-    // Delete with a fade's handle chosen deletes that fade (manual 6.8): to nothing, or back to the
-    // 4 ms default fade while Create Fades on Clip Edges is on (ADR-0283 d9; off by default, ADR-0132 d6).
-    if ((code == juce::KeyPress::deleteKey || code == juce::KeyPress::backspaceKey) && !mods.isAnyModifierKeyDown() &&
-        selectedFade_) {
-        // Only while that fade's clip is still what is chosen, nothing else is (a locator, a marker,
-        // the brace), and the fade has a length; else Delete is the selection's, as without one.
-        const auto h = *selectedFade_;
-        selectedFade_.reset();
-        const engine::ClipNode *clip = nullptr;
-        for (const auto &b : clipBodies())
-            if (b.clip->id == h.clip)
-                clip = b.clip;
-        const bool stillChosen = clip != nullptr && sel.clip == h.clip && !view.loopSelected && view.selectedLocator == 0 &&
-                                 view.selectedMeter < 0;
-        // With the switch on, a fade of no length is the default fade's too: Delete restores it.
-        const bool edgeFades = stillChosen && edit_plan::capturePolicy(view.root.commandSettings()).edgeFades;
-        if (stillChosen && (edgeFades || (h.in ? clip->fadeInTicks : clip->fadeOutTicks) > 0)) {
-            if (edgeFades) {
-                auto prepared = clip_edit::prepareDefaultFade(view.root.editStore(), h.clip, h.in);
-                // Already the default: nothing changes, and the key is still the fade's, not the clip's.
-                if (prepared.ok && (prepared.requests.empty() || view.root.commitEdit(std::move(prepared)))) {
-                    view.changed();
-                    return true;
-                }
-            } else if (const auto current = view.root.current()) {
-                auto edit = dragFades(current->tracks, {h.clip}, h.in, std::int64_t{0}, std::nullopt);
-                for (auto &op : edit.ops)
-                    op.label = "Delete Fade";
-                if (!edit.ops.empty() && view.root.submitEdits(std::move(edit.ops))) {
-                    view.changed();
-                    return true;
-                }
-            }
-        }
     }
     // The arrows move the active edge by the grid. Enter keeps it as one undo step; Escape cancels.
     if (keyResizing()) {
@@ -12455,7 +12463,7 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
                 view.root.moveLocator(l->id, view.geometry.nextGridLine(l->pos, code == juce::KeyPress::rightKey));
         return true;
     }
-    if (view.selectedLocator != 0 && (k == juce::KeyPress::deleteKey || k == juce::KeyPress::backspaceKey)) {
+    if (view.selectedLocator != 0 && isDelete) {
         view.root.deleteLocator(view.selectedLocator);
         view.repaint();
         return true;
@@ -12545,23 +12553,22 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
             }
         }
     // Delete on a selected time signature marker (Live 12 manual 6.5).
-    if (view.selectedMeter >= 0 && (k == juce::KeyPress::deleteKey || k == juce::KeyPress::backspaceKey)) {
+    if (view.selectedMeter >= 0 && isDelete) {
         view.root.deleteMeter(view.selectedMeter);
         return true;
     }
     if (hasAutomationSelection()) {
-        if (k == juce::KeyPress::deleteKey || k == juce::KeyPress::backspaceKey) {
+        if (isDelete) {
             view.root.deleteAutomationRange();
             return true;
         }
-        if (k == juce::KeyPress('0'))
+        if (isDeactivate)
             return true;
     }
     // Live's Delete, and 0 to deactivate (§6.9), on a time selection: every selected track's
     // material, as one undo step.
-    const bool erase = k == juce::KeyPress::deleteKey || k == juce::KeyPress::backspaceKey;
-    if (erase || (k == juce::KeyPress('0') && (sel.clip != 0 || sel.start != sel.end))) {
-        editMaterialSelection(!erase);
+    if (isDelete || (isDeactivate && (sel.clip != 0 || sel.start != sel.end))) {
+        editMaterialSelection(!isDelete);
         return true;
     }
     return view.root.keyPressed(pressed);

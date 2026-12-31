@@ -12248,6 +12248,34 @@ void deleteArrangementSelection(AppCommands &commands, const std::filesystem::pa
 
     selectClip();
     arrangement.canvas.grabKeyboardFocus();
+    {
+        // Remapped Delete and Deactivate shortcuts work in ArrangementCanvas while unbound defaults stop hijacking.
+        auto *mappings = commands.manager.getKeyMappings();
+        const juce::KeyPress remapDel(juce::KeyPress::F6Key), remapMute(juce::KeyPress::F7Key);
+        mappings->clearAllKeyPresses(AppCommands::DeleteTrack);
+        mappings->addKeyPress(AppCommands::DeleteTrack, remapDel);
+        mappings->clearAllKeyPresses(AppCommands::DeactivateSelected);
+        mappings->addKeyPress(AppCommands::DeactivateSelected, remapMute);
+        check(!arrangement.canvas.keyPressed(juce::KeyPress('0')) && !trackOf(2)->clips.front()->muted,
+              "unbound default 0 no longer hijacks Deactivate in ArrangementCanvas");
+        check(!arrangement.canvas.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)) &&
+                  trackOf(2) && trackOf(2)->clips.size() == 1,
+              "unbound default Delete no longer hijacks Delete in ArrangementCanvas");
+        const bool muted = arrangement.canvas.keyPressed(remapMute);
+        root.frame();
+        check(muted && trackOf(2) && trackOf(2)->clips.size() == 1 && trackOf(2)->clips.front()->muted,
+              "remapped Deactivate key mutes the selected clip in ArrangementCanvas");
+        const bool deleted = arrangement.canvas.keyPressed(remapDel);
+        root.frame();
+        check(deleted && trackOf(2) && trackOf(2)->clips.empty(),
+              "remapped Delete key deletes the selected clip in ArrangementCanvas");
+        root.command(AppCommands::Undo);
+        root.command(AppCommands::Undo);
+        root.frame();
+        mappings->resetToDefaultMappings();
+        selectClip();
+        arrangement.canvas.grabKeyboardFocus();
+    }
     auto &headers = arrangement.headers;
     const auto pressHeader = [&](std::int64_t track, juce::ModifierKeys mods) {
         const juce::Point<float> at{42.f, static_cast<float>(laneTop(root, track) + 9)};
@@ -12265,6 +12293,24 @@ void deleteArrangementSelection(AppCommands &commands, const std::filesystem::pa
     check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo) && root.command(AppCommands::Undo),
           "Undo restores the three separately deleted tracks");
     root.frame();
+    {
+        // Remapped DeleteTrack keeps deleting tracks when TrackHeaderList has focus, while unbound Delete does nothing.
+        auto *mappings = commands.manager.getKeyMappings();
+        const juce::KeyPress remapDel(juce::KeyPress::F6Key);
+        mappings->clearAllKeyPresses(AppCommands::DeleteTrack);
+        mappings->addKeyPress(AppCommands::DeleteTrack, remapDel);
+        pressHeader(3, {});
+        check(headers.hasKeyboardFocus(false) &&
+                  !peer.getPeer()->handleKeyPress(juce::KeyPress(juce::KeyPress::deleteKey)) &&
+                  trackOf(3) != nullptr,
+              "unbound default Delete no longer deletes a track when TrackHeaderList has focus");
+        check(peer.getPeer()->handleKeyPress(remapDel) && !trackOf(3) && sel.track == 4,
+              "remapped DeleteTrack deletes the selected track when TrackHeaderList has focus");
+        check(root.command(AppCommands::Undo) && trackOf(3) != nullptr,
+              "Undo restores the track deleted via remapped DeleteTrack");
+        root.frame();
+        mappings->resetToDefaultMappings();
+    }
     pressHeader(2, juce::ModifierKeys());
     pressHeader(3, juce::ModifierKeys(juce::ModifierKeys::commandModifier));
     check(sel.clip == 0 && sel.start == sel.end && arrangement.geometry.selectedTracks(root.reader()).size() == 2,
@@ -12290,7 +12336,8 @@ void deleteArrangementSelection(AppCommands &commands, const std::filesystem::pa
 void clickThroughPeer(UiPeerRoot &peer, juce::Component &on, juce::Point<int> spot,
                       int button = juce::ModifierKeys::leftButtonModifier) {
     static auto time = juce::Time::currentTimeMillis();
-    const auto at = peer.getLocalPoint(&on, spot).toFloat();
+    // The peer receives physical pixels. Component locations are logical units.
+    const auto at = peer.getLocalPoint(&on, spot).toFloat() * peer.getDesktopScaleFactor();
     for (const auto mods : {juce::ModifierKeys(), juce::ModifierKeys(button), juce::ModifierKeys()}) {
         juce::ModifierKeys::currentModifiers = mods;
         peer.getPeer()->handleMouseEvent(juce::MouseInputSource::InputSourceType::mouse, at, mods, 1.f, 0.f,
@@ -13047,6 +13094,49 @@ void clipViewDeleteKeepsClip(AppCommands &commands, const std::filesystem::path 
               "SC-682: Cut in an audio envelope leaves the open clip");
     }
     panel.showEnvelopes(false);
+    root.frame();
+    {
+        // Remapped SampleEditor shortcuts work, unbound defaults stop hijacking, and Computer MIDI keys win bare Z.
+        auto *mappings = commands.manager.getKeyMappings();
+        const juce::KeyPress remapZoom(juce::KeyPress::F6Key), remapDel(juce::KeyPress::F7Key);
+        sample.grabKeyboardFocus();
+        mappings->clearAllKeyPresses(AppCommands::ZoomToSelection);
+        mappings->addKeyPress(AppCommands::ZoomToSelection, remapZoom);
+        mappings->clearAllKeyPresses(AppCommands::DeleteTrack);
+        mappings->addKeyPress(AppCommands::DeleteTrack, remapDel);
+        check(!sample.keyPressed(juce::KeyPress('z')) && sample.keyPressed(remapZoom),
+              "remapped Zoom to Selection works in SampleEditor while unbound Z stops hijacking");
+        sample.mouseDoubleClick(eventAt(textproj::kPPQ));
+        root.frame();
+        const auto addedRemap = markers();
+        check(addedRemap.size() == 3, "add a Warp marker to verify remapped Delete in SampleEditor");
+        if (addedRemap.size() == 3) {
+            sample.mouseDown(eventAt(addedRemap[1].tick));
+            sample.mouseUp(eventAt(addedRemap[1].tick));
+            root.frame();
+            sample.grabKeyboardFocus();
+            check(!sample.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)) && markers().size() == 3,
+                  "unbound default Delete no longer removes a Warp marker in SampleEditor");
+            const bool removed = sample.keyPressed(remapDel);
+            root.frame();
+            check(removed && clipKept() && markers().size() == 2,
+                  "remapped Delete removes only the chosen Warp marker in SampleEditor");
+            const bool consumed = sample.keyPressed(remapDel);
+            root.frame();
+            check(consumed && clipKept(),
+                  "remapped Delete with no Warp marker chosen still leaves the open clip alone");
+        }
+        mappings->resetToDefaultMappings();
+        sample.command(AppCommands::TimeZoomIn);
+        check(root.command(AppCommands::ComputerMidiKeyboard) && root.computerMidiEnabled(),
+              "enable Computer MIDI Keyboard to verify SampleEditor defers bare Z");
+        const double xBefore = sample.time.x(textproj::kPPQ);
+        check(sample.keyPressed(juce::KeyPress('z')) &&
+                  root.status.messageText().startsWith("Computer Keyboard:") &&
+                  sample.time.x(textproj::kPPQ) == xBefore,
+              "SampleEditor hands bare Z to Computer MIDI Keyboard instead of zooming the waveform");
+        root.command(AppCommands::ComputerMidiKeyboard);
+    }
     settings.set("record.shortSampleMode", previousMode, {}, error);
     commands.detach(root);
     document->release();
@@ -33898,6 +33988,37 @@ void clipFades(AppCommands &commands, settings::AppSettings &appSettings, const 
     check(clips()[0]->fadeInTicks == 0 && clips().size() == 2, "the fade is deleted; the clip stays");
     check(root.command(AppCommands::Undo), "undo the delete");
     root.frame();
+    {
+        UiPeerRoot surface;
+        surface.setSize(root.getWidth(), root.getHeight());
+        surface.addAndMakeVisible(root);
+        surface.setVisible(true);
+        surface.addToDesktop(0);
+        auto *mappings = commands.manager.getKeyMappings();
+        mappings->clearAllKeyPresses(AppCommands::DeleteTrack);
+        const juce::KeyPress replacement(juce::KeyPress::F6Key);
+        mappings->addKeyPress(AppCommands::DeleteTrack, replacement);
+        for (const bool fromMenu : {false, true}) {
+            const auto handle = canvas.fadeHandlePoint(Handle{first, 4, true, false});
+            check(handle.has_value(), "SC-1028: the fade can be selected for deletion");
+            if (!handle)
+                break;
+            canvas.mouseDown(pressAt(canvas, *handle));
+            canvas.mouseUp(pressAt(canvas, *handle));
+            canvas.grabKeyboardFocus();
+            const auto beforeDelete = OpJournal(document->store()).headSeq();
+            const bool removed = fromMenu ? root.command(AppCommands::DeleteTrack) : canvas.keyPressed(replacement);
+            root.frame();
+            check(removed && clips().size() == 2 && clips()[0]->fadeInTicks == 0,
+                  fromMenu ? "SC-1028: Edit > Delete removes only the fade after remapping"
+                           : "SC-1028: the new Delete shortcut removes only the fade");
+            if (OpJournal(document->store()).headSeq() != beforeDelete)
+                check(root.command(AppCommands::Undo), "SC-1028: undo deletion of the selected fade");
+            root.frame();
+        }
+        mappings->resetToDefaultMappings();
+        surface.removeChildComponent(&root);
+    }
     // SC-537: with Create Fades on Clip Edges on, Delete puts the 4 ms S-curve back, and Delete
     // on that default fade changes nothing (it does not fall through to deleting the clip).
     std::string why;
@@ -41209,7 +41330,7 @@ void deviceClipboard(AppCommands &commands, const std::filesystem::path &dir) {
     // A click past the last device chooses the chain's end; Paste lands there.
     const auto past = host.getLocalPoint(&root.devices, juce::Point<int>{root.devices.panels.back()->getRight() + 40,
                                                                           root.devices.getHeight() / 2})
-                          .toFloat();
+                          .toFloat() * host.getDesktopScaleFactor();
     juce::int64 when = 200000;
     peer->handleMouseEvent(juce::MouseInputSource::InputSourceType::mouse, past, juce::ModifierKeys(), 1.f, 0.f,
                            when += 100);
@@ -41264,7 +41385,7 @@ void deviceClipboard(AppCommands &commands, const std::filesystem::path &dir) {
             if (root.devices.panels.empty()) return std::nullopt;
             const auto &last = *root.devices.panels.back();
             const auto blank = host.getLocalPoint(&last, juce::Point<int>{last.getWidth() + 40, last.getHeight() / 2})
-                                   .toFloat();
+                                   .toFloat() * host.getDesktopScaleFactor();
             const auto mouse = [&](juce::ModifierKeys mods) {
                 juce::ModifierKeys::currentModifiers = mods;
                 peer->handleMouseEvent(juce::MouseInputSource::InputSourceType::mouse, blank, mods, 1.f, 0.f,
@@ -41358,7 +41479,7 @@ void deviceClipboard(AppCommands &commands, const std::filesystem::path &dir) {
         };
         const auto click = [&](std::size_t index, bool extend) {
             auto &title = root.devices.panels[index]->title;
-            const auto at = host.getLocalPoint(&title, title.getLocalBounds().getCentre()).toFloat();
+            const auto at = host.getLocalPoint(&title, title.getLocalBounds().getCentre()).toFloat() * host.getDesktopScaleFactor();
             const auto mouse = [&](juce::ModifierKeys mods) {
                 juce::ModifierKeys::currentModifiers = mods;
                 peer->handleMouseEvent(juce::MouseInputSource::InputSourceType::mouse, at, mods, 1.f, 0.f, when += 1000);
@@ -41421,7 +41542,7 @@ void deviceClipboard(AppCommands &commands, const std::filesystem::path &dir) {
         auto &headers = root.arrangement.headers;
         auto savedBoard = std::exchange(commands.clipClipboard().held, std::monostate{});
         const auto click = [&](juce::Component &component, juce::Point<int> local) {
-            const auto at = host.getLocalPoint(&component, local).toFloat();
+            const auto at = host.getLocalPoint(&component, local).toFloat() * host.getDesktopScaleFactor();
             for (const auto flags : {0, static_cast<int>(juce::ModifierKeys::leftButtonModifier), 0}) {
                 const juce::ModifierKeys mods(flags);
                 juce::ModifierKeys::currentModifiers = mods;
