@@ -4208,3 +4208,7 @@ CLAIMED SC-726, recorder, 2026-12-31 · Respect audio-only Rack and Drum return 
 ### Bypassed plug-in controls · checker · 2026-12-31
 
 CLAIMED SC-719, checker, 2026-12-31 · codex/sc719-clap-bypass. Check pending CLAP parameter changes and state capture during bypass in adi_clap_tests. Plan 58 test and 24 host lines. Keep bypass audio dry, no change to song data.
+
+## Scene clocks and Follow Actions · Codex Pro recorder · 31 December 2026
+CLAIMED SC-727, recorder, 2026-12-31 · Return to authored tempo and meter after a clock scene when resuming Arrangement playback or editing the map. Cover freeze and Undo. Plan +310 / -35.
+CLAIMED SC-733, recorder, 2026-12-31 · Prevent silent loss of a Follow Action aimed at a scene that needs its clock prepared. Check configured targets and scene changes. Plan +180 / -15.
