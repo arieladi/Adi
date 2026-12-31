@@ -500,7 +500,9 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
         }
         turn->moved = now;
         turn->value = next;
-        overrideAcceptedLane();
+        // A bound mixer drag suspends its own lane in preview and records or overrides it on release.
+        if (target.ownerKind == "device")
+            overrideAcceptedLane();
     }
 
     // True when it ended a mixer's drag that was still open.
