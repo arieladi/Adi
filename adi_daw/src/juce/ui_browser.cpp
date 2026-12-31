@@ -753,10 +753,12 @@ void BrowserPanel::restoreLabel(settings::AppSettings &settings) {
     const auto saved = settings.get(kLastLabel).get<std::string>();
     selected_ = findLabel(saved.empty() ? kFirstLabel : std::string_view(saved));
     pendingLabel_.clear();
-    if (selected_ < 0) {
-        if (!ready_ && saved.starts_with("place:"))
+    if (selected_ < 0 || collapsed(selected_)) {
+        if (selected_ < 0 && !ready_ && saved.starts_with("place:"))
             pendingLabel_ = saved;
         selected_ = findLabel(kAllLabel);
+        if (collapsed(selected_))
+            selected_ = findLabel("label:User Library");
     }
     revealSidebarSelection();
     refill();
@@ -1562,8 +1564,10 @@ const void *browserCatalogueRow(const BrowserPanel::Row &row) {
 struct BrowserListPosition {
     std::unordered_set<std::filesystem::path, LibraryPathHash> paths;
     std::unordered_set<const void *> catalogue;
+    std::unordered_set<std::int64_t> grooves;
     const std::filesystem::path *primaryPath = nullptr;
     const void *primaryCatalogue = nullptr;
+    std::int64_t primaryGroove = 0;
     juce::Point<int> scroll;
 };
 } // namespace
@@ -1584,6 +1588,9 @@ void BrowserPanel::refill(int selectRow, bool keepListPosition) {
                 } else if (const auto *catalogue = browserCatalogueRow(item)) {
                     position.catalogue.insert(catalogue);
                     if (row == primary) position.primaryCatalogue = catalogue;
+                } else if (item.grooveId != 0) {
+                    position.grooves.insert(item.grooveId);
+                    if (row == primary) position.primaryGroove = item.grooveId;
                 }
             }
         }
@@ -1643,15 +1650,17 @@ void BrowserPanel::refill(int selectRow, bool keepListPosition) {
     if (previous) {
         juce::SparseSet<int> selected;
         int primary = -1;
-        if (!previous->paths.empty() || !previous->catalogue.empty())
+        if (!previous->paths.empty() || !previous->catalogue.empty() || !previous->grooves.empty())
             for (int row = 0; row < static_cast<int>(rows_.size()); ++row) {
                 const auto &item = rows_[static_cast<std::size_t>(row)];
                 const auto *path = browserRowPath(item);
                 const auto *catalogue = browserCatalogueRow(item);
-                if ((path && previous->paths.contains(*path)) || (catalogue && previous->catalogue.contains(catalogue))) {
+                if ((path && previous->paths.contains(*path)) || (catalogue && previous->catalogue.contains(catalogue)) ||
+                    (item.grooveId != 0 && previous->grooves.contains(item.grooveId))) {
                     selected.addRange({row, row + 1});
                     if ((path && previous->primaryPath && *path == *previous->primaryPath) ||
-                        (catalogue && catalogue == previous->primaryCatalogue))
+                        (catalogue && catalogue == previous->primaryCatalogue) ||
+                        (item.grooveId != 0 && item.grooveId == previous->primaryGroove))
                         primary = row;
                 }
             }
@@ -1688,17 +1697,32 @@ void BrowserPanel::enableGrooves() {
         ++selected_;
 }
 void BrowserPanel::showGrooves() {
+    const SafePointer<BrowserPanel> alive(this);
+    cancelHotSwap();
+    if (!alive || hotSwap_)
+        return;
     const auto found = std::ranges::find(sidebar_, Grooves, &Entry::glyph);
-    if (found == sidebar_.end()) return;
-    search.clear();
-    choose(static_cast<int>(found - sidebar_.begin()));
+    if (found == sidebar_.end())
+        return;
+    const int index = static_cast<int>(found - sidebar_.begin());
+    if (found->hidden) {
+        found->hidden = false;
+        saveLabel(index);
+        setSidebarScroll(sidebarScroll_);
+        repaint(sidebarArea_);
+    }
+    search.setText({}, false);
+    syncSearchClearButton();
+    choose(index);
 }
 void BrowserPanel::refreshGrooves() {
     if (selected_ < 0)
         return;
+    if (hotSwap_ || selected_ >= static_cast<int>(sidebar_.size()))
+        return;
     const auto glyph = sidebar_[static_cast<std::size_t>(selected_)].glyph;
     if (glyph == Grooves || glyph == All)
-        refill();
+        refill(-1, true);
 }
 juce::var BrowserPanel::grooveDescription(std::int64_t id) {
     juce::Array<juce::var> data;
@@ -3615,7 +3639,7 @@ bool BrowserPanel::removeSelectedTuning() {
 }
 bool BrowserPanel::keyPressed(const juce::KeyPress &k) {
     const auto command = root_.commands().manager.getKeyMappings()->findCommandForKeyPress(k);
-    if (!hotSwap_ && selected_ >= 0 && !addFolderFocused_ &&
+    if (!hotSwap_ && selected_ >= 0 && !addFolderFocused_ && !collapsed(selected_) &&
         sidebar_[static_cast<std::size_t>(selected_)].factoryName.isNotEmpty() && command == AppCommands::RenameTrack) {
         beginLabelRename(selected_);
         return true;
