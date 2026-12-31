@@ -2459,6 +2459,8 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
     undoHistory.restoreOpening = [this] { return restoreHistoryHead(undoHistory.openingHead); };
     if (!submitter_.store().readOnly()) {
         undoHistory.dropBranch = [this](std::int64_t id) {
+            if (recordingHoldsHistory())
+                return fail(kRecordingHistoryMessage);
             const auto result = History(submitter_.store()).dropBranch(id);
             if (!result.ok)
                 return fail(result.error);
@@ -2481,10 +2483,14 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
             });
         };
         undoHistory.renameSnapshot = [this](std::int64_t id, const std::string &name) {
+            if (recordingHoldsHistory())
+                return fail(kRecordingHistoryMessage);
             const auto result = History(submitter_.store()).renameSnapshot(id, name);
             return result.ok || fail(result.error);
         };
         undoHistory.removeSnapshot = [this](std::int64_t id) {
+            if (recordingHoldsHistory())
+                return fail(kRecordingHistoryMessage);
             const auto result = History(submitter_.store()).removeSnapshot(id);
             return result.ok || fail(result.error);
         };

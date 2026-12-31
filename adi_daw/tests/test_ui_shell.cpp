@@ -61596,6 +61596,50 @@ void undoRedoControlBar(const std::filesystem::path &dir) {
               "SC-450: compact history buttons preserve the transport fields");
     }
 }
+void recordingBlocksHistoryPanelMutations(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "recording-history-panel.adi", true, {}, error);
+    check(document != nullptr, "recording history panel: open project");
+    if (!document) return;
+    auto windowRoot = std::make_unique<AdiRootComponent>(document->view(), document->ops(), document->mailbox(),
+                                                          commands, document->views(), document->sessionState(), "recording-history-panel");
+    auto &root = *windowRoot;
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1280, 720);
+    root.frame();
+    check(root.submitEdit("project.setName", {{"name", "Branch A"}}, "Branch A") &&
+              root.command(AppCommands::Undo) &&
+              root.submitEdit("project.setName", {{"name", "Branch B"}}, "Branch B"),
+          "recording history panel: create a non-current branch");
+    const auto snap = History(document->store()).takeSnapshot("Keep Me", 1000, 0);
+    const auto branches = History(document->store()).branches();
+    const auto other = std::find_if(branches.begin(), branches.end(), [](const auto &b) { return !b.isCurrent; });
+    check(snap.ok && other != branches.end(), "recording history panel: verify snapshot and non-current branch exist");
+    if (!snap.ok || other == branches.end()) {
+        commands.detach(root);
+        document->release();
+        return;
+    }
+    root.recording = [] { return true; };
+    check(!root.undoHistory.dropBranch(other->id) &&
+              !root.undoHistory.renameSnapshot(snap.id, "Blocked") &&
+              !root.undoHistory.removeSnapshot(snap.id),
+          "recording history panel: dropBranch, renameSnapshot, and removeSnapshot are refused during recording");
+    const auto afterBlocked = History(document->store()).readTimeline();
+    const bool branchKept = std::any_of(afterBlocked.branches.begin(), afterBlocked.branches.end(),
+                                        [&](const auto &b) { return b.id == other->id; });
+    const bool snapKept = std::any_of(afterBlocked.snapshots.begin(), afterBlocked.snapshots.end(),
+                                      [&](const auto &s) { return s.id == snap.id && s.name == "Keep Me"; });
+    check(branchKept && snapKept,
+          "recording history panel: refused panel actions leave branch and snapshot untouched");
+    root.recording = {};
+    check(root.undoHistory.renameSnapshot(snap.id, "Allowed") &&
+              root.undoHistory.removeSnapshot(snap.id) &&
+              root.undoHistory.dropBranch(other->id),
+          "recording history panel: panel mutations succeed once recording stops");
+    commands.detach(root);
+    document->release();
+}
 void keymapGolden(AppCommands &commands, settings::AppSettings &settings, const std::filesystem::path &dir, bool write) {
 #if JUCE_MAC
     const char *family = "mac";
@@ -64018,6 +64062,7 @@ int main(int argc, char **argv) {
         runFixture("arrangement", "windowTeardownRunsTimers", [&] { windowTeardownRunsTimers(); });
         runFixture("arrangement", "popupLifetimeOnClose", [&] { popupLifetimeOnClose(commands, temp.path()); });
         runFixture("arrangement", "paintHygiene", [&] { paintHygiene(commands, temp.path()); });
+        runFixture("arrangement", "recordingBlocksHistoryPanelMutations", [&] { recordingBlocksHistoryPanelMutations(commands, temp.path()); });
         if (!testGroups.complete()) return 2;
 #if JUCE_WINDOWS
         // This suite runs no message loop. Dismissed menus and callouts still own native peers

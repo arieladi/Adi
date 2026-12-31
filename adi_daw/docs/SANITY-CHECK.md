@@ -1177,3 +1177,4 @@ Faults and small gaps found by checking ADI against the Live 12 public manual (c
 | SC-1268 | My selection follows the edits that still exist after history moves or another window deletes them. | B | Done | ui/session_state.cpp and ui_shell.cpp. selectionReconciledAfterRedoAndUndo | edit | 2 | Undo |
 | SC-1386 | I can read text and see clips and notes in the Mid Grey high-contrast theme. | B | Done | ui/theme.cpp, ui_arrangement.cpp and ui_clipview.cpp. highContrastAppearance | look | 2 | beside SC-370 |
 | SC-1387 | Small touchpad movements accumulate predictably and pen drags stay under my control. | B | Done | ui_clipview.cpp, ui_controlbar.cpp and ui_controls.cpp. clipViewTime | look | 2 | Text and keyboards |
+| SC-1269 | My snapshots and branches stay protected while I record or a take is still landing. | B | Done | ui_shell.cpp. recordingBlocksHistoryPanelMutations | recording | 2 | Undo |
