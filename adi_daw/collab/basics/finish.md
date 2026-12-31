@@ -4204,3 +4204,7 @@ For win: codex/recording-tempo-ramps at b7e58778b is ready over ab05b07d4.
 ## Device moves and recording inputs · Codex Pro recorder · 31 December 2026
 CLAIMED SC-724, recorder, 2026-12-31 · Keep separate plug-in outputs attached to their instrument across track moves and Undo in staged 1.31. Plan +140 / -10.
 CLAIMED SC-726, recorder, 2026-12-31 · Respect audio-only Rack and Drum return destinations for insert, move and paste. Plan +150 / -12.
+
+### Bypassed plug-in controls · checker · 2026-12-31
+
+CLAIMED SC-719, checker, 2026-12-31 · codex/sc719-clap-bypass. Check pending CLAP parameter changes and state capture during bypass in adi_clap_tests. Plan 58 test and 24 host lines. Keep bypass audio dry, no change to song data.
