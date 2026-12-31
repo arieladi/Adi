@@ -2164,6 +2164,50 @@ void deviceRangeEdits(const std::filesystem::path &file) {
     check(refreshed.size() >= 2 && document->removeDevices(std::span<const ui::DevicePanelData>(refreshed).first(2)) &&
               order(source) == std::vector<std::int64_t>{sourceOrder[2]} && undo() && order(source) == sourceOrder,
           "SC-288: one Delete removes the range and one Undo restores it");
+
+    // Multi-selecting a Rack alongside an ordinary device must support Copy, Paste, Move, Cut and Delete,
+    // while still refusing an expired runtime token on a non-rack device.
+    check(document->insertBuiltin("org.adidaw.rack.audio-effect", source, sourceOrder.front()),
+          "SC-288: insert Audio Effect Rack beside ordinary effects");
+    const auto withRack = panels(source);
+    const auto withRackOrder = order(source);
+    if (withRack.size() < 2 || !withRack[0].rack) {
+        check(false, "SC-288: Rack appears in the published chain");
+        return;
+    }
+    std::array rackPair{withRack[0], withRack[1]};
+    std::vector<DeviceCopy> rackClipboard;
+    check(document->copyDevices(rackPair, rackClipboard) && rackClipboard.size() == 2 &&
+              document->pasteDevices(rackClipboard, destination, other[0].id) && order(destination).size() == 3 &&
+              undo() && order(destination) == destinationOrder,
+          ("SC-288: Copy and Paste work on a multi-selection including a Rack: " + document->error()).c_str());
+    check(document->moveDevices(rackPair, destination, other[0].id) &&
+              order(destination) == std::vector<std::int64_t>{withRackOrder[0], withRackOrder[1], other[0].id} &&
+              undo() && order(source) == withRackOrder && order(destination) == destinationOrder,
+          ("SC-288: Move works on a multi-selection including a Rack: " + document->error()).c_str());
+    const auto afterMoveUndo = panels(source);
+    check(afterMoveUndo.size() >= 2 &&
+              document->removeDevices(std::span<const ui::DevicePanelData>(afterMoveUndo).first(2)) &&
+              order(source).size() == withRackOrder.size() - 2 && undo() && order(source) == withRackOrder,
+          ("SC-288: Delete works on a multi-selection including a Rack: " + document->error()).c_str());
+    const auto afterDeleteUndo = panels(source);
+    rackClipboard.clear();
+    check(afterDeleteUndo.size() >= 2 &&
+              document->copyDevices(std::span<const ui::DevicePanelData>(afterDeleteUndo).first(2), rackClipboard, true) &&
+              rackClipboard.size() == 2 && order(source).size() == withRackOrder.size() - 2 &&
+              undo() && order(source) == withRackOrder,
+          "SC-1322: one Cut and Undo cover a rack and a sibling");
+    auto forgedNonRack = panels(source);
+    if (forgedNonRack.size() < 3 || forgedNonRack[1].rack || forgedNonRack[2].rack) {
+        check(false, "SC-1322: expected the two ordinary effects after the restored rack");
+        return;
+    }
+    forgedNonRack[1].runtime = {};
+    forgedNonRack[1].rack = true;
+    std::array bad{forgedNonRack[1], forgedNonRack[2]};
+    check(!document->copyDevices(bad, rackClipboard) && !document->removeDevices(bad) &&
+              !document->moveDevices(bad, destination, other[0].id) && order(source) == withRackOrder,
+          "SC-1322: a claimed rack flag cannot make an expired effect current");
 }
 void extractRackChain(const std::filesystem::path &dir) {
     std::string error;
