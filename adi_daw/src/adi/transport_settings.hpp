@@ -42,6 +42,7 @@ struct TransportSettings {
     std::int64_t loopStartTicks=0,loopEndTicks=92252160; // four 4/4 bars
     std::int32_t countInBars = 0;               // none, 1, 2 or 4; applies only to a record start
     std::optional<std::int64_t> songStartTicks; // absent: insert marker/time selection
+    std::int64_t songStartEpoch = 0;            // bumped by ephemeral transport.setSongStart
     bool punchIn=false,punchOut=false;         // the loop brace's start and end, independent of Loop
     MetronomeOptions metronomeOptions;
     std::optional<LaunchQuantization> launchQuantization = std::nullopt;

@@ -1259,6 +1259,13 @@ PreparedEdit prepareVolumeLevelMove(Store& store,std::span<const std::int64_t> c
     return result;
 }
 namespace {
+void appendSongStartOp(std::vector<OpRequest>& requests,std::optional<std::int64_t> start,std::int64_t epoch,const char* label) {
+    OpRequest request;
+    request.opType="transport.editSongStart";
+    request.payload=start?Payload{{"on",true},{"start",*start},{"epoch",epoch}}:Payload{{"on",false},{"epoch",epoch}};
+    request.label=label;
+    requests.push_back(std::move(request));
+}
 struct TimeEditLoop {
     std::optional<std::int64_t> rowId;
     Payload region;
@@ -1683,8 +1690,12 @@ PreparedEdit prepareInsertion(Store& store,std::int64_t atTicks,std::int64_t tic
             region["end"] = edit::addTime(loop->end, ticks);
             writeTimeEditLoop(db, plan, ids, *loop, region);
         }
+        const auto transport=readTransportSettings(store);
+        const auto songStart=transport.songStartTicks;
         packet(store,result,"arranger.splice","Insert Silence",0,plan);
         appendPlannedFades(db,plan,fades,result.requests);
+        if(songStart && atTicks<=*songStart)
+            appendSongStartOp(result.requests,edit::addTime(*songStart,ticks),transport.songStartEpoch,"Insert Silence");
     } catch(const std::exception& exception){result.ok=false;result.error=exception.what();}
     return result;
 }
@@ -1815,6 +1826,7 @@ PreparedEdit prepareDeleteTime(Store& store,std::int64_t beginTicks,std::int64_t
             (*project)["length_ticks"]=collapse(detail::signedInteger(project->at("length_ticks")),beginTicks,endTicks);plan.set("project",1,project);
         }
         bool disableLoop = false;
+        std::optional<std::int64_t> survivingLoopStart;
         if (const auto loop = captureTimeEditLoop(store)) {
             const auto start = collapse(loop->start, beginTicks, endTicks);
             const auto end = collapse(loop->end, beginTicks, endTicks);
@@ -1825,6 +1837,26 @@ PreparedEdit prepareDeleteTime(Store& store,std::int64_t beginTicks,std::int64_t
             if (region != loop->region)
                 writeTimeEditLoop(db, plan, ids, *loop, region);
             disableLoop = removed;
+            if (!removed)
+                survivingLoopStart = loop->start;
+        }
+        const auto transport = readTransportSettings(store);
+        const auto songStart = transport.songStartTicks;
+        bool updateSongStart = false;
+        std::optional<std::int64_t> nextSongStart;
+        if (songStart && *songStart >= beginTicks) {
+            if (*songStart >= endTicks) {
+                updateSongStart = true;
+                nextSongStart = *songStart - (endTicks - beginTicks);
+            } else if (survivingLoopStart && *songStart == *survivingLoopStart) {
+                if (beginTicks != *songStart) {
+                    updateSongStart = true;
+                    nextSongStart = beginTicks;
+                }
+            } else {
+                updateSongStart = true;
+                nextSongStart = std::nullopt;
+            }
         }
         packet(store,result,"arranger.splice","Delete Time",0,plan);
         appendPlannedFades(db,plan,fades,result.requests);
@@ -1836,6 +1868,8 @@ PreparedEdit prepareDeleteTime(Store& store,std::int64_t beginTicks,std::int64_t
             disable.label = "Delete Time";
             result.requests.push_back(std::move(disable));
         }
+        if (updateSongStart)
+            appendSongStartOp(result.requests, nextSongStart, transport.songStartEpoch, "Delete Time");
     } catch(const std::exception& exception){result.ok=false;result.error=exception.what();}
     return result;
 }
@@ -2269,12 +2303,13 @@ PreparedEdit preparePasteRange(Store& store,const RangeCopy& copy,const std::vec
         const auto begin=coordinate(at,copy.selection.begin.base,time);
         const auto span=copy.selection.end.value-copy.selection.begin.value;
         RangeSelection destination{tracks,{copy.selection.begin.base,begin},{copy.selection.begin.base,edit::addTime(begin,span)}};
-        validRange(destination);std::vector<OpRequest> fades; // SC-537: measured when the plan is complete
+        validRange(destination);std::vector<OpRequest> fades,tail; // SC-537: measured when the plan is complete
         if(insertTime) {
             if(copy.selection.begin.base!=0)throw std::runtime_error("Paste Time requires a musical time selection");
             const auto insertion=prepareInsertion(store,begin,span,referenceRate,std::nullopt,false,edgeFades);
             if(!insertion.ok)throw std::runtime_error(insertion.error);
             for(const auto& request:insertion.requests)if(request.opType=="clip.setFades")fades.push_back(request);
+            else if(request.opType=="transport.editSongStart")tail.push_back(request);
             else for(const auto& change:request.payload.at("changes")) {
                 const auto table=change.at("table").get<std::string>();const auto id=detail::signedInteger(change.at("id"));
                 plan.set(table,id,change.at("after").is_null()?std::optional<Payload>{}:std::optional<Payload>{change.at("after")});
@@ -2305,6 +2340,7 @@ PreparedEdit preparePasteRange(Store& store,const RangeCopy& copy,const std::vec
         packet(store,result,"arranger.splice",insertTime?"Paste Time":"Paste Material",0,plan);
         for(auto& fade:fades)fade.label="Paste Time";
         appendPlannedFades(store.db(),plan,fades,result.requests);
+        for(auto& extra:tail){extra.label="Paste Time";result.requests.push_back(std::move(extra));}
     } catch(const std::exception& exception){result.ok=false;result.error=exception.what();}
     return result;
 }
@@ -2538,10 +2574,12 @@ void placeMap(edit::RowEdits& plan,const Payload& image,std::int64_t id,std::int
         }
     }
 }
-void mergePrepared(edit::RowEdits& plan,CopyIds& ids,const PreparedEdit& prepared,std::vector<OpRequest>& fades) {
+void mergePrepared(edit::RowEdits& plan,CopyIds& ids,const PreparedEdit& prepared,
+                   std::vector<OpRequest>& fades,std::vector<OpRequest>& tail) {
     if(!prepared.ok)throw std::runtime_error(prepared.error);
     for(const auto& request:prepared.requests) {
         if(request.opType=="clip.setFades"){fades.push_back(request);continue;} // SC-537: measured when the plan is complete
+        if(request.opType=="transport.editSongStart"){tail.push_back(request);continue;}
         for(const auto& change:request.payload.at("changes")) {
             const auto table=change.at("table").get<std::string>();const auto& key=change.at("id");const auto& value=change.at("after");
             const std::optional<Payload> after=value.is_null()?std::optional<Payload>{}:std::optional<Payload>{value};
@@ -2678,8 +2716,8 @@ PreparedEdit preparePasteTime(Store& store,const TimeCopy& copy,std::int64_t atT
         for(const auto& key:copy.timeline.at("tuningKeys"))
             if(tuningKey(store,detail::signedInteger(key.at("row").at("id")))!=key)throw std::runtime_error("time clipboard tuning identity changed");
         edit::TimeMap time(db);const auto atNs=time.nanos(atTicks);(void)edit::addTime(atNs,copy.nanos);
-        edit::RowEdits plan(db);CopyIds ids(db);std::vector<OpRequest> fades;
-        mergePrepared(plan,ids,prepareInsertion(store,atTicks,copy.ticks,referenceRate,copy.nanos,false,edgeFades),fades);
+        edit::RowEdits plan(db);CopyIds ids(db);std::vector<OpRequest> fades,tail;
+        mergePrepared(plan,ids,prepareInsertion(store,atTicks,copy.ticks,referenceRate,copy.nanos,false,edgeFades),fades,tail);
         std::vector<Payload> filterClips;
         for(const auto& image:copy.material.images)ids.reserve("clips",detail::signedInteger(image.at("id")));
         // Time edits return to their original tracks. If a copied take lane
@@ -2814,6 +2852,7 @@ PreparedEdit preparePasteTime(Store& store,const TimeCopy& copy,std::int64_t atT
         packet(store,result,"arranger.splice","Paste Time",0,plan);
         for(auto& fade:fades)fade.label="Paste Time";
         appendPlannedFades(db,plan,fades,result.requests);
+        for(auto& extra:tail){extra.label="Paste Time";result.requests.push_back(std::move(extra));}
     } catch(const std::exception& exception){result.ok=false;result.error=exception.what();}
     return result;
 }

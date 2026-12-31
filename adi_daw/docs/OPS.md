@@ -2352,6 +2352,7 @@ commands do not invent schema migrations or rewrite historical op payloads.
 | `transport.setCountIn` | t | S | — | P1 |
 | `transport.setLaunchQuantization` | t | S | — | P1 |
 | `transport.setSongStart` | t | S | — | P1 |
+| `transport.editSongStart` | e | S | cap | P1 |
 | `controller.bind` | e | N | cap | P1 |
 | `controller.unbind` | e | N | pair `controller.bind` | P1 |
 | `controller.map` | h | N | pair `controller.unmap` | P2 |
@@ -2412,6 +2413,12 @@ default is 1 Bar. The driver reads the setting from its pinned timing generation
 `on:false` clears the override. Both use session metadata, Snapshot impact and
 the same ephemeral/audit/batch-rollback rules as loop/click. A missing song start
 uses the insert marker or active time selection supplied by the caller.
+
+When an edit moves or removes the saved song start, the batch includes
+`transport.editSongStart {on, start?, epoch}`. Preparation captures the
+manual setting's generation and the resulting position. The handler and its
+inverse use only the advisory project extension `org.adidaw.arranger/songStart`.
+A later manual change takes precedence through Undo and Redo.
 
 The driver calls `Session::RenderBlock::startPlayback(insertMarkerTick, recording)`
 between slices using its pinned generation. The saved song start wins over that

@@ -73,9 +73,13 @@ clip_edit::PreparedEdit prepareTimeEdit(Store& store, bool insert) {
 bool timeEditTouchesSessionLayer(bool insert) {
     TimeSong song;
     auto& store = *song.store;
+    // Include a legacy Song Start after the cut. The edit must capture its
+    // move before the session-layer access check is armed.
+    store.db().exec("INSERT INTO session_state(key,value) VALUES('transport.songStart','23063040')");
     const auto before = digestProject(store).text;
     const auto prepared = prepareTimeEdit(store, insert);
     require(prepared.ok && !prepared.requests.empty(), "time edit did not prepare: " + prepared.error);
+    require(prepared.requests.back().opType == "transport.editSongStart", "missing captured song start edit");
 
     test::SessionLayerNet net(store);
     net.arm("Commit");

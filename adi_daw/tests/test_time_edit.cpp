@@ -279,6 +279,55 @@ void guardsAndCollapsedLoops() {
     Project zero;zero.store->db().exec("INSERT INTO tempo_map(id,pos_ticks,bpm) VALUES(12,5765760,60)");
     check(zero.commit(clip_edit::prepareDeleteTime(*zero.store,0,2*q,48000)) &&
           zero.integer("SELECT count(*) FROM tempo_map")==1 && zero.integer("SELECT pos_ticks FROM tempo_map WHERE id=12")==0,"deletion from zero retains the end context as the new root event");
+    {
+        Project s;auto& sdb=s.store->db();
+        sdb.exec("INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(7,21,'midi',0,46126080);"
+                 "INSERT INTO markers(id,pos_ticks,length_ticks,kind,name) VALUES(51,23063040,NULL,'position','Chorus')");
+        OpRequest setStart;setStart.opType="transport.setSongStart";setStart.payload={{"on",true},{"start",4*q}};
+        check(OpJournal(*s.store).commit(setStart).ok && readTransportSettings(*s.store).songStartTicks==4*q,
+              "set Song Start Time on the Chorus locator");
+        check(s.commit(clip_edit::prepareInsertSilence(*s.store,0,2*q,48000)) &&
+              readTransportSettings(*s.store).songStartTicks==6*q,
+              "Insert Silence before Song Start shifts transport.songStart");
+        check(History(*s.store).undo().ok && readTransportSettings(*s.store).songStartTicks==4*q &&
+              History(*s.store).redo().ok && readTransportSettings(*s.store).songStartTicks==6*q,
+              "Undo and Redo of Insert Silence restore Song Start atomically");
+        check(s.commit(clip_edit::prepareDuplicateTime(*s.store,0,2*q,48000)) &&
+              readTransportSettings(*s.store).songStartTicks==8*q,
+              "Duplicate Time before Song Start shifts transport.songStart");
+        const auto range=clip_edit::copyRange(*s.store,{{21},{0,0},{0,q}},48000);
+        check(range.ok && s.commit(clip_edit::preparePasteRange(*s.store,range,{21},{0,0},48000,true)) &&
+              readTransportSettings(*s.store).songStartTicks==9*q,
+              "range Paste Time before Song Start shifts transport.songStart");
+        check(s.commit(clip_edit::prepareDeleteTime(*s.store,0,2*q,48000)) &&
+              readTransportSettings(*s.store).songStartTicks==7*q,
+              "Delete Time before Song Start shifts transport.songStart left");
+        check(s.commit(clip_edit::prepareDeleteTime(*s.store,6*q,8*q,48000)) &&
+              !readTransportSettings(*s.store).songStartTicks.has_value(),
+              "Delete Time spanning an unanchored Song Start clears it instead of stranding it");
+        check(History(*s.store).undo().ok && readTransportSettings(*s.store).songStartTicks==7*q &&
+              History(*s.store).redo().ok && !readTransportSettings(*s.store).songStartTicks.has_value(),
+              "Undo and Redo of Delete Time restore a cleared Song Start");
+        // When Song Start is on a surviving loop brace whose start is trimmed, follow the surviving brace start.
+        OpRequest loopOp;loopOp.opType="transport.setLoop";loopOp.payload={{"on",true},{"start",4*q},{"end",12*q}};
+        setStart.payload={{"on",true},{"start",4*q}};
+        check(OpJournal(*s.store).commit(loopOp).ok && OpJournal(*s.store).commit(setStart).ok &&
+              s.commit(clip_edit::prepareDeleteTime(*s.store,2*q,6*q,48000)) &&
+              readTransportSettings(*s.store).songStartTicks==2*q,
+              "Delete Time trimming a loop brace start moves Song Start to the surviving brace start");
+        check(History(*s.store).undo().ok && readTransportSettings(*s.store).songStartTicks==4*q,
+              "Undo restores Song Start to the original loop brace start");
+        // A later manual Set Song Start Time Here stays step-free and is never clobbered by Undo/Redo.
+        check(s.commit(clip_edit::prepareDeleteTime(*s.store,2*q,6*q,48000)) &&
+              readTransportSettings(*s.store).songStartTicks==2*q,"re-apply Delete Time before manual override");
+        setStart.payload={{"on",true},{"start",10*q}};
+        check(OpJournal(*s.store).commit(setStart).ok && readTransportSettings(*s.store).songStartTicks==10*q &&
+              History(*s.store).undo().ok && readTransportSettings(*s.store).songStartTicks==10*q &&
+              sdb.execAndGet("SELECT value FROM session_state WHERE key='transport.songStart'").getString()==Payload(10*q).dump(),
+              "Undo leaves a newer manual transport.setSongStart intact in session_state");
+        check(History(*s.store).redo().ok && readTransportSettings(*s.store).songStartTicks==10*q,
+              "Redo also leaves the newer manual Song Start intact");
+    }
 }
 void timeClipboards() {
     for(int base=0;base<=1;++base)for(int curve=0;curve<=5;++curve) {

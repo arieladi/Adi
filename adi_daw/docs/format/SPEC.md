@@ -1470,6 +1470,13 @@ With Loop active, the transport wraps at that edge and begins the next pass.
 marker/active selection supplies the default start. Clearing the override removes
 its key. Count-In applies to recording starts only; it never shifts the saved
 song point. Readers reject nonintegral, out-of-range and malformed values.
+Each manual change advances `transport.songStartEpoch`, a nonnegative JSON
+integer that defaults to zero. An Arrangement edit can move or clear the same
+position in the advisory project extension `org.adidaw.arranger/songStart`
+(`application/json`, minimum reader zero). Its Boolean `on` and nonnegative
+tick `start` when on apply only if the stored `epoch` equals the manual
+generation. A newer manual setting therefore survives Undo and Redo.
+Older readers continue to use the last manual setting.
 Absent keys mean click/loop and both punch markers off, no count-in/song-start override, and an initial
 four-bar 4/4 window at zero.
 Switches and the other performance controls use ephemeral transport ops that

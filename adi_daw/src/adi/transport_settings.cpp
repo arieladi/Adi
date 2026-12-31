@@ -14,7 +14,7 @@ TransportSettings readTransportSettings(const Store& store) {
         db,
         "SELECT key,value FROM session_state WHERE key IN "
         "('transport.metronome','transport.metronomeOptions','transport.loop','transport.loopEnabled',"
-        "'transport.countIn','transport.songStart','transport.punch',"
+        "'transport.countIn','transport.songStart','transport.songStartEpoch','transport.punch',"
         "'transport.launchQuantization','session.followActionsEnabled')");
     while(rows.executeStep()) {
         try {
@@ -48,6 +48,10 @@ TransportSettings readTransportSettings(const Store& store) {
                 if (!value.is_number_integer() || value < 0 || value > INT64_MAX)
                     continue;
                 result.songStartTicks = value.get<std::int64_t>();
+            } else if (rows.getColumn(0).getString() == "transport.songStartEpoch") {
+                if (!value.is_number_integer() || value < 0 || value > INT64_MAX)
+                    continue;
+                result.songStartEpoch = value.get<std::int64_t>();
             } else if (rows.getColumn(0).getString() == "transport.punch") {
                 const auto in = value.at("in").get<bool>(), out = value.at("out").get<bool>();
                 result.punchIn = in;
@@ -73,6 +77,28 @@ TransportSettings readTransportSettings(const Store& store) {
                 result.loopStartTicks = region->at("start").get<std::int64_t>();
                 result.loopEndTicks = region->at("end").get<std::int64_t>();
                 result.hasLoop = true;
+            }
+        }
+        SQLite::Statement startRow(
+            db, "SELECT data FROM extensions WHERE ns=? AND key='songStart' AND scope_kind='project' "
+                "AND scope_id IS NULL AND criticality='advisory' AND mime='application/json' AND min_reader=0");
+        startRow.bind(1, arranger_loop::kNamespace);
+        if (startRow.executeStep()) {
+            const auto col = startRow.getColumn(0);
+            if (col.isBlob() && col.getBytes() > 0) {
+                const auto* raw = static_cast<const char*>(col.getBlob());
+                const auto parsed = json_reader::parseOrDiscard({raw, static_cast<std::size_t>(col.getBytes())});
+                if (parsed.is_object() && parsed.contains("on") && parsed.at("on").is_boolean() &&
+                    parsed.contains("epoch") && parsed.at("epoch").is_number_integer() &&
+                    parsed.at("epoch") >= 0 && parsed.at("epoch") <= INT64_MAX &&
+                    parsed.at("epoch").get<std::int64_t>() == result.songStartEpoch) {
+                    if (!parsed.at("on").get<bool>()) {
+                        result.songStartTicks.reset();
+                    } else if (parsed.contains("start") && parsed.at("start").is_number_integer() &&
+                               parsed.at("start") >= 0 && parsed.at("start") <= INT64_MAX) {
+                        result.songStartTicks = parsed.at("start").get<std::int64_t>();
+                    }
+                }
             }
         }
     }

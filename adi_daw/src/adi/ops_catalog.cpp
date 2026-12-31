@@ -1769,9 +1769,39 @@ bool transportPunch(OpContext &c, const Payload &p, std::string &) {
     set.exec();
     return true;
 }
+std::optional<Payload> songStartExtensionRow(SQLite::Database &db) {
+    SQLite::Statement query(
+        db, "SELECT * FROM extensions WHERE ns=? AND key='songStart' AND scope_kind='project' "
+            "AND scope_id IS NULL AND criticality='advisory' AND mime='application/json' AND min_reader=0");
+    query.bind(1, arranger_loop::kNamespace);
+    return query.executeStep() ? std::optional{detail::captureQueryRow(query)} : std::nullopt;
+}
+void eraseSongStartExtension(SQLite::Database &db) {
+    SQLite::Statement erase(
+        db, "DELETE FROM extensions WHERE ns=? AND key='songStart' AND scope_kind='project' AND scope_id IS NULL "
+            "AND criticality='advisory' AND mime='application/json' AND min_reader=0");
+    erase.bind(1, arranger_loop::kNamespace);
+    erase.exec();
+}
 bool transportSongStart(OpContext &c, const Payload &p, std::string &error) {
+    const auto bumpEpoch = [&] {
+        std::int64_t nextEpoch = 1;
+        SQLite::Statement cur(
+            c.store.db(), "SELECT value FROM session_state WHERE key='transport.songStartEpoch'");
+        if (cur.executeStep()) {
+            const auto parsed = json_reader::parseOrDiscard(cur.getColumn(0).getString());
+            if (parsed.is_number_integer() && parsed >= 0 && parsed <= std::numeric_limits<std::int64_t>::max()) {
+                const auto previous = detail::signedInteger(parsed);
+                if (previous == std::numeric_limits<std::int64_t>::max())
+                    throw std::runtime_error("Song start epoch exhausted");
+                nextEpoch = previous + 1;
+            }
+        }
+        writeTransportState(c.store.db(), "transport.songStartEpoch", Payload(nextEpoch).dump());
+    };
     if (!p.at("on").get<bool>()) {
         c.store.db().exec("DELETE FROM session_state WHERE key='transport.songStart'");
+        bumpEpoch();
         return true;
     }
     if (!p.contains("start") || p.at("start").get<std::int64_t>() < 0) {
@@ -1783,7 +1813,81 @@ bool transportSongStart(OpContext &c, const Payload &p, std::string &error) {
         "INSERT OR REPLACE INTO session_state(key,value) VALUES('transport.songStart',?)");
     set.bind(1, p.at("start").dump());
     set.exec();
+    bumpEpoch();
     return true;
+}
+bool transportEditSongStart(OpContext &c, const Payload &p, std::string &error) {
+    try {
+        if (c.replay && c.replay->asInverse) {
+            eraseSongStartExtension(c.db);
+            if (const auto ext = p.find("ext_row"); ext != p.end() && !ext->is_null()) {
+                if (!ext->is_object() || ext->value("ns", std::string{}) != arranger_loop::kNamespace ||
+                    ext->value("key", std::string{}) != "songStart" ||
+                    ext->value("scope_kind", std::string{}) != "project" ||
+                    !ext->contains("scope_id") || !ext->at("scope_id").is_null())
+                    throw std::runtime_error("captured song start extension row is invalid");
+                detail::restoreRow(c.db, "extensions", *ext);
+            }
+            return true;
+        }
+        const bool on = p.at("on").get<bool>();
+        const auto epoch = p.contains("epoch") ? detail::signedInteger(p.at("epoch")) : std::int64_t{0};
+        if (epoch < 0) {
+            error = "Song start epoch must be nonnegative";
+            return false;
+        }
+        const auto existing = songStartExtensionRow(c.db);
+        Payload data = Payload::object();
+        if (existing) {
+            const auto& bytes = existing->at("data").get_binary();
+            if (bytes.empty()) throw std::runtime_error("Empty Song Start extension");
+            data = json_reader::parseOrDiscard({reinterpret_cast<const char*>(bytes.data()), bytes.size()});
+            if (!data.is_object()) throw std::runtime_error("Invalid Song Start extension");
+        }
+        data["on"] = on;
+        data["epoch"] = epoch;
+        if (!on) data.erase("start");
+        if (on) {
+            if (!p.contains("start")) {
+                error = "Song start needs a nonnegative tick position";
+                return false;
+            }
+            const auto start = detail::signedInteger(p.at("start"));
+            if (start < 0) {
+                error = "Song start needs a nonnegative tick position";
+                return false;
+            }
+            data["start"] = start;
+        }
+        const auto text = data.dump();
+        if (existing) {
+            SQLite::Statement update(c.db, "UPDATE extensions SET data=? WHERE id=?");
+            update.bind(1, static_cast<const void *>(text.data()), static_cast<int>(text.size()));
+            update.bind(2, detail::signedInteger(existing->at("id")));
+            update.exec();
+        } else {
+            SQLite::Statement insert(
+                c.db, "INSERT INTO extensions(ns,key,scope_kind,scope_id,criticality,min_reader,mime,data) "
+                      "VALUES(?,'songStart','project',NULL,'advisory',0,'application/json',?)");
+            insert.bind(1, arranger_loop::kNamespace);
+            insert.bind(2, static_cast<const void *>(text.data()), static_cast<int>(text.size()));
+            insert.exec();
+        }
+        return true;
+    } catch (const std::exception &e) {
+        error = e.what();
+        return false;
+    }
+}
+bool songStartInverse(OpContext &c, const Payload &, Payload &inverse, std::string &error) {
+    try {
+        const auto row = songStartExtensionRow(c.db);
+        inverse = {{"ext_row", row ? *row : Payload{}}};
+        return true;
+    } catch (const std::exception &e) {
+        error = e.what();
+        return false;
+    }
 }
 bool transportLaunchQuantization(OpContext& c, const Payload& p, std::string& error) {
     const auto& code = p.at("code");
@@ -2028,6 +2132,9 @@ constexpr Field kFTransportQuantization[] = {{"code", FieldType::Int, true}};
 constexpr Field kFTransportPunch[] = {{"in", FieldType::Bool, true}, {"out", FieldType::Bool, true}};
 constexpr Field kFTransportSongStart[] = {{"on", FieldType::Bool, true},
                                           {"start", FieldType::Int, false}};
+constexpr Field kFTransportEditSongStart[] = {{"on", FieldType::Bool, true},
+                                              {"start", FieldType::Int, false},
+                                              {"epoch", FieldType::Int, false}};
 constexpr Field kFTransportLoop[] = {{"on", FieldType::Bool, true},
                                      {"start", FieldType::Int, false},
                                      {"end", FieldType::Int, false}};
@@ -3797,6 +3904,8 @@ const OpDescriptor kHandWritten[] = {
      kFTransportPunch, false, true, transportPunch, nullptr, ""},
     {"transport.setSongStart", "Set or clear the song start", Scope::Transport, EngineImpact::Snapshot,
      kFTransportSongStart, false, true, transportSongStart, nullptr, ""},
+    {"transport.editSongStart", "Set or clear the song start with Undo", Scope::Edit, EngineImpact::Snapshot,
+     kFTransportEditSongStart, false, false, transportEditSongStart, songStartInverse, ""},
     {"transport.setRecord", "Arm or disarm the transport", Scope::Transport,
      EngineImpact::GraphRebuild, kFTransportFlag, false, true,
      transportNoop, nullptr, ""},
