@@ -23819,6 +23819,12 @@ class ClipFieldGesture {
 };
 void escapeClipField(AdiRootComponent &root, OpSubmitter &ops, ClipViewPanel::Field field, float delta = -8.f) {
     auto &panel = root.clipView;
+    // On a low screen the column scrolls, and its lowest fields must be brought into view first.
+    const int scrolled = panel.columnScroll();
+    if (const auto view = panel.columnArea(), box = panel.fieldBox(field);
+        !view.isEmpty() && box.getRight() <= view.getRight() && !view.contains(box))
+        panel.scrollColumn(scrolled + (box.getY() < view.getY() ? box.getY() - view.getY() - 2
+                                                                : box.getBottom() - view.getBottom() + 2));
     const auto point = panel.fieldBox(field).getCentre().toFloat();
     const ClipFieldGesture gesture(panel, point);
     auto *slider = gesture.slider();
@@ -23844,6 +23850,7 @@ void escapeClipField(AdiRootComponent &root, OpSubmitter &ops, ClipViewPanel::Fi
         root.command(AppCommands::Undo);
         root.frame();
     }
+    panel.scrollColumn(scrolled);
 }
 void clipViewFields(AppCommands &commands, const std::filesystem::path &dir) {
     StoreError err{};
