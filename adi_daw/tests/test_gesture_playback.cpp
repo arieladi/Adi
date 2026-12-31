@@ -24,6 +24,7 @@
 #include <sqlite3.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -34,6 +35,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -494,12 +496,16 @@ void rebuildAcrossGesture(Precision precision) {
         auto drag = f.begin(g::scalarProducer({g::ScalarKind::TrackDelay, 1}), g::Strategy::Structural);
         f.update(*drag, std::make_unique<g::ScalarInput>(-21), "preview before device block change");
         f.session.prepare(48000, 128);
-        check(f.session.error().empty() && f.session.graph().currentGraph()->latencySamples() == 21,
-              "device block change retains the drag");
+        check(f.session.error().empty() && f.session.live() &&
+                  f.session.graph().currentGraph()->latencySamples() == 21,
+              "device block change retains the drag and keeps the session live");
         f.cancel(*drag, "cancel after block change");
-        check(f.session.graph().currentGraph()->latencySamples() == 0 &&
+        const int preparesAfterCancel = f.probe->prepares;
+        f.session.prepare(48000, 128);
+        check(f.session.live() && f.probe->prepares == preparesAfterCancel &&
+                  f.session.graph().currentGraph()->latencySamples() == 0 &&
                   f.session.graph().currentGraph()->preparationCurrent(),
-              "cancel at the new device format restores the committed graph");
+              "cancel at the new device format keeps the session live and same-format prepare a no-op");
     }
     {
         Fixture f(precision, false, false, 64, false, true);
@@ -518,6 +524,16 @@ void rebuildAcrossGesture(Precision precision) {
         f.cancel(*drag, "cancel after refused PDC switch");
         check(f.session.graph().currentGraph()->latencySamples() == 0,
               "refused PDC switch leaves the committed delay available");
+    }
+    {
+        Fixture f(precision, false, false, 64, false, true);
+        auto drag = f.begin(g::scalarProducer({g::ScalarKind::TrackVolume, 1}));
+        f.update(*drag, std::make_unique<g::ScalarInput>(-6.0), "preview before sample-rate switch");
+        const auto formatBefore = f.session.mainLoudness().preparedFormatSequence();
+        f.session.prepare(96000, 128);
+        check(f.session.error().empty() && f.session.mainLoudness().preparedFormatSequence() != formatBefore,
+              "sample-rate change during a gesture prepares the Main loudness meter for the new rate");
+        f.cancel(*drag, "cancel after sample-rate switch");
     }
     // 1. Toggling Delay Compensation during an active Track Delay drag must keep
     // compensation off when the drag is cancelled instead of restoring a stale graph.
@@ -623,6 +639,12 @@ void rebuildAcrossGesture(Precision precision) {
         check(precision == Precision::Float64 ? f.probe->wideBlocks == afterSwitchWide + 1
                                               : f.probe->floatBlocks == afterSwitchFloat + 1,
               "restored precision processes audio at the original width during the drag");
+        f.session.prepare(48000, 128);
+        check(f.session.error().empty() && f.session.live() && f.session.spec().maxFrames == 128,
+              "device block-size change succeeds during a mixer drag with a frozen track");
+        f.session.prepare(96000, 128);
+        check(f.session.error().empty() && f.session.live() && f.session.spec().sampleRate == 96000,
+              "device sample-rate change succeeds during a mixer drag with a frozen track");
         f.cancel(*volume, "cancel volume drag after frozen rebuilds");
     }
 }
@@ -1606,6 +1628,54 @@ void countInAcrossGesture(Precision precision) {
     f.session.transport().play(false);
 }
 
+void midiRecordingMuteAcrossReusedReaders(Precision precision) {
+    Fixture f(precision, true);
+    f.store->db().exec("UPDATE tracks SET record_armed=1, monitor_mode=2 WHERE id=1");
+    require(f.session.refresh(*f.store), "arm MIDI track with Auto monitoring");
+    f.view.refresh(*f.store);
+    const auto* readers = f.session.midiClips();
+    std::atomic<bool> stop{false};
+    std::atomic<int> blocks{0};
+    std::thread audio([&] {
+        std::array<float, 64> a{}, b{};
+        std::array<double, 64> aw{}, bw{};
+        float* outputs[]{a.data(), b.data()};
+        double* wide[]{aw.data(), bw.data()};
+        std::int64_t sample = 0;
+        while (!stop.load(std::memory_order_acquire)) {
+            AudioIo io;
+            io.out = outputs;
+            io.numOut = 2;
+            io.frames = 64;
+            io.streamTimeSamples = sample;
+            if (precision == Precision::Float64) io.out64 = wide;
+            f.session.process(io);
+            sample += 64;
+            blocks.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+    struct Join {
+        std::atomic<bool>& done;
+        std::thread& worker;
+        ~Join() {
+            done.store(true, std::memory_order_release);
+            if (worker.joinable()) worker.join();
+        }
+    } join{stop, audio};
+    for (int step = 0; step < 8; ++step) {
+        auto delay = f.begin(g::scalarProducer({g::ScalarKind::TrackDelay, 2}), g::Strategy::Structural);
+        f.update(*delay, std::make_unique<g::ScalarInput>(static_cast<double>(step + 1)),
+                 "reuse armed MIDI reader during delay preview");
+        check(f.session.midiClips() == readers, "Track Delay preview retains the live armed MIDI reader");
+        f.cancel(*delay, "restore armed MIDI reader after delay preview");
+    }
+    while (blocks.load(std::memory_order_relaxed) < 4) std::this_thread::yield();
+    stop.store(true, std::memory_order_release);
+    audio.join();
+    check(blocks.load(std::memory_order_relaxed) >= 4,
+          "concurrent audio blocks rendered while reusing armed MIDI readers");
+}
+
 } // namespace
 int main() {
     for (const auto precision : {Precision::Float32, Precision::Float64}) {
@@ -1620,7 +1690,7 @@ int main() {
     try { readOnlyInspection(); } catch (const std::exception& exception) { check(false, std::string("unexpected read-only fixture exception: ") + exception.what()); }
     try { relativeScalarOrigins(); } catch (const std::exception& exception) { check(false, std::string("unexpected relative-origin fixture exception: ") + exception.what()); }
     for (const auto precision : {Precision::Float32, Precision::Float64}) {
-        try { frozenForeignAdoption(precision); }
+        try { frozenForeignAdoption(precision); midiRecordingMuteAcrossReusedReaders(precision); }
         catch (const std::exception& exception) { check(false, std::string("unexpected frozen-foreign fixture exception: ") + exception.what()); }
     }
     std::printf("gesture playback: %d checks, %d failures\n", checks, failures);
