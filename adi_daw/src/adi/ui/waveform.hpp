@@ -4,6 +4,8 @@
 #include "adi/audio/warp_map.hpp"
 #include "adi/engine/audio_recording.hpp"
 #include "adi/engine/snapshot.hpp"
+#include "adi/engine/warp_arrangement_clock.hpp"
+#include "adi/engine/warp_r3_pages.hpp"
 #include "adi/media/peaks.hpp"
 #include <algorithm>
 #include <atomic>
@@ -624,6 +626,35 @@ class ClipSourceMap {
         const double error = std::numeric_limits<double>::epsilon() * cycles * 8.;
         return std::floor(cycles + error);
     }
+    bool streamsLoop(const engine::ClipNode &clip, std::span<const WarpMarker> map) const {
+        const auto mode = audio::parseWarpMode(audio_.warpMode);
+        if (!mode)
+            return false;
+        if (*mode == audio::WarpMode::Beats || *mode == audio::WarpMode::Texture || *mode == audio::WarpMode::RePitch)
+            return audio_.formantShift == 0.;
+
+        // SC-1740: a prepared render repeats in seconds. Ask the renderer about
+        // pitch, format and every stretch ratio, including the laps after a tempo change.
+        const auto channels = audio_.mediaInfo ? audio_.mediaInfo->channels.value_or(1) : 1;
+        if (audio_.reverse || map.size() < 2 || !(rate_ <= std::numeric_limits<std::uint32_t>::max()) ||
+            channels < 1 || channels > std::numeric_limits<std::uint16_t>::max())
+            return false;
+        audio::WarpRenderPlan plan;
+        plan.mode = *mode;
+        plan.outputRate = static_cast<std::uint32_t>(rate_);
+        plan.transposeSemis = audio_.transposeSemis;
+        plan.formantScale = std::exp2(audio_.formantShift / 12.);
+        if (!audio::RealtimeWarpR3::supports(plan, static_cast<std::uint32_t>(rate_), static_cast<std::uint16_t>(channels)))
+            return false;
+        if (!tempo_ || tempo_->events.size() <= 1) {
+            const auto frames = earlySecondsPerTick() * plan.outputRate;
+            return engine::WarpR3Pages::supportsRatios(map, frames, frames);
+        }
+        const engine::WarpArrangementClock clock(*tempo_, plan.outputRate);
+        const auto end = static_cast<double>(pos_) + static_cast<double>(clip.lengthTicks);
+        const auto [low, high] = clock.framesPerTickRange(static_cast<double>(warpOrigin_), end);
+        return engine::WarpR3Pages::supportsRatios(map, low, high);
+    }
     void setLoop(const engine::ClipNode &clip) {
         const auto start = clip.loopStartTicks, length = clip.loopLengthTicks.value_or(0);
         if (start < 0 || length < 0 || length > std::numeric_limits<std::int64_t>::max() - start)
@@ -657,14 +688,7 @@ class ClipSourceMap {
         if (!(beginSeconds >= 0. && endSeconds > beginSeconds && beginFrame != endFrame &&
               std::min(beginFrame, endFrame) >= 0. && std::max(beginFrame, endFrame) <= static_cast<double>(audio_.sourceLengthFrames)))
             return;
-        if (!map.empty()) {
-            // SC-728: WarpClipPlayer and WarpR3Pages start a new lap at the same beat
-            // even as the tempo changes. Reversed R3 modes still use a prepared render.
-            const auto mode = audio::parseWarpMode(audio_.warpMode);
-            const bool r3 = mode == audio::WarpMode::Tones || mode == audio::WarpMode::Complex ||
-                            mode == audio::WarpMode::ComplexPro;
-            loopInTicks_ = r3 ? !audio_.reverse : audio_.formantShift == 0.;
-        }
+        loopInTicks_ = !map.empty() && streamsLoop(clip, map);
         loopStart_ = loopInTicks_ ? static_cast<double>(start) : beginSeconds;
         loopLength_ = loopInTicks_ ? static_cast<double>(length) : endSeconds - beginSeconds;
         loopFirstFrame_ = static_cast<double>(audio_.sourceStartFrames) + beginFrame;
