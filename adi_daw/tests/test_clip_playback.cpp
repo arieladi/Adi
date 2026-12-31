@@ -595,6 +595,27 @@ void takeLanePlayback() {
     check(f.session.model().clips.size() == 1 &&
           std::ranges::all_of(takeOnly, [](float sample) { return sample == 0; }),
           "refresh with only a stored take delivers silence");
+    {
+        Fixture g;
+        g.add(1, 0, 500, 11, 1000);
+        g.add(2, 0, 500, 51, 1000);
+        g.store->db().exec("INSERT INTO media_files(id,hash_blake3,rel_path,format) VALUES(2,'missing','missing-take.wav','wav');"
+                           "INSERT INTO lanes(id,track_id,name) VALUES(7,1,'Offline Take');"
+                           "UPDATE clips SET lane_id=7 WHERE id=2;"
+                           "UPDATE audio_clips SET media_id=2 WHERE clip_id=2");
+        g.load(512);
+        const auto* playback = g.session.clips();
+        check(playback && !playback->mediaUnavailable(1) && playback->mediaUnavailable(2) &&
+                  !playback->clipUnavailable(2) && playback->problems().empty() && playback->fatalProblems().empty(),
+              "an unplayed take clip with a missing file reports mediaUnavailable without adding playback problems");
+        g.store->db().exec("UPDATE audio_clips SET media_id=2 WHERE clip_id=1;"
+                           "UPDATE audio_clips SET media_id=1 WHERE clip_id=2");
+        check(g.session.auditionTakeLane(*g.store, 1, 7), "audition the healthy take lane while the main clip is offline");
+        const auto* auditioning = g.session.clips();
+        check(auditioning && auditioning->mediaUnavailable(1) && !auditioning->mediaUnavailable(2) &&
+                  !auditioning->clipUnavailable(1) && auditioning->problems().empty() && auditioning->fatalProblems().empty(),
+              "a main-lane clip with a missing file stays mediaUnavailable while a healthy take lane is auditioned");
+    }
 }
 void takeAuditionWhilePlaying() {
     constexpr int block = 64;

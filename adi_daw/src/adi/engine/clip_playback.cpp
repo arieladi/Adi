@@ -1822,10 +1822,16 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
         if (!known->second) impl_->unavailableMedia.insert(clipId);
     };
     auto ramBudget = kSessionResidentPcmBudget;
-    for(const auto& row:timelineClips(project->rows)) {
+    // The timeline is an ordered subsequence of the arrangement. Check skipped
+    // audio for the offline banner without opening a reader or blocking export.
+    const auto timeline = timelineClips(project->rows);
+    auto playing = timeline.begin();
+    for(const auto& row:project->rows.clips) {
+        const bool onTimeline = playing != timeline.end() && playing->id == row.id;
+        if (onTimeline) ++playing;
         if(row.kind!="audio") continue;
         const auto a=std::find_if(project->rows.audioClips.begin(),project->rows.audioClips.end(),[&](const auto& x){return x.clipId==row.id;});
-        if (row.muted) {
+        if (!onTimeline || row.muted) {
             if (a != project->rows.audioClips.end()) checkSkippedMedia(row.id, a->mediaId);
             continue;
         }

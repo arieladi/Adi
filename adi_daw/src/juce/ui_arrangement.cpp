@@ -10613,16 +10613,19 @@ void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
         const bool primary = e.mods == juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier) &&
                              e.getNumberOfClicks() == 1;
         const bool drawing = view.root.drawMode();
+        const engine::ClipNode *hitClip = nullptr;
+        for (const auto &clip : take->track->takeClips)
+            if (clip->laneId == take->lane->id && anchor >= clip->posTicks &&
+                anchor - clip->posTicks < clip->lengthTicks)
+                hitClip = clip.get();
         if (!keepRange) {
             view.takeSelection = ArrangementView::TakeSelection{take->track->id, take->lane->id, anchor, anchor};
-            for (const auto &clip : take->track->takeClips)
-                if (clip->laneId == take->lane->id && anchor >= clip->posTicks &&
-                    anchor - clip->posTicks < clip->lengthTicks) {
-                    view.takeSelection->start = clip->posTicks;
-                    view.takeSelection->end = clip->posTicks + clip->lengthTicks;
-                    if (primary && !drawing && clip->audio)
-                        wholeAudioClip = clip->id;
-                }
+            if (hitClip) {
+                view.takeSelection->start = hitClip->posTicks;
+                view.takeSelection->end = hitClip->posTicks + hitClip->lengthTicks;
+                if (primary && !drawing && hitClip->audio)
+                    wholeAudioClip = hitClip->id;
+            }
         }
         if (!contextMenuPress_)
             takeGesture_ = TakeGesture{take->track->id, take->lane->id, anchor,
@@ -10642,6 +10645,14 @@ void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
                     if (safe)
                         safe->view.copyTakeSelectionToMain();
                 });
+            if (hitClip && hitClip->audio && view.root.clipMediaOffline(*hitClip) &&
+                hitClip->audio->mediaInfo && view.root.locateClipMedia) {
+                const auto clipId = hitClip->id;
+                menu.addItem("Locate Missing Sample...", [safe = SafePointer<ArrangementCanvas>(this), clipId] {
+                    if (safe && safe->view.root.locateClipMedia)
+                        safe->view.root.locateClipMedia(clipId);
+                });
+            }
             view.presentContextMenu(localPointToGlobal(e.getPosition()), false, nullptr, std::move(menu));
         }
         view.root.mark(DirtySet::Status);

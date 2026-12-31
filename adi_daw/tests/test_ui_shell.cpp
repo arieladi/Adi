@@ -31382,6 +31382,55 @@ void arrangementAudioCompGestures(AppCommands &commands, const std::filesystem::
     canvas.mouseUp(dragAt(canvas, from, to));
     check(renamed != original && head() == renamed && initial(),
           "CT-04: releasing a swipe captured against an earlier project generation makes no comp edit");
+
+    {
+        if (root->drawMode())
+            root->command(AppCommands::DrawMode);
+        root->unavailableClipMedia = [](std::int64_t id) { return id == 12; };
+        std::int64_t locatedClip = 0;
+        root->locateClipMedia = [&](std::int64_t id) { locatedClip = id; };
+        std::vector<juce::String> menuLabels;
+        std::function<void()> locateAction;
+        arrangement.onContextMenu = [&](juce::Point<int>, bool, const engine::AutomationLaneNode *,
+                                        const juce::PopupMenu &menu) {
+            menuLabels.clear();
+            locateAction = {};
+            for (juce::PopupMenu::MenuItemIterator it(menu); it.next();) {
+                menuLabels.push_back(it.getItem().text);
+                if (it.getItem().text == "Locate Missing Sample...")
+                    locateAction = it.getItem().action;
+            }
+        };
+        const auto right = juce::ModifierKeys::rightButtonModifier;
+        canvas.mouseDown(pressAt(canvas, from, right));
+        canvas.mouseUp(pressAt(canvas, from));
+        check(menuLabels.size() == 2 && !locateAction,
+              "a healthy take-lane clip context menu omits Locate Missing Sample");
+        canvas.mouseDown(pressAt(canvas, earlier, right));
+        canvas.mouseUp(pressAt(canvas, earlier));
+        check(static_cast<bool>(locateAction), "an offline take-lane clip context menu offers Locate Missing Sample");
+        if (locateAction)
+            locateAction();
+        check(locatedClip == 12, "Locate Missing Sample on an offline take clip targets that take clip's ID");
+        locatedClip = 0;
+        locateAction = {};
+        const auto earlierFrom = point(bar / 4, laneY(1, 0));
+        const auto earlierTo = point(3 * bar / 4, laneY(1, 0));
+        canvas.mouseDown(pressAt(canvas, earlierFrom, left));
+        canvas.mouseDrag(dragAt(canvas, earlierFrom, earlierTo, left));
+        canvas.mouseUp(dragAt(canvas, earlierFrom, earlierTo));
+        canvas.mouseDown(pressAt(canvas, earlier, right));
+        canvas.mouseUp(pressAt(canvas, earlier));
+        check(locateAction && arrangement.takeSelection && arrangement.takeSelection->start == begin &&
+                  arrangement.takeSelection->end == end,
+              "an offline take-lane clip keeps Locate Missing Sample when right-clicking inside a selected take range");
+        if (locateAction)
+            locateAction();
+        check(locatedClip == 12, "Locate Missing Sample inside a selected take range targets the take clip");
+        arrangement.onContextMenu = {};
+        root->locateClipMedia = {};
+        root->unavailableClipMedia = {};
+    }
 }
 
 void trackRenderMenu(AppCommands &commands, const std::filesystem::path &dir) {
