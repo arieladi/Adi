@@ -2165,8 +2165,20 @@ namespace adi {
 // with the usual collision and rollback rules.
 StoreFileResult library::save(const Item &item, const std::filesystem::path &destination) {
     try {
+        // The open song reports its folder with links resolved, the chosen
+        // destination may not (/var is a link to /private/var on a Mac).
+        const auto physical = [](const fs::path &folder) {
+            std::error_code ec;
+            auto resolved = fs::weakly_canonical(folder, ec);
+            return ec ? folder.lexically_normal() : resolved;
+        };
+        const auto inSourceFolder = [&] {
+            return localPath(destination.lexically_relative(item.folder)) ||
+                   localPath((physical(destination.parent_path()) / destination.filename())
+                                 .lexically_relative(physical(item.folder)));
+        };
         const auto moved = [&] {
-            return !item.sourceProject.empty() && localPath(destination.lexically_relative(item.folder)) &&
+            return !item.sourceProject.empty() && inSourceFolder() &&
                    (!item.sourceIdentity || !pathHasIdentity(item.sourceProject, *item.sourceIdentity));
         };
         if (moved()) return {false, kProjectMoved, {}};

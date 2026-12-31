@@ -546,7 +546,7 @@ jobs:
             # ABIs. The native strict job builds and runs every suite once.
             cmake --build adi_daw/build --config Debug --parallel "$jobs" --target adi_tool adi_tests
             for exe in adi_tool adi_tests; do
-              lipo -verify_arch arm64 x86_64 "adi_daw/build/$exe"
+              lipo "adi_daw/build/$exe" -verify_arch arm64 x86_64
             done
           elif [ "$RUNNER_OS" = Windows ]; then
             python3 adi_daw/tools/windows_test_parts.py plan adi_daw/build "$PART"
