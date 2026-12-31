@@ -33,6 +33,7 @@
 #include <system_error>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #if defined(_WIN32)
 #include <share.h>
 #endif
@@ -123,6 +124,7 @@ public:
     std::uint64_t frames = 0;   // 0 when the format does not say
     /// Interleaved float frames; fewer than asked only at the end.
     virtual std::uint64_t read(float* out, std::uint64_t n) = 0;
+    virtual bool seek(std::uint64_t frame) = 0;
 };
 
 class FlacDecoder final : public Decoder {
@@ -150,6 +152,7 @@ public:
     }
     ~FlacDecoder() override { drflac_close(flac_); }
     std::uint64_t read(float* out, std::uint64_t n) override { return drflac_read_pcm_frames_f32(flac_, n, out); }
+    bool seek(std::uint64_t frame) override { return drflac_seek_to_pcm_frame(flac_, frame) == DRFLAC_TRUE; }
 private:
     Stream stream_;
     drflac* flac_ = nullptr;
@@ -183,6 +186,7 @@ public:
     }
     ~WavDecoder() override { if (open_) drwav_uninit(&wav_); }
     std::uint64_t read(float* out, std::uint64_t n) override { return drwav_read_pcm_frames_f32(&wav_, n, out); }
+    bool seek(std::uint64_t frame) override { return drwav_seek_to_pcm_frame(&wav_, frame) == DRWAV_TRUE; }
 private:
     Stream stream_;
     drwav wav_{};
@@ -207,6 +211,7 @@ public:
     }
     ~Mp3Decoder() override { if (open_) drmp3_uninit(&mp3_); }
     std::uint64_t read(float* out, std::uint64_t n) override { return drmp3_read_pcm_frames_f32(&mp3_, n, out); }
+    bool seek(std::uint64_t frame) override { return drmp3_seek_to_pcm_frame(&mp3_, frame) == DRMP3_TRUE; }
 private:
     Stream stream_;
     drmp3 mp3_{};
@@ -295,6 +300,12 @@ public:
             done += static_cast<std::uint64_t>(got);
         }
         return done;
+    }
+    bool seek(std::uint64_t frame) override {
+        fileIoPoint();
+        if (frame > static_cast<std::uint64_t>(std::numeric_limits<ogg_int64_t>::max()))
+            return false;
+        return ov_pcm_seek(&vf_, static_cast<ogg_int64_t>(frame)) == 0;
     }
 private:
     static std::size_t readCb(void* ptr, std::size_t size, std::size_t nmemb, void* datasource) {
@@ -455,10 +466,11 @@ PcmReadResult PcmStream::read(std::span<float> output,std::stop_token stop) {
     if(stop.stop_requested())return {PcmReadStatus::Cancelled,0};
     if(impl_->failed)return {PcmReadStatus::Failed,0};
     if(impl_->ended)return {PcmReadStatus::End,0};
+    std::uint64_t got=0;
     try {
         fileIoPoint();
         const auto requested=output.size()/channels;
-        const auto got=impl_->decoder->read(output.data(),requested);
+        got=impl_->decoder->read(output.data(),requested);
         if(got>requested || got>std::numeric_limits<std::uint64_t>::max()-impl_->produced)
             throw DecodeError(DecodeProblem::Corrupt,"PCM decoder exceeded its requested span/counter");
         if(impl_->info.frames && (impl_->produced>*impl_->info.frames || got>*impl_->info.frames-impl_->produced))
@@ -469,7 +481,11 @@ PcmReadResult PcmStream::read(std::span<float> output,std::stop_token stop) {
             impl_->ended=true;return {PcmReadStatus::End,0};
         }
         impl_->produced+=got;return {PcmReadStatus::Frames,static_cast<std::uint32_t>(got)};
-    } catch(const DecodeError& failure){impl_->problem=failure.problem();impl_->error=failure.what();}
+    } catch(const DecodeError& failure) {
+        impl_->problem=failure.problem();impl_->error=failure.what();
+        impl_->failed=true;
+        return {PcmReadStatus::Failed,0,got==0 && impl_->produced>0 && failure.problem()==DecodeProblem::Corrupt};
+    }
     catch(const std::bad_alloc&){impl_->problem.reset();impl_->error="out of memory";}
     catch(const std::exception& failure){impl_->problem=DecodeProblem::Corrupt;impl_->error=failure.what();}
     impl_->failed=true;return {PcmReadStatus::Failed,0};
@@ -494,6 +510,33 @@ PcmOpenResult openPcmStream(const fs::path& source,std::stop_token stop) {
     catch(const std::bad_alloc&){result.error="out of memory";}
     catch(const std::exception& failure){result.problem=DecodeProblem::Unreadable;result.error=failure.what();}
     return result;
+}
+
+PcmHeaderCheck checkPcmBounds(const fs::path& source,std::stop_token stop) {
+    if(onAudioThread)throw DecodeError(DecodeProblem::AudioThread,"PCM header check requires a worker");
+    cancelled(stop);
+    fileIoPoint();
+    std::error_code error;
+    if(!fs::is_regular_file(source,error))throw DecodeError(DecodeProblem::Unreadable,display(source)+": not a readable regular file");
+    const auto format=sniff(source);
+    auto decoder=openDecoder(source,format,false);
+    if(decoder->channels==0 || decoder->channels>kMaxDecodeChannels || decoder->rate==0 || decoder->rate>kMaxDecodeRate)
+        throw DecodeError(DecodeProblem::Unsupported,display(source)+": unsupported PCM rate/channel count");
+    if(decoder->frames==0)return PcmHeaderCheck::Truncated;
+    cancelled(stop);
+    std::vector<float> sample(decoder->channels);
+    if(decoder->read(sample.data(),1)==0)
+        throw DecodeError(DecodeProblem::Corrupt,display(source)+": no audio decodes");
+    if(decoder->frames==1)return PcmHeaderCheck::Valid;
+    cancelled(stop);
+    try {
+        if(!decoder->seek(decoder->frames-1) || decoder->read(sample.data(),1)==0)
+            return PcmHeaderCheck::Truncated;
+    } catch(const DecodeError& failure) {
+        if(failure.problem()==DecodeProblem::Corrupt)return PcmHeaderCheck::Truncated;
+        throw;
+    }
+    return PcmHeaderCheck::Valid;
 }
 
 SourceFormat sniff(const fs::path& p) {
@@ -739,6 +782,7 @@ fs::path DecodeCache::playable(const fs::path& source,std::stop_token stop) {
     if (!hash) throw DecodeError(DecodeProblem::Unreadable, display(source) + ": cannot be hashed");
     const auto target = fileFor(hash.hex);
 
+    std::function<void()> checkpoint;
     {
         std::lock_guard lock(mutex_);
         std::error_code ec;
@@ -757,6 +801,7 @@ fs::path DecodeCache::playable(const fs::path& source,std::stop_token stop) {
             saveIndex();
             return target;
         }
+        checkpoint = hooks_.checkpoint;
     }
 
     std::error_code ec;
@@ -768,7 +813,7 @@ fs::path DecodeCache::playable(const fs::path& source,std::stop_token stop) {
         decodeTo(source, format, partial, [&](std::uint64_t estimate) {
             std::lock_guard lock(mutex_);
             admitSpace(estimate,hash.hex);
-        },stop,hooks_.checkpoint);
+        },stop,checkpoint);
         cancelled(stop);const auto after=media::blake3File(source,stop);cancelled(stop);
         if(!after || after.hex!=hash.hex)throw DecodeError(DecodeProblem::Unreadable,"source changed during decoding");
         const auto published = media::publishFile(partial, target, {},
@@ -806,6 +851,11 @@ void DecodeCache::release(const fs::path& cached) {
     std::lock_guard lock(mutex_);
     const auto it = items_.find(display(cached.stem()));
     if (it != items_.end() && it->second.pins > 0 && cached.parent_path() == folder_) --it->second.pins;
+}
+
+std::function<void()> DecodeCache::exchangeCheckpoint(std::function<void()> next) {
+    std::lock_guard lock(mutex_);
+    return std::exchange(hooks_.checkpoint, std::move(next));
 }
 
 void DecodeCache::setLimits(DecodeCacheLimits l) {
@@ -855,7 +905,8 @@ DecodeCache& defaultDecodeCache() {
     return cache;
 }
 
-fs::path playableFile(const fs::path& source) {
+fs::path playableFile(const fs::path& source, std::stop_token stop) {
+    cancelled(stop);
     // A WAV the reader plays never touches the cache, so a session of plain
     // WAVs creates no cache folder at all.
     if (!onAudioThread && sniff(source) == SourceFormat::Riff) {
@@ -866,7 +917,7 @@ fs::path playableFile(const fs::path& source) {
             // refused: the cache decodes it
         }
     }
-    return defaultDecodeCache().playable(source);
+    return defaultDecodeCache().playable(source, stop);
 }
 
 }  // namespace adi::audio

@@ -364,7 +364,7 @@ void DevicePanelView::presentBuiltinCard() {
         const SafePointer<DevicePanelView> safe(this);
         endBuiltinGraph(true);
         if (!safe) return;
-        endFunctionParameter();
+        cancelHeldControls();
         if (!safe) return;
         builtinCard_.reset();
         for (auto &control : controls) control->setCardControl(nullptr);
@@ -388,7 +388,7 @@ bool DevicePanelView::setBuiltinCardOpened(bool requested) {
     const SafePointer<DevicePanelView> safe(this);
     endBuiltinGraph(true);
     if (!safe || !builtinCard_) return false;
-    endFunctionParameter();
+    cancelHeldControls();
     if (!safe || !builtinCard_) return false;
     builtinCard_->opened = requested;
     builtinCard_->expand.setButtonText(cardString(requested ? "\xe2\x86\x99" : "\xe2\x86\x97"));
@@ -870,15 +870,17 @@ void DevicePanelView::releaseBuiltinGraph(juce::Point<float> point) {
     }
     endBuiltinGraph();
 }
-void DevicePanelView::endBuiltinGraph(bool cancel) {
-    if (!builtinCard_ || !builtinCard_->drag) return;
+bool DevicePanelView::endBuiltinGraph(bool cancel) {
+    if (!builtinCard_ || !builtinCard_->drag) return false;
     auto drag = std::move(*builtinCard_->drag);
     builtinCard_->drag.reset();
     if (drag.pair) {
         strip.editPairExpected(drag.target, *drag.pair,
             cancel ? engine::ParameterPairEvent::Cancel : engine::ParameterPairEvent::End, drag.owner);
     } else {
-        strip.editExpected(drag.target, drag.single, engine::ParamEventKind::End, drag.last);
+        strip.editExpected(drag.target, drag.single,
+                           cancel ? engine::ParamEventKind::Cancel : engine::ParamEventKind::End, drag.last);
     }
+    return true;
 }
 } // namespace adi::ui

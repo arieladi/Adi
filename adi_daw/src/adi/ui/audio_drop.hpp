@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -46,20 +47,27 @@ namespace audio_drop_detail {
 // (DF-E16), so a deleted clip or track whose remark stays is never given again.
 inline std::int64_t pastRemarks(const engine::Snapshot &snapshot, std::string_view kind, std::int64_t id) noexcept {
     for (const auto &r : snapshot.remarks)
-        if (r && r->targetKind == kind)
+        if (r && r->targetKind == kind) {
+            if (r->targetId == std::numeric_limits<std::int64_t>::max()) return 0;
             id = std::max(id, r->targetId + 1);
+        }
     return id;
 }
-// Every row's clips, the takes too (DF-E35): ids are the project's, so a take's is never given again.
+inline std::int64_t afterClipId(std::int64_t used) noexcept {
+    return used == std::numeric_limits<std::int64_t>::max() ? 0 : used + 1;
+}
+// Stored snapshots include Session slots. Also honor takes and clips
+// added to a working snapshot before the next store refresh.
 inline std::int64_t newClipId(const engine::Snapshot &snapshot) noexcept {
-    std::int64_t id = 1;
+    auto highest = snapshot.maxClipId;
     for (const auto &t : snapshot.tracks)
         if (t)
             for (const auto *row : {&t->clips, &t->takeClips})
                 for (const auto &c : *row)
                     if (c)
-                        id = std::max(id, c->id + 1);
-    return pastRemarks(snapshot, "clip", id);
+                        highest = std::max(highest, c->id);
+    const auto id = afterClipId(highest);
+    return id == 0 ? 0 : pastRemarks(snapshot, "clip", id);
 }
 inline std::int64_t newTrackId(const engine::Snapshot &snapshot) noexcept {
     std::int64_t id = 1;
@@ -146,6 +154,11 @@ inline AudioDropEdit dropAudio(const engine::Snapshot &snapshot, std::int64_t tr
     auto clip = audio_drop_detail::newClipId(snapshot);
     std::int64_t at = pos;
     for (std::size_t i = 0; i < files.size(); ++i) {
+        if (clip == 0) {
+            edit = {};
+            edit.refusal = "No more clip IDs are available.";
+            return edit;
+        }
         const auto &f = files[i];
         const auto on = separate && i > 0 ? newTrack() : track;
         const auto start = separate ? pos : at;
@@ -178,7 +191,8 @@ inline AudioDropEdit dropAudio(const engine::Snapshot &snapshot, std::int64_t tr
             edit.select = on;
             edit.clip = clip;
         }
-        edit.lastClip = clip++;
+        edit.lastClip = clip;
+        clip = audio_drop_detail::afterClipId(clip);
         at = start + length;
         if (on == track)
             edit.endOnTarget = at;

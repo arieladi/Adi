@@ -102,6 +102,32 @@ inline const engine::SendRoute *findSend(const SnapshotSends &sends, std::int64_
             found = s.get();
     return found;
 }
+// The relative gesture expects routing row IDs, while the selection
+// contains track IDs. Match by Return identity, including nested groups.
+template <class HasMixer>
+std::vector<std::int64_t> selectedSendRows(const engine::Snapshot &snapshot, std::int64_t driver,
+                                           const std::vector<std::int64_t> &picked, HasMixer hasMixer) {
+    const auto clicked = std::find_if(snapshot.sends.begin(), snapshot.sends.end(),
+                                      [driver](const auto &send) { return send && send->id == driver; });
+    if (clicked == snapshot.sends.end() || picked.size() < 2 ||
+        std::find(picked.begin(), picked.end(), (*clicked)->sourceId) == picked.end())
+        return {};
+    const auto destination = (*clicked)->destinationId;
+    std::vector<std::int64_t> result{driver}, visible;
+    for (const auto id : picked) {
+        if (id == (*clicked)->sourceId)
+            continue;
+        const auto *peer = snapshot.findTrack(id);
+        if (!peer || !hasSends(*peer) || !hasMixer(*peer))
+            continue;
+        returnsFor(snapshot.tracks, id, visible);
+        if (std::find(visible.begin(), visible.end(), destination) == visible.end())
+            continue;
+        if (const auto *route = findSend(snapshot.sends, id, destination); route && route->enabled)
+            result.push_back(route->id);
+    }
+    return result;
+}
 // What a knob shows: its row's level, or fully down without one.
 inline double sendLevel(const engine::SendRoute *s) noexcept { return s != nullptr ? s->gainDb : kSendSilenceDb; }
 // Whether a knob is on: a track's unless its row is switched off; a return's only once Enable

@@ -178,7 +178,7 @@ bool fadeApply(OpContext& context,const Payload& payload,std::string& error) {
             SQLite::Statement update(context.db,std::string("UPDATE clips SET ")+tickColumns[side]+"=?,"+curveColumns[side]+"=? WHERE id=?");
             update.bind(1,ticks);update.bind(2,curve);update.bind(3,clip.id);update.exec();
             const bool changesDomain=edit.contains("ticks") || edit.contains("startTicks") || source!=edit.end();
-            if(!restoring && (!hasShape || changesDomain)) {
+            if(!restoring && changesDomain) {
                 const std::string prefix=side==0?"in":"out";
                 SQLite::Statement reset(context.db,"UPDATE clip_playback_details SET "+prefix+"_begin_ns=NULL,"+prefix+"_end_ns=NULL WHERE clip_id=?");
                 reset.bind(1,clip.id);reset.exec();

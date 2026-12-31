@@ -73,6 +73,10 @@ public:
     [[nodiscard]] std::optional<bool> playingEnabled() const noexcept;
     /// Last normalized value accepted by the graph's event list for this lane.
     [[nodiscard]] std::optional<double> playingValue(std::int64_t laneId) const noexcept;
+    /// True when this binding actively drives `laneId` (not overridden or writing).
+    [[nodiscard]] bool hasLane(std::int64_t laneId) const noexcept {
+        return playingValues_.contains(laneId);
+    }
 
     void emit(EventList& out, std::int32_t frames) noexcept override;
     void emitAtInput(EventList& out, std::int32_t frames, std::int32_t arrival) noexcept override;

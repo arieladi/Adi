@@ -670,11 +670,11 @@ UpdateResult evaluate(const std::shared_ptr<Entry>& entry, const Input& input) {
                 expectedStamp->front() = changes;
             }
             if (scopedFader)
-                capture = entry->presentation->captureVerified(*domain->store, base, entry->owner, entry->spec.strategy,
-                    prepared.value.requests, *verifiedImage);
+                capture = entry->presentation->captureVerifiedWithClaims(*domain->store, base, entry->owner, entry->spec.strategy,
+                    prepared.value.requests, *verifiedImage, entry->claims);
             else
-                capture = entry->presentation->capture(*domain->store, base, entry->owner, entry->spec.strategy,
-                    prepared.value.requests);
+                capture = entry->presentation->captureWithClaims(*domain->store, base, entry->owner, entry->spec.strategy,
+                    prepared.value.requests, entry->claims);
             scratch.rollback();
         }
         if (sqlite3_get_autocommit(domain->store->db().getHandle()) == 0)
