@@ -36449,10 +36449,11 @@ void clipWarpSwitchWithOnsets(AppCommands &commands, const std::filesystem::path
         const auto original = markers();
         waveforms.peaks(*panel.node()->audio);
         waveforms.transients(*panel.node()->audio);
-        for (int i = 0; i < 1000 && !waveforms.idle(); ++i)
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        check(original.size() == 2 && waveforms.transients(*panel.node()->audio),
-              "the warped clip has only its two fixed anchors and a cached onset map");
+        const bool cached = test::waitForEvent("waveform peaks and transients",
+                                               [&] { return waveforms.idle(); });
+        check(cached && original.size() == 2 && waveforms.peaks(*panel.node()->audio) &&
+                  waveforms.transients(*panel.node()->audio),
+              "the warped clip has only its two fixed anchors and cached peaks and onsets");
         panel.sample.time.grid.fixed = true;
         {
             // Since 1.30 every new song stores a beat origin and Warp settings:
