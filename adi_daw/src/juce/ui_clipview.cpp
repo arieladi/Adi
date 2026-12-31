@@ -5277,22 +5277,21 @@ class ClipViewPanel::FieldSlider final : public ValueSlider {
         onValueChange = [this] {
             if (!owner_.details() || owner_.clip() != clipAtPress_ || owner_.pressed_ != field_)
                 return;
-            owner_.dragAmount_ = getValue();
-            owner_.dragSteps_ = static_cast<int>(owner_.dragAmount_);
-            owner_.dragged_ = true;
-            if (field_ == Field::Gain)
-                owner_.draggedGainText_ = clipGainText(owner_.draggedGain());
-            owner_.repaint();
+            owner_.previewFieldDrag(getValue());
         };
         onDragEnd = [this] {
             if (isDiscreteEdit() || owner_.pressed_ != field_)
                 return;
-            const double delta = isCancellingDrag() ? 0. : owner_.dragAmount_;
+            const auto shared = owner_.sharedDragValue_;
+            const double delta = owner_.dragAmount_;
             owner_.cancelFieldDrag();
-            if (delta != 0. && owner_.details() && owner_.clip() == clipAtPress_ && owner_.fieldEnabled(field_)) {
-                const bool precise = takesFractions();
-                if (precise || std::abs(delta) >= 1.)
-                    owner_.adjustField(field_, part_, precise ? delta : static_cast<int>(delta));
+            if (!isCancellingDrag() && owner_.details() && owner_.clip() == clipAtPress_ && owner_.fieldEnabled(field_)) {
+                if (shared && field_ == Field::Gain)
+                    owner_.setGain(*shared);
+                else if (shared)
+                    owner_.setPitch(field_, static_cast<int>(*shared), false, true);
+                else if (delta != 0. && (takesFractions() || std::abs(delta) >= 1.))
+                    owner_.adjustField(field_, part_, takesFractions() ? delta : static_cast<int>(delta));
             }
             owner_.repaint();
         };
@@ -5476,6 +5475,7 @@ void ClipViewPanel::layoutValueFields() {
         }
 }
 void ClipViewPanel::cancelFieldDrag() {
+    sharedDragValue_.reset();
     pressed_ = Field::None;
     dragged_ = false;
     dragSteps_ = 0;
@@ -6133,6 +6133,7 @@ void ClipViewPanel::read(const SnapshotReader &reader) {
     node_ = nullptr;
     problem_.clear();
     others_.clear();
+    mixed_ = false;
     if (clip_ == 0)
         return;
     auto result = engine::readClipDetails(root.editStore(), clip_);
@@ -6162,17 +6163,17 @@ void ClipViewPanel::read(const SnapshotReader &reader) {
         meter_.denominator = song.denominator;
     }
     clipMeters_.assign(1, meter_);
-    // Audio clips share the common controls. The Note Editor layers up to eight MIDI clips.
+    // The eight-layer limit belongs to the Note Editor. A mixed selection
+    // shows the common properties of every clip, without either editor.
     for (const auto id : shown_) {
-        if (midi() && others_.size() + 1 >= kMaxClips)
-            break;
         if (id == clip_)
             continue;
-        auto other = engine::readClipDetails(root.editStore(), id, midi());
-        if (!other.clip || other.clip->kind != details_->kind || !other.clip->notesProblem.empty())
+        auto other = engine::readClipDetails(root.editStore(), id, midi() && others_.size() + 1 < kMaxClips);
+        if (!other.clip || !other.clip->notesProblem.empty())
             continue;
+        mixed_ = mixed_ || other.clip->kind != details_->kind;
         ClipLayer layer{std::move(*other.clip), look::trackColour(0)};
-        if (audio())
+        if (layer.details.kind == "audio")
             if (const auto *track = reader.findTrack(layer.details.trackId))
                 for (const auto &clip : track->clips)
                     if (clip->id == id && clip->audio) {
@@ -6183,6 +6184,8 @@ void ClipViewPanel::read(const SnapshotReader &reader) {
                     }
         others_.push_back(std::move(layer));
     }
+    if (midi() && others_.size() >= kMaxClips)
+        others_.erase(others_.begin() + (kMaxClips - 1), others_.end());
     if (audio()) {
         const bool sameGain = std::all_of(others_.begin(), others_.end(), [this](const ClipLayer &layer) {
             return std::abs(layer.details.gainDb - details_->gainDb) < 1e-6;
@@ -6228,7 +6231,7 @@ juce::Rectangle<int> ClipViewPanel::highlightBox() const noexcept {
     return fold.isEmpty() ? fold : fold.withX(fold.getRight() + kScaleHeaderGap).withWidth(highlightWidth());
 }
 juce::Rectangle<int> ClipViewPanel::scaleRow() const noexcept {
-    if (panelsFolded_ || (!midi() && !audio()))
+    if (panelsFolded_ || !details_)
         return {};
     const auto main = mainArea().reduced(6, 5);
     return main.withY(main.getY() + (audio() && getHeight() < 180 ? 33 : 37)).withHeight(16);
@@ -6243,7 +6246,7 @@ juce::Rectangle<int> ClipViewPanel::scaleNameBox() const noexcept {
     return scaleRow().withTrimmedLeft(kScaleModeWidth + kScaleRootWidth + 2 * kScaleControlGap);
 }
 bool ClipViewPanel::toggleScaleMode() {
-    if (!midi() && !audio())
+    if (!details_)
         return false;
     // Every shown clip retains its own settings when the mode changes.
     const bool on = !details_->scale.local;
@@ -6290,7 +6293,7 @@ void ClipViewPanel::filesDropped(const juce::StringArray &files, int, int) {
 void ClipViewPanel::refreshGrooveChooser() {
     grooveIds_.clear();
     grooveChooser_.clear(juce::dontSendNotification);
-    if (!details_ || details_->aliasOf || !(midi() || (node_ && node_->audio && node_->audio->warpEnabled))) return;
+    if (!details_ || mixed_ || details_->aliasOf || !(midi() || (node_ && node_->audio && node_->audio->warpEnabled))) return;
     try {
         const auto pool = groove::read(root.editStore().db());
         if (!pool.available) return;
@@ -6555,7 +6558,7 @@ ClipViewPanel::Readings ClipViewPanel::readings() const {
     }
     const auto count = juce::String(static_cast<juce::int64>(others_.size() + 1));
     // The title gives the number of clips in a group (manual 8.1.1.2).
-    out.title = !others_.empty() ? count + (audio() ? " Audio Clips" : " MIDI Clips")
+    out.title = !others_.empty() ? count + (mixed_ ? " Clips" : audio() ? " Audio Clips" : " MIDI Clips")
                 : !d.name.empty() ? juce::String(d.name)
                                   : juce::String(juce::CharPointer_UTF8(trackName_.data()), juce::CharPointer_UTF8(trackName_.data() + trackName_.size()));
     if (audio()) {
@@ -7303,7 +7306,7 @@ juce::Rectangle<int> ClipViewPanel::loopBox() const noexcept {
 }
 juce::Rectangle<int> ClipViewPanel::warpBox() const noexcept {
     const auto header = headerArea();
-    if (!node_ || !node_->audio || header.getWidth() < 198)
+    if (!audio() || !node_ || !node_->audio || header.getWidth() < 198)
         return {};
     return {header.getX() + 72, header.getY() + 2, 52, 13};
 }
@@ -7487,8 +7490,10 @@ std::int64_t ClipViewPanel::fieldTicks(Field field) const noexcept {
     }
 }
 bool ClipViewPanel::loopAvailable() const noexcept {
-    return midi() || (node_ && node_->audio && node_->audio->warpEnabled &&
-                      std::all_of(others_.begin(), others_.end(), [](const ClipLayer &layer) { return layer.warped; }));
+    return details_ && (details_->kind == "midi" || (node_ && node_->audio && node_->audio->warpEnabled)) &&
+           std::all_of(others_.begin(), others_.end(), [](const ClipLayer &layer) {
+               return layer.details.kind == "midi" || layer.warped;
+           });
 }
 bool ClipViewPanel::fieldEnabled(Field field) const noexcept {
     if (field == Field::WarpValue || field == Field::WarpFlux)
@@ -7531,35 +7536,68 @@ bool ClipViewPanel::commit(TrackEdit edit) {
     reread();
     return true;
 }
+const engine::ClipNode *ClipViewPanel::nodeForEdit(const engine::ClipDetails &clip) const {
+    if (clip.id == clip_)
+        return node_;
+    if (const auto *track = root.reader().findTrack(clip.trackId))
+        for (const auto &candidate : track->clips)
+            if (candidate && candidate->id == clip.id)
+                return candidate.get();
+    return nullptr;
+}
 bool ClipViewPanel::setField(Field field, std::int64_t ticks) {
-    if (!details_ || !fieldEnabled(field))
+    return editTimeField(field, ticks);
+}
+bool ClipViewPanel::editTimeField(Field field, std::optional<std::int64_t> value) {
+    if (!details_ || !fieldEnabled(field) ||
+        (field != Field::Start && field != Field::End && field != Field::Position && field != Field::Length))
         return false;
-    const auto &d = *details_;
-    if (unwarpedTimeField(field)) {
+    const bool playing = root.playing();
+    const auto at = playing ? root.timelineTick() : root.arrangement.geometry.selection.insert;
+    const auto *tempo = root.reader().tempo();
+    return commitForAll([&](const engine::ClipDetails &clip) {
+        const auto *item = clip.kind == "audio" ? nodeForEdit(clip) : nullptr;
+        auto window = ClipWindow::of(clip);
+        if (item)
+            window.pos = item->posTicks;
+        auto ticks = value.value_or(window.toSource(at));
+        if (!value && audio() && !playing && sample.insert())
+            ticks = *sample.insert();
+        if (field == Field::Position)
+            return setClipLoop(clip, ticks, loopLengthOf(clip), value ? std::nullopt : std::optional<bool>{true});
+        if (field == Field::Length) {
+            if (value)
+                return setClipLoop(clip, clip.loopStartTicks, ticks);
+            const auto start = clip.loopEnabled ? clip.loopStartTicks : ticks - loopLengthOf(clip);
+            auto edit = setClipLoop(clip, start, ticks - start, true);
+            if (!edit.ops.empty())
+                edit.ops.front().label = "Set Loop Length";
+            return edit;
+        }
         const bool start = field == Field::Start;
-        const auto pin = start ? node_->contentOffsetNs : node_->sourceEndNs;
-        const auto current = pin ? sample.sourceSecondsToTicks(static_cast<double>(*pin) * 1e-9) : fieldTicks(field);
-        if (ticks == current)
-            return true;
-        // The marker op validates against the other marker's physical pin. The
-        // stored ticks can still reflect the tempo from when the pin was set.
+        if (!item || !item->audio || item->audio->warpEnabled)
+            return start ? setClipStart(clip, ticks) : setClipEnd(clip, ticks);
+
+        // Physical pins can predate a tempo change. Convert at each clip's
+        // own origin and leave validation against the opposite pin to the op.
+        const auto toTicks = [&](double seconds) {
+            return tempo ? tempo->secondsToTicks(tempo->ticksToSeconds(window.pos) + seconds) - window.pos
+                         : static_cast<std::int64_t>(std::llround(seconds * (2. * textproj::kPPQ)));
+        };
+        if (value && unwarpedTimeField(field) && item != node_)
+            ticks = toTicks(sample.sourceTicksToSeconds(*value));
+        if (!value && item->contentOffsetNs && (playing || !audio() || !sample.insert()) && tempo)
+            ticks = toTicks(static_cast<double>(*item->contentOffsetNs) * 1e-9 +
+                            (tempo->ticksToSeconds(at) - tempo->ticksToSeconds(window.pos)));
+        const auto pin = start ? item->contentOffsetNs : item->sourceEndNs;
+        const auto current = pin ? toTicks(static_cast<double>(*pin) * 1e-9)
+                                 : start ? clip.startMarkerTicks : endMarkerOf(clip);
         TrackEdit edit;
-        edit.ops.push_back(track_edits_detail::op(start ? "clip.setStartMarker" : "clip.setEndMarker",
-                                                  {{"id", d.id}, {"ticks", ticks}}, start ? "Set Clip Start" : "Set Clip End"));
-        return commit(std::move(edit));
-    }
-    switch (field) {
-    case Field::Start:
-        return commit(setClipStart(d, ticks));
-    case Field::End:
-        return commit(setClipEnd(d, ticks));
-    case Field::Position:
-        return commit(setClipLoop(d, ticks, loopLengthOf(d)));
-    case Field::Length:
-        return commit(setClipLoop(d, d.loopStartTicks, ticks));
-    default:
-        return false;
-    }
+        if (ticks != current)
+            edit.ops.push_back(track_edits_detail::op(start ? "clip.setStartMarker" : "clip.setEndMarker",
+                                                      {{"id", clip.id}, {"ticks", ticks}}, start ? "Set Clip Start" : "Set Clip End"));
+        return edit;
+    });
 }
 namespace {
 int clipPitchCents(const engine::ClipDetails &clip) noexcept {
@@ -7572,6 +7610,27 @@ int clipPitchPart(const engine::ClipDetails &clip, ClipViewPanel::Field field, i
     return field == ClipViewPanel::Field::Pitch ? semis : cents - semis * 100;
 }
 } // namespace
+void ClipViewPanel::previewFieldDrag(double amount) {
+    const int steps = static_cast<int>(amount);
+    if (!others_.empty() && (pressed_ == Field::Gain || pressed_ == Field::Pitch || pressed_ == Field::Detune)) {
+        const bool gain = pressed_ == Field::Gain;
+        const double limit = gain ? kClipGainLimitDb : kPitchLimitCents;
+        const int unit = pressed_ == Field::Pitch ? 100 : 1;
+        // After a limit the selection follows every subsequent motion together,
+        // including motion back past the point where the drag started.
+        const double next = sharedDragValue_
+                                ? *sharedDragValue_ + (gain ? amount - dragAmount_ : (steps - dragSteps_) * unit)
+                                : gain ? details_->gainDb + amount : clipPitchCents(*details_) + steps * unit;
+        if (sharedDragValue_ || std::abs(next) >= limit)
+            sharedDragValue_ = std::clamp(next, -limit, limit);
+    }
+    dragged_ = true;
+    dragAmount_ = amount;
+    dragSteps_ = steps;
+    if (pressed_ == Field::Gain)
+        draggedGainText_ = clipGainText(draggedGain());
+    repaint();
+}
 bool ClipViewPanel::setGain(double db, bool relative) {
     if (!audio())
         return false;
@@ -7589,18 +7648,21 @@ int ClipViewPanel::pitchPart(Field field, bool preview) const noexcept {
                           ? std::clamp(dragSteps_, -kPitchLimitCents, kPitchLimitCents) *
                                 (pressed_ == Field::Pitch ? 100 : 1)
                           : 0;
+    if (preview && sharedDragValue_ && (pressed_ == Field::Pitch || pressed_ == Field::Detune))
+        return clipPitchPart(*details_, field, static_cast<int>(*sharedDragValue_) - clipPitchCents(*details_));
     return clipPitchPart(*details_, field, delta);
 }
-bool ClipViewPanel::setPitch(Field field, int value, bool relative) {
+bool ClipViewPanel::setPitch(Field field, int value, bool relative, bool absoluteCents) {
     if (!fieldEnabled(field))
         return false;
     const int fieldValue = std::clamp(value, -kPitchLimitCents, kPitchLimitCents);
     repaint();
-    return commitForAll([field, fieldValue, relative](const engine::ClipDetails &clip) {
+    return commitForAll([field, fieldValue, relative, absoluteCents](const engine::ClipDetails &clip) {
         const int current = clipPitchCents(clip);
         const int semis = (current + (current < 0 ? -50 : 50)) / 100;
         const int cents = current - semis * 100;
-        const int next = relative ? current + fieldValue * (field == Field::Pitch ? 100 : 1)
+        const int next = absoluteCents ? fieldValue
+                       : relative ? current + fieldValue * (field == Field::Pitch ? 100 : 1)
                                   : field == Field::Pitch ? fieldValue * 100 + cents : semis * 100 + fieldValue;
         const double pitch = std::clamp(next, -kPitchLimitCents, kPitchLimitCents) / 100.;
         TrackEdit edit;
@@ -7611,7 +7673,7 @@ bool ClipViewPanel::setPitch(Field field, int value, bool relative) {
     });
 }
 double ClipViewPanel::draggedGain() const noexcept {
-    return std::clamp(details_->gainDb + dragAmount_, -kClipGainLimitDb, kClipGainLimitDb);
+    return sharedDragValue_.value_or(std::clamp(details_->gainDb + dragAmount_, -kClipGainLimitDb, kClipGainLimitDb));
 }
 bool ClipViewPanel::typeField(Field field, const juce::String &typed) {
     if (!details_)
@@ -7722,7 +7784,7 @@ bool ClipViewPanel::typeField(Field field, const juce::String &typed) {
             root.say("Type a source time in minutes, seconds and milliseconds: 0:01.250.");
             return false;
         }
-        if (*milliseconds == fieldMilliseconds(field))
+        if (others_.empty() && *milliseconds == fieldMilliseconds(field))
             return true;
         return setField(field, sample.sourceSecondsToTicks(static_cast<double>(*milliseconds) * .001));
     }
@@ -7739,21 +7801,8 @@ bool ClipViewPanel::typeField(Field field, const juce::String &typed) {
     return setField(field, *tick - grid.padding);
 }
 bool ClipViewPanel::setFieldHere(Field field) {
-    // Live's Set buttons take the playhead while the song plays (manual 8.2.1); stopped, ADI takes
-    // the arrangement's insert marker. In the clip's own time. On the loop they also switch it on:
-    // Set Position moves the loop's start there; Set Length moves its end there, or, when the loop
-    // was off, keeps its length.
-    if (!details_ || !fieldEnabled(field))
-        return false;
-    const auto &d = *details_;
-    const auto at = root.playing() ? root.timelineTick() : root.arrangement.geometry.selection.insert;
-    const auto here = audio() ? (!root.playing() && sample.insert() ? *sample.insert() : sample.sourceTick(at))
-                              : ClipWindow::of(d).toSource(at);
-    if (field == Field::Position)
-        return commit(setClipLoop(d, here, loopLengthOf(d), true));
-    if (field == Field::Length)
-        return commit(setClipLoop(d, d.loopStartTicks, d.loopEnabled ? here - d.loopStartTicks : loopLengthOf(d), true));
-    return setField(field, here);
+    // Set uses each clip's source time at the same playhead (manual 8.2.1).
+    return editTimeField(field, std::nullopt);
 }
 std::vector<std::int64_t> ClipViewPanel::shownClips() const {
     std::vector<std::int64_t> ids;
@@ -7794,7 +7843,7 @@ juce::PopupMenu ClipViewPanel::titleMenu() const {
         colours.addItem(std::move(item));
     }
     menu.addSubMenu("Color", colours);
-    if (node_ && node_->audio && root.saveSampleDefaults) {
+    if (audio() && node_ && node_->audio && root.saveSampleDefaults) {
         menu.addSeparator();
         menu.addItem(kSaveSampleDefaults, "Save Default Clip");
     }
@@ -7820,7 +7869,7 @@ bool ClipViewPanel::chooseTitleItem(int item) {
         foldPanels(!panelsFolded_);
         return true;
     }
-    if (item == kSaveSampleDefaults && node_ && node_->audio && root.saveSampleDefaults) {
+    if (item == kSaveSampleDefaults && audio() && node_ && node_->audio && root.saveSampleDefaults) {
         std::string why;
         const bool saved = root.saveSampleDefaults(node_->id, why);
         root.say(saved ? "Saved default clip settings for this sample." : std::move(why));
@@ -7846,16 +7895,56 @@ bool ClipViewPanel::toggleWarp() {
     return node_ && node_->audio && setWarp(!node_->audio->warpEnabled);
 }
 bool ClipViewPanel::setWarp(bool enabled, std::optional<double> sourceBpm) {
-    if (!node_ || !node_->audio)
+    if (!audio() || !node_ || !node_->audio)
         return false;
     clip_edit::WarpOptions options;
     options.enabled = enabled;
     options.analysis.sourceBpm = sourceBpm;
     options.shortSamplePolicy = library::sampleWarpPolicyFromSettings(root.commandSettings().stored());
-    options.mode = audio::parseWarpMode(node_->audio->warpMode).value_or(audio::WarpMode::Beats);
-    if (const auto snapshot = root.current(); snapshot && snapshot->tempo)
-        options.analysis.tempoHint = snapshot->tempo->bpmAt(node_->posTicks);
-    return root.commitEdit(clip_edit::prepareSetWarp(root.editStore(), node_->id, options, root.editRate()));
+    const auto snapshot = root.current();
+    clip_edit::PreparedEdit batch;
+    std::vector<decltype(batch.options.beforeCommit)> checks;
+    const auto prepare = [&](const engine::ClipDetails &clip) {
+        const auto *item = nodeForEdit(clip);
+        if (!item || !item->audio)
+            return false;
+        if (item->audio->warpEnabled == enabled && !sourceBpm)
+            return true;
+        options.mode = audio::parseWarpMode(item->audio->warpMode).value_or(audio::WarpMode::Beats);
+        if (snapshot && snapshot->tempo)
+            options.analysis.tempoHint = snapshot->tempo->bpmAt(item->posTicks);
+        auto part = clip_edit::prepareSetWarp(root.editStore(), clip.id, options, root.editRate());
+        if (!part.ok) {
+            root.say(std::move(part.error));
+            return false;
+        }
+        if (part.options.beforeCommit)
+            checks.push_back(std::move(part.options.beforeCommit));
+        if (!batch.ok) {
+            batch = std::move(part);
+        } else {
+            if (batch.sourceFile != part.sourceFile || batch.options.expectHead != part.options.expectHead)
+                return false;
+            for (auto &request : part.requests)
+                batch.requests.push_back(std::move(request));
+        }
+        return true;
+    };
+    if (!prepare(*details_))
+        return false;
+    for (const auto &layer : others_)
+        if (!prepare(layer.details))
+            return false;
+    if (!batch.ok)
+        return true;
+    // Recheck every source inside the same transaction, even for Warp off.
+    batch.options.beforeCommit = [checks = std::move(checks)](auto &db, auto txn, auto &error) {
+        for (const auto &verify : checks)
+            if (!verify(db, txn, error))
+                return false;
+        return true;
+    };
+    return root.commitEdit(std::move(batch));
 }
 juce::String ClipViewPanel::fieldText(Field field) {
     if (const auto control = warpControl(field))
@@ -7882,9 +7971,13 @@ juce::String ClipViewPanel::fieldText(Field field) {
     case Field::Stretch:
         return "100";
     case Field::Gain:
+        if (sharedDragValue_ && pressed_ == field)
+            return juce::String(*sharedDragValue_, 2);
         return gainText_ == "*" ? gainText_ : juce::String(details_->gainDb, 2);
     case Field::Pitch:
     case Field::Detune:
+        if (sharedDragValue_ && (pressed_ == Field::Pitch || pressed_ == Field::Detune))
+            return juce::String(pitchPart(field, true));
         if (std::any_of(others_.begin(), others_.end(), [&](const ClipLayer &layer) {
                 return clipPitchPart(layer.details, field) != pitchPart(field);
             }))
@@ -8467,7 +8560,7 @@ void ClipViewPanel::paint(juce::Graphics &g) {
     }
     const auto &d = *details_;
     const auto r = readings();
-    const bool audioGroup = audio() && !others_.empty();
+    const bool audioGroup = mixed_ || (audio() && !others_.empty());
     g.setColour(audioGroup ? look::field : d.muted ? look::mutedClip : colour_);
     g.fillRect(title);
     const auto dot = activatorArea().toFloat();
@@ -8548,10 +8641,11 @@ void ClipViewPanel::paint(juce::Graphics &g) {
     if (const auto gain = fieldBox(Field::Gain); !gain.isEmpty()) {
         const bool dragging = pressed_ == Field::Gain && dragged_;
         const double delta = dragging ? dragAmount_ : 0.;
-        double lowDb = std::clamp(d.gainDb + delta, -kClipGainLimitDb, kClipGainLimitDb);
+        double lowDb = dragging ? draggedGain() : d.gainDb;
         double highDb = lowDb;
         for (const auto &layer : others_) {
-            const double moved = std::clamp(layer.details.gainDb + delta, -kClipGainLimitDb, kClipGainLimitDb);
+            const double moved = dragging && sharedDragValue_ ? lowDb
+                : std::clamp(layer.details.gainDb + delta, -kClipGainLimitDb, kClipGainLimitDb);
             lowDb = std::min(lowDb, moved);
             highDb = std::max(highDb, moved);
         }
@@ -8575,6 +8669,8 @@ void ClipViewPanel::paint(juce::Graphics &g) {
                                   ? std::clamp(dragSteps_, -kPitchLimitCents, kPitchLimitCents) *
                                         (pressed_ == Field::Pitch ? 100 : 1)
                                   : 0;
+            if (sharedDragValue_ && (pressed_ == Field::Pitch || pressed_ == Field::Detune))
+                return juce::String(pitchPart(which, true)) + unit;
             const int primary = clipPitchPart(d, which, delta);
             const bool same = std::all_of(others_.begin(), others_.end(), [&](const ClipLayer &layer) {
                 return clipPitchPart(layer.details, which, delta) == primary;
@@ -8612,7 +8708,7 @@ void ClipViewPanel::paint(juce::Graphics &g) {
         labels_.push_back(scaleName);
     }
 
-    if (d.midiProgram && !panelsFolded_) {
+    if (midi() && d.midiProgram && !panelsFolded_) {
         constexpr std::array names{"Bank", "Sub-Bank", "Program"};
         for (int index = 0; index < 3; ++index) {
             const auto box = programBox(index);

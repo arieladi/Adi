@@ -607,7 +607,7 @@ class ClipViewPanel final : public juce::Component,
     static constexpr int kEdgePull = 24;
     Panels arrangement() const noexcept { return arrangement_; }
     void arrange(Panels);
-    int programHeight() const noexcept { return details_ && details_->midiProgram ? 37 : 0; }
+    int programHeight() const noexcept { return midi() && details_->midiProgram ? 37 : 0; }
     bool panelsVertical() const noexcept {
         return midi() && !panelsFolded_ &&
                (arrangement_ == Panels::Vertical || (arrangement_ == Panels::Automatic && getHeight() >= kStackedHeight + programHeight()));
@@ -859,8 +859,8 @@ class ClipViewPanel final : public juce::Component,
     const engine::ClipDetails *details() const noexcept;
     // Why the clip, or its notes, cannot be shown; empty when they can.
     const std::string &problem() const noexcept { return problem_; }
-    bool midi() const noexcept { return details_ && details_->kind == "midi"; }
-    bool audio() const noexcept { return details_ && details_->kind == "audio"; }
+    bool midi() const noexcept { return details_ && !mixed_ && details_->kind == "midi"; }
+    bool audio() const noexcept { return details_ && !mixed_ && details_->kind == "audio"; }
     // Multi-clip editing (manual 10.8): the other selected MIDI clips, up to eight in all, drawn in
     // the same editor, each in its own colour. Editing applies to the clip being edited; `activate`
     // makes another of them that clip. Focus (N, and the header's switch) greys the others.
@@ -961,7 +961,8 @@ class ClipViewPanel final : public juce::Component,
     void editSample();
     bool setGain(double db, bool relative = false);
     int pitchPart(Field, bool preview = false) const noexcept;
-    bool setPitch(Field, int, bool relative);
+    bool setPitch(Field, int, bool relative, bool absoluteCents = false);
+    void previewFieldDrag(double amount);
     bool setWarp(bool enabled, std::optional<double> sourceBpm = {});
     double draggedGain() const noexcept;
     std::int64_t fieldTicks(Field) const noexcept;
@@ -1001,6 +1002,8 @@ class ClipViewPanel final : public juce::Component,
     // scale apply to all the selected clips): `build` makes it for one clip; one batch, one undo
     // step. The edited clip's refusal refuses it; another clip that cannot take it is passed over.
     bool commitForAll(const std::function<TrackEdit(const engine::ClipDetails &)> &build);
+    bool editTimeField(Field, std::optional<std::int64_t> value);
+    const engine::ClipNode *nodeForEdit(const engine::ClipDetails &) const;
     bool filtersShown_ = false;
     NoteFilter filter_ = NoteFilter::Pitch;
     // How many number fields the chosen filter has, and their names.
@@ -1017,6 +1020,7 @@ class ClipViewPanel final : public juce::Component,
     std::optional<ArrangementRange> fittedRange_;
     std::vector<std::int64_t> shown_;
     std::vector<ClipLayer> others_;
+    bool mixed_ = false;
     bool focus_ = false;
     std::uint64_t generation_ = 0, statusStamp_ = 0;
     bool read_ = false;
@@ -1037,6 +1041,7 @@ class ClipViewPanel final : public juce::Component,
     bool dragged_ = false;
     int pressPart_ = 0, dragSteps_ = 0, editPart_ = 0;
     double dragAmount_ = 0.;
+    std::optional<double> sharedDragValue_; // dB or cents after touching a limit
     std::size_t chord_ = 0, quantizeValue_ = 0, duration_ = 1; // Grid
     int toolsTab_ = 0;
     std::unique_ptr<MidiToolPanel> midiTools_;
