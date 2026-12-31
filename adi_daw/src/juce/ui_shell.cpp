@@ -54,7 +54,58 @@
 #include <string_view>
 #include <unordered_map>
 #include <vector>
+// Keep Windows macros (including near, far and small) out of the shared key header.
+#if JUCE_WINDOWS
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <algorithm>
+#include <array>
+#endif
 namespace adi::ui {
+#if JUCE_WINDOWS
+// Standard PC scan codes for the physical A–Z positions on a US keyboard.
+constexpr std::array<UINT, 26> computerMidiScans{
+    0x1e, 0x30, 0x2e, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32,
+    0x31, 0x18, 0x19, 0x10, 0x13, 0x1f, 0x14, 0x16, 0x2f, 0x11, 0x2d, 0x15, 0x2c,
+};
+bool windowsMidiLetterDown(int letter) noexcept {
+    const auto scan = computerMidiScans[static_cast<std::size_t>(letter - 'a')];
+    const auto virtualKey = MapVirtualKeyExW(scan, MAPVK_VSC_TO_VK_EX, GetKeyboardLayout(0));
+    return (GetAsyncKeyState(static_cast<int>(virtualKey)) & 0x8000) != 0;
+}
+
+bool activeLayoutIsNonLatin() noexcept {
+    const auto layout = GetKeyboardLayout(0);
+    const auto mapped = MapVirtualKeyExW('A', MAPVK_VK_TO_CHAR, layout) & 0xffffu;
+    return nonLatinPhysicalLetter(static_cast<juce::juce_wchar>(mapped)) != 0;
+}
+#endif
+
+int computerMidiKeyCode(const juce::KeyPress &key) noexcept {
+    const auto text = key.getTextCharacter();
+    const auto code = key.getKeyCode();
+    const auto sample = text >= juce::juce_wchar{32}
+                            ? text
+                            : (code >= 32 && code <= 0xffff ? static_cast<juce::juce_wchar>(code) : text);
+#if JUCE_WINDOWS
+    if (sample > juce::juce_wchar{0} && sample <= juce::juce_wchar{0xffff}) {
+        const auto layout = GetKeyboardLayout(0);
+        const auto translated = VkKeyScanExW(static_cast<wchar_t>(sample), layout);
+        if (translated != -1) {
+            const auto scan = MapVirtualKeyExW(static_cast<UINT>(translated) & 0xffu, MAPVK_VK_TO_VSC, layout);
+            const auto physical = std::find(computerMidiScans.begin(), computerMidiScans.end(), scan);
+            if (physical != computerMidiScans.end())
+                return 'a' + static_cast<int>(physical - computerMidiScans.begin());
+        }
+    }
+#endif
+    if (const int mapped = nonLatinPhysicalLetter(sample); mapped != 0)
+        return mapped;
+    return code;
+}
+
 namespace {
 bool hasSeparateCueOutput(const engine::OutputChannelMap &outputs, const Store &store) {
     // As in the choosers, older songs can only store conventional stereo pairs.
@@ -1797,8 +1848,17 @@ bool AppCommands::key(const juce::KeyPress &pressed, AdiRootComponent &root, boo
     }
     if (allowComputerMidi && root.playComputerMidiKey(pressed))
         return true;
-    const auto key = allowComputerMidi ? root.computerMidiShortcut(pressed) : pressed;
+    auto key = allowComputerMidi ? root.computerMidiShortcut(pressed) : pressed;
     auto id = mappings->findCommandForKeyPress(key);
+    if (id == 0) {
+        const auto latin = nonLatinShortcutFallback(key);
+        if (latin != key) {
+            if (const auto mapped = mappings->findCommandForKeyPress(latin); mapped != 0) {
+                key = latin;
+                id = mapped;
+            }
+        }
+    }
     const int physical = computerMidiKeyCode(pressed);
     if (allowComputerMidi && id == 0 && (physical == 'm' || physical == 'M') &&
         mappings->findCommandForKeyPress(juce::KeyPress('m', pressed.getModifiers(), 0)) == ComputerMidiKeyboard)
@@ -10184,7 +10244,8 @@ juce::PopupMenu applicationMenu(AppCommands &commands) {
 int menuForKey(juce::MenuBarModel &bar, const juce::KeyPress &key) {
     if (key.getModifiers().withoutMouseButtons() != juce::ModifierKeys(juce::ModifierKeys::altModifier))
         return -1;
-    const auto letter = juce::CharacterFunctions::toLowerCase(static_cast<juce::juce_wchar>(key.getKeyCode()));
+    const auto resolved = nonLatinShortcutFallback(key);
+    const auto letter = juce::CharacterFunctions::toLowerCase(static_cast<juce::juce_wchar>(resolved.getKeyCode()));
     const auto names = bar.getMenuBarNames();
     for (int i = 0; i < names.size(); ++i)
         if (juce::CharacterFunctions::toLowerCase(names[i][0]) == letter)

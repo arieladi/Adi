@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ui_floating.hpp"
+#include "ui_computer_midi_keys.hpp"
 #if JUCE_WINDOWS
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -198,7 +199,11 @@ struct FloatingHost::Entry final : juce::AsyncUpdater {
             if (e.key.starts_with(kPluginWindowPrefix) &&
                 (k.isKeyCode(juce::KeyPress::deleteKey) || k.isKeyCode(juce::KeyPress::backspaceKey)))
                 return true;
-            const auto id = h.commands_.manager.getKeyMappings()->findCommandForKeyPress(k);
+            const auto *mappings = h.commands_.manager.getKeyMappings();
+            const auto resolved = nonLatinShortcutFallback(k);
+            auto id = mappings->findCommandForKeyPress(k);
+            if (id == 0 && resolved != k)
+                id = mappings->findCommandForKeyPress(resolved);
             // SC-681: only the detached Mix View routes these edits to the song.
             if ((e.ownedKind || e.key == kAnalysersKey) &&
                 (id == AppCommands::DeleteTrack || AppCommands::clipboardOrTimeCommand(id)))
@@ -213,9 +218,9 @@ struct FloatingHost::Entry final : juce::AsyncUpdater {
                     return true;
                 // The editor's focused content sees this key first. When it reaches the host
                 // frame, keep both native Undo and the project's remapped Undo/Redo local.
-                const auto modifiers = k.getModifiers();
+                const auto modifiers = resolved.getModifiers();
                 const bool nativeUndo = (modifiers.isCommandDown() || modifiers.isCtrlDown()) &&
-                    !modifiers.isAltDown() && (k.isKeyCode('z') || k.isKeyCode('Z'));
+                    !modifiers.isAltDown() && (resolved.isKeyCode('z') || resolved.isKeyCode('Z'));
                 if (nativeUndo || id == AppCommands::Undo || id == AppCommands::Redo)
                     return true;
             }

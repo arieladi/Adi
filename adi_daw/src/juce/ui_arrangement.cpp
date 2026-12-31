@@ -26,6 +26,7 @@
 #include "adi/ui/recording_edits.hpp"
 #include "adi/warp_commands.hpp"
 #include "ui_browser.hpp"
+#include "ui_computer_midi_keys.hpp"
 #include "ui_controls.hpp"
 #include "ui_decimal.hpp"
 #include "ui_shell.hpp"
@@ -12291,11 +12292,15 @@ bool ArrangementCanvas::automationKeyPressed(const juce::KeyPress &key) {
 }
 
 bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
-    const auto command = view.root.commands().manager.getKeyMappings()->findCommandForKeyPress(pressed);
+    const auto normalizedTake = nonLatinShortcutFallback(pressed);
+    const auto *mappings = view.root.commands().manager.getKeyMappings();
+    auto command = mappings->findCommandForKeyPress(pressed);
+    if (command == 0 && normalizedTake != pressed)
+        command = mappings->findCommandForKeyPress(normalizedTake);
     if (command == AppCommands::ShowTakeLanes || command == AppCommands::InsertTakeLane)
         return view.root.keyPressed(pressed);
-    const auto takeKey = pressed.getKeyCode();
-    const auto takeMods = pressed.getModifiers();
+    const auto takeKey = normalizedTake.getKeyCode();
+    const auto takeMods = normalizedTake.getModifiers();
     if (curveDrag_ && takeKey == juce::KeyPress::escapeKey) {
         curveDrag_->cancelled = true; // the release then changes nothing
         repaint();
@@ -12336,7 +12341,7 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
     }
     if (view.root.playComputerMidiKey(pressed))
         return true;
-    const auto k = view.root.computerMidiShortcut(pressed);
+    const auto k = nonLatinShortcutFallback(view.root.computerMidiShortcut(pressed));
     const auto code = k.getKeyCode();
     const auto mods = k.getModifiers();
     if (rangeDrag_ && code == juce::KeyPress::escapeKey) {

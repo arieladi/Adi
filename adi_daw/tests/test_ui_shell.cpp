@@ -16,6 +16,7 @@
 #include "../src/juce/ui_controls.hpp"
 #include "../src/juce/ui_decimal.hpp"
 #include "../src/juce/ui_value_entry.hpp"
+#include "../src/juce/ui_computer_midi_keys.hpp"
 #include "../src/juce/ui_builtin_cards.hpp"
 #include "../src/juce/builtin_cards/vocoder.hpp"
 #include "adi/dsp/multiband_dynamics.hpp"
@@ -31118,6 +31119,10 @@ void arrangementTakeLanes(AppCommands &commands, const std::filesystem::path &di
     check(root.keyPressed(show) && geo.rowTop(root.reader(), 2) ==
               rowWithoutTakes + takeRowsHeight(2),
           "SC-253: the global Show Take Lanes shortcut exposes both passes before the next track");
+    const juce::KeyPress hebrewShow(0x05d5, show.getModifiers(), 0);
+    check(canvas.keyPressed(hebrewShow) && geo.rowTop(root.reader(), 2) == rowWithoutTakes &&
+              canvas.keyPressed(hebrewShow) && geo.rowTop(root.reader(), 2) == rowWithoutTakes + takeRowsHeight(2),
+          "SC-1384: the Arrangement canvas hides and shows both lanes with physical U in Hebrew");
     const auto firstLaneY = geo.rowTop(root.reader(), 1) + geo.heightFor(1) + 5;
     const auto secondLaneY = firstLaneY + ArrangementGeometry::takeLaneHeight;
     const auto click = [](auto &component, int x, int y,
@@ -31299,6 +31304,15 @@ void arrangementTakeLanes(AppCommands &commands, const std::filesystem::path &di
     root.frame();
     check(root.reader().findTrack(1)->takeLanes.size() == 3,
           "SC-253: Undo preserves the lanes that preceded the shortcut insertion");
+    const juce::KeyPress cyrillicInsert(0x0415, insertShortcut.getModifiers(), 0);
+    const bool insertedFromCanvas = canvas.keyPressed(cyrillicInsert);
+    root.frame();
+    check(insertedFromCanvas && root.reader().findTrack(1)->takeLanes.size() == 4,
+          "SC-1384: physical Shift+Alt+T inserts a lane from the Arrangement canvas in Russian");
+    if (insertedFromCanvas) {
+        check(root.command(AppCommands::Undo), "SC-1384: Undo removes the lane added from the canvas");
+        root.frame();
+    }
     check(headers.keyPressed(show) && geo.rowTop(root.reader(), 2) == rowWithoutTakes,
           "SC-253: Hide Take Lanes restores the normal track layout");
     {
@@ -43813,6 +43827,12 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
     const auto afterEditorKey = document->ops().nextUndo();
     check(editorConsumedUndo && undoStep && afterEditorKey && undoStep->txnId == afterEditorKey->txnId,
           "ADR-0269 d8: the hosted editor's unhandled Ctrl/Cmd+Z never undoes the project's edit");
+    const juce::KeyPress hebrewUndo(0x05d6, juce::ModifierKeys::commandModifier, 0);
+    const bool editorConsumedHebrewUndo = editorKeys != nullptr && editorKeys->keyPressed(hebrewUndo, editorWindow);
+    const auto afterHebrewEditorKey = document->ops().nextUndo();
+    check(editorConsumedHebrewUndo && undoStep && afterHebrewEditorKey &&
+              undoStep->txnId == afterHebrewEditorKey->txnId,
+          "SC-1384: Ctrl/Cmd + Hebrew Zayin on a floating plug-in frame stays local and never undoes the project");
     if (editorConsumedUndo && undoStep && afterEditorKey && undoStep->txnId == afterEditorKey->txnId) {
         auto *mappings = commands.manager.getKeyMappings();
         const juce::KeyPress remapped(juce::KeyPress::F12Key, juce::ModifierKeys::shiftModifier, 0);
@@ -48673,6 +48693,61 @@ void computerMidiKeyboard(AppCommands &commands, const std::filesystem::path &di
               OpJournal(document->store()).headSeq() == head,
           "turning the Control Bar switch off releases the held note without an Undo item");
     up('k');
+
+    // Non-Latin keyboard layouts (Hebrew, Russian, Arabic, Greek) must trigger standard
+    // DAW shortcuts when Computer MIDI Keyboard is off, play notes when on, and never remap Latin layouts.
+    const bool autoBefore = root.automationMode();
+    check(root.keyPressed(juce::KeyPress(0x05e9, 0, 0x05e9)) && root.automationMode() != autoBefore,
+          "Hebrew Shin (physical A) toggles Automation Mode");
+    check(root.keyPressed(juce::KeyPress(0x0444, 0, 0x0444)) && root.automationMode() == autoBefore,
+          "Russian Ef (physical A) toggles Automation Mode back");
+    check(root.keyPressed(juce::KeyPress(0x0634, 0, 0x0634)) && root.automationMode() != autoBefore,
+          "Arabic Sheen (physical A) toggles Automation Mode");
+    check(root.keyPressed(juce::KeyPress(0x03b1, 0, 0x03b1)) && root.automationMode() == autoBefore,
+          "Greek Alpha (physical A) toggles Automation Mode back");
+    const bool drawBefore = root.drawMode();
+    check(root.keyPressed(juce::KeyPress(0x05e0, 0, 0x05e0)) && root.drawMode() != drawBefore,
+          "Hebrew Nun (physical B) toggles Draw Mode");
+    root.letGoUnseen();
+    check(root.keyPressed(juce::KeyPress(0x05e0, 0, 0x05e0)) && root.drawMode() == drawBefore,
+          "Hebrew Nun (physical B) toggles Draw Mode back");
+    root.letGoUnseen();
+    root.frame();
+    const auto *midiTrack = root.reader().findTrack(2);
+    check(midiTrack != nullptr, "starter MIDI track 2 exists to test non-Latin Undo");
+    if (midiTrack != nullptr) {
+        const auto trackId = midiTrack->id;
+        const auto origName = midiTrack->name;
+        check(root.submitEdit("track.rename", {{"id", trackId}, {"name", "HebrewUndoCheck"}}, "Rename Track"),
+              "author a real undoable track rename before testing non-Latin Undo");
+        document->synchronise();
+        root.frame();
+        check(root.reader().findTrack(trackId) && root.reader().findTrack(trackId)->name == "HebrewUndoCheck",
+              "track rename applied before non-Latin Undo");
+        check(root.keyPressed(juce::KeyPress(0x05d6, juce::ModifierKeys::commandModifier, 0)),
+              "Ctrl/Cmd + Hebrew Zayin (physical Z) invokes Undo");
+        document->synchronise();
+        root.frame();
+        check(root.reader().findTrack(trackId) && root.reader().findTrack(trackId)->name == origName,
+              "Undo from Hebrew layout restores the renamed track");
+    }
+    root.transport.keyboard.onClick();
+    check(root.computerMidiEnabled(), "re-enable Computer MIDI Keyboard for non-Latin note checks");
+    const auto notesBefore = events.size();
+    held['a' - 'a'] = true;
+    check(root.keyPressed(juce::KeyPress(0x05e9, 0, 0x05e9)) && events.size() == notesBefore + 1 &&
+              events.back().type == engine::EventType::NoteOn,
+          "Computer MIDI Keyboard plays notes under Hebrew layout");
+    up('a');
+    held['a' - 'a'] = true;
+    check(root.keyPressed(juce::KeyPress(0x0444, 0, 0x0444)) && events.size() == notesBefore + 3 &&
+              events.back().type == engine::EventType::NoteOn,
+          "Computer MIDI Keyboard plays notes under Russian Cyrillic layout");
+    up('a');
+    root.transport.keyboard.onClick();
+    const juce::KeyPress latinA('a', 0, 'a'), latinQ('q', 0, 'q');
+    check(nonLatinShortcutFallback(latinA) == latinA && nonLatinShortcutFallback(latinQ) == latinQ,
+          "Latin ASCII keys (QWERTY/AZERTY/QWERTZ) are never remapped by the non-Latin fallback");
 }
 // EX-11, the Export page (Live 12 manual 5.2.1): the choices in Live's order, what the renderer cannot do
 // yet refused with its reason, the range from the selection, the loop or the song, and the job the choices
@@ -65246,6 +65321,11 @@ int main(int argc, char **argv) {
                   menuForKey(*bar, juce::KeyPress('n', alt, 0)) == names.indexOf("Navigate") &&
                   menuForKey(*bar, juce::KeyPress('h', alt, 0)) == names.indexOf("Help"),
               "Alt and a menu's first letter names that menu, Help's H among them (WIN-09)");
+        check(menuForKey(*bar, juce::KeyPress(0x05db, alt, 0)) == names.indexOf("File") &&
+                  menuForKey(*bar, juce::KeyPress(0x0430, alt, 0)) == names.indexOf("File") &&
+                  menuForKey(*bar, juce::KeyPress(0x0628, alt, 0)) == names.indexOf("File") &&
+                  menuForKey(*bar, juce::KeyPress(0x03c6, alt, 0)) == names.indexOf("File"),
+              "Alt + non-Latin letter (Hebrew/Russian/Arabic/Greek physical F) opens the File menu");
         check(menuForKey(*bar, juce::KeyPress('f', 0, 0)) < 0 &&
                   menuForKey(*bar, juce::KeyPress('f', cmd | alt, 0)) < 0 &&
                   menuForKey(*bar, juce::KeyPress('q', alt, 0)) < 0 &&

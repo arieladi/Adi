@@ -6,6 +6,7 @@
 #include "adi/edit_plan.hpp"
 #include "adi/warp_commands.hpp"
 #include "ui_controls.hpp"
+#include "ui_computer_midi_keys.hpp"
 #include "ui_decimal.hpp"
 #include "ui_groove_file.hpp"
 #include "ui_shell.hpp"
@@ -3496,7 +3497,7 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
     if (!panel.finishTool()) return true;
     if (panel.root.playComputerMidiKey(key))
         return true;
-    const auto k = panel.root.computerMidiShortcut(key);
+    const auto k = nonLatinShortcutFallback(panel.root.computerMidiShortcut(key));
     const auto *clip = panel.details();
     if (clip == nullptr)
         return false;
@@ -5043,7 +5044,8 @@ void SampleEditor::visibilityChanged() {
     if (!isVisible() && !cancelMarkerDrag())
         drag_ = Drag::None;
 }
-bool SampleEditor::keyPressed(const juce::KeyPress &key) {
+bool SampleEditor::keyPressed(const juce::KeyPress &rawKey) {
+    const auto key = nonLatinShortcutFallback(rawKey);
     const auto code = key.getKeyCode();
     if (code == juce::KeyPress::escapeKey && cancelMarkerDrag())
         return true;

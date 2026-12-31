@@ -2,46 +2,79 @@
 #pragma once
 
 #include "juce/ui_input_clock.hpp"
-#if JUCE_WINDOWS
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#include <algorithm>
-#include <array>
-#endif
 
 namespace adi::ui {
 #if JUCE_WINDOWS
-// Standard PC scan codes for the physical A–Z positions on a US keyboard.
-inline constexpr std::array<UINT, 26> computerMidiScans{
-    0x1e, 0x30, 0x2e, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32,
-    0x31, 0x18, 0x19, 0x10, 0x13, 0x1f, 0x14, 0x16, 0x2f, 0x11, 0x2d, 0x15, 0x2c,
-};
+bool activeLayoutIsNonLatin() noexcept;
+bool windowsMidiLetterDown(int letter) noexcept;
 #endif
 
-inline int computerMidiKeyCode(const juce::KeyPress &key) noexcept {
-#if JUCE_WINDOWS
-    const auto character = key.getTextCharacter();
-    if (character > 0 && character <= 0xffff) {
-        const auto layout = GetKeyboardLayout(0);
-        const auto translated = VkKeyScanExW(static_cast<wchar_t>(character), layout);
-        if (translated != -1) {
-            const auto scan = MapVirtualKeyExW(static_cast<UINT>(translated) & 0xffu, MAPVK_VK_TO_VSC, layout);
-            const auto physical = std::find(computerMidiScans.begin(), computerMidiScans.end(), scan);
-            return physical == computerMidiScans.end() ? 0 : 'a' + static_cast<int>(physical - computerMidiScans.begin());
-        }
+// Standard non-Latin keyboard layouts (Hebrew SI-1452, Russian JCUKEN, Greek ELOT 928, Arabic 101)
+// mapped to their physical US QWERTY letter for shortcuts and Computer MIDI Keyboard.
+inline int nonLatinPhysicalLetter(juce::juce_wchar ch) noexcept {
+    if (ch >= juce::juce_wchar{0x0410} && ch <= juce::juce_wchar{0x042f})
+        ch += juce::juce_wchar{0x20};
+    else if (ch >= juce::juce_wchar{0x0391} && ch <= juce::juce_wchar{0x03a9} && ch != juce::juce_wchar{0x03a2})
+        ch += juce::juce_wchar{0x20};
+    switch (ch) {
+    // Hebrew (SI-1452)
+    case 0x05e9: return 'a'; case 0x05e0: return 'b'; case 0x05d1: return 'c'; case 0x05d2: return 'd';
+    case 0x05e7: return 'e'; case 0x05db: return 'f'; case 0x05e2: return 'g'; case 0x05d9: return 'h';
+    case 0x05df: return 'i'; case 0x05d7: return 'j'; case 0x05dc: return 'k'; case 0x05da: return 'l';
+    case 0x05e6: return 'm'; case 0x05de: return 'n'; case 0x05dd: return 'o'; case 0x05e4: return 'p';
+    case 0x05e8: return 'r'; case 0x05d3: return 's'; case 0x05d0: return 't'; case 0x05d5: return 'u';
+    case 0x05d4: return 'v'; case 0x05e1: return 'x'; case 0x05d8: return 'y'; case 0x05d6: return 'z';
+    // Russian Cyrillic (JCUKEN)
+    case 0x0444: return 'a'; case 0x0438: return 'b'; case 0x0441: return 'c'; case 0x0432: return 'd';
+    case 0x0443: return 'e'; case 0x0430: return 'f'; case 0x043f: return 'g'; case 0x0440: return 'h';
+    case 0x0448: return 'i'; case 0x043e: return 'j'; case 0x043b: return 'k'; case 0x0434: return 'l';
+    case 0x044c: return 'm'; case 0x0442: return 'n'; case 0x0449: return 'o'; case 0x0437: return 'p';
+    case 0x0439: return 'q'; case 0x043a: return 'r'; case 0x044b: return 's'; case 0x0435: return 't';
+    case 0x0433: return 'u'; case 0x043c: return 'v'; case 0x0446: return 'w'; case 0x0447: return 'x';
+    case 0x043d: return 'y'; case 0x044f: return 'z';
+    // Greek (ELOT 928)
+    case 0x03b1: return 'a'; case 0x03b2: return 'b'; case 0x03c8: return 'c'; case 0x03b4: return 'd';
+    case 0x03b5: return 'e'; case 0x03c6: return 'f'; case 0x03b3: return 'g'; case 0x03b7: return 'h';
+    case 0x03b9: return 'i'; case 0x03be: return 'j'; case 0x03ba: return 'k'; case 0x03bb: return 'l';
+    case 0x03bc: return 'm'; case 0x03bd: return 'n'; case 0x03bf: return 'o'; case 0x03c0: return 'p';
+    case 0x03c1: return 'r'; case 0x03c3: return 's'; case 0x03c4: return 't'; case 0x03b8: return 'u';
+    case 0x03c9: return 'v'; case 0x03c2: return 'w'; case 0x03c7: return 'x'; case 0x03c5: return 'y';
+    case 0x03b6: return 'z';
+    // Arabic (101)
+    case 0x0634: return 'a'; case 0x0624: return 'c'; case 0x064a: return 'd'; case 0x062b: return 'e';
+    case 0x0628: return 'f'; case 0x0644: return 'g'; case 0x0627: return 'h'; case 0x0647: return 'i';
+    case 0x062a: return 'j'; case 0x0646: return 'k'; case 0x0645: return 'l'; case 0x0629: return 'm';
+    case 0x0649: return 'n'; case 0x062e: return 'o'; case 0x062d: return 'p'; case 0x0636: return 'q';
+    case 0x0642: return 'r'; case 0x0633: return 's'; case 0x0641: return 't'; case 0x0639: return 'u';
+    case 0x0631: return 'v'; case 0x0635: return 'w'; case 0x0621: return 'x'; case 0x063a: return 'y';
+    case 0x0626: return 'z';
+    default: return 0;
     }
+}
+
+int computerMidiKeyCode(const juce::KeyPress &key) noexcept;
+
+inline juce::KeyPress nonLatinShortcutFallback(const juce::KeyPress &key) noexcept {
+    const auto code = key.getKeyCode();
+    const auto text = key.getTextCharacter();
+    bool tryTranslate = nonLatinPhysicalLetter(text) != 0 ||
+                        (code > 127 && code <= 0xffff && nonLatinPhysicalLetter(static_cast<juce::juce_wchar>(code)) != 0);
+#if JUCE_WINDOWS
+    if (!tryTranslate && activeLayoutIsNonLatin())
+        tryTranslate = true;
 #endif
-    return key.getKeyCode();
+    if (!tryTranslate)
+        return key;
+    const int physical = computerMidiKeyCode(key);
+    if (physical >= 'a' && physical <= 'z')
+        return juce::KeyPress(physical, key.getModifiers(), 0);
+    return key;
 }
 
 inline bool computerMidiKeyDown(const InputClock &input, int letter) {
 #if JUCE_WINDOWS
     if (!input.keyDown && letter >= 'a' && letter <= 'z') {
-        const auto scan = computerMidiScans[static_cast<std::size_t>(letter - 'a')];
-        const auto virtualKey = MapVirtualKeyExW(scan, MAPVK_VSC_TO_VK_EX, GetKeyboardLayout(0));
-        return (GetAsyncKeyState(static_cast<int>(virtualKey)) & 0x8000) != 0;
+        return windowsMidiLetterDown(letter);
     }
 #endif
     return input.down(letter);
