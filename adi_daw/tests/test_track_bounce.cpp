@@ -987,6 +987,55 @@ void inPlaceRefusesPreFxTap() {
         }
     }
 }
+// SC-331, ADR-0292: Bounce in Place removes or parks the instrument even when no insert is baked. A
+// track that hears one of its plug-in outputs would fall silent, so the bounce refuses.
+void inPlaceRefusesPluginOutputListener() {
+    Project p;
+    auto &store = *p.store;
+    auto &db = store.db();
+    db.exec("INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(2,'clap','multi','Multi','instrument');"
+            "UPDATE devices SET ord=1,enabled=0 WHERE id=1;"
+            "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(2,1,0,2,'Multi')");
+    OpRequest route;
+    route.opType = "routing.setTrackAudioInput";
+    route.payload = {{"id", 22}, {"source", 21}, {"tap", "plugin_output"}, {"device", 2}, {"output", 1}};
+    const auto routed = OpJournal(store).commit(route);
+    check(routed.ok, routed.error.empty() ? "SC-331: route the source's plug-in output to another track"
+                                          : routed.error.c_str());
+    const auto state = digestProject(store).text;
+    for (const bool replace : {false, true}) {
+        clip_edit::InPlaceBounceOptions options;
+        options.sourceTrack = 21;
+        options.clipId = 31;
+        options.mediaId = 32;
+        options.documentGeneration = 7;
+        options.replaceDevices = replace;
+        options.job = p.options().job;
+        options.job.beginSample = 0;
+        options.job.endSample = 1024;
+        const auto refused = clip_edit::prepareBounceInPlace(store, options, loader());
+        check(!refused.ready() && refused.error().find("plug-in output") != std::string::npos &&
+                  digestProject(store).text == state,
+              replace ? "SC-331: Bounce in Place with Replace refuses while another track hears a plug-in output"
+                      : "SC-331: parked Bounce in Place refuses while another track hears a plug-in output");
+    }
+    OpRequest clear;
+    clear.opType = "routing.setTrackAudioInput";
+    clear.payload = {{"id", 22}};
+    check(OpJournal(store).commit(clear).ok, "SC-331: the listener clears its Audio From");
+    clip_edit::InPlaceBounceOptions options;
+    options.sourceTrack = 21;
+    options.clipId = 31;
+    options.mediaId = 32;
+    options.documentGeneration = 7;
+    options.replaceDevices = true;
+    options.job = p.options().job;
+    options.job.beginSample = 0;
+    options.job.endSample = 1024;
+    const auto allowed = clip_edit::prepareBounceInPlace(store, options, loader());
+    check(allowed.ready(), allowed.error().empty() ? "SC-331: Bounce in Place goes on once nothing hears the output"
+                                                  : allowed.error().c_str());
+}
 void wholeSongRates() {
     engine::ClipNode clip;
     clip.timeBase = 1;
@@ -1237,6 +1286,7 @@ int main() {
         inPlaceManualArm();
         audioRoutingCopies();
         inPlaceRefusesPreFxTap();
+        inPlaceRefusesPluginOutputListener();
         wholeSongRates();
         nestedDrumReturn();
         outsideSolo();

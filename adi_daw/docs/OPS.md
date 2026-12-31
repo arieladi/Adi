@@ -2076,7 +2076,8 @@ whole song keeps the Audio From and MIDI To between the tracks it brings and
 clears only those whose source stays behind. Bounce to New Track with the
 mixer copies the Audio To mode. Flatten refuses while an Audio From hears the
 track's Pre FX. Bounce in Place refuses while a plug-in output is heard on
-Monitor In.
+Monitor In. Bounce in Place and Flatten remove or switch off the track's
+devices, so both refuse while another track hears one of its plug-in outputs.
 A route that would close a feedback loop is refused and nothing changes: the
 receiver may not hear a track that already hears it, through another Audio
 From, its group, a send, a device key, a drum return send or MIDI To.

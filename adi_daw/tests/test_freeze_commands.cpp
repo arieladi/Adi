@@ -438,6 +438,35 @@ void flattenRefusesPreFxAudioFrom() {
                                         "AND tap='post_fx'").getInt() == 1,
           flattened.error.empty() ? "SC-277: Flatten keeps a Post FX Audio From" : flattened.error.c_str());
 }
+// SC-331, ADR-0292: Flatten removes every device, the instrument too. A track that hears one of the
+// instrument's plug-in outputs would fall silent, and the route would go with the device without a
+// word, so Flatten refuses.
+void flattenRefusesPluginOutputAudioFrom() {
+    Project p;
+    auto &db = p.store->db();
+    Counts counts;
+    auto spec = p.spec();
+    spec.tracks = {1};
+    spec.endSample = 3000;
+    auto prepared = freeze::prepareFreeze(*p.store, render::captureFreezeAudio(*p.store, spec, p.loader(counts)), 0, 100);
+    const auto frozen = freeze::commitFreeze(*p.store, prepared, 0);
+    if (!frozen.ok)
+        throw std::runtime_error(frozen.error);
+    const auto routed = OpJournal(*p.store).commit(op("routing.setTrackAudioInput",
+        {{"id", 2}, {"source", 1}, {"tap", "plugin_output"}, {"device", 2}, {"output", 1}}));
+    check(routed.ok, ("SC-331: a track hears the frozen track's plug-in output: " + routed.error).c_str());
+    const auto state = digestProject(*p.store).text;
+    const auto refused = freeze::flatten(*p.store, 1, 40);
+    check(!refused.ok && refused.error.find("plug-in output") != std::string::npos &&
+              digestProject(*p.store).text == state &&
+              db.execAndGet("SELECT count(*) FROM track_inputs WHERE track_id=2 AND source_device_id=2").getInt() == 1,
+          "SC-331: Flatten refuses while another track hears a plug-in output, and keeps the route");
+    const auto cleared = OpJournal(*p.store).commit(op("routing.setTrackAudioInput", {{"id", 2}}));
+    check(cleared.ok, ("SC-331: the listener clears its Audio From: " + cleared.error).c_str());
+    const auto flattened = freeze::flatten(*p.store, 1, 40);
+    check(flattened.ok, flattened.error.empty() ? "SC-331: Flatten goes on once nothing hears the plug-in output"
+                                                : flattened.error.c_str());
+}
 // SC-628, SC-277: where a frozen track's sound goes after its mixer is not in its render, and a
 // frozen track hears no Audio From but a plug-in output. Live 12 leaves this routing editable.
 void frozenRoutingStaysLive() {
@@ -953,6 +982,7 @@ int main() {
         flattenFrozenTrack(0);
         flattenFrozenTrack(750);
         flattenRefusesPreFxAudioFrom();
+        flattenRefusesPluginOutputAudioFrom();
         frozenRoutingStaysLive();
         pluginSourceStaysLive();
         recovery();

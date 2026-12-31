@@ -681,11 +681,15 @@ TrackBounce prepareBounceInPlace(Store &store, const InPlaceBounceOptions &optio
                 bakesAudioProcessing = true;
                 add(devicesAfterBounce, "mixer.setInputGain", {{"id", options.sourceTrack}, {"db", 0.0}});
             }
-            if (bakesAudioProcessing) {
+            {
                 const auto plan = engine::planGraph(rows::readModel(store));
-                if (hasPreFxListener(plan, options.sourceTrack, options.replaceDevices))
+                if (bakesAudioProcessing && hasPreFxListener(plan, options.sourceTrack, options.replaceDevices))
                     throw std::runtime_error(
                         "Bounce in Place would change a Pre FX send, sidechain or Audio From. Change its tap first.");
+                // The instrument goes even with no insert to bake.
+                if (hasPluginOutputListener(plan, options.sourceTrack))
+                    throw std::runtime_error("Bounce in Place would silence an Audio From that hears this track's "
+                                             "plug-in output. Change that Audio From first.");
             }
             if (track.getColumn(4).getInt() != 0)
                 add(devicesAfterBounce, "track.setArm", {{"id", options.sourceTrack}, {"armed", false}});
