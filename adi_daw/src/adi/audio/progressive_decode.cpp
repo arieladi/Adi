@@ -301,6 +301,8 @@ std::shared_ptr<ProgressiveFile> ProgressiveDecoder::open(const fs::path& source
     return openHashed(source, nullptr, {}, stop);
 }
 
+DecodeCache& ProgressiveDecoder::cache() noexcept { return impl_->cache; }
+
 std::uint64_t ProgressiveDecoder::sourceHashReads() const noexcept {
     return impl_->sourceHashes.load(std::memory_order_relaxed);
 }
@@ -344,7 +346,8 @@ std::shared_ptr<ProgressiveFile> ProgressiveDecoder::openHashed(const fs::path& 
     cancelled(stop);
     requireProgressiveInfo(info);
     if (auto file = impl_->openComplete(hash.hex, info)) return file;
-    if(impl_->stopping || impl_->admitted>=32)throw DecodeError(DecodeProblem::Unsupported,"progressive job capacity reached");
+    if(impl_->stopping)throw DecodeError(DecodeProblem::Cancelled,"progressive decoder stopping");
+    if(impl_->admitted>=32)throw ProgressiveCapacity{};
     auto state=std::make_shared<ProgressiveFile::State>();
     state->info = info;
     state->source=source;state->hash=hash.hex;state->cache=&impl_->cache;
