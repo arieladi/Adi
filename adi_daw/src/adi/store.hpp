@@ -458,6 +458,7 @@ private:
                                     const std::shared_ptr<media::ProjectFileLease>&, SafetyCopy&);
     friend class StoreFileSave;
     friend class ui::ProjectDocument;
+    void adoptRecoveredUntitled(const media::FileIdentity&) noexcept;
     friend StoreFileResult backup::prepare(Store&, std::int64_t, backup::Job&);
     [[nodiscard]] bool beginFileExport();
     void endFileExport() noexcept;

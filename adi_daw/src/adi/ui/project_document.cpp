@@ -6558,6 +6558,7 @@ bool ProjectDocument::startTakeRecovery(const engine::recording_recovery::Launch
     }
     const auto project = store_->path();
     try {
+        const auto unnamed = untitledAtOpen(false, &take);
         auto work = std::make_unique<RecoveryWork>();
         work->result = std::async(std::launch::async, [project, take, stop = work->stop.get_token()] {
             StoreError opened{};
@@ -6567,6 +6568,7 @@ bool ProjectDocument::startTakeRecovery(const engine::recording_recovery::Launch
             return recording::prepareInterrupted(*snapshot, take.directory.parent_path(), take.directory,
                                                  take.recordingId, stop);
         });
+        recoveringUntitled_ = unnamed;
         recoveryWork_ = std::move(work);
         landing_ = true;
         error_.clear();
@@ -6580,7 +6582,15 @@ bool ProjectDocument::startTakeRecovery(const engine::recording_recovery::Launch
 void ProjectDocument::pollRecording(bool deviceStopped) {
     struct ReleaseSettled {
         ProjectDocument &doc;
-        ~ReleaseSettled() { if (!doc.recording_ && !doc.landing_) doc.recordingActivity_.release(); }
+        ~ReleaseSettled() {
+            if (doc.recording_ || doc.landing_) return;
+            // Recovery can finish here or after the audio writer has published.
+            // A refused take must keep its original project for a later retry.
+            if (const auto source = std::exchange(doc.recoveringUntitled_, std::nullopt);
+                source && doc.landed_ && doc.landed_->ok)
+                doc.store_->adoptRecoveredUntitled(*source);
+            doc.recordingActivity_.release();
+        }
     } releaseSettled{*this};
     if (!recording_ && !landing_)
         return;

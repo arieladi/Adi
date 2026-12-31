@@ -14394,6 +14394,24 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
               "SC-680: recovered MIDI take is never placed twice");
         check(!findTakeIn(workFolder).has_value(),
               "SC-680: launch discovery no longer offers an already-recovered MIDI take");
+        if (unnamed) {
+            check(doc->ops().redo().ok && doc->synchronise(), "SC-1731: redo the recovered take before first Save");
+            const auto named = dir / (std::string(slug) + "-saved") / "Saved.adi";
+            fs::create_directories(named.parent_path());
+            check(doc->saveAs(named, true), "SC-1731: first Save writes the recovered song");
+            doc.reset();
+            check(!fs::exists(project) && !fs::exists(project.parent_path()) && fs::is_regular_file(named),
+                  "SC-1731: first Save retires the temporary song and its copied media");
+            auto saved = ui::ProjectDocument::open(named, false, {}, error);
+            check(saved && saved->store().db().execAndGet("SELECT count(*) FROM clips").getInt() == clipsAfter,
+                  "SC-1731: the named song reopens with the whole take");
+            if (mixed && saved) {
+                const auto wave = saved->store().db().execAndGet(
+                    "SELECT rel_path FROM media_files JOIN audio_clips ON media_files.id=audio_clips.media_id").getString();
+                check(fs::is_regular_file(named.parent_path() / media::pathFromUtf8(wave)),
+                      "SC-1731: the recovered recording is present at its new path");
+            }
+        }
     };
     runCase("midi-linear", "sc680-midi-linear", false, false, false);
     runCase("midi-drop", "sc680-midi-drop", false, false, false);

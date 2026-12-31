@@ -778,6 +778,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     bool recordingRecoveryEnabled_ = false;
     bool createdNew_ = false;
     std::unique_ptr<RecoveryWork> recoveryWork_;
+    std::optional<media::FileIdentity> recoveringUntitled_;
     std::unique_ptr<MidiRecording> midiRecording_;
     std::optional<engine::AudioRecordingResult> audioTake_;
     bool recordingAudio_ = false;

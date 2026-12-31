@@ -1136,6 +1136,12 @@ std::unique_ptr<Store> Store::open(const std::filesystem::path& path, StoreError
     return openWithLease(path, err, readOnly, false);
 }
 
+void Store::adoptRecoveredUntitled(const media::FileIdentity& expected) noexcept {
+    // Only the lease on the original file can clean up after a durable first Save.
+    if (!readOnly_ && fileLease_ && !projectFileMoved())
+        (void)fileLease_->adoptPublished(expected);
+}
+
 std::unique_ptr<Store> Store::openForHeadlessApply(const std::filesystem::path& path, StoreError& err) {
     return openWithLease(path, err, false, true);
 }
