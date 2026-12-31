@@ -3751,6 +3751,9 @@ void controlBarFeedback(const std::filesystem::path &dir) {
           "SC-768: short average and long current together");
     bar.setCpuLoad(TransportBar::CpuLoad{.8f, .75f});
     const auto changed = loadPicture("adi-cpu-average-changed.png");
+    check(changed.getPixelAt(9, changed.getHeight() / 2) == look::field &&
+              changed.getPixelAt(9, bottom) != look::field && changed.getPixelAt(9, 2) != look::field,
+          "SC-1729: both CPU bars remain distinguishable at similar levels");
     check(changed.getPixelAt(9, 2) != look::field && changed.getPixelAt(9, bottom) == high.getPixelAt(9, bottom) &&
               bar.cpu.text == "80 %", "SC-768: Average refreshes even when the Current number stays fixed");
     chooseLoad("Average");

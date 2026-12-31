@@ -7,6 +7,7 @@
 #include "ui_shell.hpp"
 #include "ui_value_entry.hpp"
 #include "adi/ui/tempo_edits.hpp"
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -424,8 +425,11 @@ void BarItem::paintButton(juce::Graphics &g, bool over, bool down) {
             g.fillRect(row.withWidth(row.getWidth() * static_cast<float>(std::min(percent, 100)) / 100.f));
         };
         auto area = r;
-        if (averageLevel_ >= 0 && currentLevel_ >= 0)
-            fillLevel(area.removeFromTop(r.getHeight() * .5f), averageLevel_);
+        if (averageLevel_ >= 0 && currentLevel_ >= 0) {
+            // Leave one row between the two readings even when the levels coincide.
+            fillLevel(area.removeFromTop(std::floor(r.getHeight() * .5f)), averageLevel_);
+            area.removeFromTop(1.f);
+        }
         fillLevel(area, currentLevel_ >= 0 ? currentLevel_ : averageLevel_);
     }
     auto content = r;

@@ -1020,6 +1020,7 @@ On 30 November the director was given a reading of Cubase 16 against ADI, with w
 | SC-1722 | On a reversed warped clip, Warp From Here keeps the sound before the chosen marker. Transients, quantizing and loop ranges follow the displayed audio. | A | Done | `src/adi/warp_commands.cpp` | clips | 1 | `reversedWarpCommands` checks the four maps and Undo with an asymmetric beat and a moved origin. |
 | SC-1723 | Keep Latency changes the editable tracks in a mixed selection in one step, leaving frozen tracks and members of frozen groups alone. | A | Done | `src/juce/ui_shell.cpp` | mix | 1 | `mixerMonitorControls` freezes a third track, toggles the other two, checks the undo count and restores them. |
 | SC-1727 | Frozen strips show the saved Keep Latency value but disable its button and menu entry. | B | Done | `src/juce/ui_mixer.cpp` | mix | 2 | `mixerMonitorControls` checks both controls after freezing with Auto monitoring. |
+| SC-1729 | Average and Current remain distinct in the CPU meter even when their values are close. | B | Done | `src/juce/ui_controlbar.cpp` | mix | 2 | `controlBarFeedback` checks the gap at 75 and 80 percent. |
 
 ### From the Live 12 manual parity check, 30 December 2026
 
