@@ -734,6 +734,7 @@ std::shared_ptr<StripAutomation> bindStripAutomation(std::shared_ptr<const Autom
         else if (lane.paramRef == "mute") param = StripParam::Mute;
         else if (lane.paramRef == "panLeft") param = StripParam::PanLeft;
         else if (lane.paramRef == "panRight") param = StripParam::PanRight;
+        else if (lane.paramRef == "grooveAmount") continue; // Applied to clip timing before mixing.
         else {
             out->problems.push_back(who + ": a track has no parameter '" + lane.paramRef +
                                     "'; volume, pan, panLeft, panRight and mute are automatable (SPEC 6.9)");

@@ -2,6 +2,9 @@
 #include "temp_directory.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/audio/wav_file.hpp"
+#include "adi/freeze_commands.hpp"
+#include "adi/media/blake3.hpp"
+#include "adi/render/freeze_capture.hpp"
 #include "adi/store.hpp"
 #include "adi/history.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -29,6 +32,18 @@ bool settleScopes(Session& session) {
 struct Synth : device::DeviceInstance {
     device::DeviceIdentity id;
     bool active=false;
+    double level=1.0;
+    device::ParamDescriptor volume;
+    Synth() {
+        id={"vst3","synth","Synth","ADI","1"};
+        volume.id="1";
+        volume.automatable=true;
+        volume.defaultValue=device::ParamValue::fromNormalized(1);
+    }
+    std::int32_t paramCount() const noexcept override {return 1;}
+    const device::ParamDescriptor* paramAt(std::int32_t i) const noexcept override {
+        return i==0 ? &volume : nullptr;
+    }
     const device::DeviceIdentity& identity() const noexcept override { return id; }
     bool loaded() const noexcept override { return true; }
     EventFlow eventFlow() const noexcept override { return EventFlow::Consume; }
@@ -36,9 +51,10 @@ struct Synth : device::DeviceInstance {
         for(const auto& e : io.events) {
             if(e.type==EventType::NoteOn) active=true;
             if(e.type==EventType::NoteOff) active=false;
+            if(e.type==EventType::ParamValue && e.paramId==1) level=e.value;
         }
         for(int i=0;i<io.frames;++i) for(int c=0;c<io.channels;++c)
-            io.out[c][io.blockOffset+i]=static_cast<float>((active ? 0.05 : 0.0)*std::sin(2*std::numbers::pi*1000*
+            io.out[c][io.blockOffset+i]=static_cast<float>((active ? 0.05*level : 0.0)*std::sin(2*std::numbers::pi*1000*
                 static_cast<double>(io.transport->timelineSample+io.blockOffset+i)/48000.0));
     }
 };
@@ -93,6 +109,26 @@ void transaction() {
     check(History(*f.store).undo().ok && f.gain(1)==6 && f.gain(2)==-3,"one undo restores both original gains");
     const auto again=f.session.autoGainStage(*f.store);
     check(again.commit.ok && again.tracks[0].gainDb==r.tracks[0].gainDb && again.tracks[1].gainDb==r.tracks[1].gainDb,"repeat is deterministic");
+}
+void overriddenInstrument() {
+    Fixture f;
+    f.store->db().exec("INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref) VALUES(91,'device',1,'1')");
+    const std::array<AutomationPoint,1> points{{{0,0.25,0,1,0,0,1}}};
+    const auto data=writeStream<AutomationPoint>(FourCC::Automation,points);
+    check(f.store->putAutomationData(91,std::nullopt,data) && f.session.refresh(*f.store),
+          "add active instrument level automation");
+    const auto measured=[&](double expected) {
+        const auto result=f.session.autoGainStage(*f.store);
+        return result.commit.ok && result.tracks.size()==2 &&
+               std::abs(result.tracks[1].measuredDb-expected)<0.001;
+    };
+    constexpr double manual=-29.0308998699;
+    const auto automated=manual+20.0*std::log10(0.25);
+    check(measured(automated),"Auto Gain Stage measures active instrument automation");
+    check(f.session.overrideAutomationLane(91) && measured(manual),
+          "Auto Gain Stage keeps an overridden instrument at the manual level");
+    check(f.session.reenableAutomation(91) && measured(automated),
+          "Auto Gain Stage follows a re-enabled instrument lane");
 }
 void firstBlockMeasurement() {
     for (const int block : {32,512}) {
@@ -193,7 +229,85 @@ void stale() {
     check(!result.commit.ok && result.commit.stale && f.gain(1)==6 && f.gain(2)==-3,
           "edit during offline load refuses all gains, including initially empty history");
 }
+void frozenTracksSkipped() {
+    const auto identify = [](Fixture& fixture) {
+        const auto hash = media::blake3File(fixture.dir.path()/"audio.wav");
+        if (!hash) throw std::runtime_error("cannot hash test audio");
+        SQLite::Statement row(fixture.store->db(), "UPDATE media_files SET hash_blake3=?,frames=96000,sample_rate=48000,channels=2 WHERE id=1");
+        row.bind(1,hash.hex);
+        row.exec();
+    };
+    // 1. Frozen audio and MIDI tracks are skipped so unfrozen tracks still gain-stage atomically.
+    {
+        Fixture f;
+        f.store->db().exec("UPDATE tracks SET index_in_parent=4 WHERE id=9;"
+            "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(4,'audio','Unfrozen',3);"
+            "INSERT INTO mixer_strip(track_id,input_gain_db) VALUES(4,4);"
+            "INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns) VALUES(3,4,'audio',1,0,2000000000);"
+            "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) VALUES(3,1,0,96000);");
+        render::FreezeCaptureSpec spec;
+        identify(f);
+        spec.tracks = {1, 2};
+        spec.endSample = 96000;
+        spec.session.sampleRate = 48000;
+        spec.session.maxFrames = 512;
+        spec.session.channels = 2;
+        auto captured = render::captureFreezeAudio(*f.store, spec, [](const DeviceRequest&, std::string&) {
+            return std::make_unique<Synth>();
+        });
+        if (!captured.ready()) std::printf("Capture error: %s\n", captured.error().c_str());
+        check(captured.ready(), "capture frozen audio and MIDI tracks");
+        if (captured.ready()) {
+            auto prepared = freeze::prepareFreeze(*f.store, std::move(captured), 0, 10);
+            check(prepared.ready(), "prepare frozen audio and MIDI tracks");
+            if (!prepared.ready()) return;
+            const auto frozen = freeze::commitFreeze(*f.store, prepared, 0);
+            if (!frozen.ok) std::printf("Freeze error: %s\n",frozen.error.c_str());
+            check(frozen.ok && f.session.refresh(*f.store), "reload both frozen tracks");
+            if (!frozen.ok) return;
+            check(f.store->db().execAndGet("SELECT COUNT(*) FROM tracks WHERE frozen=1").getInt() == 2,
+                  "commit frozen audio and MIDI tracks");
+            const auto result = f.session.autoGainStage(*f.store);
+            if (!result.commit.ok) std::printf("Stage error: %s\n",result.commit.error.c_str());
+            check(result.commit.ok && result.tracks.size() == 1 && result.tracks[0].trackId == 4 &&
+                      result.commit.seqs.size() == 1 && f.gain(1) == 6 && f.gain(2) == -3 &&
+                      std::abs(f.gain(4) - 5.0102999566) < 0.001,
+                  "autoGainStage skips frozen audio and MIDI tracks and stages unfrozen tracks");
+            check(History(*f.store).undo().ok && f.gain(4) == 4 && f.gain(1) == 6 && f.gain(2) == -3,
+                  "Undo restores the unfrozen track's gain without touching frozen tracks");
+        }
+    }
+    // 2. A frozen Group's child tracks are skipped rather than failing openScope.
+    {
+        Fixture fg;
+        fg.store->db().exec("UPDATE tracks SET parent_id=3 WHERE id=1;");
+        render::FreezeCaptureSpec spec;
+        identify(fg);
+        spec.tracks = {3};
+        spec.wholeGroups = true;
+        spec.endSample = 96000;
+        spec.session.sampleRate = 48000;
+        spec.session.maxFrames = 512;
+        spec.session.channels = 2;
+        auto captured = render::captureFreezeAudio(*fg.store, spec, [](const DeviceRequest&, std::string&) {
+            return std::make_unique<Synth>();
+        });
+        if (!captured.ready()) std::printf("Capture error: %s\n", captured.error().c_str());
+        check(captured.ready(), "capture frozen group");
+        if (captured.ready()) {
+            auto prepared = freeze::prepareFreeze(*fg.store, std::move(captured), 0, 10);
+            check(prepared.ready() && freeze::commitFreeze(*fg.store, prepared, 0).ok && fg.session.refresh(*fg.store),
+                  "commit frozen group");
+            const auto result = fg.session.autoGainStage(*fg.store);
+            if (!result.commit.ok) std::printf("Stage error: %s\n",result.commit.error.c_str());
+            check(result.commit.ok && result.tracks.size() == 1 && result.tracks[0].trackId == 2 &&
+                      fg.gain(1) == 6 && std::abs(fg.gain(2) - 11.0308998699) < 0.001,
+                  "autoGainStage skips children of a frozen group and stages unfrozen tracks");
+        }
+    }
+}
 void modes() {
+    frozenTracksSkipped();
     Fixture small(32),large(4096);
     auto a=small.session.autoGainStage(*small.store),b=large.session.autoGainStage(*large.store);
     check(a.commit.ok && b.commit.ok && a.tracks[0].gainDb==b.tracks[0].gainDb && a.tracks[1].gainDb==b.tracks[1].gainDb,"block-size independent measurements");
@@ -251,7 +365,7 @@ void modes() {
 int main(int argc, char** argv) {
     std::setvbuf(stdout,nullptr,_IONBF,0);
     if(argc==2 && std::string(argv[1])=="--placement") placement();
-    else { transaction(); modes(); firstBlockMeasurement(); placement(); stale(); }
+    else { transaction(); overriddenInstrument(); modes(); firstBlockMeasurement(); placement(); stale(); }
     std::printf("%s -- %d checks, %d failures\n",failures?"FAIL":"PASS",checks,failures);
     return failures?1:0;
 }

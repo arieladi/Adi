@@ -107,23 +107,19 @@ std::vector<Payload> guardedRows(const Store &store, const std::string &table,
 }
 std::map<std::int64_t, Payload> currentRows(std::vector<Payload> stored, const char *table,
                                            const char *parentColumn, std::int64_t parentId,
-                                           const Payload &changes) {
+                                           const edit::RowEdits &edits) {
     std::map<std::int64_t, Payload> current;
     for (auto &row : stored) {
         const auto id = integer(row.at("id"));
         current.emplace(id, std::move(row));
     }
-    for (const auto &change : changes) {
-        if (change.at("table") != table)
-            continue;
-        const auto &before = change.at("before");
-        const auto &after = change.at("after");
-        const auto id = integer(change.at("id"));
+    edits.visitChanges(table, [&](const Payload &key, const Payload &before, const Payload &after) {
+        const auto id = integer(key.at("id"));
         if (!after.is_null() && integer(after.at(parentColumn)) == parentId)
             current.insert_or_assign(id, after);
         else if (!before.is_null() && integer(before.at(parentColumn)) == parentId)
             current.erase(id);
-    }
+    });
     return current;
 }
 } // namespace
@@ -192,16 +188,7 @@ static void stageSplice(Store &store, edit::RowEdits &edits, clip_edit::CopyIds 
     require(budget > 0 && budget <= (1u << 23) && replacement.size() <= budget,
             "automation splice point budget is invalid");
     auto &db = store.db();
-    const auto changes = edits.changes();
-    const auto storedLane = detail::captureRow(db, "automation_lanes", "id", laneId);
-    auto lane = storedLane;
-    for (const auto &change : changes) {
-        if (change.at("table") == "automation_lanes" && integer(change.at("id")) == laneId) {
-            const auto &after = change.at("after");
-            lane = after.is_null() ? std::nullopt : std::optional<Payload>{after};
-            break;
-        }
-    }
+    const auto lane = edits.current("automation_lanes", laneId);
     require(lane.has_value(), "automation lane is missing");
     const auto base64 = integer(lane->at("time_base"));
     require(base64 == 0 || base64 == 1, "automation lane clock is unknown");
@@ -211,11 +198,12 @@ static void stageSplice(Store &store, edit::RowEdits &edits, clip_edit::CopyIds 
             "Simplify Envelope does not change enum automation");
     require(!simplification || (std::isfinite(*simplification) && *simplification >= 0),
             "Simplify Envelope needs a finite nonnegative tolerance");
-    guardRow(guards, "automation_lanes", laneId, storedLane);
+    if (guards)
+        guardRow(guards, "automation_lanes", laneId, detail::captureRow(db, "automation_lanes", "id", laneId));
     if (guards)
         (void)guardedRows(store, "tempo_map", Payload::object(), guards);
     const auto data = currentRows(guardedRows(store, "automation_data", {{"lane_id", laneId}}, guards),
-                                  "automation_data", "lane_id", laneId, changes);
+                                  "automation_data", "lane_id", laneId, edits);
     std::optional<Payload> row;
     for (const auto &[id, candidate] : data) {
         (void)id;
@@ -231,7 +219,7 @@ static void stageSplice(Store &store, edit::RowEdits &edits, clip_edit::CopyIds 
         original = decode(*row, base, time, rate, budget);
         const auto ranges = currentRows(
             guardedRows(store, "automation_segment_ranges", {{"data_id", dataId}}, guards),
-            "automation_segment_ranges", "data_id", dataId, changes);
+            "automation_segment_ranges", "data_id", dataId, edits);
         for (const auto &[id, range] : ranges) {
             (void)id;
             const auto ordinal = integer(range.at("record_index"));

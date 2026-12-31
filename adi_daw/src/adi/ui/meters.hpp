@@ -32,7 +32,7 @@ struct Segment {
     std::int64_t start, barsBefore;
 };
 inline Segment segmentAt(std::int64_t tick, const std::vector<textproj::Meter> &meters) noexcept {
-    Segment s{&defaultMeter(), 0, 0};
+    Segment s{!meters.empty() && meters.front().start_ticks <= 0 ? &meters.front() : &defaultMeter(), 0, 0};
     for (std::size_t i = 0; i < meters.size(); ++i) {
         const auto &m = meters[i];
         if (m.start_ticks > tick)
@@ -87,10 +87,28 @@ inline const textproj::Meter &meterAt(std::int64_t tick, const std::vector<textp
     return *meters_detail::segmentAt(tick, meters).meter;
 }
 // Every bar line from `from` up to `to`, with its number from 1: `visit(tick, bar)`. Bars that
-// start before `from` are skipped; a signature change starts a new bar where it falls.
+// start before `max(minTick, from)` are skipped; a signature change starts a new bar where it falls.
 template <class Visit>
-void forEachBar(std::int64_t from, std::int64_t to, const std::vector<textproj::Meter> &meters, Visit &&visit) {
-    const auto first = meters_detail::segmentAt(std::max<std::int64_t>(0, from), meters);
+void forEachBar(std::int64_t from, std::int64_t to, const std::vector<textproj::Meter> &meters, Visit &&visit,
+                std::int64_t minTick = 0) {
+    const auto lower = std::max(minTick, from);
+    if (lower > to)
+        return;
+    if (lower < 0) {
+        const auto &m = *meters_detail::segmentAt(-1, meters).meter;
+        const auto barTicks = m.barTicks();
+        if (barTicks <= 0)
+            return;
+        // Negative division truncates towards zero, the first bar at or after the bound.
+        const auto k = lower / barTicks;
+        auto t = k * barTicks;
+        auto bar = k + 1;
+        for (; t < 0 && t <= to; t += barTicks, ++bar)
+            visit(t, bar);
+        if (to < 0)
+            return;
+    }
+    const auto first = meters_detail::segmentAt(std::max<std::int64_t>(0, lower), meters);
     std::int64_t start = first.start, bars = first.barsBefore;
     const textproj::Meter *meter = first.meter;
     std::size_t next = 0;
@@ -102,7 +120,7 @@ void forEachBar(std::int64_t from, std::int64_t to, const std::vector<textproj::
             return;
         const auto end = next < meters.size() ? meters[next].start_ticks : to + barTicks;
         for (auto t = start; t < end && t <= to; t += barTicks, ++bars)
-            if (t >= from)
+            if (t >= lower)
                 visit(t, bars + 1);
         if (next >= meters.size())
             return;

@@ -5,6 +5,8 @@
 #include "adi/engine/warp_arrangement_clock.hpp"
 #include "adi/engine/clip_modulation.hpp"
 #include "adi/engine/warp_onset_cache.hpp"
+#include "adi/engine/warp_laps.hpp"
+#include "adi/engine/launch_groove.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -14,6 +16,27 @@
 
 namespace adi::engine {
 
+// Preserve is a musical grid. Its slice boundaries in the file depend
+// on the current Warp markers, including any groove on this repetition.
+inline void projectBeatGrid(audio::WarpRenderPlan& plan, std::span<const WarpMarker> markers, std::int64_t step) {
+    plan.transients.clear();
+    if (markers.size()<2 || step<=0 || (markers.back().tick-1)/step>=1'000'000)
+        throw std::runtime_error("Beats Preserve grid exceeds the onset limit");
+    plan.transients.push_back(0);
+    std::size_t next=1;
+    for (auto tick=step;tick<markers.back().tick;) {
+        while (markers[next].tick<tick) ++next;
+        const auto& left=markers[next-1];
+        const auto& right=markers[next];
+        const auto fraction=static_cast<double>(tick-left.tick)/static_cast<double>(right.tick-left.tick);
+        const auto frame=static_cast<std::uint64_t>(left.sourceFrame+
+            std::llround(fraction*static_cast<double>(right.sourceFrame-left.sourceFrame)));
+        if (frame>plan.transients.back() && frame<plan.sourceFrames) plan.transients.push_back(frame);
+        if (markers.back().tick-tick<=step) break;
+        tick+=step;
+    }
+}
+
 // Bridge from Arrangement sample time to the source's AWRP musical time.
 // This can be reused by a launcher or preview with a different placement.
 class WarpClipPlayer {
@@ -21,6 +44,7 @@ public:
     struct Placement {
         double sourceOrigin = 0;
         std::int64_t firstFrame = 0, endFrame = 0;
+        LaunchGroove::Cursor* groove = nullptr;
         [[nodiscard]] explicit operator bool() const noexcept { return firstFrame < endFrame; }
     };
 
@@ -28,9 +52,10 @@ public:
                    std::vector<WarpMarker> markers, std::uint32_t sourceRate,
                    std::uint16_t channels, double sourceOrigin, double endTick,
                    double loopStart, double loopLength, bool reverseSynthesis = false,
-                   const ClipModulation* modulation = nullptr)
-        : tempo_(tempo), pendingPlan_(std::move(plan)), markers_(std::move(markers)),
-          sourceRate_(sourceRate), channels_(channels), endTick_(endTick),
+                   const ClipModulation* modulation = nullptr, WarpLaps laps = {},
+                   std::int64_t preserveGridStep = 0)
+        : tempo_(tempo), pendingPlan_(std::move(plan)), markers_(std::move(markers)), laps_(std::move(laps)),
+          preserveGridStep_(preserveGridStep), sourceRate_(sourceRate), channels_(channels), endTick_(endTick),
           loopStart_(loopStart), loopLength_(loopLength),
           arrangement_{sourceOrigin, std::numeric_limits<std::int64_t>::min(), endFrame(sourceOrigin)},
           framesPerTick_(tempo.constantFramesPerTick()),
@@ -55,6 +80,14 @@ public:
             onsetJob_.reset();
         }
         player_ = std::make_unique<audio::StreamingWarp>(pendingPlan_, markers_, sourceRate_, channels_);
+        for (const auto& [lap,markers] : laps_) {
+            if (preserveGridStep_ > 0) projectBeatGrid(pendingPlan_,markers,preserveGridStep_);
+            if (pendingPlan_.transients.size() > 1'000'000 / laps_.size())
+                throw std::runtime_error("Groove repeats exceed the Beats onset budget");
+            players_.emplace_back(lap,std::make_unique<audio::StreamingWarp>(pendingPlan_,markers,sourceRate_,channels_));
+        }
+        prepareLoopRanges();
+        laps_ = {};
         pendingPlan_ = {};
         std::vector<WarpMarker>().swap(markers_);
         compiled_.store(player_.get(), std::memory_order_release);
@@ -93,7 +126,9 @@ public:
     [[nodiscard]] double sourceFrameAt(Placement placement, std::int64_t frame) const noexcept {
         const auto* player = get();
         if (!player) return 0;
-        const auto view = clockView(placement, lapAt(placement, frame));
+        const auto lap = lapAt(placement, frame);
+        const auto view = clockView(placement, lap);
+        player = forLap(players_,lap,player_).get();
         const auto clock = view.clock();
         return player->sourceAtTick(clock.tickAtFrame(clock.context, static_cast<double>(view.processorFrame(frame))));
     }
@@ -106,7 +141,9 @@ public:
             std::fill_n(output.data(), output.size(), 0.0f);
             return true;
         }
-        const auto view = clockView(placement, lapAt(placement, frame));
+        const auto lap = lapAt(placement, frame);
+        const auto view = clockView(placement, lap);
+        player = forLap(players_,lap,player_).get();
         return player->renderFrame(view.processorFrame(frame), input, view.clock(), output);
     }
 
@@ -144,22 +181,68 @@ private:
             const auto view = clockView(placement, lap);
             const auto fromFrame = view.processorFrame(from), toFrame = view.processorFrame(to);
             const auto [begin, end] = std::minmax(fromFrame,toFrame);
-            add(player->sourceRange(begin, end, view.clock()));
+            add(forLap(players_,lap,player_)->sourceRange(begin, end, view.clock()));
         };
         if (firstLap == lastLap) {
             range(first, last, firstLap);
             return;
         }
 
-        // Every full lap traverses the same source interval. The middle
-        // lookup is bounded even if the requested block wraps many times.
+        // Cover both partial laps and the first full lap, then include
+        // any later changes of source window inside this request.
         range(first, lapBoundary(placement, firstLap+1)-1, firstLap);
         range(lapBoundary(placement, lastLap), last, lastLap);
         if (lastLap > firstLap+1)
             range(lapBoundary(placement, firstLap+1), lapBoundary(placement, firstLap+2)-1, firstLap+1);
+        if (lastLap > firstLap+2 && !loopRanges_.empty()) {
+            const auto interior = changedLoopRange(firstLap+2,lastLap);
+            if (interior.first < interior.last) add(interior);
+        }
     }
 
 private:
+    // Store the union over each subtree of changed maps. The callback
+    // queries a half-open lap interval in logarithmic time, even for very
+    // short loops. Unchanged maps continue to share a single range.
+    static audio::WarpSourceRange unite(audio::WarpSourceRange a, audio::WarpSourceRange b) noexcept {
+        if (a.first >= a.last) return b;
+        if (b.first >= b.last) return a;
+        return {std::min(a.first,b.first), std::max(a.last,b.last)};
+    }
+
+    void prepareLoopRanges() {
+        const auto n = players_.size();
+        if (!n || loopLength_ <= 0) return;
+        loopRanges_.resize(2*n);
+        for (std::size_t i=0; i<n; ++i) {
+            const auto& [lap,voice] = players_[i];
+            const auto first = lapBoundary(arrangement_,lap);
+            const auto end = lapBoundary(arrangement_,lap+1);
+            if (end <= first) continue;
+            const auto view = clockView(arrangement_,lap);
+            const auto a = view.processorFrame(first), b = view.processorFrame(end-1);
+            loopRanges_[n+i] = voice->sourceRange(std::min(a,b),std::max(a,b),view.clock());
+        }
+        for (auto i=n-1; i>0; --i)
+            loopRanges_[i] = unite(loopRanges_[2*i],loopRanges_[2*i+1]);
+    }
+
+    [[nodiscard]] audio::WarpSourceRange changedLoopRange(double first, double end) const noexcept {
+        const auto leaf = [&](double lap) {
+            const auto* start = players_.data();
+            const auto* at = std::lower_bound(start,start+players_.size(),lap,
+                [](const auto& change,double value) { return change.first < value; });
+            return players_.size()+static_cast<std::size_t>(at-start);
+        };
+        audio::WarpSourceRange result;
+        const auto* ranges = loopRanges_.data();
+        for (auto a=leaf(first), b=leaf(end); a<b; a/=2,b/=2) {
+            if (a%2) result = unite(result,ranges[a++]);
+            if (b%2) result = unite(result,ranges[--b]);
+        }
+        return result;
+    }
+
     struct ClockView {
         const WarpArrangementClock* tempo;
         double originTick;
@@ -171,6 +254,7 @@ private:
         bool causalTextureCenters;
         const ClipModulation* modulation;
         double modulationOrigin;
+        LaunchGroove::Cursor* groove = nullptr;
 
         [[nodiscard]] std::int64_t processorFrame(std::int64_t arrangementFrame) const noexcept {
             const auto relative = arrangementFrame-frameOrigin;
@@ -184,10 +268,12 @@ private:
                     frame = static_cast<double>(self.reverseFrames)-frame;
                 const auto tick = self.framesPerTick != 0 ? frame / self.framesPerTick :
                     self.tempo->tickAtFrame(frame + self.originFrame) - self.originTick;
-                return self.reverseEndTick > 0 ? self.reverseEndTick-tick : tick;
+                const auto source = self.groove ? self.groove->map(tick,self.originTick) : tick;
+                return self.reverseEndTick > 0 ? self.reverseEndTick-source : source;
             }, [](const void* context, double tick) noexcept {
                 const auto& self = *static_cast<const ClockView*>(context);
                 if (self.reverseEndTick > 0) tick = self.reverseEndTick-tick;
+                if (self.groove) tick = self.groove->map(tick,self.originTick,true);
                 const auto frame = self.framesPerTick != 0 ? tick * self.framesPerTick :
                     self.tempo->frameAtTick(tick + self.originTick) - self.originFrame;
                 return self.reverseEndTick > 0 ? static_cast<double>(self.reverseFrames)-frame : frame;
@@ -230,7 +316,7 @@ private:
         const auto frame = tempo_.frameAtTick(tick);
         const auto rounded = std::llround(frame);
         if (reverseEndTick_ == 0)
-            return {&tempo_, tick, static_cast<double>(rounded), rounded, framesPerTick_, 0, 0, 0, false, modulation_, modulationOrigin};
+            return {&tempo_, tick, static_cast<double>(rounded), rounded, framesPerTick_, 0, 0, 0, false, modulation_, modulationOrigin, placement.groove};
         // Keep the forward slice boundaries and envelopes. Reflect the
         // playback clock and the requested frame together.
         const auto duration = framesPerTick_ != 0 ? reverseEndTick_*framesPerTick_ :
@@ -246,7 +332,7 @@ private:
             textureGridShift = reverseFrames - phaseFrames;
         }
         return {&tempo_, tick, frame, rounded, framesPerTick_, reverseEndTick_,
-            reverseFrames, textureGridShift, causalTextureCenters, modulation_, modulationOrigin};
+            reverseFrames, textureGridShift, causalTextureCenters, modulation_, modulationOrigin, placement.groove};
     }
 
 public:
@@ -256,6 +342,7 @@ public:
         friend class WarpClipPlayer;
         const WarpClipPlayer* owner_ = nullptr;
         ClockView view_{};
+        const audio::StreamingWarp* voice_ = nullptr;
         std::int64_t next_ = 0, end_ = 0;
         audio::WarpTextureCursor texture_;
     };
@@ -272,11 +359,12 @@ public:
             const auto lap = lapAt(arrangement_, frame);
             cursor.end_ = loopLength_ > 0 ? lapBoundary(arrangement_, lap + 1) : arrangement_.endFrame;
             cursor.view_ = clockView(arrangement_, lap);
+            cursor.voice_ = forLap(players_,lap,player_).get();
             cursor.texture_ = {};
             cursor.owner_ = this;
         }
         cursor.next_ = frame + 1;
-        player->renderReversedTexture(cursor.view_.processorFrame(frame), input, cursor.view_.clock(),
+        cursor.voice_->renderReversedTexture(cursor.view_.processorFrame(frame), input, cursor.view_.clock(),
                                       cursor.texture_, output);
         return true;
     }
@@ -289,6 +377,10 @@ private:
     const WarpArrangementClock& tempo_;
     audio::WarpRenderPlan pendingPlan_;
     std::vector<WarpMarker> markers_;
+    WarpLaps laps_;
+    std::int64_t preserveGridStep_ = 0;
+    LapChanges<std::unique_ptr<audio::StreamingWarp>> players_;
+    std::vector<audio::WarpSourceRange> loopRanges_;
     std::uint32_t sourceRate_;
     std::uint16_t channels_;
     double endTick_, loopStart_, loopLength_;
