@@ -166,7 +166,7 @@ void planCopy(Store& store, MaterialFiles& files, std::int64_t id, OpRequest& re
         // Preserve the ordinary import's no-clobber refusal. Only generated
         // consolidations may choose a fresh location for a damaged derivative.
         if (derivative && fs::exists(files.target) && !matches(files.target))
-            files.target = folder / (files.directory.filename().string() + "-consolidated.wav");
+            files.target = folder / (media::pathUtf8(files.directory.filename()) + "-consolidated.wav");
     }
     paths(request, store, files.target);
 }
@@ -199,6 +199,18 @@ using ImportedHashes = std::map<std::string, std::int64_t>;
 struct ImportedPlacement {
     edit_plan::ClearInterval range;
     std::int64_t endTicks = 0;
+};
+// Keep the pin until after the reader closes, including on cancellation.
+struct DecodedSource {
+    fs::path file;
+    bool pinned;
+    DecodedSource(const fs::path& input, std::stop_token stop)
+        : file(audio::playableFile(input, stop)), pinned(file != input) {}
+    ~DecodedSource() {
+        if (pinned) try { audio::defaultDecodeCache().release(file); } catch (...) {}
+    }
+    DecodedSource(const DecodedSource&) = delete;
+    DecodedSource& operator=(const DecodedSource&) = delete;
 };
 MaterialEdit prepareAudio(Store& store, const ImportOptions& options, double referenceRate,
                           const library::Index* index, ImportedHashes* hashes = nullptr,
@@ -287,11 +299,7 @@ MaterialEdit prepareAudio(Store& store, const ImportOptions& options, double ref
                 warped=audio::autoWarpFromOnsets({},static_cast<std::uint64_t>(info.frames),
                     static_cast<std::uint32_t>(info.sampleRate),warpSettings,options.stop);
             } else {
-                struct Decoded {
-                    std::filesystem::path file;bool pinned=false;
-                    explicit Decoded(const std::filesystem::path& input):file(audio::playableFile(input)),pinned(file!=input){}
-                    ~Decoded(){if(pinned)try{audio::defaultDecodeCache().release(file);}catch(...){}}
-                } decoded(source);
+                DecodedSource decoded(source, options.stop);
                 audio::WavReader reader(decoded.file);
                 if(reader.frames()!=static_cast<std::uint64_t>(info.frames) || reader.sampleRate()!=static_cast<std::uint32_t>(info.sampleRate) || reader.channels()!=static_cast<std::uint16_t>(info.channels))
                     throw std::runtime_error("source dimensions changed during import");
@@ -456,7 +464,8 @@ PreparedEdit prepareBatchReplacement(Store& store, std::span<const edit_plan::Cl
 
 } // namespace
 std::shared_ptr<MaterialFiles> stageImportCopy(Store& store, std::int64_t id, OpRequest& request,
-                                                const fs::path& source, const std::string& hash) {
+                                                const fs::path& source, const std::string& hash,
+                                                std::stop_token stop) {
     if (audio::onAudioThread) throw std::runtime_error("sample copies require a worker or owner thread");
     const auto projectFolder = media::projectFolder(store);
     const auto resolvedSource = source.is_absolute() ? source : projectFolder / source;
@@ -464,6 +473,7 @@ std::shared_ptr<MaterialFiles> stageImportCopy(Store& store, std::int64_t id, Op
     const auto relative = media::ownedSampleRelative(projectFolder, resolvedSource, hash);
     const auto kept = relative ? projectFolder / *relative : fs::path{};
     files->hash = hash;
+    files->stop = stop;
     files->staged = resolvedSource;
     planCopy(store, *files, id, request, false, kept);
     if (files->reuseOnly) {
@@ -471,9 +481,9 @@ std::shared_ptr<MaterialFiles> stageImportCopy(Store& store, std::int64_t id, Op
     } else {
         reserveStage(*files, projectFolder);
         files->staged = files->directory / resolvedSource.filename();
-        copyImport(resolvedSource, files->staged, {});
+        copyImport(resolvedSource, files->staged, stop);
     }
-    const auto copied = media::blake3FileNoBlock(files->staged);
+    const auto copied = media::blake3FileNoBlock(files->staged, stop);
     if (!copied || copied.hex != hash)
         throw std::runtime_error("sample changed while copying: " + media::pathUtf8(source));
     return files;
@@ -795,7 +805,7 @@ MaterialEdit prepareAudioConsolidation(Store& store, const RangeSelection& selec
         });
         if (active.empty()) throw std::runtime_error("no audio clips in selection");
         engine::Transport transport;
-        engine::ClipPlayback playback(engine::readClipProject(store,model),transport,rate,2,512,nullptr,true);
+        engine::ClipPlayback playback(engine::readClipProject(store,model,false,rate),transport,rate,2,512,nullptr,true);
         const auto fatal = playback.fatalProblems();
         if (!fatal.empty()) throw std::runtime_error(fatal.front());
         for (const auto& clip : model.clips)
@@ -1226,7 +1236,8 @@ MaterialEdit prepareAudioCrops(Store& store, std::span<const AudioCropTarget> ta
             std::error_code ec;
             const auto revision = media::readFileRevision(input, ec);
             if (!revision) throw std::runtime_error("Cannot verify the source audio.");
-            audio::WavReader reader(audio::playableFile(input));
+            DecodedSource decoded(input, stop);
+            audio::WavReader reader(decoded.file);
             const auto w = cropWindow(*clip, *source, time, targets[index].range, reader.sampleRate());
             const auto from = edit::addTime(source->srcStartFrames, w.sourceBegin);
             const auto count = w.sourceEnd - w.sourceBegin;

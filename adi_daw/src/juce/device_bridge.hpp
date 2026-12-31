@@ -63,6 +63,9 @@ public:
     void setMonoOutputs(std::uint64_t channels) noexcept {
         monoOutputs_.store(channels, std::memory_order_release);
     }
+    [[nodiscard]] bool takeOutputConfigNeeded() noexcept {
+        return outputConfigNeeded_.exchange(false, std::memory_order_acq_rel);
+    }
     [[nodiscard]] std::optional<engine::OutputChannelMap> configuredOutputs() const noexcept {
         auto grant = physicalOutputChannels();
         if (grant) {
@@ -123,6 +126,7 @@ public:
             setMonoOutputs(0);
             outputMask_.store(outputMask, std::memory_order_release);
             hasOutputGrant_.store(true, std::memory_order_release);
+            outputConfigNeeded_.store(true, std::memory_order_release);
             currentDevice_ = {device->getTypeName(), device->getName()};
             if (stoppedDevice_ && *stoppedDevice_ == currentDevice_)
                 stoppedDevice_.reset();
@@ -150,6 +154,7 @@ public:
 
     void audioDeviceStopped() override {
         hasOutputGrant_.store(false, std::memory_order_release);
+        outputConfigNeeded_.store(false, std::memory_order_release);
         inputXrunDevice_ = nullptr;
         if (core_.isOpen() && !stoppedDevice_)
             stoppedDevice_ = currentDevice_;
@@ -205,7 +210,7 @@ private:
     DeviceCore core_;
     static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
     std::atomic<std::uint64_t> outputMask_{0}, trackPairs_{0}, monoOutputs_{0};
-    std::atomic<bool> hasOutputGrant_{false};
+    std::atomic<bool> hasOutputGrant_{false}, outputConfigNeeded_{false};
     std::int32_t requested_ = 0;
     OpenResult last_;
     DeviceName currentDevice_;

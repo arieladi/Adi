@@ -18,6 +18,9 @@ enum class PcmReadStatus { Frames, End, Cancelled, InvalidBuffer, AudioThread, W
 struct PcmReadResult {
     PcmReadStatus status=PcmReadStatus::Failed;
     std::uint32_t frames=0;
+    // The stream still failed. Preview can finish on earlier complete
+    // frames when decoding stops short, never on a frame count overrun.
+    bool usablePrefix=false;
 };
 enum class PcmOpenStatus { Ready, Cancelled, AudioThread, Failed };
 struct PcmOpenResult;
@@ -57,4 +60,10 @@ struct PcmOpenResult {
 // length mismatches are terminal. Unknown totals are counted as they stream;
 // EOF integrity then has the native decoder's own limits.
 [[nodiscard]] PcmOpenResult openPcmStream(const std::filesystem::path&,std::stop_token={});
+enum class PcmHeaderCheck { Valid, Truncated };
+// Checks that a non-AAC stream with a declared frame total decodes at least its
+// first and final declared frame. Throws DecodeError on callback misuse,
+// cancellation, unreadable files, or corrupt zero-frame payloads; returns
+// Truncated when audio decodes at the start but stops before the declared end.
+[[nodiscard]] PcmHeaderCheck checkPcmBounds(const std::filesystem::path&,std::stop_token={});
 } // namespace adi::audio
