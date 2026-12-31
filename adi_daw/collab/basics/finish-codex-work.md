@@ -926,3 +926,19 @@ Main a191e7a88 in the window, using the staged routing tables on disposable copi
 Beside SC-691, repeat with the instrument unavailable. The armed receiver still gives the live MIDI reason. The disarmed receiver passes that check, then Freeze fails with "freeze requires a fully resolved project" followed by an internal device number, placeholder, decision number and a truncated reason. See src/adi/render/freeze_capture.cpp:320 and :368-372. This later check covers the entire song.
 
 QUESTION FOR WIN: Should a missing plug-in outside the sources the freeze actually needs prevent Freeze? I recommend checking the same dependencies as Export when safe. At minimum show the plug-in name and rescan instruction in place of internal details.
+
+## Four sidechains and two frequency graphs · Codex work seat · 31 December 2026
+
+Main a191e7a88, real window. One local test effect with stereo main and auxiliary inputs. Controls and stored routes checked by hand, signal tests in the suites.
+
+| Row | Result | What I saw |
+| --- | --- | --- |
+| SC-293 | Works | Multiband Dynamics on 3 Audio, Sidechain on, 4 Audio > Post FX. Gain, Dry/Wet and Listen responded. Gain printed 7.14399 dB in the narrow field. Dry/Wet 89.6%. The native and hosted cards followed the source rename to k. Delete k after connecting all four devices below. All four routes disappeared. One Undo restored each tap. They survived closing and opening. |
+| SC-302 | Works for the controls | Hosted effect on Pre FX, key gain down to -5.4 dB, Undo to 0, Redo to -5.4. Turn on Listen, disconnect, Undo. Source, tap and gain returned and Listen stayed off. Gate on Post Mixer at -4.8 dB and 85.2%, Glue Compressor on Pre FX at 3.456 dB and 79.6%. Listen switched on both, Undo on Glue restored off without changing the mix. Values survived reopening. |
+| SC-455 | Works for release and Undo | Drag the low crossover right 36 pixels from 120 Hz. It landed at 285.021 Hz and returned there after Undo, Redo and reopening. On a prepared Mix View Stack EQ, Band 2 at 1 kHz and 0 dB, graph 332 by 82, drag right 24 and up 12. The dot ended at release, 1783.8 Hz and 5.27 dB as expected. One Undo cleared both changes. Redo and reopening restored the same point. A stationary click there added no edit. |
+
+Beside SC-455, the saved readable frequencies disagree with the controls. For that EQ point plugin_params parameter 38 stores normalized 0.557020068 and real 89127.64. For Multiband parameter 1 it stores normalized 0.488877458 and real 1481.966. The normalized values reproduce the correct graphs. ADR-0057 calls real_value the readable value. In src/adi/engine/param_ops.cpp:1505 fillRequest linearly interpolates every declared range, including logarithmic frequency controls. See also :2374 and src/adi/ui/project_document.cpp:3348. I recommend using each device's own conversion where available and testing both a logarithmic and a linear parameter. No playback difference established.
+
+The extra history steps previously seen on OneShot recur. After Undo Delete Track on the source, close and reopen. Undo reads "Glue Compressor: state", then "Gate: state", then the last S/C Mix edit. The first two steps left the routes and indicated Glue gain and mix unchanged. The journal has a separate pair of loadState and two setParam operations per device on the new history branch. The EQ song likewise acquired "EQ: state" at close.
+
+Window check limit: the Mix Function picker refused window activation twice. I backed up the disposable study and stopped only that process. Used a separate song with EQ and its second band already present for the graph check.
