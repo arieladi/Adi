@@ -391,23 +391,18 @@ void failedRefreshPreservesFrozenState() {
     check(tap(session, engine::Tap::PostFx, 0.625f),
           "frozen group plays cached PCM before failed refresh");
 
-    // Temporarily move frozen cache files away so readPlayback throws after clearing state.
-    std::vector<std::pair<fs::path, fs::path>> moved;
+    // Keep open stream handles untouched. A transaction makes the cache
+    // unreachable by every lookup path for just this refresh.
     {
-        SQLite::Statement files(p.store->db(),
-                                "SELECT m.rel_path FROM media_files m JOIN frozen_renders f ON "
-                                "m.id=f.pre_media_id OR m.id=f.post_media_id WHERE f.track_id=10");
-        while (files.executeStep()) {
-            const auto original = p.root.path() / media::pathFromUtf8(files.getColumn(0).getString());
-            const auto hidden = original.parent_path() / (original.filename().string() + ".offline");
-            fs::rename(original, hidden);
-            moved.emplace_back(original, hidden);
-        }
+        SQLite::Transaction offline(p.store->db());
+        p.store->db().exec(
+            "UPDATE media_files SET rel_path='offline/' || id || '.wav',"
+            "orig_name='offline-' || id || '.wav',abs_path_hint=NULL "
+            "WHERE id IN (SELECT pre_media_id FROM frozen_renders WHERE track_id=10 "
+            "UNION SELECT post_media_id FROM frozen_renders WHERE track_id=10)");
+        check(!session.refresh(*p.store) && session.error().find("freeze cache media") != std::string::npos,
+              "refresh fails specifically because frozen cache media is unavailable");
     }
-    check(!session.refresh(*p.store),
-          "refresh fails when frozen cache media is temporarily unavailable");
-
-    for (const auto &[original, hidden] : moved) fs::rename(hidden, original);
 
     // Trigger a rebuild without another refresh (e.g. toggling delay compensation).
     // Without strong exception safety in readPlayback, frozenSources_ was wiped
