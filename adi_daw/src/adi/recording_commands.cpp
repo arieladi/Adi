@@ -1144,6 +1144,22 @@ std::vector<engine::recording_recovery::LaunchTake> discoverInterrupted() {
             // recording folder, available when the project opens again.
         }
     }
+    // Do not allow first Save to retire an unnamed source while another pending take
+    // still binds that same project.
+    std::map<std::string, std::size_t> byProject;
+    std::map<std::string, std::size_t> byUuid;
+    std::map<media::FileIdentity, std::size_t> byUntitled;
+    for (const auto &item : admitted) {
+        ++byProject[item.sourceProject];
+        if (!item.projectUuid.empty()) ++byUuid[item.projectUuid];
+        if (item.untitledSource) ++byUntitled[*item.untitledSource];
+    }
+    for (auto &item : admitted) {
+        if (byProject[item.sourceProject] > 1 ||
+            (!item.projectUuid.empty() && byUuid[item.projectUuid] > 1) ||
+            (item.untitledSource && byUntitled[*item.untitledSource] > 1))
+            item.untitledSource.reset();
+    }
     return admitted;
 }
 engine::AudioRecordingResult captureMemory(Store& store,const engine::AudioMemorySnapshot& memory,
