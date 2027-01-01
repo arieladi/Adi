@@ -244,6 +244,34 @@ void midiControllers() {
     set(d, OneShot::Gate, 0);
     const auto triggered = renderEvents(d, pedal);
     check(triggered[240] == .5f, "one-shot trigger ignores key-up and pedal-up");
+    const engine::Event stopAllNotes[]{
+        {0, on, 1, 60, 1, 0, 1}, {16, off, 1, 60, 1, 0, 0}, {32, cc, 1, 0, 0, 123, 0},
+    };
+    const auto stopped = renderEvents(d, stopAllNotes);
+    check(stopped[24] == .5f && stopped[240] == 0.f,
+          "CC123 All Notes Off silences 1-Shot Trigger playback on Stop");
+    const engine::Event stopAllSound[]{
+        {0, on, 1, 60, 1, 0, 1}, {16, cc, 1, 0, 0, 120, 0},
+    };
+    const auto cut = renderEvents(d, stopAllSound);
+    check(cut[12] == .5f && cut[16] == 0.f, "CC120 All Sound Off silences 1-Shot immediately");
+    // Switching from 1-Shot Trigger to Classic + Loop after key-up must not hang forever.
+    {
+        OneShot switched;
+        configure(switched);
+        check(switched.publishSample(std::vector<float>(128, .5f), 1, 48000), "short sample publishes");
+        set(switched, OneShot::Mode, 1);
+        set(switched, OneShot::Gate, 0);
+        set(switched, OneShot::LoopOn, 1);
+        const engine::Event switchEvents[]{
+            {0, on, 0, 60, 1, 0, 1},
+            {8, off, 0, 60, 1, 0, 0},
+            {16, engine::EventType::ParamValue, 0, 0, 0, OneShot::Mode, 0.},
+        };
+        const auto modeOut = renderEvents(switched, switchEvents);
+        check(modeOut[12] == .5f && modeOut[200] == 0.f,
+              "switching 1-Shot Trigger to Classic Loop after NoteOff ends at sample end");
+    }
     set(d, OneShot::Gate, 1);
     const auto gated = renderEvents(d, pedal);
     check(gated[240] == 0.f, "one-shot gate still releases when its key goes up");

@@ -23,7 +23,7 @@
 // log's ONE list). Until then this core claims no parity.
 //
 // Allocation-free: the lookahead lines are fixed arrays sized for 10 ms at
-// 384 kHz. A non-finite sample is read as silence.
+// 768 kHz. A non-finite sample is read as silence.
 
 #pragma once
 
@@ -44,7 +44,7 @@ public:
     static constexpr Range ranges[Count] = {{-80, 0, -40}, {0, 24, 3},      {0.02, 150, 0.1}, {0.02, 3000, 50},
                                             {0.01, 3000, 50}, {-80, 0, -80}, {0, 1, 0},        {0, 2, 0},
                                             {0, 1, 0},     {-24, 24, 0},    {0, 100, 100},    {0, 1, 0}};
-    static constexpr int kMaxLookahead = 4096;  // 10 ms at 384 kHz is 3,840
+    static constexpr int kMaxLookahead = 8192;  // 10 ms at 768 kHz is 7,680
 
     LiveGate() noexcept;
     void prepare(double sampleRate) noexcept;

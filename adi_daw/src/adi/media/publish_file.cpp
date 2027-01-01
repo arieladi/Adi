@@ -27,6 +27,7 @@
 #include <unistd.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include "adi/appdata.hpp"
 #if defined(__APPLE__)
 #include <stdio.h> // renameatx_np, RENAME_EXCL; no CRT stream operations
 #include <sys/mount.h>
@@ -280,8 +281,17 @@ std::optional<FileIdentity> identityAt(const fs::path& path,std::error_code& err
 #endif
 }
 #if !defined(_WIN32)
+fs::path leaseDirectory() {
+    const auto data = appdata::pathsFor(appdata::App::Daw).data;
+    if (!data.empty() && data.is_absolute()) return data / "project-leases";
+    return fs::path("/tmp") / ("adi-project-leases-" + std::to_string(static_cast<std::uint64_t>(::getuid())));
+}
 NativeFile openLeaseInode(const FileIdentity& identity,std::error_code& error) {
-    const fs::path directory=fs::path("/tmp")/("adi-project-leases-"+std::to_string(static_cast<std::uint64_t>(::getuid())));
+    const fs::path directory=leaseDirectory();
+    // Keep the lock inode across temporary-folder cleanup. On a write error
+    // every opener must fail on the same path to preserve mutual exclusion.
+    fs::create_directories(directory.parent_path(),error);
+    if(error)return invalidFile;
     if(::mkdir(directory.c_str(),0700)!=0 && errno!=EEXIST){error=nativeError();return invalidFile;}
     struct stat info{};
     if(::lstat(directory.c_str(),&info)!=0){error=nativeError();return invalidFile;}
@@ -611,6 +621,19 @@ bool transientRename(const std::error_code& error) noexcept {
     (void)error;return false;
 #endif
 }
+bool transientLease(const std::error_code& error) noexcept {
+    if (error == std::errc::resource_unavailable_try_again ||
+        error == std::errc::operation_would_block ||
+        error == std::errc::device_or_resource_busy ||
+        error == std::errc::state_not_recoverable)
+        return true;
+#if defined(_WIN32)
+    return error.category() == std::system_category() &&
+           (error.value() == ERROR_LOCK_VIOLATION || error.value() == ERROR_SHARING_VIOLATION);
+#else
+    return false;
+#endif
+}
 bool unsupportedRename(const std::error_code& error) noexcept {
     if (error == std::errc::operation_not_supported || error == std::errc::invalid_argument ||
         error == std::errc::function_not_supported) return true;
@@ -858,7 +881,7 @@ std::shared_ptr<ProjectFileLease> ProjectFileLease::open(const fs::path& path,bo
 #endif
         if(value->file==invalidFile){
             // No lease can be made: the lease folder is unusable (wrong owner or
-            // mode, /tmp full or read-only), or there are no descriptors left.
+            // mode, storage full or read-only), or there are no descriptors left.
             // Nobody has adopted the empty file we just created -- no lease was ever possible -- so take it
             // back while the name still names it; otherwise a retry at this
             // path would fail as AlreadyExists. A lock refused later is
@@ -916,11 +939,15 @@ std::shared_ptr<ProjectFileLease> ProjectFileLease::openShared(const fs::path& p
 std::shared_ptr<ProjectFileLease> ProjectFileLease::createShared(const fs::path& path,std::error_code& error) noexcept {return open(path,true,false,error);}
 std::shared_ptr<ProjectFileLease> ProjectFileLease::openExclusive(const fs::path& path,std::error_code& error) noexcept {return open(path,false,true,error);}
 FileIdentity ProjectFileLease::identity()const noexcept{return impl_->id;}
+bool ProjectFileLease::ownsCreatedFile() const noexcept { return impl_->created; }
 bool ProjectFileLease::adoptPublished(const FileIdentity& published) noexcept {
     if (impl_->id != published)
         return false;
     impl_->created = true;
     return true;
+}
+void ProjectFileLease::releaseCreatedOwnership() noexcept {
+    impl_->created = false;
 }
 const fs::path& ProjectFileLease::path()const noexcept{return impl_->path;}
 bool ProjectFileLease::removeExclusive(const FileRevision& expected, std::error_code& error,
@@ -1030,7 +1057,11 @@ PublishResult replaceFile(const fs::path& selectedSource,const fs::path& selecte
             if(!absent){
                 if(!fs::is_regular_file(status))return {PublishStatus::failed,false,"destination is not a regular file"};
                 lease=ProjectFileLease::openExclusive(target,error);
-                if(!lease)return {PublishStatus::failed,false,"destination is in use or inaccessible: "+error.message()};
+                if(!lease){
+                    PublishResult failed{PublishStatus::failed,false,"destination is in use or inaccessible: "+error.message()};
+                    failed.busy=transientLease(error);
+                    return failed;
+                }
                 if(hooks.expectedTarget && lease->identity()!=*hooks.expectedTarget)
                     return {PublishStatus::failed,false,"destination identity changed since preflight"};
                 if(lease->identity()==*sourceId)return {PublishStatus::failed,false,"source and destination identify the same file"};
@@ -1061,7 +1092,11 @@ PublishResult replaceFile(const fs::path& selectedSource,const fs::path& selecte
                         }
                     }
                     const auto current=identityAt(target,error);
-                    if(!current || *current!=lease->identity())return {PublishStatus::failed,false,"destination changed during replacement"};
+                    if(!current || *current!=lease->identity()){
+                        PublishResult failed{PublishStatus::failed,false,"destination changed during replacement"};
+                        failed.busy=current.has_value() || error==std::errc::no_such_file_or_directory || transientLease(error);
+                        return failed;
+                    }
                     if(hooks.stop.stop_requested())return {PublishStatus::cancelled,false,{}};
                     error=hooks.rename?hooks.rename(source,target):renameReplacing(source,target);
                     const bool retry=error && (hooks.retryable?hooks.retryable(error):transientRename(error));
@@ -1129,7 +1164,11 @@ PublishResult replaceFile(const fs::path& selectedSource,const fs::path& selecte
 #else
                     error = classicReplace(source, target);
 #endif
-                    if (error) return {PublishStatus::failed, true, "Portable publication: " + error.message()};
+                    if (error) {
+                        PublishResult failed{PublishStatus::failed, true, "Portable publication: " + error.message()};
+                        failed.busy = transientRename(error) || transientLease(error);
+                        return failed;
+                    }
                     return portableResult(target, *sourceId, hooks, std::move(warning), std::move(digest));
                 }
                 if (policy == ReplacePolicy::PortableSettings) {
@@ -1149,7 +1188,11 @@ PublishResult replaceFile(const fs::path& selectedSource,const fs::path& selecte
                     std::string warning = "Saved with portable rename. Destination validation and publication were separate.";
                     if (hooks.stop.stop_requested()) return {PublishStatus::cancelled, false, {}};
                     error = classicReplace(source, target);
-                    if (error) return {PublishStatus::failed, true, "Portable replacement: " + error.message()};
+                    if (error) {
+                        PublishResult failed{PublishStatus::failed, true, "Portable replacement: " + error.message()};
+                        failed.busy = transientRename(error) || transientLease(error);
+                        return failed;
+                    }
                     return portableResult(target, *sourceId, hooks, std::move(warning), std::move(digest));
                 }
                 return {PublishStatus::failed, false, "This volume cannot replace the bundle atomically. Choose a new name."};

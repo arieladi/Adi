@@ -11,6 +11,7 @@ namespace adi::ui {
 // resolved target value reaches the ordinary parameter gesture.
 struct ControllerMove {
     std::optional<double> physical;
+    double lastRead = 0.;
     bool caught = false, offset = false;
 
     std::optional<double> update(int raw, ControllerMode mode, ControllerTakeover takeover,
@@ -25,9 +26,15 @@ struct ControllerMove {
         if (mode == ControllerMode::Toggle)
             return current < (low + high) * .5 ? top : bottom;
         if (mode == ControllerMode::Relative) {
-            // The two relative clusters recognized by detectControllerMode.
-            if (raw == 1 || raw == 127) offset = false;
-            if (raw == 63 || raw == 65) offset = true;
+            // Recognize both single-step and accelerated pulses in Two's Complement
+            // (1..15 / 113..127) and Binary Offset (49..63 / 65..79); never let a
+            // neutral 0 or 64 pulse slam the parameter.
+            if ((raw >= 1 && raw <= 15) || (raw >= 113 && raw <= 127))
+                offset = false;
+            else if ((raw >= 49 && raw <= 63) || (raw >= 65 && raw <= 79))
+                offset = true;
+            else if (raw == 0 || raw == 64)
+                return {};
             const int ticks = offset ? raw - 64 : raw < 64 ? raw : raw - 128;
             if (ticks == 0) return {};
             const double step = steps > 1 ? 1. / (steps - 1) : (top - bottom) / (fine ? 1270. : 127.);
@@ -39,6 +46,15 @@ struct ControllerMove {
 
         const auto previous = physical;
         physical = knob;
+        // The next pulse may still see the value from before pickup. Only a
+        // changed reading away from our own mapped value means an external edit.
+        if (caught && previous && low != high && takeover != ControllerTakeover::Jump) {
+            const double tolerance = steps > 1 ? .5 / (steps - 1) + 1e-4 : 1e-3;
+            if (std::abs(current - lastRead) > tolerance &&
+                std::abs(current - std::lerp(low, high, *previous)) > tolerance)
+                caught = false;
+        }
+        lastRead = current;
         if (low == high || caught || takeover == ControllerTakeover::Jump)
             return std::lerp(low, high, knob);
         const double wanted = std::clamp((current - low) / (high - low), 0., 1.);

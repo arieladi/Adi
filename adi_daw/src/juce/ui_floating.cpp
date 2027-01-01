@@ -143,6 +143,7 @@ struct FloatingHost::Entry final : juce::AsyncUpdater {
     std::unique_ptr<Zoomed> zoomed; // an ADI view's, in openView's windows
     std::function<void(const SnapshotReader &)> onFrame;
     std::function<void(bool opened)> onClose;
+    std::function<bool()> alive;
     void suspendAnalysers(bool suspend) {
         if (auto *pane = dynamic_cast<AnalysisPane *>(component.getComponent()))
             pane->suspend(suspend);
@@ -319,9 +320,16 @@ FloatingHost::~FloatingHost() {
         root_.pluginHost = nullptr;
     closeAll(true);
 }
+bool FloatingHost::entryAlive(const Entry &e) const {
+    return alive_(e.device) && (!e.alive || e.alive());
+}
+bool FloatingHost::live(const std::string &key) const {
+    const auto it = entries_.find(key);
+    return it != entries_.end() && !it->second->closing && entryAlive(*it->second);
+}
 bool FloatingHost::install(std::unique_ptr<Entry> e) {
     if (closingAll_ || (e->key.starts_with(kPluginWindowPrefix) && !root_.isEnabled()) || entries_.contains(e->key) ||
-        !e->component || !alive_(e->device)) {
+        !e->component || !entryAlive(*e)) {
         auto onClose = std::move(e->onClose);
         e.reset();
         if (onClose)
@@ -421,7 +429,8 @@ bool FloatingHost::detach(const std::string &key, std::int64_t id, juce::Compone
 bool FloatingHost::openView(const std::string &key, std::int64_t id,
                             std::unique_ptr<juce::Component> component,
                             std::function<void(const SnapshotReader &)> fn, bool scaled, std::string title,
-                            bool userResizable, std::function<void(bool opened)> onClose) {
+                            bool userResizable, std::function<void(bool opened)> onClose,
+                            std::function<bool()> alive) {
     auto e = std::make_unique<Entry>();
     e->key = key;
     e->title = std::move(title);
@@ -430,6 +439,7 @@ bool FloatingHost::openView(const std::string &key, std::int64_t id,
     e->owned = std::move(component);
     e->onFrame = std::move(fn);
     e->onClose = std::move(onClose);
+    e->alive = std::move(alive);
     e->scaled = scaled;
     e->userResizable = userResizable;
     e->ownedKind = true;
@@ -596,7 +606,7 @@ void FloatingHost::settleEditorFrame(const std::string &key) {
         it->second->handleUpdateNowIfNeeded();
 }
 void FloatingHost::drainFrame(Entry &e) {
-    if (!alive_(e.device)) {
+    if (!entryAlive(e)) {
         requestClose(e.key);
         return;
     }
@@ -714,7 +724,7 @@ void FloatingHost::collect() {
     for (;;) {
         const auto it = std::find_if(entries_.begin(), entries_.end(), [this](const auto &item) {
             const auto &e = *item.second;
-            return !e.inUse() && !e.finalizing && (e.closing || !alive_(e.device));
+            return !e.inUse() && !e.finalizing && (e.closing || !entryAlive(e));
         });
         if (it == entries_.end())
             return;

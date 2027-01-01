@@ -365,7 +365,7 @@ CommitResult unfreeze(Store &store, std::span<const std::int64_t> tracks, bool a
 std::array<OpRequest, 2> audioTrackConversion(Store &store, std::int64_t track) {
     // The paired native delete/create operations retain causal rows,
     // including references from other tracks, at the same track ID.
-    auto contents = detail::captureTrack(store.db(), track);
+    auto contents = detail::captureTrackForAudioConversion(store.db(), track);
     auto &entries = contents.at("rows");
     const auto trackEntry = std::find_if(entries.begin(), entries.end(), [&](const auto &entry) {
         return entry.at("table") == "tracks" && entry.at("key").at("id") == track;

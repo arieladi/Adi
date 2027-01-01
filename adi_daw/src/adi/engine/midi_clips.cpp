@@ -53,6 +53,16 @@ ClipClock clipClock(const rows::Clip& clip) {
             clip.posTicks,clip.posNs,clip.lengthTicks,clip.lengthNs,clip.loopLenTicks,
             clip.endMarkerTicks,clip.aliasOf,clip.loopEnabled,clip.muted};
 }
+struct NoteClipOrigin {
+    std::int64_t id=0,timeBase=0,offset=0;
+    std::optional<std::int64_t> posTicks,posNs,alias;
+    bool muted=false;
+    friend bool operator==(const NoteClipOrigin&,const NoteClipOrigin&)=default;
+};
+NoteClipOrigin noteClipOrigin(const rows::Clip& clip) {
+    return {clip.id,clip.timeBase,clip.contentOffsetTicks,
+            clip.posTicks,clip.posNs,clip.aliasOf,clip.muted};
+}
 struct NoteIdentity {
     std::int64_t clip=0,repeat=0;
     std::uint64_t note=0;
@@ -62,7 +72,7 @@ struct NoteIdentity {
     }
 };
 struct AuthoredNote {
-    ClipClock clip;
+    NoteClipOrigin clip;
     std::int64_t start=0,duration=0,key=0,channel=0,velocity=0,release=0;
     std::uint16_t flags=0;
     double tuning=0,rate=0;
@@ -194,7 +204,8 @@ public:
             [&](std::size_t index,const NoteIdentity& key){return notes[index].identity<key;});
         if(found==end)return nullptr;
         const auto& next=notes[*found];
-        return next.identity==active.note.identity && next.authored==active.note.authored?&next:nullptr;
+        return next.identity==active.note.identity && next.on==active.note.on &&
+               next.authored==active.note.authored?&next:nullptr;
     }
     bool canRetainPendingEvent(const Event& event)const noexcept override {
         if(!transport.playing() || state->revision!=transport.revision() || state->expected!=transport.sampleAt(0))return false;
@@ -1349,7 +1360,7 @@ MidiClips::MidiClips(const rows::Model& model,Transport& transport,double rate,s
                     // never authorize adoption of another stored note's voice.
                     const auto stable=note.noteId && identities.at({note.clipId,note.noteId})==1?note.noteId:0;
                     n.identity={clip.id,repeat,stable};
-                    n.authored={clipClock(clip),note.startTicks,note.durTicks,note.key,note.channel,
+                    n.authored={noteClipOrigin(clip),note.startTicks,note.durTicks,note.key,note.channel,
                                 note.velOn,note.velOff,note.flags,note.tuningCents,rate,
                                 source.controllerVersion->identity.route->generation,0};
                     auto& chance = n.authored.chance;

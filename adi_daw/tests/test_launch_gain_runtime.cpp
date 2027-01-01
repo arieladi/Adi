@@ -404,6 +404,80 @@ void verifyPcmBankReplacement() {
     require(allocations == 0 && releases == 0 && audio::callbackFileIo == 0,
         "prepared source changes and retirements allocate, release and read no files inside callbacks");
 }
+
+void verifyHybridTrackGainSplit() {
+    LaunchSlot slot;
+    slot.track = 1;
+    slot.scene = 10;
+    slot.clip = clipId;
+    slot.endTick = textproj::kPPQ;
+    auto project = std::make_shared<const LaunchAudioProject>(incarnation, 120.0,
+        std::vector<std::int64_t>{1}, std::vector{slot}, std::vector<std::int64_t>{10},
+        std::vector{LaunchAudioClip::fromSamples(clipId, 48000, 1, std::vector<float>(10000, 0.25f))},
+        LaunchQuantization::None, nullptr, std::uint64_t{0}, std::vector<std::int64_t>{1});
+    LaunchAudioRuntime runtime(project, {1}, 256);
+    LaunchAudioDriver driver(1);
+    Transport transport;
+    transport.loop(0, 128, true);
+    transport.play();
+    const std::array start{LaunchRequest{LaunchRequestKind::SlotPress, 1, 10, clipId, incarnation}};
+    require(driver.post(start), "launch audio slot on a hybrid track");
+
+    auto makeBlock = [](std::int32_t frames) {
+        LaunchBlock block{};
+        block.frames = frames;
+        block.global = LaunchQuantization::None;
+        block.tickAtSample = [](const void*, std::int64_t at) noexcept {
+            return at * textproj::kPPQ / 24000;
+        };
+        block.sampleAtTick = [](const void*, std::int64_t at) noexcept {
+            return (at * 24000 + textproj::kPPQ / 2) / textproj::kPPQ;
+        };
+        return block;
+    };
+
+    // Populate two MIDI slice entries via an Arrangement loop wrap so slot [1] holds stale state.
+    std::size_t wrapSliceCount = 0;
+    {
+        audio::CallbackScope callback;
+        runtime.begin(driver, makeBlock(256), transport, 0, nullptr, nullptr);
+        wrapSliceCount = runtime.sectionsFor(1).size();
+        runtime.finish(driver);
+        transport.advance(256);
+    }
+    require(wrapSliceCount == 2, "loop wrap records two distinct MIDI slices");
+    LaunchStatusHeader header;
+    std::array<LaunchTrackStatus, 1> status{};
+    require(driver.readStatus(status, header) && status[0].run != 0, "observe active hybrid track run");
+
+    transport.loop(0, 128, false);
+    transport.locate(sixteenthSample - 100);
+    require(runtime.postGainEdit(driver, {1, clipId, incarnation, status[0].run, 0.5f, ClipUpdateRate::Sixteenth}),
+        "queue a mid-block gain split on the hybrid track");
+    std::array<float, 256> pcm{};
+    float* channels[]{pcm.data()};
+    NodeIo io{};
+    io.out = channels;
+    io.frames = 256;
+    io.channels = 1;
+    std::size_t splitSliceCount = 0;
+    LaunchRenderSlice firstSlice{};
+    {
+        audio::CallbackScope callback;
+        runtime.begin(driver, makeBlock(256), transport, sixteenthSample - 100, nullptr, nullptr);
+        const auto slices = runtime.sectionsFor(1);
+        splitSliceCount = slices.size();
+        if (!slices.empty()) firstSlice = slices[0];
+        runtime.overlay(1, io);
+        runtime.finish(driver);
+        transport.advance(256);
+    }
+    require(splitSliceCount == 1 && firstSlice.section.offset == 0 && firstSlice.section.frames == 256 &&
+        firstSlice.section.clip == clipId && firstSlice.block.sample == sixteenthSample - 100,
+        "mid-block gain split keeps exactly one valid MIDI slice instead of exposing stale entry [1]");
+    require(pcm[99] == 0.25f && pcm[100] == 0.125f,
+        "audio overlay still splits gain cleanly at the quantized boundary");
+}
 } // namespace
 
 int main() {
@@ -416,6 +490,7 @@ int main() {
         verifyPreparedSource();
         verifyPcmUpdateAcrossArrangementLoop();
         verifyPcmBankReplacement();
+        verifyHybridTrackGainSplit();
         require(allocations == 0, "gain scheduling and playback allocate nothing inside callbacks");
         std::printf("PASS -- running gain and loop edits switch at frames %lld (1/16) and %lld (None), 0 sample error\n",
             static_cast<long long>(sixteenthSample), static_cast<long long>(readySample));

@@ -142,6 +142,12 @@ struct ProgressiveDecoder::Impl {
             return true;
         });
     }
+    bool completeFilePresent(const std::string& hash) const {
+        // Completion publishes the decoded WAV at this key. An external
+        // cleanup may remove the file while another clip still holds a lease.
+        std::error_code error;
+        return fs::is_regular_file(fs::symlink_status(cache.fileFor(hash), error));
+    }
     void reclaimExpiredFiles() {
         // Warm opens need the same cleanup as cold ones. Batch it so opening
         // many finished clips does not repeatedly scan every active lease.
@@ -320,7 +326,7 @@ std::shared_ptr<ProgressiveFile> ProgressiveDecoder::openSaved(const fs::path& s
         const std::string hash(digest);
         if (auto match = impl_->files.find(hash); match != impl_->files.end()) {
             if (auto file = match->second.lock(); file && file->snapshot().status == ProgressiveStatus::Complete &&
-                sameDimensions(file->info(), info)) return file;
+                sameDimensions(file->info(), info) && impl_->completeFilePresent(hash)) return file;
         }
         if (auto file = impl_->openComplete(hash, info, true)) return file;
     }
@@ -340,7 +346,8 @@ std::shared_ptr<ProgressiveFile> ProgressiveDecoder::openHashed(const fs::path& 
     impl_->reclaimExpiredFiles();
     if(auto i=impl_->files.find(hash.hex);i!=impl_->files.end())if(auto file=i->second.lock()) {
         const auto status=file->snapshot().status;
-        if(status==ProgressiveStatus::Pending || status==ProgressiveStatus::Complete)return file;
+        if(status==ProgressiveStatus::Pending ||
+           (status==ProgressiveStatus::Complete && impl_->completeFilePresent(hash.hex)))return file;
     }
     const auto info = inspected ? *inspected : inspectPcm(source, stop);
     cancelled(stop);

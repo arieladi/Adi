@@ -212,6 +212,64 @@ void placement() {
     check(instrument->read(l,r,stamp) && std::abs(l[12]-0.05*std::pow(10.0,-3.0/20.0))<1e-6,
           "instrument input gain follows its audio generation");
 }
+struct RackTestEffect final : device::DeviceInstance {
+    explicit RackTestEffect(float multiplier) : gain(multiplier) {}
+    float gain;
+    device::DeviceIdentity id;
+    const device::DeviceIdentity& identity() const noexcept override { return id; }
+    bool loaded() const noexcept override { return true; }
+    EventFlow eventFlow() const noexcept override { return EventFlow::Through; }
+    void process(const NodeIo& io) noexcept override {
+        for (int c = 0; c < io.channels; ++c)
+            for (int i = 0; i < io.frames; ++i)
+                io.out[c][io.blockOffset + i] = io.in && io.in[c] ? io.in[c][io.blockOffset + i] * gain : 0.0f;
+    }
+};
+void rackTracks() {
+    Fixture f(512, 0.1, false);
+    auto& db = f.store->db();
+    // Keep input_gain_db=0 on both tracks so no InputGainNode sits ahead of the first rack.
+    db.exec("UPDATE mixer_strip SET input_gain_db=0 WHERE track_id IN (1,2);"
+            "INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES"
+            "(1,'vst3','synth','Synth','instrument'),"
+            "(2,'vst3','boost','Boost','effect'),"
+            "(3,'vst3','midi-fx','MidiFX','midi_effect');"
+            "INSERT INTO device_chains(id,track_id) VALUES(10,1),(20,2);"
+            "INSERT INTO devices(id,chain_id,ord,name,is_rack,rack_kind) VALUES"
+            "(10,10,0,'FX Rack',1,'audio_effect'),"
+            "(21,20,1,'Inst Rack',1,'instrument'),"
+            "(22,20,2,'Post FX Rack',1,'audio_effect');"
+            "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(20,20,0,3,'MidiFX');"
+            "INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES"
+            "(11,10,0,'Wet'),(23,21,0,'Keys'),(24,22,0,'Drive');"
+            "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES"
+            "(11,11,0,2,'Boost'),(23,23,0,1,'Synth'),(24,24,0,2,'Boost');"
+            "INSERT INTO clips(id,track_id,kind,time_base,pos_ticks,length_ticks) VALUES(2,2,'midi',0,0,23063040);");
+    NoteRecord note{}; note.start_ticks = 0; note.dur_ticks = 23063040; note.note_id = 1;
+    note.key = 60; note.vel_on = 127; note.probability = 10000;
+    check(f.store->putEventStream(2, "notes", writeStream<NoteRecord>(FourCC::Notes, std::vector<NoteRecord>{note})),
+          "rack gain-stage notes stream");
+    Session s;
+    s.graph().setFadeFrames(0);
+    const auto loader = [](const DeviceRequest& rq, std::string&) -> std::unique_ptr<device::DeviceInstance> {
+        if (rq.ref->subtype == "instrument") return std::make_unique<Synth>();
+        return std::make_unique<RackTestEffect>(rq.ref->subtype == "midi_effect" ? 1.0f : 4.0f);
+    };
+    check(s.load(*f.store, loader, {2, 48000, 512}), "rack gain-stage project loads");
+    const auto first = s.autoGainStage(*f.store);
+    check(first.commit.ok && first.tracks.size() == 2 && first.commit.seqs.size() == 2,
+          "Auto Gain Stage resolves Instrument Rack and stages both rack tracks");
+    if (!first.commit.ok || first.tracks.size() != 2) return;
+    check(std::abs(first.tracks[0].measuredDb - (-23.0102999566)) < 0.001,
+          "Audio Effect Rack input tap measures pre-rack dry clip audio, not +12 dB boosted output");
+    check(!first.tracks[1].silent && std::abs(first.tracks[1].measuredDb - (-29.0308998699)) < 0.001,
+          "MIDI Effect -> Instrument Rack -> Audio Effect Rack measures pre-FX instrument audio");
+    const auto repeat = s.autoGainStage(*f.store);
+    check(repeat.commit.ok && repeat.tracks.size() == 2 &&
+              std::abs(repeat.tracks[0].gainDb - first.tracks[0].gainDb) < 1e-6 &&
+              std::abs(repeat.tracks[1].gainDb - first.tracks[1].gainDb) < 1e-6,
+          "repeat Auto Gain Stage after InputGainNode creation matches the initial pre-rack reading");
+}
 void stale() {
     Fixture f(4096);
     bool edit=false;
@@ -365,7 +423,7 @@ void modes() {
 int main(int argc, char** argv) {
     std::setvbuf(stdout,nullptr,_IONBF,0);
     if(argc==2 && std::string(argv[1])=="--placement") placement();
-    else { transaction(); overriddenInstrument(); modes(); firstBlockMeasurement(); placement(); stale(); }
+    else { transaction(); overriddenInstrument(); modes(); firstBlockMeasurement(); placement(); rackTracks(); stale(); }
     std::printf("%s -- %d checks, %d failures\n",failures?"FAIL":"PASS",checks,failures);
     return failures?1:0;
 }

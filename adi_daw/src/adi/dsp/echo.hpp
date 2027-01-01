@@ -120,6 +120,8 @@ class Echo {
     double rate_ = 48000, bpm_ = 120, phase_ = 0, wobble_ = 0, env_ = 0, gate_ = 0, duck_ = 1;
     std::size_t write_ = 0;
     bool started_ = false, wasRepitch_ = true;
+    bool timeFromRight_ = false, syncFromRight_ = false, beatsFromRight_ = false,
+         syncModeFromRight_ = false;
     double delay(std::size_t) const noexcept;
     double read(const Lane &, double) const noexcept;
     double room(Lane &, double) noexcept;
