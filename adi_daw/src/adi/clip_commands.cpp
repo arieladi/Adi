@@ -708,6 +708,7 @@ PreparedEdit prepareSetSource(Store& store,std::int64_t clipId,std::int64_t medi
         if(core.at("kind")!="audio" || !core.at("alias_of").is_null() || audio.size()!=1)
             throw std::runtime_error("choose one audio clip with its own sample");
         auto source=audio[0];
+        std::optional<Payload> updatedClocks;
         const auto oldId=detail::signedInteger(source.at("media_id"));
         if(mediaId!=oldId) {
             const auto oldStart=detail::signedInteger(source.at("src_start_frames"));
@@ -770,6 +771,46 @@ PreparedEdit prepareSetSource(Store& store,std::int64_t clipId,std::int64_t medi
                 if(rate>0 && retainedStart>=static_cast<long double>(window)/rate)
                     throw std::runtime_error("The replacement sample ends at or before the clip's Start at its current Pitch.");
             }
+            if(!sameDuration && source.at("warp_enabled")==0 && oldFrames>0 && oldRate>0) {
+                const auto& clocks=clip.at("children").at("clip_playback_details");
+                if(!clocks.empty()) {
+                    const double semis=source.at("transpose_semis").get<double>();
+                    const double newPitchedRate=audio::pitchedSampleRate(static_cast<double>(sampleRate),semis);
+                    const double oldPitchedRate=audio::pitchedSampleRate(static_cast<double>(oldRate),semis);
+                    if(newPitchedRate>0 && oldPitchedRate>0) {
+                        const auto newDurationNs=edit::nanosFromSeconds(static_cast<double>(frames)/newPitchedRate);
+                        const auto oldRawNs=edit::nanosFromSeconds(static_cast<double>(oldFrames)/static_cast<double>(oldRate));
+                        const auto oldPitchedNs=edit::nanosFromSeconds(static_cast<double>(oldLength)/oldPitchedRate);
+                        const auto& properties=clip.at("children").at("clip_properties");
+                        const bool hasEndMarker=!properties.empty() && !properties.front().at("end_marker_ticks").is_null();
+                        auto nextClocks=clocks.front();
+                        bool changedClocks=false;
+                        if(!nextClocks.at("source_end_ns").is_null()) {
+                            const auto oldEndNs=detail::signedInteger(nextClocks.at("source_end_ns"));
+                            const bool atPitchedFull=std::abs(oldEndNs-oldPitchedNs)<=1000;
+                            const bool atRawFull=std::abs(oldEndNs-oldRawNs)<=1000 && (!hasEndMarker || oldRawNs>=oldPitchedNs);
+                            const bool pastBothFull=oldEndNs>std::max(oldRawNs,oldPitchedNs);
+                            if(newDurationNs>oldEndNs && (atPitchedFull || atRawFull || pastBothFull)) {
+                                nextClocks["source_end_ns"]=newDurationNs;
+                                changedClocks=true;
+                            }
+                        }
+                        if(core.at("loop_enabled")!=0 && !nextClocks.at("loop_end_ns").is_null() &&
+                           detail::signedInteger(nextClocks.at("loop_end_ns"))>newDurationNs) {
+                            const auto loopBeginNs=nextClocks.at("loop_begin_ns").is_null()?
+                                std::int64_t{0}:detail::signedInteger(nextClocks.at("loop_begin_ns"));
+                            if(loopBeginNs<newDurationNs) {
+                                nextClocks["loop_end_ns"]=newDurationNs;
+                            } else {
+                                nextClocks["loop_begin_ns"]=nullptr;
+                                nextClocks["loop_end_ns"]=nullptr;
+                            }
+                            changedClocks=true;
+                        }
+                        if(changedClocks)updatedClocks=std::move(nextClocks);
+                    }
+                }
+            }
             source["media_id"]=mediaId;
         }
         if (copyIn && (!capturedMedia.opType.empty() || !droppedFile.empty())) {
@@ -788,6 +829,7 @@ PreparedEdit prepareSetSource(Store& store,std::int64_t clipId,std::int64_t medi
             result.requests.push_back(std::move(capturedMedia));
         }
         edit::RowEdits rows(store.db());rows.set("audio_clips",clipId,std::move(source));
+        if(updatedClocks)rows.set("clip_playback_details",clipId,std::move(*updatedClocks));
         packet(store,result,"audioClip.setSource","Replace Clip Sample",clipId,rows);
     } catch(const std::exception& exception){result.error=exception.what();}
     return result;

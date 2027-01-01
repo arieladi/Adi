@@ -1350,3 +1350,4 @@ Faults and small gaps found by checking ADI against the Live 12 public manual (c
 | SC | Basic, and what happens today | Grade | State | Where | Queue | Wave | Row |
 |---|---|---|---|---|---|---|---|
 | SC-1790 | After a split, deletion or left trim, unlinked clip envelopes continue from the cut. Loops wrap and finished envelopes hold their last value. | A | **Done on branch** | `src/adi/clip_commands.cpp` | clips | 1 | `test_clip_edit.cpp` |
+| SC-1791 | Replacing an unwarped sample with a longer one extends the available range and keeps a manual End marker. A shorter replacement limits the loop to the new file. | A | **Done on branch** | `src/adi/clip_commands.cpp`, `src/adi/clip_edit_ops.cpp` | clips | 1 | `test_warp_actions.cpp` |

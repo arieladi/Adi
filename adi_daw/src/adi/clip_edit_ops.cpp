@@ -413,24 +413,47 @@ bool arrangerInverse(OpContext& context,const Payload& payload,Payload& inverse,
 void validSourceReplacement(const Payload& payload) {
     const auto& changes=payload.at("changes");
     const auto id=detail::signedInteger(payload.at("id"));
-    if(changes.size()!=1 || changes[0].at("table")!="audio_clips" || detail::signedInteger(changes[0].at("id"))!=id)
+    if(!changes.is_array() || changes.empty() || changes.size()>2)
         throw std::runtime_error("sample replacement edits exactly one audio source");
-    const auto& before=changes[0].at("before");
-    const auto& after=changes[0].at("after");
-    if(!before.is_object() || !after.is_object() || detail::signedInteger(before.at("clip_id"))!=id ||
-       detail::signedInteger(after.at("clip_id"))!=id)
-        throw std::runtime_error("sample replacement requires an existing audio clip");
-    for(auto field=before.begin();field!=before.end();++field) {
-        const auto& name=field.key();
-        if(name!="media_id" && name!="src_start_frames" && name!="src_len_frames" && name!="warp_markers" && after.at(name)!=field.value())
-            throw std::runtime_error("sample replacement cannot change other clip settings");
+    bool sawAudio=false,sawClocks=false;
+    for(const auto& change:changes) {
+        const auto table=change.at("table").get<std::string>();
+        if(detail::signedInteger(change.at("id"))!=id)
+            throw std::runtime_error("sample replacement edits exactly one audio source");
+        const auto& before=change.at("before");
+        const auto& after=change.at("after");
+        if(!before.is_object() || !after.is_object() || detail::signedInteger(before.at("clip_id"))!=id ||
+           detail::signedInteger(after.at("clip_id"))!=id)
+            throw std::runtime_error("sample replacement requires an existing audio clip");
+        if(table=="audio_clips") {
+            if(sawAudio)throw std::runtime_error("sample replacement edits exactly one audio source");
+            sawAudio=true;
+            for(auto field=before.begin();field!=before.end();++field) {
+                const auto& name=field.key();
+                if(name!="media_id" && name!="src_start_frames" && name!="src_len_frames" && name!="warp_markers" && after.at(name)!=field.value())
+                    throw std::runtime_error("sample replacement cannot change other clip settings");
+            }
+        } else if(table=="clip_playback_details") {
+            if(sawClocks)throw std::runtime_error("sample replacement edits at most one playback detail row");
+            sawClocks=true;
+            for(auto field=before.begin();field!=before.end();++field) {
+                const auto& name=field.key();
+                if(name!="source_end_ns" && name!="loop_begin_ns" && name!="loop_end_ns" && after.at(name)!=field.value())
+                    throw std::runtime_error("sample replacement cannot change other playback details");
+            }
+        } else {
+            throw std::runtime_error("sample replacement edits exactly one audio source");
+        }
     }
+    if(!sawAudio)throw std::runtime_error("sample replacement edits exactly one audio source");
 }
 bool sourceReplacementApply(OpContext& context,const Payload& payload,std::string& error) {
     try {
         validSourceReplacement(payload);
         if(!context.replay) {
-            const auto& source=payload.at("changes")[0].at("after");
+            const auto audioChange=std::find_if(payload.at("changes").begin(),payload.at("changes").end(),
+                [](const Payload& change){return change.at("table")=="audio_clips";});
+            const auto& source=audioChange->at("after");
             const auto start=detail::signedInteger(source.at("src_start_frames"));
             const auto count=detail::signedInteger(source.at("src_len_frames"));
             SQLite::Statement media(context.db,"SELECT frames,embedded,missing FROM media_files WHERE id=?");
