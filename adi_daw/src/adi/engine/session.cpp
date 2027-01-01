@@ -24,6 +24,7 @@
 #include "juce/clap_host.hpp"
 #include "adi/engine/audio_recording.hpp"
 #include "adi/engine/launch_audio_runtime.hpp"
+#include "adi/engine/scene_follow_clock.hpp"
 #include "adi/engine/launch_ops.hpp"
 #include "adi/engine/launch_paged_audio.hpp"
 #include "adi/engine/midi_input_capture.hpp"
@@ -1879,6 +1880,16 @@ void Session::prepareLaunchAudio(TimingView& timing, const rows::Model& model, C
         timing.launchAudio = std::make_shared<LaunchAudioRuntime>(project, tracks, timing.spec.maxFrames, std::move(banks),
                                                                  gainRevision, launchAudioDriver_.get());
     }
+    timing.outerTempo = timing.spec.externalTempoBpm.has_value() && !sceneTempoActive_ &&
+        !(timedScenePending && preparedScene_->tempoBpm > 0);
+    if (prior && prior->session == this && prior->followClock && prior->launchAudio &&
+        prior->launchAudio->incarnation() == project->incarnation() &&
+        prior->spec.maxFrames == timing.spec.maxFrames && prior->sampleRate == timing.sampleRate &&
+        prior->spec.externalTempoBpm == timing.spec.externalTempoBpm &&
+        prior->tempo.events == timing.tempo.events)
+        timing.followClock = prior->followClock;
+    else
+        timing.followClock = std::make_shared<SceneFollowClock>(timing.spec.maxFrames);
     if (timedScenePending) {
         if (!timing.launchAudio->hasScene(preparedScene_->scene))
             throw std::runtime_error("a committed Session scene must remain available until launch");
@@ -2850,6 +2861,7 @@ bool Session::rebuild() {
             sceneTempoBanks_.reset();
         }
     }
+    publishedSceneGeneration_.store(gestureGeneration, std::memory_order_release);
     gestureAudio_->publishedGeneration(gestureGeneration);
     syncGraphPresentation();
     return true;
@@ -5140,11 +5152,22 @@ TransportInfo Session::TimingView::at(const Transport& transport) const noexcept
     info.playing = transport.playing();
     info.transportRevision = transport.revision();
     info.timelineSample = transport.sampleAt(0);
-    const auto ticks = tempo.secondsToTicks(static_cast<double>(info.timelineSample) / sampleRate);
-    info.bpm = tempo.bpmAt(ticks);
+    const auto projection = renderClock();
+    const auto ticks = projection.tickAt(info.timelineSample);
+    info.bpm = projection.bpmAt(ticks);
     constexpr auto ppq = textproj::kPPQ; // SPEC 4.2; exact as Pd float
     constexpr auto whole = textproj::kWhole;
     info.ticksInQuarter = ticks % ppq;
+    if (const auto* point = projection.atSample(info.timelineSample); point && point->meter) {
+        const auto& meter = *point->meter;
+        info.timeSigNumerator = static_cast<int>(meter.numerator);
+        info.timeSigDenominator = static_cast<int>(meter.denominator);
+        const auto beatTicks = whole / meter.denominator;
+        const auto beats = (ticks - meter.posTicks) / beatTicks;
+        info.bar = point->bar + beats / meter.numerator + 1;
+        info.beat = beats % meter.numerator + 1;
+        return info;
+    }
 
     // Default 4/4 from zero. A change truncating a bar still counts that bar.
     // Driver traversal avoids MSVC Debug's locking vector iterators.
@@ -5178,11 +5201,77 @@ std::int64_t Session::TimingView::sampleForTick(std::int64_t tick) const noexcep
     return static_cast<std::int64_t>(std::llround(sample));
 }
 
+ScenePlaybackClock Session::TimingView::renderClock() const noexcept {
+    return {tempo, followClock ? followClock->cuts() : std::span<const SceneFollowClock::Point>{}, sampleRate};
+}
+
+std::span<const rows::TimeSignature> Session::TimingView::metersAt(std::int64_t sample) const noexcept {
+    const auto* cut = renderClock().atSample(sample);
+    if (cut && cut->meter) return {&*cut->meter, 1};
+    return signatures;
+}
+
+void Session::TimingView::performFollow(LaunchSceneTransition& edge) const noexcept {
+    const auto* clock = launchAudio->sceneClock(edge.scene);
+    if (clock && !outerTempo) edge.tempoBpm = clock->bpm.value_or(0);
+    if (clock && clock->signature) {
+        edge.signatureNumerator = static_cast<std::int32_t>(clock->signature->numerator);
+        edge.signatureDenominator = static_cast<std::int32_t>(clock->signature->denominator);
+    }
+    if (edge.tempoBpm > 0 || edge.signatureNumerator > 0) {
+        auto cut = renderClock().change(edge, false);
+        if (edge.signatureNumerator > 0) {
+            const auto before = deviceAt(edge.sample);
+            cut.bar = before.bar + (static_cast<double>(edge.tick) / ScenePlaybackClock::ppq > before.barStart ? 1 : 0);
+        }
+        followClock->add(cut);
+    }
+    if (session->publishedSceneGeneration_.load(std::memory_order_acquire) > gestureGeneration) {
+        // The callback pinned the outgoing graph before this edit arrived.
+        // Keep the launch, then reconcile its clock on adoption, once.
+        followClock->late = edge;
+        followClock->lateGeneration = gestureGeneration;
+    }
+}
+
+void Session::TimingView::beginFollowBlock(std::int32_t frames) const noexcept {
+    const auto& transport = session->transport_;
+    const auto sample = transport.sampleAt(0);
+    followClock->begin(sample, transport.playing(), transport.revision(), frames);
+    if (!followClock->late || gestureGeneration == followClock->lateGeneration) return;
+    const auto pending = *followClock->late;
+    followClock->late.reset();
+    const auto* clock = launchAudio->sceneClock(pending.scene);
+    if (!clock || ((outerTempo || clock->bpm.value_or(0) == pending.tempoBpm) &&
+        (!clock->signature || (clock->signature->numerator == pending.signatureNumerator &&
+                               clock->signature->denominator == pending.signatureDenominator)))) return;
+    LaunchSceneTransition edge{pending.scene, sample, renderClock().tickAt(sample), 0, pending.ordinal, true};
+    performFollow(edge);
+}
+
 LaunchBlock Session::TimingView::launchBlock(std::int32_t frames) const noexcept {
     LaunchBlock block;
     block.frames = frames;
     block.global = settings.launchQuantization.value_or(launchAudio->globalQuantization());
-    block.meters = signatures;
+    block.meters = metersAt(session->transport_.sampleAt(0));
+    block.sceneGeneration = gestureGeneration;
+    block.followClock = [](const void* state, LaunchSceneTransition& edge,
+                           std::span<const rows::TimeSignature>& meters) noexcept {
+        const auto& timing = *static_cast<const TimingView*>(state);
+        timing.performFollow(edge);
+        meters = timing.metersAt(edge.sample);
+    };
+    block.returnClock = [](const void* state, std::int64_t sample) noexcept {
+        const auto& timing = *static_cast<const TimingView*>(state);
+        timing.followClock->late.reset();
+        const auto projection = timing.renderClock();
+        const auto* active = projection.atSample(sample);
+        if (!active || (active->bpm <= 0 && !active->meter)) return;
+        LaunchSceneTransition edge{};
+        edge.sample = sample;
+        edge.tick = projection.tickAt(sample);
+        timing.followClock->add(projection.change(edge, true));
+    };
     block.followActionsEnabled = settings.followActionsEnabled;
     block.preparedScenePinned = true;
     if (preparedScene) block.preparedScene = *preparedScene;
@@ -5192,15 +5281,15 @@ LaunchBlock Session::TimingView::launchBlock(std::int32_t frames) const noexcept
     };
     block.notePositionAtSample = [](const void* state, std::int64_t sample) noexcept {
         const auto& timing = *static_cast<const TimingView*>(state);
-        return midiNotePosition(timing.tempo, static_cast<double>(sample) / timing.sampleRate);
+        return timing.renderClock().position(sample);
     };
     block.clock = this;
     block.tickAtSample = [](const void* state, std::int64_t sample) noexcept {
         const auto& timing = *static_cast<const TimingView*>(state);
-        return timing.tempo.secondsToTicks(static_cast<double>(sample) / timing.sampleRate);
+        return timing.renderClock().tickAt(sample);
     };
     block.sampleAtTick = [](const void* state, std::int64_t tick) noexcept {
-        return static_cast<const TimingView*>(state)->sampleForTick(tick);
+        return static_cast<const TimingView*>(state)->renderClock().sampleAt(tick);
     };
     return block;
 }
@@ -5232,9 +5321,8 @@ double Session::TimingView::quartersAt(std::int64_t sample) const noexcept {
     constexpr double ppq = static_cast<double>(textproj::kPPQ);
     if (seconds >= lastTickSeconds)
         return static_cast<double>(maximumTick) / ppq;
-    const auto wholeTick = tempo.secondsToTicks(seconds);
-    const double remainder = seconds - tempo.ticksToSeconds(wholeTick);
-    return static_cast<double>(wholeTick) / ppq + remainder * tempo.bpmAt(wholeTick) / 60.0;
+    const auto pos = renderClock().position(sample);
+    return (static_cast<double>(pos.wholeTick) + pos.fraction) / ppq;
 }
 
 DeviceTransport Session::TimingView::deviceAt(std::int64_t sample) const noexcept {
@@ -5249,13 +5337,22 @@ DeviceTransport Session::TimingView::deviceAt(std::int64_t sample) const noexcep
     if (next != endOfChanges) result.nextChange = next->first;
     constexpr auto maximumTick = std::numeric_limits<std::int64_t>::max();
     const auto seconds = static_cast<double>(sample) / sampleRate;
-    auto tick = seconds >= lastTickSeconds ? maximumTick : tempo.secondsToTicks(seconds);
-    if (next != changes) {
+    const auto projection = renderClock();
+    auto tick = seconds >= lastTickSeconds ? maximumTick : projection.tickAt(sample);
+    const auto* point = projection.atSample(sample);
+    if (!projection.cuts.empty()) {
+        const auto* after = point ? point + 1 : projection.cuts.data();
+        if (after != projection.cuts.data() + projection.cuts.size())
+            result.nextChange = std::min(result.nextChange, after->sample);
+    }
+    if (point) {
+        result.quarterNotes = std::max(result.quarterNotes, static_cast<double>(point->tick) / ppq);
+    } else if (next != changes) {
         const auto changeTick = (next - 1)->second;
         tick = std::max(tick, changeTick);
         result.quarterNotes = std::max(result.quarterNotes, static_cast<double>(changeTick) / ppq);
     }
-    result.bpm = tempo.bpmAt(tick);
+    result.bpm = projection.bpmAt(tick);
     const auto& transport = session->transport_;
     result.playing = transport.playing();
     result.recording = result.playing && session->recordingForDevices_.load(std::memory_order_acquire);
@@ -5282,6 +5379,13 @@ DeviceTransport Session::TimingView::deviceAt(std::int64_t sample) const noexcep
         result.numerator = static_cast<int>(meter.numerator);
         result.denominator = static_cast<int>(meter.denominator);
         barTicks = textproj::kWhole * meter.numerator / meter.denominator;
+    }
+    if (point && point->meter) {
+        start = point->meter->posTicks;
+        barsBefore = point->bar;
+        result.numerator = static_cast<int>(point->meter->numerator);
+        result.denominator = static_cast<int>(point->meter->denominator);
+        barTicks = textproj::kWhole * result.numerator / result.denominator;
     }
     const double startQuarters = static_cast<double>(start) / ppq;
     const double barQuarters = static_cast<double>(barTicks) / ppq;
@@ -5544,7 +5648,7 @@ std::int64_t Session::RenderBlock::tick() const noexcept {
 }
 std::int64_t Session::RenderBlock::tickAtSample(std::int64_t sample) const noexcept {
     const auto* timing = dynamic_cast<const TimingView*>(graph_.transportState());
-    return timing ? timing->tempo.secondsToTicks(static_cast<double>(sample) / timing->sampleRate) : 0;
+    return timing ? timing->renderClock().tickAt(sample) : 0;
 }
 double Session::RenderBlock::beatAtSample(std::int64_t sample) const noexcept {
     const auto* timing = dynamic_cast<const TimingView*>(graph_.transportState());
@@ -5575,11 +5679,11 @@ bool Session::RenderBlock::sourcesReady(const Transport& requested, std::int32_t
 }
 std::int64_t Session::RenderBlock::sampleAtTick(std::int64_t tick) const noexcept {
     const auto* timing = dynamic_cast<const TimingView*>(graph_.transportState());
-    return timing ? timing->sampleForTick(tick) : 0;
+    return timing ? timing->renderClock().sampleAt(tick) : 0;
 }
 double Session::RenderBlock::bpmAtTick(std::int64_t tick) const noexcept {
     const auto* timing = dynamic_cast<const TimingView*>(graph_.transportState());
-    return timing ? timing->tempo.bpmAt(tick) : 0;
+    return timing ? timing->renderClock().bpmAt(tick) : 0;
 }
 bool Session::RenderBlock::startPlayback(std::int64_t insertMarkerTick, bool recording) noexcept {
     const auto *timing = dynamic_cast<const TimingView *>(graph_.transportState());
@@ -5703,6 +5807,7 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
     auto* launchDriver = session_.launchAudioDriver_.get();
     if (launchAudio && launchDriver)
         launchAudio->startIfQueued(*launchDriver, timing->launchBlock(io.frames), session_.transport_);
+    if (timing && timing->followClock) timing->beginFollowBlock(io.frames);
     const auto& transport = session_.transport_;
     const auto remaining = transport.countInRemaining();
     auto [prefix, punch, punchWindow] = recordingDriverSlice(io.frames, timing, transport, captureRecording);
@@ -6301,7 +6406,7 @@ void Session::renderMetronome(const TimingView& timing, const AudioIo& io, bool 
     if((!rollingClick && !tail) || !transport_.playing()) {
         clickEnvelope_=0;clickWasPlaying_=false;countInTail_=false;return;
     }
-    const auto& tempo=timing.tempo;const double rate=timing.sampleRate;
+    const auto tempo=timing.renderClock();const double rate=timing.sampleRate;
     const auto latency=graph_.renderedLatency();
     const auto options = timing.settings.metronomeOptions;
     const auto captureEdges = std::span{clickCaptureEdges_}.first(options.recordingOnly ? clickCaptureEdgeCount_ : 0);
@@ -6313,8 +6418,7 @@ void Session::renderMetronome(const TimingView& timing, const AudioIo& io, bool 
     std::int64_t previous = -1, beatTick = 0;
     double boundary = 0, nextBoundary = 0;
     bool accented = false;
-    const auto* firstMeter = timing.signatures.data();
-    const auto* endOfMeters = firstMeter + timing.signatures.size();
+
     for(std::int32_t i=0;i<io.frames;++i) {
         const auto sample=transport_.delayedSample(i,latency);
         if(sample<0 && tail && heard+i<countInTailTotal_) {
@@ -6343,7 +6447,10 @@ void Session::renderMetronome(const TimingView& timing, const AudioIo& io, bool 
             continue;
         }
         if (previous < 0 || sample - 1 != previous || static_cast<double>(sample) >= nextBoundary) {
-            const auto tick = tempo.secondsToTicks(static_cast<double>(sample) / rate);
+            const auto tick = tempo.tickAt(sample);
+            const auto meters = timing.metersAt(sample);
+            const auto* firstMeter = meters.data();
+            const auto* endOfMeters = firstMeter + meters.size();
             const auto* nextMeter = std::upper_bound(firstMeter, endOfMeters, tick,
                 [](auto at, const auto& meter) { return at < meter.posTicks; });
             const auto rawMeter = nextMeter == firstMeter ? rows::TimeSignature{} : *(nextMeter - 1);
@@ -6364,6 +6471,12 @@ void Session::renderMetronome(const TimingView& timing, const AudioIo& io, bool 
             if (nextMeter != endOfMeters) nextTick = std::min(nextTick, nextMeter->posTicks);
             nextBoundary = std::nextafter(tempo.ticksToSeconds(nextTick) * rate,
                                           -std::numeric_limits<double>::infinity());
+            if (!tempo.cuts.empty()) {
+                const auto* current = tempo.atSample(sample);
+                const auto* next = current ? current + 1 : tempo.cuts.data();
+                if (next != tempo.cuts.data() + tempo.cuts.size())
+                    nextBoundary = std::min(nextBoundary, static_cast<double>(next->sample));
+            }
         }
         previous = sample;
         const bool adjacent = clickWasPlaying_ && sample > 0 && clickLastSample_ == sample - 1;

@@ -11,6 +11,7 @@
 namespace adi::engine {
 
 struct MidiNotePosition;
+struct LaunchSceneTransition;
 
 /// Owner-prepared launch metadata. Source boundaries use clip-local ADI ticks.
 /// An empty slot can override the default Stop button with hasStop = false.
@@ -68,6 +69,9 @@ struct LaunchBlock {
     bool preparedScenePinned = false; // an absent token then revokes the old published scene
     // Preserve the fractional position separately for note-relative AEXP.
     MidiNotePosition (*notePositionAtSample)(const void*, std::int64_t) noexcept = nullptr;
+    std::uint64_t sceneGeneration = 0;
+    void (*followClock)(const void*, LaunchSceneTransition&, std::span<const rows::TimeSignature>&) noexcept = nullptr;
+    void (*returnClock)(const void*, std::int64_t) noexcept = nullptr;
 };
 
 struct LaunchSection {
@@ -350,7 +354,8 @@ private:
     std::size_t trackCount_ = 0;
     std::uint64_t incarnation_ = 0, runSerial_ = 0, followPass_ = 0, admission_ = 0;
     std::optional<ScenePending> userScene_, followScene_;
-    std::uint64_t sceneOrdinal_ = 0;
+    std::uint64_t sceneOrdinal_ = 0, sceneGeneration_ = 0;
+    std::optional<LaunchSceneTransition> followOrigin_;
     std::uint64_t lastPreparedScene_ = 0, stoppedPreparedAllThrough_ = 0;
     bool stopAllSuppressesSceneFollow_ = false;
     std::int64_t nextSample_ = -1, nextTick_ = 0;

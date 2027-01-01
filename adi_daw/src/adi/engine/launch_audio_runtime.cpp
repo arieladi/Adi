@@ -706,7 +706,7 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
         const LaunchAudioProject* media;
         const LaunchAudioProject* previousMedia;
         LaunchView view;
-        const LaunchBlock& block;
+        LaunchBlock& block;
         const LaunchFollowPlayer* follow;
         std::uint64_t incarnation, seed;
         std::int64_t streamSample;
@@ -768,8 +768,10 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
         const auto& call = *static_cast<const Context*>(state);
         if (edge.preparedToken != 0)
             call.driver.performedScene_.store(edge.preparedToken, std::memory_order_release);
+        auto logicalEdge = edge;
+        if (edge.fromFollow && call.block.followClock)
+            call.block.followClock(call.block.clock, logicalEdge, call.block.meters);
         if (call.sceneObserver) {
-            auto logicalEdge = edge;
             logicalEdge.offset += call.offset;
             const auto& prepared = call.block.preparedScene;
             if (prepared && edge.preparedToken == prepared->token) {
@@ -782,10 +784,8 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
     }, [](void* state, const LaunchSceneTransition& edge) noexcept -> std::optional<LaunchFollowRequest> {
         const auto& call = *static_cast<const Context*>(state);
         if (!call.follow) return std::nullopt;
-        const auto next = call.follow->followOnSceneLaunch(edge.scene, edge.tick, edge.ordinal,
+        return call.follow->followOnSceneLaunch(edge.scene, edge.tick, edge.ordinal,
             call.incarnation, call.block.followActionsEnabled, call.seed);
-        if (next && next->request.scene && call.runtime.sceneClock(*next->request.scene)) return std::nullopt;
-        return next;
     }};
     sink.retargeted = [](void* state, const LaunchSlot& previous, const LaunchSlot& next, std::uint64_t run) noexcept {
         static_cast<Context*>(state)->driver.retargetPinnedRun(previous,next,run);

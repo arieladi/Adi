@@ -94,6 +94,8 @@ class LaunchAudioClip;
 class LaunchAudioProject;
 class LaunchAudioRuntime;
 class LaunchAudioDriver;
+class SceneFollowClock;
+struct ScenePlaybackClock;
 struct AudioRecordingSpec;
 struct LaunchBlock;
 struct LaunchClipGainEdit;
@@ -785,6 +787,7 @@ private:
     // it is freed. (Nothing dereferences them today; the order is the rule.)
     Transport transport_;
     std::unique_ptr<LaunchAudioDriver> launchAudioDriver_;
+    std::atomic<std::uint64_t> publishedSceneGeneration_{0};
     std::shared_ptr<LaunchAudit> launchAudit_;
     std::unique_ptr<LiveMidiInput> midiInput_;
     std::unique_ptr<MidiInputCapture> midiInputCapture_;
@@ -858,6 +861,12 @@ private:
         mutable bool matchesComparedPausedTempo = false;
         std::shared_ptr<InputMonitors> inputMonitors;
         std::shared_ptr<LaunchAudioRuntime> launchAudio;
+        std::shared_ptr<SceneFollowClock> followClock; // owner allocates, single driver reads and writes
+        bool outerTempo = false;
+        [[nodiscard]] ScenePlaybackClock renderClock() const noexcept;
+        void beginFollowBlock(std::int32_t frames) const noexcept;
+        void performFollow(LaunchSceneTransition&) const noexcept;
+        [[nodiscard]] std::span<const rows::TimeSignature> metersAt(std::int64_t sample) const noexcept;
         std::shared_ptr<const ClipProject> launchSource;
         std::shared_ptr<const PreparedSceneLaunch> preparedScene;
         double sampleRate = 48000.0;

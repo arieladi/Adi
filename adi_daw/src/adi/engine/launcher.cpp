@@ -344,6 +344,7 @@ void Launcher::adopt(const LaunchBlock& block, const LaunchView& view, LaunchSin
         incarnation_ = block.incarnation;
         userScene_.reset();
         followScene_.reset();
+        followOrigin_.reset();
         sceneOrdinal_ = 0;
         lastPreparedScene_ = 0;
         stoppedPreparedAllThrough_ = 0;
@@ -481,6 +482,7 @@ void Launcher::applyUser(const LaunchRequest& request, const LaunchBlock& block,
             if (userScene_ && !userScene_->preparedToken) userScene_.reset();
             if (preparedThrough) stoppedPreparedAllThrough_ = std::max(stoppedPreparedAllThrough_,preparedThrough);
             cancelSceneFollow();
+            if (block.returnClock) block.returnClock(block.clock, block.sample);
             if (preparedThrough) stopAllSuppressesSceneFollow_ = true;
             for (auto& track : std::span(activeTracks_,trackCount_)) handBack(track);
         }
@@ -594,6 +596,7 @@ void Launcher::applyFollow(const LaunchFollowRequest& follow, const LaunchBlock&
 }
 
 void Launcher::cancelSceneFollow() noexcept {
+    followOrigin_.reset();
     if (!followScene_) return;
     followScene_.reset();
     for (auto& track : std::span(activeTracks_,trackCount_)) track.sceneFollow.reset();
@@ -661,8 +664,11 @@ void Launcher::settleScene(const ScenePending& pending, bool fromFollow, bool ro
         stopAllSuppressesSceneFollow_ = false;
     }
     const LaunchSceneTransition edge{pending.scene,sample,tick,offset,++sceneOrdinal_,fromFollow,pending.preparedToken};
+    followOrigin_.reset();
     if (sink.scenePerformed) sink.scenePerformed(sink.context,edge);
     if (!clockOnly && rolling && block.followActionsEnabled && sink.followOnSceneLaunch) {
+        followOrigin_ = edge;
+        sceneGeneration_ = block.sceneGeneration;
         const auto follow = sink.followOnSceneLaunch(sink.context,edge);
         if (follow && follow->tick > tick && follow->request.kind == LaunchRequestKind::ScenePress)
             applyFollow(*follow,block,view,tick,sample + 1);
@@ -1150,6 +1156,18 @@ bool Launcher::process(const LaunchBlock& block, const LaunchView& view, LaunchS
     if (!block.followActionsEnabled) {
         for (auto& track : active) track.follow.reset();
         cancelSceneFollow();
+    } else if (followOrigin_ && block.sceneGeneration != sceneGeneration_ && sink.followOnSceneLaunch) {
+        // Keep the original launch time and draw. A pending Next, Jump or
+        // random choice now resolves against the newly published ordering.
+        const auto origin = *followOrigin_;
+        cancelSceneFollow();
+        sceneGeneration_ = block.sceneGeneration;
+        if (std::binary_search(view.scenes.begin(), view.scenes.end(), origin.scene)) {
+            followOrigin_ = origin;
+            const auto choice = sink.followOnSceneLaunch(sink.context, origin);
+            if (choice && choice->tick > origin.tick && choice->request.kind == LaunchRequestKind::ScenePress)
+                applyFollow(*choice, block, view, now, block.sample);
+        }
     }
     if (nextSample_ >= 0 && block.sample != nextSample_) {
         // A natural loop must still reach a grid deadline even if the loop is
