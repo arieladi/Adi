@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 #include "adi/control/agent_runtime.hpp"
-#include "adi/control/jsonrpc.hpp"
 #include "adi/control/mcp.hpp"
 #include "adi/device_presets.hpp"
 #include "adi/ui/plugin_scan.hpp"
@@ -32,7 +31,6 @@
 #include <thread>
 #include <type_traits>
 #include <utility>
-#include <vector>
 
 namespace {
 
@@ -141,7 +139,7 @@ bool needsConsent(const Json& reply) {
     return toolError(reply) == errc::ConsentRequired;
 }
 
-std::vector<ConsentItem> approveDisclosure(AppControl& app, const std::string& uuid, ConsentData wanted) {
+void approveDisclosure(AppControl& app, const std::string& uuid, ConsentData wanted) {
     auto questions = app.takeConsentQuestions();
     require(questions.size() == 1, "one consent question reached the owner");
     const auto& question = questions.front();
@@ -151,14 +149,6 @@ std::vector<ConsentItem> approveDisclosure(AppControl& app, const std::string& u
         return item.kind == wanted && item.bytes > 0;
     }), "the consent question lists the expected kind and size");
     require(app.answerConsent(question, ConsentTerm::ThisTime), "the owner approves the disclosure once");
-    return question.data;
-}
-
-std::size_t disclosed(const std::vector<ConsentItem>& items, ConsentData kind) {
-    std::size_t bytes = 0;
-    for (const auto& item : items)
-        if (item.kind == kind) bytes += item.bytes;
-    return bytes;
 }
 
 Json helperReceive() {
@@ -210,18 +200,6 @@ void testAppControl(const std::filesystem::path& executable) {
     create.opType = "track.create";
     create.payload = {{"id", 101}, {"kind", "audio"}, {"name", "Private session track"}, {"index", 0}};
     require(document->ops().submit(std::move(create)).ok, "give the document one named track");
-    // The lead's answer of 29 December: the agent's view reports the arm the Arm button shows as its own
-    // item. Track 102 is stored armed, and its Arm button was clicked off, as the button does it (the
-    // switch is kept beside the song, with no Undo step).
-    for (auto [type, payload] : std::vector<std::pair<const char*, Payload>>{
-             {"track.create", {{"id", 102}, {"kind", "audio"}, {"name", "Stored arm"}, {"index", 1}}},
-             {"track.setArm", {{"id", 102}, {"armed", true}}},
-             {"session.setTrackArm", {{"id", 102}, {"armed", false}}}}) {
-        OpRequest edit;
-        edit.opType = type;
-        edit.payload = std::move(payload);
-        require(document->ops().submit(std::move(edit)).ok && document->synchronise(), (std::string("submit ") + type).c_str());
-    }
     const auto uuid = document->store().projectUuid();
     require(!uuid.empty(), "the document has a persisted identity");
     const auto beforeHead = OpJournal(document->store()).headSeq();
@@ -275,42 +253,6 @@ void testAppControl(const std::filesystem::path& executable) {
     const auto projection = call(callTool(4, "project_read", read, "read")).at("structuredContent");
     require(projection.at("tracks").dump().find("Private session track") != std::string::npos,
             "the approved retry sees the committed track");
-    const auto trackRow = [](const Json& view, std::int64_t id) {
-        for (const auto& row : view.at("tracks"))
-            if (row.at("id") == id) return row;
-        return Json();
-    };
-    require(trackRow(projection, 101).value("armed", true) == false && trackRow(projection, 101).value("armShown", true) == false &&
-            trackRow(projection, 102).value("armed", false) == true && trackRow(projection, 102).value("armShown", true) == false,
-            ("29 December: the agent sees the stored arm and, as its own item, the arm the button shows: " +
-             trackRow(projection, 102).dump()).c_str());
-    // Auto-arm arms the selected track through the call the window makes (ui_main.cpp); the window's tick
-    // hands the arm on. The song stores nothing for it.
-    require(document->session().setSelectionArmedTrack(101) && document->recordStates().at(101).armed,
-            "Auto-arm arms the selected track");
-    app.tick(document.get());
-    require(needsConsent(call(callTool(26, "project_read", read, "read"))), "the next read asks again");
-    const auto armedItems = approveDisclosure(app, uuid, ConsentData::TrackNames);
-    const auto armedView = call(callTool(27, "project_read", read, "read")).at("structuredContent");
-    // Every item of a track row is counted in the disclosure the owner approved, armShown included.
-    std::size_t trackBytes = 0;
-    for (const auto& row : armedView.at("tracks"))
-        for (const auto& item : row)
-            if (!item.empty()) trackBytes += dumpJson(item).size();
-    std::size_t topBytes = 0;
-    for (const char* key : {"params", "pluginRefs"})
-        if (const auto value = armedView.find(key); value != armedView.end() && !value->empty())
-            topBytes += dumpJson(*value).size();
-    require(disclosed(armedItems, ConsentData::TrackNames) + disclosed(armedItems, ConsentData::Devices) +
-                    disclosed(armedItems, ConsentData::Parameters) ==
-                trackBytes + topBytes,
-            "the consent question counts every item of each track row, armShown too");
-    require(trackRow(armedView, 101).value("armed", true) == false && trackRow(armedView, 101).value("armShown", false) == true &&
-            trackRow(armedView, 102).value("armShown", true) == false,
-            ("29 December: with Auto-arm, the agent sees the arm the button shows on the selected track, while the "
-             "stored arm stays off: " + trackRow(armedView, 101).dump()).c_str());
-    require(document->session().setSelectionArmedTrack(0), "Auto-arm's arm cleared again");
-    app.tick(document.get());
 
     Json args = {{"project", uuid}, {"baseHead", projection.at("head")}, {"request", "Rename the track"},
                  {"ops", Json::array({{{"op", "track.rename"}, {"payload", {{"id", 101}, {"name", "Renamed"}}}}})}};

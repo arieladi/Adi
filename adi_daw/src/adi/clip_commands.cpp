@@ -476,6 +476,11 @@ void reverseImage(Store& store,Payload& image,const edit::TimeMap& time,double r
         row["loop_enabled"]=window.loop?1:0;
         if(hasEnd)*end=window.end;
         if(hasLoop && loopTicks>=0 && lastLoop<=size)row["loop_start_ticks"]=size-lastLoop;
+        // 1.1.1 counts in the clip's direction, as Start and Loop do. It stays on its sound from the other end.
+        if(children.contains("clip_beat_origins"))
+            for(auto& beat:children.at("clip_beat_origins"))
+                if(const auto at=detail::signedInteger(beat.at("origin_ticks")); at>0)
+                    beat["origin_ticks"]=std::max<std::int64_t>(0,size-at);
         for(auto& clocks:children.at("clip_warp_fade_domains"))
             shiftFadeClocks(row,clocks,"in_begin_ticks","in_end_ticks","out_begin_ticks","out_end_ticks",
                             window.start-offsetTicks,window.start);
@@ -1113,6 +1118,8 @@ PreparedEdit prepareReverse(Store& store,std::span<const std::int64_t> clipIds,
                 plan.set("audio_clips",id,original.at("children").at("audio_clips")[0]);
                 const auto& properties=original.at("children").at("clip_properties");
                 if(!properties.empty())plan.set("clip_properties",id,properties[0]);
+                if(original.at("children").contains("clip_beat_origins"))
+                    for(const auto& beat:original.at("children").at("clip_beat_origins"))plan.set("clip_beat_origins",id,beat);
             }
             if(tail)createImage(plan,*tail);
         }

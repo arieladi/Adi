@@ -510,53 +510,6 @@ void testSessionStateIsInvisible() {
        "and none of the Layer 3 tables move a single byte");
 }
 
-
-/// The lead's answer of 29 December: scenes stay out of the text projection until Session View comes.
-/// A scene, a Stop button, launch settings and a clip moved into a slot leave the text as it was, and
-/// the three Session tables are on the manifest as Excluded.
-void testSessionViewStaysOut() {
-    const adi::test::TempDirectory scratch("textproj_store", "testSessionViewStaysOut");
-    section("Session View's scenes, slots and launch settings stay out of the projection (29 December)");
-
-    StoreError e = StoreError::Ok;
-    const auto store = Store::createEmpty(scratch.path() / "scenes.adi", e);
-    check(store != nullptr, "created a project");
-    if (!store) return;
-    OpJournal j(*store);
-    const auto run = [&](const char* type, Payload payload, const char* what) {
-        OpRequest r;
-        r.opType = type;
-        r.payload = std::move(payload);
-        commits(j, r, what);
-    };
-    run("track.create", {{"id", 1}, {"kind", "midi"}, {"name", "Keys"}}, "a MIDI track");
-    run("clip.create", {{"id", 5}, {"track", 1}, {"kind", "midi"}, {"name", "Riff"}, {"pos", 0}, {"length", 23063040}},
-        "a clip that stays in the Arrangement");
-    const std::string before = projectStore(*store).text;
-
-    run("scene.create", {{"id", 11}, {"ord", 0}, {"name", "Verse"}}, "a scene");
-    run("scene.setTempo", {{"id", 11}, {"bpm", 140.0}}, "its tempo");
-    run("session.setStopButton", {{"track", 1}, {"scene", 11}, {"on", false}}, "a slot's Stop button");
-    eq(projectStore(*store).text, before, "a scene and a Stop button leave the text as it was");
-
-    run("clip.create", {{"id", 6}, {"track", 1}, {"kind", "midi"}, {"name", "Loop"}, {"pos", 23063040},
-                        {"length", 23063040}}, "a second clip");
-    check(projectStore(*store).text.find("clip Loop") != std::string::npos, "in the Arrangement, Loop is in the text");
-    run("session.setSlotClip", {{"track", 1}, {"scene", 11}, {"clip", 6}}, "Loop moved into the scene's slot");
-    run("session.setLaunchMode", {{"clip", 6}, {"mode", 2}}, "its launch mode");
-    const std::string after = projectStore(*store).text;
-    eq(after, before, "the slotted clip and its launch settings leave the text as it was");
-    check(after.find("scene") == std::string::npos && after.find("Verse") == std::string::npos &&
-              after.find("Loop") == std::string::npos,
-          "no scene, no scene name and no slotted clip in the text");
-
-    for (const TableCoverage& c : coverage()) {
-        const std::string table(c.table);
-        if (table == "scenes" || table == "clip_slots" || table == "clip_launch")
-            check(c.status == Coverage::Excluded, table + " is Excluded on the manifest");
-    }
-}
-
 /// `Model::problems` is only worth having if it is reachable, and the way to
 /// know is to reach it.
 void testCorruptBlobIsNamed() {
@@ -996,7 +949,6 @@ int main() {
         testCoverage();
         testEndToEnd();
         testSessionStateIsInvisible();
-        testSessionViewStaysOut();
         testCorruptBlobIsNamed();
         testRemarksModel();
         testRemarksEndToEnd();

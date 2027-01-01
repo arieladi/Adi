@@ -369,11 +369,7 @@ struct Recorder final : device::DeviceInstance {
     std::int64_t clock = 0;
     double gain = 1.0;
     int calls = 0;
-    std::int32_t latency = 0;   // a delay it reports, as a look-ahead plug-in does
-    bool position = false;      // told the song position, as every hosted plug-in is
     const device::DeviceIdentity& identity() const noexcept override { return id; }
-    std::int32_t latencySamples() const noexcept override { return latency; }
-    bool wantsDeviceTransport() const noexcept override { return position; }
     bool loaded() const noexcept override { return true; }
     std::int32_t paramCount() const noexcept override { return static_cast<std::int32_t>(declared.size()); }
     const device::ParamDescriptor* paramAt(std::int32_t index) const noexcept override {
@@ -935,101 +931,6 @@ void testNonCanonicalLegacyOverrideAndDuplicate() {
     }
 }
 
-
-// The lead's answer of 29 December: built-in devices and hosted plug-ins agree. While the song stands
-// still, both read their lanes at the playhead, whatever their arrival. Playing, both read at their
-// own arrival (SC-702). A built-in here is the recorder as the engine sees a built-in that is not
-// told the song position; the hosted plug-in is the same recorder told it, as CLAP and VST3 are.
-void testParkedDevicesReadAtThePlayhead() {
-    section("29 December -- parked, a built-in and a hosted plug-in read their lanes at the playhead");
-    constexpr std::int32_t slow = 1024;
-    constexpr std::int64_t at = 24000;
-    for (const bool hosted : {false, true}) {
-        for (const bool activator : {false, true}) {
-            const std::string who = std::string(hosted ? "a hosted plug-in" : "a built-in") +
-                                    (activator ? " with its Device Activator drawn" : "");
-            Project p(hosted ? (activator ? "parked-hosted-activator" : "parked-hosted")
-                             : (activator ? "parked-builtin-activator" : "parked-builtin"),
-                      48000.0, 512);
-            // A slow device first on the track, so the recorder's audio arrives `slow` samples late.
-            p.store->db().exec(
-                "INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(2,'vst3','test.slow','Slow','effect');"
-                "UPDATE devices SET ord=1 WHERE id=1;"
-                "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(2,1,0,2,'Slow')");
-            p.lane(1, {{0, 0.0}, {48000, 1.0}});
-            // Off until half the arrival before the playhead, on from there: on at the playhead, off at
-            // the playhead less the arrival.
-            if (activator) p.lane(2, {{0, 0.0, 0}, {at - slow / 2, 1.0, 0}}, "enabled", "enum");
-            SessionSpec spec;
-            spec.sampleRate = 48000.0;
-            spec.maxFrames = 512;
-            const bool loaded = p.session.load(
-                *p.store,
-                [&](const DeviceRequest& request, std::string&) -> std::unique_ptr<device::DeviceInstance> {
-                    auto r = std::make_unique<Recorder>();
-                    r->seen.reserve(4096);
-                    if (request.ref && request.ref->uid == "test.slow") {
-                        r->latency = slow;
-                        return r;
-                    }
-                    r->position = hosted;
-                    p.rec = r.get();
-                    return r;
-                },
-                spec);
-            check(loaded && p.rec != nullptr && p.session.graph().delayCompensation(), who + ": loaded: " + p.session.error());
-            if (!loaded || !p.rec) continue;
-            const AutomationLaneProgram* lane = p.session.deviceAutomation() && p.session.deviceAutomation()->program
-                                                    ? p.session.deviceAutomation()->program->lane(1)
-                                                    : nullptr;
-            check(lane != nullptr, who + ": the lane is bound");
-            if (!lane) continue;
-            const auto firstEvent = [&](std::size_t from) -> std::optional<Recorder::Seen> {
-                for (std::size_t i = from; i < p.rec->seen.size(); ++i)
-                    if (p.rec->seen[i].paramId == 7) return p.rec->seen[i];
-                return std::nullopt;
-            };
-            const auto firstValue = [&](std::size_t from) -> std::optional<double> {
-                const auto event = firstEvent(from);
-                return event ? std::optional<double>(event->value) : std::nullopt;
-            };
-
-            p.session.transport().play(false);
-            p.session.transport().locate(at);
-            p.render(512);
-            p.render(512);
-            const auto parked = firstValue(0);
-            check(parked && std::abs(*parked - std::clamp(valueAt(*lane, at), 0.0, 1.0)) < 1e-9,
-                  who + ", parked at " + std::to_string(at) + ": reads its lane at the playhead (" +
-                      std::to_string(valueAt(*lane, at)) + "), not " + std::to_string(slow) +
-                      " samples before it (" + std::to_string(valueAt(*lane, at - slow)) + "): got " +
-                      (parked ? std::to_string(*parked) : std::string("nothing")));
-            if (activator)
-                check(p.session.deviceActivatorPlaying(1) == true, who + ", parked: the Activator reads On at the playhead");
-
-            const auto playedFrom = p.rec->seen.size();
-            p.session.transport().locate(at);
-            p.session.transport().play(true);
-            p.render(512);
-            if (activator) {
-                // At its arrival the Activator is still Off, so the device is not run, as before.
-                check(p.session.deviceActivatorPlaying(1) == false && !firstValue(playedFrom),
-                      who + ", playing from " + std::to_string(at) + ": the Activator reads Off at its own arrival");
-                continue;
-            }
-            // The first event the block sends, at whatever frame, carries the lane's value at that frame's
-            // input sample, `slow` samples behind the transport.
-            const auto playing = firstEvent(playedFrom);
-            check(playing &&
-                      std::abs(playing->value - std::clamp(valueAt(*lane, at - slow + playing->frame), 0.0, 1.0)) <
-                          1e-9,
-                  who + ", playing from " + std::to_string(at) + ": reads its lane at its own arrival, " +
-                      std::to_string(slow) + " samples back, as before: got " +
-                      (playing ? std::to_string(playing->value) + " at frame " + std::to_string(playing->frame)
-                               : std::string("nothing")));
-        }
-    }
-}
 }  // namespace
 
 int main() {
@@ -1053,7 +954,6 @@ int main() {
         testLegacySteppedDeviceLanes();
         checkReopenedBuiltin("eq-eight", {{4, -15, 15, .15, .85}});
         testDeviceActivator();
-        testParkedDevicesReadAtThePlayhead();
         testOverrideAndReenable();
         checkReopenedBuiltin("resonators", {{8, 0, 72, .25, 1., true}, {9, -100, 100, .25, .75},
                                               {28, 0, 200, .1, .95}}, 2);

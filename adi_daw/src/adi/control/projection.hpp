@@ -22,7 +22,6 @@
 #include "adi/store_rows.hpp"
 
 #include <cstdint>
-#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -54,11 +53,8 @@ inline constexpr std::size_t kMaxTempoMeterPerRead = 2000;
 /// selected clip (or of `clips`, when given). A note's `at` is clip-relative,
 /// under the meter in force at the clip's start (a meter change inside the
 /// clip is not reflected there); its `start` is the raw clip-relative ticks.
-/// `armShown` gives each track's `armShown` item, the arm its Arm button shows; without it, or for a
-/// track it does not name, the stored arm stands in, never on a frozen track.
 [[nodiscard]] Json projectLevel(const rows::Model&, int level, const ReadScope&,
-                                std::optional<std::int64_t> head, std::string_view project,
-                                const std::map<std::int64_t, bool>* armShown = nullptr);
+                                std::optional<std::int64_t> head, std::string_view project);
 
 [[nodiscard]] Json manifest(const rows::Model&, std::optional<std::int64_t> head,
                             std::string_view project, std::string_view label,

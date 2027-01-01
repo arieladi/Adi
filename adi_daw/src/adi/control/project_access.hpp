@@ -20,7 +20,6 @@
 #include "adi/store_rows.hpp"
 
 #include <cstdint>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -43,9 +42,6 @@ struct TelemetryFrame;
 struct ReadSnapshot {
     rows::Model model;
     std::optional<std::int64_t> head;
-    /// Per track, the arm its Arm button shows. From the file: the Arm switch the song keeps, never on
-    /// a frozen track. A live document puts the window's arm over it, Auto-arm's included.
-    std::map<std::int64_t, bool> armShown;
 };
 
 class ProjectAccess {

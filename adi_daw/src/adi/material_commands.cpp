@@ -1404,6 +1404,9 @@ MaterialEdit prepareWriteFadesIntoAudio(Store& store, const WriteFadesOptions& o
             }
             if (clip->manualFadeShapes)
                 rows.set(clip_fade_shapes::kTable, clipId, std::nullopt);
+            // The rendered sample has no Warp map, so the old 1.1.1 names no sound in it.
+            if (db.tableExists("clip_beat_origins") && rows.current("clip_beat_origins", clipId))
+                rows.set("clip_beat_origins", clipId, std::nullopt);
             OpRequest replace;
             replace.opType = "arranger.splice";
             replace.targetKind = "clip";
