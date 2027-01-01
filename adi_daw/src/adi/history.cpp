@@ -745,6 +745,7 @@ History::Result History::switchToBranch(std::int64_t branchId, StoredRestore acc
         if (!look.executeStep()) { r.error = "no such branch"; return r; }
         std::optional<std::int64_t> target;
         if (!look.getColumn(0).isNull()) target = look.getColumn(0).getInt64();
+        look.reset();
 
         const auto here = head();
         const bool reset = requiresReloadBetween(db, here, target);
