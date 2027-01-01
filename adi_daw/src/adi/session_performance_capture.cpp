@@ -205,7 +205,7 @@ ClockPlan planClock(Store& store, const engine::TempoMap& authored, const MeterM
     const auto& performed = *performance;
     if (performed.end.tick <= performed.begin.tick || performed.end.sample <= performed.begin.sample ||
         !std::isfinite(performed.initialBpm) || performed.initialBpm < 20 || performed.initialBpm > 999 ||
-        performed.sceneEdges.size() > 4096 ||
+        performed.sceneEdges.size() > 4096 || performed.clockReturns.size() > 4096 ||
         sampleAt(authored, performed.begin.tick, rate) != performed.begin.sample)
         throw std::runtime_error("Session performance needs exact clock bounds and an initial tempo");
 
@@ -213,6 +213,68 @@ ClockPlan planClock(Store& store, const engine::TempoMap& authored, const MeterM
     MeterMap replacementMeters;
     if (performed.initialBpm != authored.bpmAt(performed.begin.tick))
         replacements.emplace(performed.begin.tick, performed.initialBpm);
+    edit::RowEdits rows(store.db());
+    // Apply disjoint performed intervals. The authored points between a
+    // hand-back and the next scene (including curves) stay exactly as written.
+    const auto finishInterval = [&](std::int64_t end) {
+        if (!replacements.empty()) {
+            const auto first = replacements.begin()->first;
+            const auto resumedBpm = authored.bpmAt(end);
+            const auto storedStop = std::find_if(authored.events.begin(), authored.events.end(),
+                [end](const auto& event) { return event.posTicks == end; });
+            if (storedStop == authored.events.end() && replacements.rbegin()->second != resumedBpm)
+                replacements.emplace(end, resumedBpm);
+
+            // setExternalTempoAt holds each performed scene's BPM until the next
+            // receipt. Only the shadowed authored points inside that interval
+            // are replaced. The existing authored point at capture end wins.
+            std::erase_if(result.clock.events, [first](const auto& event) { return event.posTicks >= first; });
+            // A step cannot replace one end of an authored ramp without changing
+            // the music outside the performance. Never flatten that lead-in or tail.
+            if (!result.clock.events.empty() && result.clock.events.back().curve != 0) {
+                const auto next = std::ranges::lower_bound(authored.events, first, {}, &engine::TempoEvent::posTicks);
+                if (next == authored.events.end() || next->posTicks != first ||
+                    next->bpm != replacements.begin()->second)
+                    throw std::runtime_error("the performed tempo would reshape the ramp before the scene");
+            }
+            if (storedStop == authored.events.end()) {
+                const auto after = std::ranges::upper_bound(authored.events, end, {}, &engine::TempoEvent::posTicks);
+                if (after != authored.events.end() && after != authored.events.begin() && (after - 1)->curve != 0)
+                    throw std::runtime_error("the performed tempo would cut a ramp at the end of the capture");
+            }
+            for (const auto& [tick, bpm] : replacements) result.clock.events.push_back({tick, bpm, 0});
+            for (const auto& point : authored.events)
+                if (point.posTicks >= end) result.clock.events.push_back(point);
+        }
+        replaceClockRows(store.db(), "tempo_map", end, std::move(replacements),
+            [](double bpm) { return Payload{{"bpm", bpm}, {"curve", 0}, {"tension", 0.}}; }, ids, rows);
+
+        // A performed signature starts a new meter at the launch boundary,
+        // even when its numerator and denominator repeat an earlier signature.
+        if (!replacementMeters.empty() && !meters.contains(end)) {
+            const auto next = meters.upper_bound(end);
+            replacementMeters.emplace(end, next == meters.begin() ? Meter{} : std::prev(next)->second);
+        }
+        replaceClockRows(store.db(), "time_signature_map", end, std::move(replacementMeters), [](Meter meter) {
+            return Payload{{"numerator", meter.numerator}, {"denominator", meter.denominator}};
+        }, ids, rows);
+        replacements.clear();
+        replacementMeters.clear();
+    };
+    auto returns = performed.clockReturns;
+    const auto finishReturns = [&](std::int64_t through) {
+        while (!returns.empty() && returns.front().tick <= through) {
+            const auto back = returns.front();
+            returns = returns.subspan(1);
+            if (back.tick < performed.begin.tick || back.sample < performed.begin.sample ||
+                back.sample > performed.end.sample || (!returns.empty() &&
+                (returns.front().tick <= back.tick || returns.front().sample <= back.sample)))
+                throw std::runtime_error("unordered Arrangement clock return receipts");
+            finishInterval(back.tick);
+            if (sampleAt(result.clock, back.tick, rate) != back.sample)
+                throw std::runtime_error("performed clock return disagrees with the Arrangement clock");
+        }
+    };
     auto previousTick = performed.begin.tick - 1;
     auto previousSample = performed.begin.sample - 1;
     for (const auto& edge : performed.sceneEdges) {
@@ -224,6 +286,7 @@ ClockPlan planClock(Store& store, const engine::TempoMap& authored, const MeterM
             edge.tick <= previousTick || edge.sample <= previousSample ||
             edge.tick > performed.end.tick || edge.sample > performed.end.sample)
             throw std::runtime_error("Session capture needs ordered applied scene clock receipts");
+        finishReturns(edge.tick);
         previousTick = edge.tick;
         previousSample = edge.sample;
         if (edge.tick == performed.end.tick) continue;
@@ -231,51 +294,9 @@ ClockPlan planClock(Store& store, const engine::TempoMap& authored, const MeterM
         if (meter) replacementMeters[edge.tick] = {edge.signatureNumerator, edge.signatureDenominator};
     }
 
-    edit::RowEdits rows(store.db());
-    const auto end = performed.end.tick;
-    if (!replacements.empty()) {
-        const auto first = replacements.begin()->first;
-        const auto resumedBpm = authored.bpmAt(end);
-        const auto storedStop = std::find_if(authored.events.begin(), authored.events.end(),
-            [end](const auto& event) { return event.posTicks == end; });
-        if (storedStop == authored.events.end() && replacements.rbegin()->second != resumedBpm)
-            replacements.emplace(end, resumedBpm);
-
-        // setExternalTempoAt holds each performed scene's BPM until the next
-        // receipt. Only the shadowed authored points inside that interval
-        // are replaced. The existing authored point at capture end wins.
-        result.clock.events.clear();
-        for (const auto& point : authored.events)
-            if (point.posTicks < first) result.clock.events.push_back(point);
-        // A step cannot replace one end of an authored ramp without changing
-        // the music outside the performance. Never flatten that lead-in or tail.
-        if (!result.clock.events.empty() && result.clock.events.back().curve != 0) {
-            const auto next = result.clock.events.size();
-            if (next == authored.events.size() || authored.events[next].posTicks != first ||
-                authored.events[next].bpm != replacements.begin()->second)
-                throw std::runtime_error("the performed tempo would reshape the ramp before the scene");
-        }
-        if (storedStop == authored.events.end()) {
-            const auto after = std::ranges::upper_bound(authored.events, end, {}, &engine::TempoEvent::posTicks);
-            if (after != authored.events.end() && after != authored.events.begin() && (after - 1)->curve != 0)
-                throw std::runtime_error("the performed tempo would cut a ramp at the end of the capture");
-        }
-        for (const auto& [tick, bpm] : replacements) result.clock.events.push_back({tick, bpm, 0});
-        for (const auto& point : authored.events)
-            if (point.posTicks >= end) result.clock.events.push_back(point);
-    }
-    replaceClockRows(store.db(), "tempo_map", end, std::move(replacements),
-        [](double bpm) { return Payload{{"bpm", bpm}, {"curve", 0}, {"tension", 0.}}; }, ids, rows);
-
-    // A performed signature starts a new meter at the launch boundary,
-    // even when its numerator and denominator repeat an earlier signature.
-    if (!replacementMeters.empty() && !meters.contains(end)) {
-        const auto next = meters.upper_bound(end);
-        replacementMeters.emplace(end, next == meters.begin() ? Meter{} : std::prev(next)->second);
-    }
-    replaceClockRows(store.db(), "time_signature_map", end, std::move(replacementMeters), [](Meter meter) {
-        return Payload{{"numerator", meter.numerator}, {"denominator", meter.denominator}};
-    }, ids, rows);
+    finishReturns(performed.end.tick);
+    if (!returns.empty()) throw std::runtime_error("Arrangement clock return outside the performance");
+    finishInterval(performed.end.tick);
     result.changes = rows.changes();
 
     for (const auto& edge : performed.sceneEdges)
@@ -926,6 +947,11 @@ clip_edit::PreparedEdit prepareSessionPerformance(Store& store, const SessionPer
             captureMeters(store.db()) != frozen.meters)
             throw std::runtime_error("project material or clock changed during Session capture");
         clip_edit::CopyIds ids(store.db());
+        if (performed && !capture.clockReturns.empty()) {
+            if (!performed->clockReturns.empty() && !std::ranges::equal(performed->clockReturns, capture.clockReturns))
+                throw std::runtime_error("inconsistent Arrangement clock return receipts");
+            performed->clockReturns = capture.clockReturns;
+        }
         auto clock = planClock(store, frozen.clock, frozen.meters, performed, rate, ids);
         const bool authoredClock = clock.clock.events == frozen.clock.events;
         if (capture.spans.empty() && clock.changes.empty())

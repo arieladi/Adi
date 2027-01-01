@@ -24,6 +24,7 @@
 #include "juce/clap_host.hpp"
 #include "adi/engine/audio_recording.hpp"
 #include "adi/engine/launch_audio_runtime.hpp"
+#include "adi/engine/launch_capture.hpp"
 #include "adi/engine/launch_ops.hpp"
 #include "adi/engine/launch_paged_audio.hpp"
 #include "adi/engine/midi_input_capture.hpp"
@@ -2623,6 +2624,7 @@ bool Session::rebuild() {
     timing->outputSlice.resize(static_cast<std::size_t>(std::max(64, spec_.channels)));
     timing->outputSlice64.resize(timing->outputSlice.size());
     timing->tempo = TempoMap::fromRows(playbackModel_.tempo);
+    timing->clockReturnTick = preparingClockReturn_;
     timing->hasSceneTempo = sceneTempoActive_ || (sceneClockPending() && preparedScene_->tempoBpm > 0);
     timing->scales = scales_;
     const auto loopSample = [&](std::int64_t ticks) { return timing->sampleForTick(ticks); };
@@ -3902,16 +3904,19 @@ bool Session::restoreArrangementClock(const Store& store, const std::function<bo
     const bool pending = sceneClockPending();
     const bool playedTempo = pending ? sceneClockRollback_ && sceneClockRollback_->sceneTempo : prior.sceneTempo;
     DriverClock position;
-    if (handBack && playedTempo && !readDriverClock(position)) return false;
+    const bool playedMeter = pending ? sceneClockRollback_ && !sceneClockRollback_->signatures.empty()
+                                     : !prior.signatures.empty();
+    if (handBack && (playedTempo || playedMeter) && !readDriverClock(position)) return false;
     auto rollback = std::move(sceneClockRollback_);
     const auto previousRetireAfter = retireSceneClockAfterToken_;
     clearSceneClock();
-    if (handBack && playedTempo && position.playing) {
+    if (handBack && position.playing) preparingClockReturn_ = tickAtSample(position.sample);
+    if (preparingClockReturn_ && playedTempo) {
         // The position is in samples of the performed map. Keep its prefix
         // so that this very sample still means the same beat. playbackTempo
         // rejoins the authored curve (including its original span) here.
         performedTempo_ = pending ? rollback->tempo : prior.tempo;
-        authoredResumeAt_ = tickAtSample(position.sample);
+        authoredResumeAt_ = preparingClockReturn_;
         sceneTempoActive_ = true;
         returnedAt_ = position;
     }
@@ -3920,6 +3925,7 @@ bool Session::restoreArrangementClock(const Store& store, const std::function<bo
     try { restored = refresh(store); }
     catch (const std::exception& failure) { error_ = failure.what(); }
     catch (...) { error_ = "could not restore Arrangement clock"; }
+    preparingClockReturn_.reset();
     externalPublishGuard_ = nullptr;
     if (!restored) {
         playbackModel_ = std::move(previousPlayback);
@@ -5795,6 +5801,12 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
         auto* runtime = call.timing ? call.timing->launchAudio.get() : nullptr;
         auto* launcher = liveSession.launchAudioDriver_.get();
         if (runtime && launcher) {
+            if (call.timing->clockReturnTick) {
+                const auto tick = *call.timing->clockReturnTick;
+                call.timing->clockReturnTick.reset();
+                if (call.driver.launchCapture_)
+                    call.driver.launchCapture_->noteClockReturn(call.timing->sampleForTick(tick), tick);
+            }
             runtime->begin(*launcher, call.timing->launchBlock(call.block.frames), liveSession.transport_,
                            call.block.streamTimeSamples, call.driver.launchObserverContext_, call.driver.launchObserver_,
                            call.driver.sceneObserverContext_, call.driver.sceneObserver_, call.driver.launchCapture_);

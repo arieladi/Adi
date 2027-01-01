@@ -857,6 +857,7 @@ private:
         std::shared_ptr<LaunchAudioRuntime> launchAudio;
         std::shared_ptr<const ClipProject> launchSource;
         std::shared_ptr<const PreparedSceneLaunch> preparedScene;
+        mutable std::optional<std::int64_t> clockReturnTick; // consumed once by the driver
         double sampleRate = 48000.0;
         double lastTickSeconds = 0.0;
         SessionSpec spec;
@@ -899,6 +900,7 @@ private:
     std::vector<rows::TempoEvent> performedTempo_; // owner-only performance history
     std::vector<rows::TimeSignature> performedSignatures_;
     bool sceneTempoActive_ = false;
+    std::optional<std::int64_t> preparingClockReturn_;
     std::optional<DriverClock> returnedAt_; // owner: retire elapsed history on the next discontinuity
     std::shared_ptr<const PreparedSceneLaunch> preparedScene_;
     std::uint64_t preparedSceneToken_ = 0;
