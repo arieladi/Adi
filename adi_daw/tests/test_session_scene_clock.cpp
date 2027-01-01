@@ -84,7 +84,7 @@ struct Render {
     }
 };
 
-enum class ClockExit { Arrangement, Tempo, Meter, Stop, Freeze, External, Seek, Loop, Click };
+enum class ClockExit { Arrangement, Tempo, Meter, Stop, Freeze, External, Seek, Loop, Click, Ramp };
 void exercise(ClockExit action) {
     test::TempDirectory folder{"scene_clock", "project"};
     StoreError error{};
@@ -97,6 +97,10 @@ void exercise(ClockExit action) {
         "INSERT INTO time_signature_map(id,pos_ticks,numerator,denominator) VALUES(1,0,4,4);"
         "INSERT INTO scenes(id,ord,tempo_bpm,tempo_enabled,signature_numerator,signature_denominator,signature_enabled) "
         "VALUES(10,0,140,1,4,4,0),(20,1,125,0,7,8,1),(30,2,120,0,4,4,0);");
+    const bool ramp = action == ClockExit::Ramp;
+    if (ramp)
+        store->db().exec("INSERT INTO tempo_map(id,pos_ticks,bpm,curve,tension) VALUES(2," +
+            std::to_string(10 * quarter) + ",120,2,0.5),(3," + std::to_string(14 * quarter) + ",160,0,0)");
     if (action == ClockExit::Click) {
         OpRequest metronome;
         metronome.opType = "transport.setMetronome";
@@ -112,6 +116,7 @@ void exercise(ClockExit action) {
     if (!session.load(*store, {}, {2, 48000, blockSize})) throw std::runtime_error(session.error());
     const auto incarnation = session.launchIncarnation();
     require(incarnation != 0, "publish persisted scene clock metadata");
+    const auto authoredBpm = session.beginRender().bpmAtTick(12 * quarter);
     LaunchRequest unprepared;
     unprepared.kind = LaunchRequestKind::ScenePress;
     unprepared.scene = 10;
@@ -161,7 +166,7 @@ void exercise(ClockExit action) {
         render.scenes[2].tick == 8 * quarter + 7 * quarter / 2,
         "next ordinary scene launches on the actual 7/8 Global grid");
     require(store->db().execAndGet("SELECT bpm FROM tempo_map WHERE pos_ticks=0").getDouble() == 120 &&
-        store->db().execAndGet("SELECT count(*) FROM tempo_map").getInt() == 1 &&
+        store->db().execAndGet("SELECT count(*) FROM tempo_map").getInt() == (ramp ? 3 : 1) &&
         store->db().execAndGet("SELECT numerator FROM time_signature_map WHERE pos_ticks=0").getInt() == 4 &&
         store->db().execAndGet("SELECT count(*) FROM time_signature_map").getInt() == 1,
         "the effective clock leaves authored tempo and signature rows intact");
@@ -185,7 +190,7 @@ void exercise(ClockExit action) {
         require(session.submitLaunchGesture(std::array{global}), "return during external sync");
         checkClock(111., 4, "SC-727: dropping the scene meter preserves an independent external tempo");
     } else if (action == ClockExit::Arrangement || action == ClockExit::Seek ||
-               action == ClockExit::Loop || action == ClockExit::Click) {
+               action == ClockExit::Loop || action == ClockExit::Click || ramp) {
         LaunchRequest stale;
         stale.kind = LaunchRequestKind::BackToArrangement;
         stale.incarnation = incarnation + 1;
@@ -206,6 +211,16 @@ void exercise(ClockExit action) {
         const auto last = session.beginRender().sampleAtTick(priorPulse);
         require(OpJournal(*store).commit(back).ok, "return all tracks");
         sameBeat(beat, "SC-2046: global hand-back keeps the playhead beat within one sample");
+        if (ramp) {
+            const auto resumed = session.beginRender().bpmAtTick(12 * quarter);
+            require(authoredBpm > 120 && authoredBpm < 160 && std::abs(resumed - authoredBpm) < 1e-8,
+                    "SC-2046: returning inside a curve resumes its authored shape");
+            render.runThrough(sample + 4 * blockSize);
+            const auto later = currentBeat();
+            require(OpJournal(*store).commit(back).ok, "repeat a global return while the curve is running");
+            sameBeat(later, "SC-2046: a repeated return keeps the original hand-back point");
+            return;
+        }
         const auto before = session.beginRender().sampleAtTick(priorPulse);
         const auto after = session.beginRender().sampleAtTick(priorPulse + pulse);
         const auto following = session.beginRender().sampleAtTick(priorPulse + 2 * pulse);
@@ -948,7 +963,7 @@ int main() {
     };
     run("exercise", [] {
         for (const auto action : {ClockExit::Arrangement, ClockExit::Tempo, ClockExit::Meter, ClockExit::Stop, ClockExit::Freeze, ClockExit::External,
-                                  ClockExit::Seek, ClockExit::Loop, ClockExit::Click})
+                                  ClockExit::Seek, ClockExit::Loop, ClockExit::Click, ClockExit::Ramp})
             exercise(action);
     });
     run("backToArrangementCancelsPendingClock", backToArrangementCancelsPendingClock);
