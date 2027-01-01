@@ -1008,7 +1008,7 @@ void edgeFadesOnSplit() {
     }
     {
         Project p;auto& db=p.store->db();
-        db.exec("INSERT INTO tempo_map(pos_ticks,bpm) VALUES(2882880,60);"
+        db.exec("INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120),(2882880,60);"
                 "UPDATE clips SET time_base=1,pos_ticks=NULL,length_ticks=NULL,pos_ns=0,length_ns=500000000 WHERE id=9;"
                 "UPDATE clips SET fade_in_ticks=20000 WHERE id=7");
         const auto linear=clip_edit::prepareSplit(*p.store,9,19,{1,250000000},on);
@@ -1053,7 +1053,7 @@ void edgeFadesOnSplit() {
     }
     {
         Project p;auto& db=p.store->db();
-        db.exec("INSERT INTO tempo_map(pos_ticks,bpm) VALUES(5765760,240)");
+        db.exec("INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120),(5765760,240)");
         const auto inserted=clip_edit::prepareInsertSilence(*p.store,q/2,q,on);
         check(inserted.ok && clip_edit::commitPrepared(*p.store,inserted).ok &&
               value(db,"SELECT count(*) FROM clips WHERE kind='audio' AND pos_ticks=0 AND fade_out_ticks=46127")==2 &&
@@ -1207,7 +1207,7 @@ void edgeFadesOnTimeEdits() {
         // 120 BPM, then 60 BPM from beat 5: a piece copied at 60 BPM and pasted at 120 BPM takes its tempo along.
         Project p;auto& db=p.store->db();
         db.exec("DELETE FROM clips WHERE id=9;UPDATE clips SET length_ticks=46126080 WHERE id=7;"
-                "INSERT INTO tempo_map(pos_ticks,bpm) VALUES(23063040,60)");
+                "INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120),(23063040,60)");
         const auto copy=clip_edit::copyTime(*p.store,5*q,6*q,48000);
         const auto pasted=clip_edit::preparePasteTime(*p.store,copy,2*q,48000,true);
         check(pasted.ok && clip_edit::commitPrepared(*p.store,pasted).ok,"Paste Time of a 60 BPM beat into 120 BPM");

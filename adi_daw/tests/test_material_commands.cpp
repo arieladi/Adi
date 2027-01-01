@@ -733,7 +733,7 @@ void imports() {
     options.clipId=9;options.mediaId=10;options.at={0,textproj::kPPQ};options.edgeFades=true;
     // Change from 120 to 60 BPM halfway through this short clip. Four milliseconds
     // is twice as many ticks at the leading edge as it is at the trailing edge.
-    SQLite::Statement tempo(db,"INSERT INTO tempo_map(pos_ticks,bpm) VALUES(?,60)");
+    SQLite::Statement tempo(db,"INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120),(?,60)");
     tempo.bind(1,textproj::kPPQ + textproj::kPPQ / 50);tempo.exec();
     auto duplicate=clip_edit::prepareImportAudio(*p.store,options,48000);
     check(duplicate.edit.ok && clip_edit::commitMaterial(*p.store,duplicate).ok &&
