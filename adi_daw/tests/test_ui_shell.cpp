@@ -22583,7 +22583,7 @@ void escapeNoteDrag(AdiRootComponent &root, OpSubmitter &ops, juce::Point<float>
         return ed.drawnSteps().empty() && ed.shapedVelocities().empty() && ed.trimmedLengths().empty();
     };
     check(!clear(), (std::string(what) + " has a preview").c_str());
-    const bool handled = ed.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+    const bool handled = ed.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey, mods, 0));
     check(handled && clear() && ed.selected() == chosen && head() == prior && digestProject(root.editStore()).text == song,
           (std::string("Escape drops only the preview for ") + what).c_str());
     ed.mouseDrag(dragAt(ed, start, end.translated(1.f, 1.f), mods));
@@ -22808,6 +22808,19 @@ void clipViewNotes(AppCommands &commands, const std::filesystem::path &dir) {
     ed.mouseDown(pressAt(ed, empty));
     ed.mouseUp(pressAt(ed, empty));
     check(ed.selected().empty(), "a click on empty space selects nothing");
+    {
+        const juce::Point<float> bandStart(xAt(2 * bar) + 4.f, static_cast<float>(area.getY() + 2));
+        const juce::Point<float> bandAcross(static_cast<float>(area.getRight() - 2), static_cast<float>(area.getBottom() - 2));
+        ed.select({});
+        ed.mouseDown(pressAt(ed, bandStart));
+        ed.mouseDrag(dragAt(ed, bandStart, bandAcross));
+        check(ed.selected().size() == 2, "Drag::Band selects both notes while dragged");
+        check(ed.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) && ed.selected().empty(),
+              "Escape cancels Drag::Band and restores pre-drag selection");
+        ed.mouseDrag(dragAt(ed, bandStart, bandAcross.translated(-1.f, -1.f)));
+        ed.mouseUp(dragAt(ed, bandStart, bandAcross));
+        check(ed.selected().empty(), "mouse motion after Escape does not continue the cancelled Drag::Band");
+    }
     ed.mouseDown(pressAt(ed, empty));
     ed.mouseDrag(dragAt(ed, empty, {static_cast<float>(area.getRight() - 2), static_cast<float>(area.getBottom() - 2)}));
     ed.mouseUp(pressAt(ed, {static_cast<float>(area.getRight() - 2), static_cast<float>(area.getBottom() - 2)}));
@@ -22839,6 +22852,49 @@ void clipViewNotes(AppCommands &commands, const std::filesystem::path &dir) {
     check(root.command(AppCommands::Undo), "undo");
     root.frame();
     check(panel.details()->notes.size() == 1, "and Undo brings the note back into the view");
+
+    // Active NoteEditor drags cancel on Escape (including Drag::Band), on clip switch/deletion, and when hidden.
+    {
+        const auto dragCancelNoteId = note(0).id;
+        check(submitter.submit(std::vector<OpRequest>{
+                  op("clip.create", {{"id", 99}, {"track", 1}, {"kind", "midi"}, {"name", "Clip B"}, {"pos", 12 * bar}, {"length", bar}}, "Create Clip B"),
+                  op("note.insert", {{"clip", 99}, {"note", dragCancelNoteId}, {"start", 0}, {"dur", beat}, {"key", 60}, {"vel", 100}}, "Add Note B")}).ok,
+              "create Clip B with a colliding note ID");
+        root.frame();
+        const auto dragCancelLane = ed.velocityArea().withTrimmedTop(1);
+        const auto dragCancelWin = ClipWindow::of(*panel.details());
+        const juce::Point<float> dragCancelMarker(
+            static_cast<float>(dragCancelLane.getX() + static_cast<int>(ed.time.x(dragCancelWin.toArrangement(note(0).startTicks)))),
+            static_cast<float>(static_cast<int>(velocityY(note(0).velocity, dragCancelLane.getY() + 5, dragCancelLane.getHeight() - 10))));
+        const juce::Point<float> dragCancelLow(dragCancelMarker.x, static_cast<float>(dragCancelLane.getBottom() - 6));
+        ed.mouseDown(pressAt(ed, dragCancelMarker));
+        ed.mouseDrag(dragAt(ed, dragCancelMarker, dragCancelLow));
+        check(ed.shown(note(0)).velocity < note(0).velocity, "velocity drag preview is active on Clip A");
+        root.selectClip(99);
+        root.frame();
+        check(submitter.submit(op("clip.delete", {{"id", clipId}}, "Delete Clip A")).ok, "delete Clip A while drag is held");
+        root.frame();
+        ed.mouseUp(dragAt(ed, dragCancelMarker, dragCancelLow));
+        root.frame();
+        check(panel.clip() == 99 && panel.details()->notes.size() == 1 && panel.details()->notes[0].velocity == 100,
+              "releasing after Clip A was switched/deleted does not overwrite Clip B's colliding note ID");
+
+        const auto dragCancelLaneB = ed.velocityArea().withTrimmedTop(1);
+        const auto dragCancelWinB = ClipWindow::of(*panel.details());
+        const juce::Point<float> dragCancelMarkerB(
+            static_cast<float>(dragCancelLaneB.getX() + static_cast<int>(ed.time.x(dragCancelWinB.toArrangement(panel.details()->notes[0].startTicks)))),
+            static_cast<float>(static_cast<int>(velocityY(100, dragCancelLaneB.getY() + 5, dragCancelLaneB.getHeight() - 10))));
+        const juce::Point<float> dragCancelLowB(dragCancelMarkerB.x, static_cast<float>(dragCancelLaneB.getBottom() - 6));
+        ed.mouseDown(pressAt(ed, dragCancelMarkerB));
+        ed.mouseDrag(dragAt(ed, dragCancelMarkerB, dragCancelLowB));
+        check(root.command(AppCommands::ToggleClipView), "hide Clip View mid-drag");
+        root.frame();
+        ed.mouseUp(dragAt(ed, dragCancelMarkerB, dragCancelLowB));
+        check(root.command(AppCommands::ToggleClipView), "reopen Clip View");
+        root.frame();
+        check(panel.details()->notes.size() == 1 && panel.details()->notes[0].velocity == 100,
+              "hiding Clip View mid-drag prevents mouseUp from committing blindly");
+    }
 }
 void clipViewPlayFromMarker(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
@@ -24267,10 +24323,26 @@ void clipControllerEnvelope(AppCommands &commands, const std::filesystem::path &
     auto &editor = panel.envelopes;
     check(panel.envelopesTab().isVisible() && panel.notes.isVisible() && !editor.isVisible(),
           "MIDI shows an Envelopes tab while initially showing Notes");
+    panel.showFilters(true);
+    panel.chooseFilter(8);
+    root.frame();
+    const auto rampBox = panel.fieldBox(ClipViewPanel::Field::RampStart);
+    const auto filterBox = panel.fieldBox(ClipViewPanel::Field::FilterA);
+    check(!rampBox.isEmpty() && !filterBox.isEmpty(),
+          "Notes view exposes both the velocity strip and active Find filter fields");
     panel.envelopesTab().onClick();
     root.frame();
     check(editor.isVisible() && !panel.notes.isVisible() && editor.lane() && editor.lane()->id == mod.id,
           "the tab shows the selected clip's stored controller lanes");
+    const auto *atRamp = panel.getComponentAt(rampBox.getCentre());
+    const auto *atFilter = panel.getComponentAt(filterBox.getCentre());
+    check(panel.velocityStripArea().isEmpty() && panel.filterArea().isEmpty() &&
+              panel.fieldBox(ClipViewPanel::Field::RampStart).isEmpty() &&
+              panel.fieldBox(ClipViewPanel::Field::FilterA).isEmpty() &&
+              (atRamp == &editor || editor.isParentOf(atRamp)) &&
+              (atFilter == &editor || editor.isParentOf(atFilter)),
+          "MIDI Envelopes hides the note filter and velocity strip sliders so clicks reach the envelope editor");
+    panel.showFilters(false);
     if (!editor.lane())
         return;
 
@@ -24813,6 +24885,55 @@ void clipViewFields(AppCommands &commands, const std::filesystem::path &dir) {
                   submitter.nextUndo()->txnId == beforeReset,
               "one Undo restores the local signature");
     }
+
+    // An open field editor closes when an external song change or Undo alters the clip, when
+    // another Clip View control is clicked, or when the shown clip is deleted, while arrow
+    // stepping inside the editor keeps it open across frames.
+    const auto endBeforeExternal = endMarkerOf(details());
+    check(panel.typeField(Field::End, "2.1.1") && endMarkerOf(details()) != endBeforeExternal,
+          "set End before testing an open editor across Undo");
+    clickField(centreOf(panel.fieldBox(Field::End)));
+    check(panel.editing() == Field::End && editor.isVisible() && editor.getText() == "2.1.1",
+          "End opens for typing with its current value");
+    check(root.command(AppCommands::Undo), "undo End while its editor is open");
+    root.frame();
+    check(panel.editing() == Field::None && !editor.isVisible() && endMarkerOf(details()) == endBeforeExternal,
+          "Undo closes an open Clip View editor instead of leaving stale pre-Undo text");
+    if (editor.isVisible()) editor.onEscapeKey();
+
+    clickField(centreOf(panel.fieldBox(Field::End)));
+    check(editor.keyPressed(down) && endMarkerOf(details()) != endBeforeExternal,
+          "Down inside the open End editor steps the value");
+    root.frame();
+    check(panel.editing() == Field::End && editor.isVisible(),
+          "arrow stepping inside the open editor keeps it open across a frame");
+    check(root.command(AppCommands::Undo), "external Undo closes the stepped editor");
+    root.frame();
+    check(panel.editing() == Field::None && !editor.isVisible() && endMarkerOf(details()) == endBeforeExternal,
+          "external Undo after stepping closes the editor");
+    if (editor.isVisible()) editor.onEscapeKey();
+
+    clickField(centreOf(panel.fieldBox(Field::End)));
+    check(panel.editing() == Field::End && editor.isVisible(), "open End before clicking a painted button");
+    panel.mouseDown(pressAt(panel, centreOf(panel.loopBox())));
+    panel.mouseUp(pressAt(panel, centreOf(panel.loopBox())));
+    check(panel.editing() == Field::None && !editor.isVisible(),
+          "clicking a painted Clip View button closes an open field editor");
+    if (editor.isVisible()) editor.onEscapeKey();
+    check(root.command(AppCommands::Undo), "undo the Loop click");
+    root.frame();
+
+    geo.selection.clip = 0;
+    geo.selection.pickedClips.clear();
+    root.frame();
+    clickField(centreOf(panel.fieldBox(Field::Start)));
+    check(panel.editing() == Field::Start && editor.isVisible(),
+          "Start editor opens while the clip stays shown with no arrangement selection");
+    check(submitter.submit(op("clip.delete", {{"id", 11}}, "Delete Clip")).ok,
+          "delete the shown clip while its field editor is open");
+    root.frame();
+    check(panel.clip() == 0 && !panel.details() && panel.editing() == Field::None && !editor.isVisible(),
+          "deleting the shown clip closes the open editor instead of leaving it over an empty Clip View");
 }
 // The Clip View's Pitch and Time panel and its Scale chooser (STEP-7-PLAN 7.7 step 4; manual 8.5, 8.2.5):
 // a MIDI clip has the panel beside the Main panel; Fit to Scale, Invert, Reverse, x2, /2 and Legato act on
@@ -25351,6 +25472,175 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
             canvas.grabKeyboardFocus();
             check(canvas.hasKeyboardFocus(true) && deleteEnabled(),
                   "SC-243: Delete is available again after leaving MIDI Tools for the Arrangement");
+        }
+        // Closing Clip View, switching to Envelopes, folding panels, or editing the clip commits
+        // an uncommitted Auto Apply preview instead of discarding it or breaking Undo/Redo.
+        if (!tools->automatic.getToggleState())
+            tools->automatic.onClick();
+        ed.select({1});
+        tools->high.setValue(61, juce::sendNotificationSync);
+        check(panel.hasToolPreview() && note(1).velocity == 61, "pending Shaper preview before closing Clip View");
+        root.setDetailViews(false, false);
+        check(!panel.hasToolPreview() && !tools->image() && storedVelocity() == 61 && undoIs("Velocity Shaper", 1),
+              "closing Clip View commits a pending MIDI Tool preview and clears Undo/Redo interception");
+        root.setDetailViews(true, false);
+        root.frame();
+        if (head() != before) root.command(AppCommands::Undo);
+        root.frame();
+
+        ed.select({1});
+        tools->high.setValue(62, juce::sendNotificationSync);
+        panel.showEnvelopes(true);
+        check(!panel.hasToolPreview() && storedVelocity() == 62 && undoIs("Velocity Shaper", 1),
+              "switching to Envelopes commits a pending MIDI Tool preview");
+        panel.showEnvelopes(false);
+        if (head() != before) root.command(AppCommands::Undo);
+        root.frame();
+
+        ed.select({1});
+        tools->high.setValue(63, juce::sendNotificationSync);
+        panel.foldPanels(true);
+        check(!panel.hasToolPreview() && storedVelocity() == 63 && undoIs("Velocity Shaper", 1),
+              "folding Clip View panels commits a pending MIDI Tool preview");
+        panel.foldPanels(false);
+        if (head() != before) root.command(AppCommands::Undo);
+        root.frame();
+
+        ed.select({1});
+        tools->high.setValue(64, juce::sendNotificationSync);
+        check(panel.toggleLoop() && !panel.hasToolPreview() && storedVelocity() == 64 && panel.details()->loopEnabled,
+              "editing a Main panel control commits a pending MIDI Tool preview before writing its own op");
+        while (head() != before && root.command(AppCommands::Undo))
+            root.frame();
+
+        // Quantize Settings OK commits a pending MIDI Tool preview before quantizing.
+        ed.select({1});
+        tools->high.setValue(65, juce::sendNotificationSync);
+        check(panel.hasToolPreview() && note(1).velocity == 65, "pending Shaper preview before Quantize Settings");
+        {
+            std::unique_ptr<juce::Component> qDialog;
+            panel.onQuantizeSettings = [&](std::unique_ptr<juce::Component> content) { qDialog = std::move(content); };
+            check(panel.showQuantizeSettings() && qDialog != nullptr, "open Quantize Settings with pending tool preview");
+            if (qDialog) {
+                for (auto *child : qDialog->getChildren())
+                    if (auto *btn = dynamic_cast<juce::TextButton *>(child); btn && btn->getButtonText() == "OK") {
+                        btn->onClick();
+                        break;
+                    }
+            }
+            panel.onQuantizeSettings = {};
+        }
+        check(!panel.hasToolPreview() && storedVelocity() == 65,
+              "Quantize Settings OK commits a pending MIDI Tool preview instead of discarding it");
+        while (head() != before && root.command(AppCommands::Undo))
+            root.frame();
+
+        ed.select({});
+        click(panel.tabBox(4));
+        tools->rotation[0].setValue(2, juce::sendNotificationSync);
+        const auto generated = panel.details()->notes.size();
+        check(panel.hasToolPreview() && generated > 3, "pending Euclidean preview before Velocity Ramp");
+        panel.rampStart = 40;
+        panel.rampEnd = 110;
+        check(panel.ramp() && !panel.hasToolPreview(), "Velocity Ramp commits generated notes before editing them");
+        const auto ramped = engine::readClipDetails(*store, 11);
+        check(ramped.clip && ramped.clip->notes.size() == generated && ramped.clip->notes.front().velocity == 40,
+              "Velocity Ramp acts on the committed generated notes instead of discarding the Euclidean preview");
+        panel.rampStart = panel.rampEnd = 100;
+        while (head() != before && root.command(AppCommands::Undo))
+            root.frame();
+        tools->rotation[0].setValue(0, juce::sendNotificationSync);
+        tools->cancel();
+        tools->reset.onClick();
+        click(panel.tabBox(3));
+        tools->reset.onClick();
+        // Chance group buttons, Extract Groove, and Commit Groove also commit a pending MIDI Tool preview.
+        {
+            StoreError extraErr{};
+            auto extraStore = Store::createEmpty(dir / "clip-view-tools-extra.adi", extraErr);
+            check(extraStore != nullptr, "open project for Chance/Groove tool-preview checks");
+            if (extraStore) {
+                extraStore->db().exec("INSERT INTO project(id,name) VALUES(1,'Tools Extra')");
+                test::applyGrooves(extraStore->db());
+                {
+                    std::ifstream staged(ADI_NOTE_VARIATION_SCHEMA);
+                    check(static_cast<bool>(staged), "open note-variations schema for Chance group preview check");
+                    if (staged)
+                        extraStore->db().exec(std::string{std::istreambuf_iterator<char>(staged), std::istreambuf_iterator<char>()});
+                }
+                engine::ProjectView extraView;
+                extraView.refresh(*extraStore);
+                OpSubmitter extraSub(*extraStore, extraView);
+                TransportMailbox extraBox;
+                ViewStateStore extraViews(*extraStore);
+                SessionState extraSession(*extraStore);
+                const bool seeded =
+                    extraSub.submit(op("track.create", {{"id", 1}, {"kind", "midi"}, {"name", "Keys"}, {"index", 0}}, "Create track")).ok &&
+                    extraSub.submit(op("clip.create", {{"id", 11}, {"track", 1}, {"kind", "midi"}, {"name", "Tune"}, {"pos", bar}, {"length", 2 * bar}}, "Create clip")).ok &&
+                    extraSub.submit(std::vector<OpRequest>{
+                        op("note.insert", {{"clip", 11}, {"note", 1}, {"start", 0}, {"dur", beat}, {"key", 60}, {"vel", 100}}, "Add Note"),
+                        op("note.insert", {{"clip", 11}, {"note", 2}, {"start", beat}, {"dur", beat}, {"key", 64}, {"vel", 100}}, "Add Note")}).ok;
+                check(seeded, "seed MIDI clip for Chance/Groove tool-preview checks");
+                if (seeded) {
+                    AdiRootComponent extraRoot(extraView, extraSub, extraBox, commands, extraViews, extraSession, "tools-extra");
+                    extraRoot.setSize(1400, 900);
+                    extraRoot.mark(DirtySet::All);
+                    extraRoot.frame();
+                    extraRoot.selectClip(11);
+                    extraRoot.setDetailViews(true, false);
+                    extraRoot.frame();
+                    auto &ep = extraRoot.clipView;
+                    auto &ee = ep.notes;
+                    ep.setToolsTab(3);
+                    auto *et = ep.midiTools();
+                    const auto storedVel1 = [&] {
+                        const auto r = engine::readClipDetails(*extraStore, 11);
+                        return r.clip && !r.clip->notes.empty() ? r.clip->notes.front().velocity : 0;
+                    };
+                    if (et) {
+                        if (!et->automatic.getToggleState()) et->automatic.onClick();
+                        ee.showNoteLanes(true, true);
+                        ep.resized();
+                        ee.select({1, 2});
+                        et->high.setValue(66, juce::sendNotificationSync);
+                        const auto playAllBox = ep.chanceControl(NoteEditor::kPlayAll);
+                        check(ep.hasToolPreview() && !playAllBox.isEmpty(), "pending Shaper preview before Play All button");
+                        ep.mouseDown(pressAt(ep, playAllBox.getCentre().toFloat()));
+                        ep.mouseUp(pressAt(ep, playAllBox.getCentre().toFloat()));
+                        extraRoot.frame();
+                        check(!ep.hasToolPreview() && storedVel1() == 66 &&
+                                  extraStore->db().execAndGet("SELECT count(*) FROM note_variations WHERE clip_id=11 AND group_id IS NOT NULL").getInt() == 2,
+                              "Chance Play All button commits a pending MIDI Tool preview before grouping notes");
+
+                        ee.select({1});
+                        et->high.setValue(67, juce::sendNotificationSync);
+                        check(ep.hasToolPreview() && ep.chooseTitleItem(AppCommands::ExtractGroove),
+                              "Extract Groove runs with a pending MIDI Tool preview");
+                        extraRoot.frame();
+                        check(!ep.hasToolPreview() && storedVel1() == 67,
+                              "Extract Groove commits a pending MIDI Tool preview instead of reading pre-preview notes");
+
+                        const auto extractedId = extraStore->db().execAndGet("SELECT id FROM groove_pool LIMIT 1").getInt64();
+                        check(ep.pickGroove(11, extractedId), "assign extracted groove before Commit Groove check");
+                        extraRoot.frame();
+                        ee.select({1});
+                        et->high.setValue(68, juce::sendNotificationSync);
+                        check(ep.hasToolPreview(), "pending Shaper preview before Commit Groove button");
+                        juce::TextButton *commitBtn = nullptr;
+                        for (auto *child : ep.getChildren())
+                            if (auto *btn = dynamic_cast<juce::TextButton *>(child); btn && btn->getButtonText() == "Commit") {
+                                commitBtn = btn;
+                                break;
+                            }
+                        check(commitBtn != nullptr, "locate Commit Groove button");
+                        if (commitBtn) commitBtn->onClick();
+                        extraRoot.frame();
+                        check(!ep.hasToolPreview() && storedVel1() == 68,
+                              "Commit Groove commits a pending MIDI Tool preview instead of discarding it");
+                        et->reset.onClick();
+                    }
+                }
+            }
         }
         panel.setToolsTab(0);
     }
@@ -26077,6 +26367,31 @@ void clipViewMore(AppCommands &commands, const std::filesystem::path &dir) {
           "a stroke across it just past the third beat shows it cut on the grid, two beats long; nothing written yet");
     ed.mouseUp(pressAt(ed, cutTo));
     check(note(1).durationTicks == 2 * beat && undoIs("Trim Note", 1), "let go, it is two beats long: one undo step");
+    // Holding Alt (Cmd on macOS) during a Trim stroke bypasses grid snapping.
+    {
+        check(root.command(AppCommands::Undo), "undo snapped trim before testing snap-bypass trim");
+        root.frame();
+#if JUCE_MAC
+        const juce::ModifierKeys bypassMods(juce::ModifierKeys::commandModifier);
+#else
+        const juce::ModifierKeys bypassMods(juce::ModifierKeys::altModifier);
+#endif
+        const juce::Point<float> freeFrom(xAt(2 * beat) + 8.f, yOf(60) - 3.f), freeTo(xAt(2 * beat) + 8.f, yOf(60) + 3.f);
+        ed.mouseDown(pressAt(ed, freeFrom, bypassMods));
+        ed.mouseDrag(dragAt(ed, freeFrom, freeTo, bypassMods));
+        check(ed.trimmedLengths().size() == 1 && ed.trimmedLengths()[0].first == 1 &&
+                  ed.trimmedLengths()[0].second > 2 * beat && ed.trimmedLengths()[0].second < 3 * beat,
+              "holding Alt/Cmd during a Trim stroke previews an off-grid cut");
+        ed.mouseUp(pressAt(ed, freeTo, bypassMods));
+        check(note(1).durationTicks > 2 * beat && note(1).durationTicks < 3 * beat && undoIs("Trim Note", 1),
+              "releasing an Alt/Cmd Trim stroke commits the off-grid length");
+        check(root.command(AppCommands::Undo), "undo off-grid trim and restore snapped trim state");
+        root.frame();
+        ed.mouseDown(pressAt(ed, cutFrom));
+        ed.mouseDrag(dragAt(ed, cutFrom, cutTo));
+        ed.mouseUp(pressAt(ed, cutTo));
+        check(note(1).durationTicks == 2 * beat, "restore 2-beat note length after snap-bypass trim check");
+    }
     panel.mouseDown(pressAt(panel, panel.trimBox().getCentre().toFloat()));
     panel.mouseUp(pressAt(panel, panel.trimBox().getCentre().toFloat()));
     check(!ed.trimMode(), "and the switch turns the tool off");
@@ -26113,6 +26428,51 @@ void clipViewMore(AppCommands &commands, const std::filesystem::path &dir) {
     check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo), "both undone");
     root.frame();
     ed.select({});
+
+    // Velocity lane clicks on chords distinguish markers by vertical height and prefer the selected note on equal velocity.
+    {
+        const int chordVel1 = note(1).velocity;
+        const int chordVel3 = chordVel1 > 60 ? 35 : 105;
+        const int chordTarget3 = chordVel3 < 60 ? 60 : 80;
+        check(submitter.submit(op("note.insert", {{"clip", 11}, {"note", 3}, {"start", 0}, {"dur", beat}, {"key", 67}, {"vel", chordVel3}}, "Add Chord Note")).ok,
+              "add a simultaneous chord note at tick 0 with distinct velocity");
+        root.frame();
+        const auto chordLane = ed.velocityArea().withTrimmedTop(1);
+        const float chordX = static_cast<float>(chordLane.getX() + static_cast<int>(ed.time.x(0)));
+        const auto chordY = [&](int vel) {
+            return static_cast<float>(static_cast<int>(velocityY(vel, chordLane.getY() + 5, chordLane.getHeight() - 10)));
+        };
+        const juce::Point<float> chord3Point(chordX, chordY(chordVel3));
+        const juce::Point<float> chord3Moved(chordX, chordY(chordTarget3));
+        ed.mouseDown(pressAt(ed, chord3Point));
+        ed.mouseDrag(dragAt(ed, chord3Point, chord3Moved));
+        ed.mouseUp(dragAt(ed, chord3Point, chord3Moved));
+        check(note(3).velocity != chordVel3 && note(1).velocity == chordVel1 && ed.selected() == std::vector<std::uint64_t>{3},
+              "dragging the second chord lollipop edits that note and leaves the earlier chord note untouched");
+        check(root.command(AppCommands::Undo), "undo chord velocity drag");
+        root.frame();
+        const juce::ModifierKeys chordShift(juce::ModifierKeys::shiftModifier);
+        ed.select({});
+        ed.mouseDown(pressAt(ed, chord3Point, chordShift));
+        ed.mouseUp(pressAt(ed, chord3Point, chordShift));
+        check(ed.selected() == std::vector<std::uint64_t>{3},
+              "Shift-clicking the second chord lollipop selects that note rather than the earlier chord note");
+        check(submitter.submit(op("note.setVelocity", {{"clip", 11}, {"note", 3}, {"vel", chordVel1}}, "Match Velocity")).ok,
+              "match both chord notes to equal velocity");
+        root.frame();
+        ed.select({3});
+        const juce::Point<float> sharedLollipop(chordX, chordY(chordVel1));
+        const juce::Point<float> shiftedLollipop(chordX, chordY(chordVel3));
+        ed.mouseDown(pressAt(ed, sharedLollipop));
+        ed.mouseDrag(dragAt(ed, sharedLollipop, shiftedLollipop));
+        ed.mouseUp(dragAt(ed, sharedLollipop, shiftedLollipop));
+        check(note(3).velocity != chordVel1 && note(1).velocity == chordVel1,
+              "on equal-velocity chord markers, dragging keeps and edits the already-selected note");
+        check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo) && root.command(AppCommands::Undo),
+              "undo equal-velocity drag, velocity match, and test chord note");
+        root.frame();
+        ed.select({});
+    }
 
     // The playhead: hidden while stopped; while the song plays, a line where the song is.
     check(!ed.playhead.isVisible(), "stopped, the editor shows no playhead");
@@ -26174,6 +26534,50 @@ void noteEditorThemeRows(AppCommands &commands, const std::filesystem::path &dir
               ("black-key tracks are darker and the octave edge has its own ink in " + std::string(themeName(theme))).c_str());
     }
     look::apply(oldTheme, density);
+
+    // Both MIDI Note Stretch pointer triangles must paint visibly inside stretchArea() (not clipped out by notesArea()).
+    {
+        const auto *stretchClip = root.clipView.details();
+        if (stretchClip != nullptr) {
+            constexpr auto stretchBeat = textproj::kPPQ;
+            auto makeNoteOp = [&](std::uint64_t noteId, std::int64_t startTicks, int pitch) {
+                OpRequest req;
+                req.opType = "note.insert";
+                req.payload = {{"clip", stretchClip->id}, {"note", noteId}, {"start", startTicks},
+                               {"dur", stretchBeat}, {"key", pitch}, {"vel", 100}};
+                req.label = "Add Note";
+                return req;
+            };
+            check(document->ops().submit(std::vector<OpRequest>{
+                      makeNoteOp(1, stretchBeat, 60), makeNoteOp(2, 2 * stretchBeat, 64)}).ok && document->synchronise(),
+                  "insert two notes for stretch marker visibility check");
+            root.frame();
+            notes.select({1, 2});
+            const auto stretchSpan = notes.stretchSpan();
+            const auto stretchStrip = notes.stretchArea();
+            check(stretchSpan.has_value() && !stretchStrip.isEmpty(), "stretch span and strip are active");
+            if (stretchSpan.has_value() && !stretchStrip.isEmpty()) {
+                juce::Image stretchImg(juce::Image::RGB, notes.getWidth(), notes.getHeight(), true,
+                                       juce::SoftwareImageType{});
+                {
+                    juce::Graphics stretchGraphics(stretchImg);
+                    notes.paintEntireComponent(stretchGraphics, true);
+                }
+                const auto litNear = [&](std::int64_t tick) {
+                    const int cx = stretchStrip.getX() + static_cast<int>(notes.time.x(tick));
+                    int count = 0;
+                    for (int py = stretchStrip.getY(); py < stretchStrip.getBottom(); ++py)
+                        for (int px = std::max(stretchStrip.getX(), cx - 4);
+                             px <= std::min(stretchStrip.getRight() - 1, cx + 4); ++px)
+                            if (stretchImg.getPixelAt(px, py) == look::textBright)
+                                ++count;
+                    return count;
+                };
+                check(litNear(stretchSpan->first) > 0 && litNear(stretchSpan->second) > 0,
+                      "both Note Stretch marker triangles paint visibly inside stretchArea()");
+            }
+        }
+    }
 
     WindowState ofPriorVersion;
     ofPriorVersion.highlightScale = true;
@@ -28447,6 +28851,35 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
                   ed.timeSelection() == Span({song(0), song(beat)}) && ed.selected().empty(),
               "its End marker dragged in to half: the notes that begin in the time are squeezed, and the time selection is as long as the pair");
         check(undo() && note(2).startTicks == beat, "undo");
+        // A 1-tick stretch span has no interior pseudo-marker and must never violate std::clamp on press/drag.
+        {
+            check(submitter.submit(std::vector<OpRequest>{
+                      op("note.insert", {{"clip", 11}, {"note", 91}, {"start", 0}, {"dur", 1}, {"key", 72}}, "Add Note"),
+                      op("note.insert", {{"clip", 11}, {"note", 92}, {"start", 0}, {"dur", 1}, {"key", 76}}, "Add Note")}).ok,
+                  "insert two 1-tick chord notes for 1-tick stretch check");
+            root.frame();
+            ed.select({91, 92});
+            check(ed.stretchSpan() == Span({song(0), song(1)}), "two 1-tick chord notes produce a 1-tick stretch span");
+            const double oneTickSavedScale = ed.time.scale;
+            const double oneTickSavedLeft = ed.time.left;
+            ed.time.scale = 20. * static_cast<double>(textproj::kPPQ);
+            ed.time.left = static_cast<double>(song(0)) / static_cast<double>(textproj::kPPQ) - 40. / ed.time.scale;
+            const auto oneTickStrip = ed.stretchArea();
+            const int oneTickA = oneTickStrip.getX() + static_cast<int>(ed.time.x(song(0)));
+            const int oneTickB = oneTickStrip.getX() + static_cast<int>(ed.time.x(song(1)));
+            check(oneTickB - oneTickA > 12 &&
+                      ed.stretchPartAt({(oneTickA + oneTickB) / 2, oneTickStrip.getCentreY()}) == Part::None,
+                  "1-tick stretch span exposes no interior middle pseudo-marker");
+            ed.time.scale = oneTickSavedScale;
+            ed.time.left = oneTickSavedLeft;
+            ed.mouseDown(pressAt(ed, at(song(0))));
+            ed.mouseDrag(dragAt(ed, at(song(0)), at(song(beat))));
+            ed.mouseUp(dragAt(ed, at(song(0)), at(song(beat))));
+            check(note(91).startTicks == 1 && note(91).durationTicks == beat - 1 &&
+                      note(92).startTicks == 1 && note(92).durationTicks == beat - 1 && undoIs("Stretch Notes"),
+                  "dragging a 1-tick stretch marker completes cleanly without std::clamp UB");
+            check(undo() && undo() && note(91).id == 0 && note(92).id == 0, "undo 1-tick stretch and remove test chord");
+        }
         ed.keyPressed(key(juce::KeyPress::escapeKey));
     }
 
@@ -29540,8 +29973,48 @@ void clipViewMulti(AppCommands &commands, const std::filesystem::path &dir) {
           "and Right moves them only");
     check(root.command(AppCommands::Undo), "undo");
     root.frame();
+    // With Focus on, clicking or double-clicking over a dimmed background note must stay in the foreground clip and not delete the background note.
+    {
+        const auto focusBgBox = *ed.boxOf(theirs(), panel.others()[0].details);
+        const juce::Point<float> focusOnBg(static_cast<float>(static_cast<int>(focusBgBox.x + focusBgBox.width / 2)),
+                                           static_cast<float>(focusBgBox.y + focusBgBox.height / 2));
+        ed.mouseDown(pressAt(ed, focusOnBg));
+        ed.mouseUp(pressAt(ed, focusOnBg));
+        check(panel.clip() == 11 && ed.selectedIn(12).empty(),
+              "with Focus on, clicking over a dimmed background note does not switch clips");
+        if (panel.clip() != 11)
+            panel.activate(11);
+        ed.mouseDown(pressAt(ed, focusOnBg));
+        ed.mouseDoubleClick(pressAt(ed, focusOnBg));
+        ed.mouseUp(pressAt(ed, focusOnBg));
+        root.frame();
+        check(panel.clip() == 11 && panel.details()->notes.size() == 2 && panel.others()[0].details.notes.size() == 1,
+              "with Focus on, double-clicking over a dimmed background note adds a note to the active clip and preserves the background clip");
+        check(root.command(AppCommands::Undo), "undo unison note added in Focus mode");
+        root.frame();
+        if (panel.clip() != 11)
+            panel.activate(11);
+        const auto focusLoopBar = ed.loopBar(1).getCentre().toFloat();
+        ed.mouseDown(pressAt(ed, focusLoopBar));
+        ed.mouseUp(pressAt(ed, focusLoopBar));
+        check(panel.clip() == 12 && panel.activate(11),
+              "with Focus on, clicking another clip's loop bar still switches clips");
+    }
     panel.setFocus(false);
     ed.select({});
+    // Escape during a multi-clip Drag::Band restores secondary-clip selections as well as primary selection.
+    {
+        const auto multiArea = ed.notesArea();
+        const juce::Point<float> bandStart(static_cast<float>(multiArea.getX() + 2), static_cast<float>(multiArea.getY() + 2));
+        const juce::Point<float> bandEnd(static_cast<float>(multiArea.getRight() - 2), static_cast<float>(multiArea.getBottom() - 2));
+        ed.mouseDown(pressAt(ed, bandStart));
+        ed.mouseDrag(dragAt(ed, bandStart, bandEnd));
+        check(ed.selected().size() == 1 && ed.selectedIn(12).size() == 1,
+              "multi-clip Drag::Band selects notes in both clips while dragged");
+        check(ed.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) && ed.selected().empty() && ed.selectedIn(12).empty(),
+              "Escape cancels multi-clip Drag::Band and restores secondary-clip selection");
+        ed.mouseUp(dragAt(ed, bandStart, bandEnd));
+    }
 
     // Focus: N, or the header's switch.
     check(!panel.focus() && ed.keyPressed(juce::KeyPress('n')) && panel.focus(), "N turns Focus on");
@@ -38023,6 +38496,101 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
         check(root.command(AppCommands::Undo), "Undo the Warp switch");
         root.frame();
         check(!warped(), "Undo restores the prior Warp state");
+
+        // Multi-audio-clip Warp and Warp Mode: shared switch, hidden Source BPM, and single Undo step.
+        click(button);
+        check(warped(), "re-enable Warp on the first audio clip");
+        AudioImport secondImport;
+        check(document->prepareImport(media::pathUtf8(wav), 1'700'000'000'000'001, secondImport),
+              "prepare a second audio clip from the same sample");
+        auto secondDrop = dropAudio(*document->view().current(), 4, 4 * textproj::kWhole, "Second", std::move(secondImport));
+        check(secondDrop.refusal.empty() && document->ops().submit(std::move(secondDrop.ops)).ok && document->synchronise(),
+              "place a second audio clip for multi-clip Warp checks");
+        root.frame();
+        std::int64_t secondId = 0;
+        if (const auto *audioTrack = root.reader().findTrack(4))
+            for (const auto &c : audioTrack->clips)
+                if (c && c->id != id)
+                    secondId = c->id;
+        check(secondId != 0, "find the second placed audio clip");
+        if (secondId != 0) {
+            const auto clipNode = [&](std::int64_t target) -> const engine::ClipNode * {
+                if (const auto *audioTrack = root.reader().findTrack(4))
+                    for (const auto &c : audioTrack->clips)
+                        if (c && c->id == target)
+                            return c.get();
+                return nullptr;
+            };
+            root.arrangement.selectClip(4, secondId);
+            root.frame();
+            check(panel.typeField(ClipViewPanel::Field::SourceTempo, "120"), "warp the second clip with a source tempo");
+            root.frame();
+            check(panel.toggleWarp(), "turn Warp off on the second clip while keeping its Warp map");
+            root.frame();
+
+            root.arrangement.selectClip(4, id);
+            root.arrangement.geometry.selection.pickedClips = {secondId};
+            root.frame();
+            check(panel.shownClips() == std::vector<std::int64_t>{id, secondId} &&
+                      panel.fieldBox(ClipViewPanel::Field::SourceTempo).isEmpty(),
+                  "mixed audio selection hides single-clip Source BPM");
+            check(panel.toggleWarp(), "disable Warp across the mixed selection");
+            root.frame();
+            const auto *firstNode = clipNode(id), *secondNode = clipNode(secondId);
+            check(firstNode && firstNode->audio && secondNode && secondNode->audio &&
+                      !firstNode->audio->warpEnabled && !secondNode->audio->warpEnabled,
+                  "toggling a mixed selection off leaves both audio clips unwarped");
+            check(panel.toggleWarp(), "enable Warp across both selected audio clips");
+            root.frame();
+            firstNode = clipNode(id);
+            secondNode = clipNode(secondId);
+            check(firstNode && firstNode->audio && secondNode && secondNode->audio &&
+                      firstNode->audio->warpEnabled && secondNode->audio->warpEnabled &&
+                      document->ops().nextUndo() && document->ops().nextUndo()->opCount == 2 &&
+                      panel.toggleLoop(),
+                  "Warp enables both selected clips in one Undo step and unlocks Loop for the group");
+            root.frame();
+            check(root.command(AppCommands::Undo), "undo multi-clip Loop");
+            root.frame();
+
+            int beatsItem = 0;
+            const auto currentMenu = panel.warpModeMenu();
+            for (juce::PopupMenu::MenuItemIterator it(currentMenu); it.next();)
+                if (it.getItem().text == "Beats")
+                    beatsItem = it.getItem().itemID;
+            check(beatsItem > 0 && panel.chooseWarpMode(beatsItem), "align both warped clips to Beats first");
+            root.frame();
+            check(panel.chooseWarpMode(complexProItem), "change Warp Mode across both selected audio clips");
+            root.frame();
+            firstNode = clipNode(id);
+            secondNode = clipNode(secondId);
+            check(firstNode && firstNode->audio && secondNode && secondNode->audio &&
+                      firstNode->audio->warpMode == "complexPro" && secondNode->audio->warpMode == "complexPro" &&
+                      document->ops().nextUndo() && document->ops().nextUndo()->opCount == 2,
+                  "Warp Mode updates every selected warped clip in one Undo step");
+            check(root.command(AppCommands::Undo), "undo multi-clip Warp Mode");
+            root.frame();
+            firstNode = clipNode(id);
+            secondNode = clipNode(secondId);
+            check(firstNode && firstNode->audio && secondNode && secondNode->audio &&
+                      firstNode->audio->warpMode == "beats" && secondNode->audio->warpMode == "beats",
+                  "one Undo restores Warp Mode on both selected audio clips");
+
+            root.arrangement.selectClip(4, secondId);
+            root.arrangement.geometry.selection.pickedClips.clear();
+            root.frame();
+            check(panel.chooseWarpMode(tonesItem), "give the second clip a distinct Warp Mode");
+            root.frame();
+            root.arrangement.selectClip(4, id);
+            root.arrangement.geometry.selection.pickedClips = {secondId};
+            root.frame();
+            int tickedModes = 0;
+            const auto mixedMenu = panel.warpModeMenu();
+            for (juce::PopupMenu::MenuItemIterator it(mixedMenu); it.next();)
+                if (it.getItem().isTicked)
+                    ++tickedModes;
+            check(tickedModes == 0, "differing Warp Modes across selected clips tick no single mode");
+        }
     }
     commands.detach(root);
 }
@@ -39059,6 +39627,76 @@ void sampleEditorMouse(AppCommands &commands, settings::AppSettings &settings, c
         }
     }
     commands.detach(root);
+
+    // Split unwarped clip + tempo increase: SampleEditor::endMarker tracks the active playback range at the new tempo.
+    {
+        std::string splitErr;
+        auto splitDoc = ProjectDocument::open(dir / "sample-split-tempo-end.adi", true, {}, splitErr);
+        check(splitDoc != nullptr, "open project for split unwarped clip tempo change");
+        if (splitDoc) {
+            AudioImport splitImport;
+            if (splitDoc->prepareImport(media::pathUtf8(wav), 1'700'000'000'000'000, splitImport)) {
+                auto splitPlaced = dropAudio(*splitDoc->view().current(), track, 0, "Split Unwarped", splitImport);
+                check(splitPlaced.refusal.empty() && splitDoc->ops().submit(std::move(splitPlaced.ops)).ok &&
+                          splitDoc->synchronise(),
+                      "place unwarped 4-second clip at bar 1");
+                AdiRootComponent splitRoot(splitDoc->view(), splitDoc->ops(), splitDoc->mailbox(), commands,
+                                           splitDoc->views(), splitDoc->sessionState(), "sample-split-tempo-end");
+                splitRoot.afterEdit = [&] { splitDoc->synchronise(); };
+                splitRoot.setSize(1440, 900);
+                splitRoot.frame();
+                commands.activate(splitRoot);
+                auto &splitSel = splitRoot.arrangement.geometry.selection;
+                splitSel = {};
+                splitSel.track = track;
+                splitSel.insert = 4 * beat;
+                splitSel.marked = true;
+                splitRoot.frame();
+                check(splitRoot.command(AppCommands::Split), "split unwarped clip at bar 2 (2.0 s)");
+                splitRoot.frame();
+                const auto *splitTrack = splitRoot.reader().findTrack(track);
+                const engine::ClipNode *splitRight = nullptr;
+                if (splitTrack)
+                    for (const auto &c : splitTrack->clips)
+                        if (c && c->posTicks == 4 * beat)
+                            splitRight = c.get();
+                check(splitRight != nullptr, "find right half of split unwarped clip");
+                if (splitRight != nullptr) {
+                    splitRoot.arrangement.selectClip(track, splitRight->id);
+                    if (!splitRoot.state().clipView)
+                        splitRoot.command(AppCommands::ToggleClipView);
+                    splitRoot.frame();
+                    check(splitRoot.setTempoChange(0, "240"), "raise project tempo from 120 to 240 BPM");
+                    splitRoot.frame();
+                    auto &splitEdit = splitRoot.clipView.sample;
+                    const auto *splitNode = splitRoot.clipView.node();
+                    check(splitNode != nullptr && splitNode->contentOffsetNs.has_value() && !splitNode->sourceEndNs.has_value(),
+                          "right half has contentOffsetNs without sourceEndNs");
+                    if (splitNode != nullptr) {
+                        auto &splitMailbox = splitDoc->mailbox();
+                        splitMailbox.setSampleRate(48000);
+                        engine::Transport splitDriver;
+                        splitMailbox.drain(splitDriver);
+                        const auto splitMid = splitEdit.sourceTick(splitNode->posTicks + splitNode->lengthTicks / 2);
+                        splitEdit.time.fit(0, 16 * beat, splitEdit.getWidth(), false);
+                        const auto splitWave = splitEdit.waveArea();
+                        const juce::Point<float> splitClick{static_cast<float>(std::ceil(splitEdit.time.x(splitMid))),
+                                                            static_cast<float>(splitWave.getY() + 5)};
+                        check(splitWave.contains(splitClick.roundToInt()), "midpoint click lands inside waveform area");
+                        splitEdit.mouseDown(pressAt(splitEdit, splitClick, juce::ModifierKeys::leftButtonModifier));
+                        splitEdit.mouseUp(pressAt(splitEdit, splitClick));
+                        check(splitEdit.insert().has_value() && splitEdit.playFromInsert(),
+                              "Sample Editor plays from the midpoint of a split unwarped clip after raising tempo to 240 BPM");
+                        splitMailbox.drain(splitDriver);
+                        check(splitDriver.playing(), "transport starts playing from the split unwarped clip's midpoint");
+                    }
+                }
+                commands.detach(splitRoot);
+            } else {
+                check(false, "import wav for split unwarped clip tempo change");
+            }
+        }
+    }
 }
 
 void clipWarpSwitchWithOnsets(AppCommands &commands, const std::filesystem::path &dir) {

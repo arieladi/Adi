@@ -14,6 +14,8 @@
 #include "adi/engine/clip_playback.hpp"
 #include "adi/engine/session.hpp"
 #include "clip_modulation_fixture.hpp"
+#include "groove_fixture.hpp"
+#include "adi/groove.hpp"
 #include <algorithm>
 #include <cmath>
 #include "adi/digest.hpp"
@@ -1181,6 +1183,68 @@ void dryTempoRegions() {
           std::any_of(fast.begin(),fast.begin()+frames,audible) &&
           std::none_of(fast.begin()+frames,fast.end(),audible),
           "SC-178: equal-length cuts at 120 and 240 BPM have different audio and the faster cut ends in silence");
+    // Constant-tempo Consolidate must not reuse a cached dry WAV across different Master grooveAmount automation.
+    {
+        Project gp;
+        auto& gstore = *gp.store;
+        auto& gdb = gstore.db();
+        test::applyGrooves(gdb);
+        gdb.exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120)");
+        constexpr std::uint32_t gframes = 96000;
+        std::vector<float> pulse(2 * static_cast<std::size_t>(gframes), 0.f);
+        for (std::size_t i = 6000; i < 6256; ++i)
+            pulse[2 * i] = pulse[2 * i + 1] = static_cast<float>(0.8 * std::sin(static_cast<double>(i - 6000) * 0.1));
+        auto gopt = gp.options();
+        audio::WavWriter gwriter(gopt.source, 48000, 2, audio::WavFormat::Float32);
+        gwriter.write(pulse.data(), gframes);
+        gwriter.close();
+        auto gadd = clip_edit::prepareImportAudio(gstore, gopt, 48000);
+        if (!clip_edit::commitMaterial(gstore, gadd).ok) throw std::runtime_error("groove dry fixture");
+        gdb.exec("UPDATE clips SET time_base=0,pos_ticks=0,pos_ns=NULL,length_ns=NULL,length_ticks=" +
+                 std::to_string(bar) + " WHERE id=7");
+        const auto gmap = audio::writeWarpMap(std::vector<WarpMarker>{{0, 0}, {static_cast<std::int64_t>(gframes), bar}}, gframes);
+        SQLite::Statement gwarp(gdb, "UPDATE audio_clips SET warp_enabled=1,warp_mode=?,warp_markers=? WHERE clip_id=7");
+        gwarp.bind(1, audio::warpModeName(audio::WarpMode::RePitch));
+        gwarp.bind(2, gmap.bytes.data(), static_cast<int>(gmap.bytes.size()));
+        gwarp.exec();
+        groove::Pattern swing;
+        swing.name = "Heavy Swing";
+        swing.length = textproj::kPPQ / 2;
+        swing.base = textproj::kPPQ / 4;
+        swing.timing = 100.0;
+        swing.notes = {
+            NoteRecord{0, textproj::kPPQ / 8, 1, 36, 100, 64, 0, 0, 10000, 0.f, 0},
+            NoteRecord{textproj::kPPQ / 4 + textproj::kPPQ / 12, textproj::kPPQ / 8, 2, 36, 100, 64, 0, 0, 10000, 0.f, 0},
+        };
+        OpRequest addPattern;
+        addPattern.opType = "groove.set";
+        addPattern.payload = groove::edit(1, swing);
+        if (!OpJournal(gstore).commit(addPattern).ok) throw std::runtime_error("seed groove pattern");
+        gdb.exec("INSERT INTO clip_grooves(clip_id,groove_id) VALUES(7,1);"
+                 "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,value_domain,unit,min_value,max_value) "
+                 "VALUES(1,'track',29,'grooveAmount','real','%',0,130)");
+        const std::array<AutomationPoint, 2> amounts{{{0, 0.0, 0, 0, 0, 0, 1}, {2 * bar, 100.0, 0, 0, 0, 0, 2}}};
+        const auto laneBytes = writeStream<AutomationPoint>(FourCC::Automation, amounts, 1, StreamFlags::SortedByTime);
+        if (!gstore.putAutomationData(1, std::nullopt, laneBytes)) throw std::runtime_error("seed grooveAmount lane");
+        const auto renderGrooved = [&](std::int64_t first, std::int64_t last) {
+            auto dry = clip_edit::prepareAudioConsolidation(gstore, {{21}, {0, first}, {0, last}}, 48000);
+            const auto committed = clip_edit::commitMaterial(gstore, dry);
+            if (!committed.ok) throw std::runtime_error(committed.error);
+            const auto rel = gdb.execAndGet("SELECT rel_path FROM media_files m JOIN audio_clips a ON a.media_id=m.id "
+                                            "WHERE m.id<>8").getString();
+            audio::WavReader wave(media::projectFolder(gstore) / media::pathFromUtf8(rel));
+            std::vector<float> pcm(2 * static_cast<std::size_t>(gframes));
+            if (wave.frames() != gframes || wave.read(pcm.data(), gframes) != gframes)
+                throw std::runtime_error("groove dry range length");
+            return pcm;
+        };
+        const auto straight = renderGrooved(0, bar);
+        check(History(gstore).undo().ok, "undo constant-tempo Consolidate at 0% grooveAmount");
+        gdb.exec("UPDATE clips SET pos_ticks=" + std::to_string(2 * bar) + " WHERE id=7");
+        const auto swung = renderGrooved(2 * bar, 3 * bar);
+        check(straight != swung,
+              "constant-tempo Consolidate does not reuse a cached dry WAV across automated Master grooveAmount");
+    }
 }
 void dryConsolidation() {
     for (const auto mode : {"gap", "fade", "warp", "cut"}) {

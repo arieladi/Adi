@@ -13,7 +13,10 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <optional>
@@ -572,6 +575,55 @@ void orderedNoteMembership() {
     check(History(*absent.store).undo().ok && !absent.maybeBlob() &&
           History(*absent.store).redo().ok && absent.maybeBlob()==envelope({}),
           "ordered Undo separates absent and present empty streams");
+
+    // Deleting and reinserting a note ID in an ordered batch must erase the old note_variations row.
+    {
+        Fixture v("ordered-variations");
+        {
+            std::ifstream sql(std::filesystem::path(__FILE__).parent_path().parent_path() /
+                              "docs/format/pending/note-variations-1.45.sql");
+            require(static_cast<bool>(sql), "open note-variations schema");
+            v.store->db().exec(std::string{std::istreambuf_iterator<char>(sql), std::istreambuf_iterator<char>()});
+        }
+        auto vjournal = OpJournal(*v.store);
+        const auto seedNote = noteStep("note.insert",{{"clip",1},{"note",41},{"start",0},{"dur",8},{"key",56},{"vel",100}});
+        require(vjournal.commit(seedNote).ok,"seed note for variation replacement");
+        OpRequest setVar;
+        setVar.opType = "note.setVariation";
+        setVar.payload = {{"clip",1},{"note",41},{"deviation",15},{"group",3},{"mode","one"}};
+        require(vjournal.commit(setVar).ok,"attach variation to note 41");
+        const auto varCount = [&] {
+            return v.store->db().execAndGet("SELECT count(*) FROM note_variations WHERE clip_id=1 AND note_id=41").getInt();
+        };
+        const auto beforeVar = digestProject(*v.store).text;
+        const auto snap = notes::captureNotes(*v.store,1);
+        const std::array identicalReplace{remove,seedNote};
+        notes::PreparedDiff prepared;
+        {
+            SqlCounter sql(*v.store);
+            prepared = notes::prepareBatch(snap,identicalReplace);
+            check(sql.statements==0 && prepared.ok && prepared.requests.size()==1,
+                  "prepareBatch emits a variation-clearing request without SQL queries");
+        }
+        {
+            WriteCounter writes(*v.store,*snap.streamId());
+            check(notes::commitDiff(*v.store,prepared).ok && writes.targetWrites==0 && varCount()==0,
+                  "delete and identical reinsert erases old note_variations without rewriting identical note bytes");
+        }
+        check(!prepared.requests.empty() && History(*v.store).undo().ok &&
+              digestProject(*v.store).text==beforeVar && varCount()==1 &&
+              History(*v.store).redo().ok && varCount()==0 && History(*v.store).undo().ok,
+              "Undo and Redo restore and re-erase note_variations for identical-byte delete+reinsert");
+        const auto replacedNote = noteStep("note.insert",{{"clip",1},{"note",41},{"start",480},{"dur",12},{"key",64},{"vel",80}});
+        const std::array modifiedReplace{remove,replacedNote};
+        const auto committed = notes::commitScalarGesture(*v.store,modifiedReplace);
+        check(committed && committed->ok && varCount()==0,
+              "commitScalarGesture delete+reinsert with modified fields clears old note_variations");
+        const auto afterModified = digestProject(*v.store).text;
+        check(History(*v.store).undo().ok && digestProject(*v.store).text==beforeVar && varCount()==1 &&
+              History(*v.store).redo().ok && digestProject(*v.store).text==afterModified && varCount()==0,
+              "Undo and Redo preserve note_variations across modified delete+reinsert batches");
+    }
 }
 
 void largeOrderedNoteBatch() {

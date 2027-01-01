@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "temp_directory.hpp"
+#include "clip_modulation_fixture.hpp"
+#include "adi/blob.hpp"
+#include "adi/clip_modulation.hpp"
 #include "adi/warp_commands.hpp"
 #include "adi/clip_image.hpp"
 #include "adi/material_commands.hpp"
@@ -14,6 +17,7 @@
 #include "adi/media/media_ops.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/store.hpp"
+#include "adi/edit_time.hpp"
 #include "adi/textproj.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
@@ -163,6 +167,71 @@ void replaceUnwarpedSourcePastStart() {
               after.at("row")==before.at("row") &&
               after.at("children").at("clip_playback_details")==before.at("children").at("clip_playback_details"),
               "the shorter audible replacement keeps Start and Pitch and leaves the Arrangement extent intact");
+    }
+    // Replacing an unwarped clip with a longer sample must extend its pinned source_end_ns,
+    // while preserving manually shortened End markers (including on pitched-up clips).
+    {
+        Fixture fixture(false);
+        auto& store=*fixture.store;
+        auto& db=store.db();
+        const auto before=digestProject(store).text;
+        const auto longer=fixture.temporary.path()/"longer.wav";
+        const std::vector<float> samples(144000U,0.25f);
+        {audio::WavWriter writer(longer,48000,1,audio::WavFormat::Float32);writer.write(samples.data(),144000U);writer.close();}
+        OpRequest imported;
+        const auto captured=media::prepareImport(store,longer,19,1,imported);
+        check(captured.ok && captured.audio,"stage longer replacement sample");
+        if(captured.ok && captured.audio &&
+           apply(fixture,clip_edit::prepareSetSource(store,7,captured.mediaId,captured.audio->frames,captured.audio->sampleRate,
+                                                     std::move(imported)),"replace 1 s unwarped clip with 3 s sample")) {
+            check(db.execAndGet("SELECT source_end_ns FROM clip_playback_details WHERE clip_id=7").getInt64()==3000000000LL,
+                  "longer replacement updates clip_playback_details.source_end_ns to the new duration");
+            const auto limit=clip_edit::audioResizeLimit(store,7,edit::TimeMap(db),false);
+            check(limit && limit->base==1 && limit->value>=3500000000LL,
+                  "Arrangement right-edge resize limit extends across the full 3 s replacement sample");
+            History history(store);
+            check(history.undo().ok && digestProject(store).text==before &&
+                  history.redo().ok &&
+                  db.execAndGet("SELECT source_end_ns FROM clip_playback_details WHERE clip_id=7").getInt64()==3000000000LL,
+                  "Undo and Redo restore and reapply both audio_clips and source_end_ns");
+            // Replacing a 3 s looped unwarped clip with a 0.5 s sample clamps loop_end_ns inside the shorter file.
+            db.exec("UPDATE clips SET loop_enabled=1,loop_start_ticks=0,loop_len_ticks="+std::to_string(6*q)+" WHERE id=7;"
+                    "UPDATE clip_playback_details SET loop_begin_ns=0,loop_end_ns=3000000000 WHERE clip_id=7");
+            const auto beforeLoop=digestProject(store).text;
+            const auto shorter=fixture.temporary.path()/"half-second.wav";
+            const std::vector<float> half(24000U,0.25f);
+            {audio::WavWriter writer(shorter,48000,1,audio::WavFormat::Float32);writer.write(half.data(),24000U);writer.close();}
+            OpRequest importedShort;
+            const auto capShort=media::prepareImport(store,shorter,20,2,importedShort);
+            if(capShort.ok && capShort.audio &&
+               apply(fixture,clip_edit::prepareSetSource(store,7,capShort.mediaId,capShort.audio->frames,capShort.audio->sampleRate,
+                                                         std::move(importedShort)),"replace looped unwarped clip with shorter sample")) {
+                check(db.execAndGet("SELECT loop_end_ns FROM clip_playback_details WHERE clip_id=7").getInt64()==500000000LL,
+                      "shorter replacement clamps unwarped loop_end_ns inside the new sample");
+                check(history.undo().ok && digestProject(store).text==beforeLoop,
+                      "Undo restores original loop_end_ns after shorter replacement");
+            }
+        }
+    }
+    // A manually shortened End marker on a pitched-up unwarped clip (oldPitchedNs < oldEndNs < oldRawNs)
+    // must not be mistaken for a full-file pin when replacing with a longer sample.
+    {
+        Fixture pitched(false);
+        auto& pstore=*pitched.store;
+        auto& pdb=pstore.db();
+        pdb.exec("UPDATE audio_clips SET transpose_semis=12 WHERE clip_id=7;"
+                 "UPDATE clip_playback_details SET source_end_ns=750000000 WHERE clip_id=7");
+        const auto sixSec=pitched.temporary.path()/"six-seconds.wav";
+        const std::vector<float> samples(288000U,0.25f);
+        {audio::WavWriter writer(sixSec,48000,1,audio::WavFormat::Float32);writer.write(samples.data(),288000U);writer.close();}
+        OpRequest importedLong;
+        const auto capLong=media::prepareImport(pstore,sixSec,21,3,importedLong);
+        if(capLong.ok && capLong.audio &&
+           apply(pitched,clip_edit::prepareSetSource(pstore,7,capLong.mediaId,capLong.audio->frames,capLong.audio->sampleRate,
+                                                     std::move(importedLong)),"replace pitched-up clip with manual End")) {
+            check(pdb.execAndGet("SELECT source_end_ns FROM clip_playback_details WHERE clip_id=7").getInt64()==750000000LL,
+                  "longer replacement preserves a manually shortened End marker on a pitched-up unwarped clip");
+        }
     }
 }
 std::vector<float> render(Fixture& f) {
@@ -758,6 +827,84 @@ void beatOriginFollowsTheMap() {
             "Warp Selection as Loop scales a 1.1.1 inside it");
     follows(clip_edit::prepareWarpAsLoop(*f.store,7,clip_edit::WarpLoopSelection{0,q/2},q,48000),q+q/2,
             "Warp Selection as Loop shifts a 1.1.1 behind it");
+    // Linked clip envelopes follow source ticks across Source Tempo, Stretch Clip, Warp as Loop, and Warp From Here.
+    {
+        Fixture m;
+        auto& mdb=m.store->db();
+        test::applyClipModulation(mdb);
+        History mhistory(*m.store);
+        if(!apply(m,clip_edit::prepareSetWarp(*m.store,7,m.options(),48000),"warp clip for linked modulation"))return;
+        clip_mod::Envelope linked;
+        linked.linked=true;
+        linked.end=4*q;
+        linked.length=4*q;
+        linked.points={{0,0.25,0,1,0,0,1},{q,0.75,0,1,0,0,2},{2*q,1.0,0,1,0,0,3}};
+        clip_mod::Envelope unlinked;
+        unlinked.linked=false;
+        unlinked.end=4*q;
+        unlinked.length=4*q;
+        unlinked.points={{0,0.0,0,1,0,0,1},{q,12.0,0,1,0,0,2}};
+        OpRequest setGain;setGain.opType="audioClip.setEnvelope";setGain.payload=clip_mod::edit(7,clip_mod::Gain,linked);
+        OpRequest setPitch;setPitch.opType="audioClip.setEnvelope";setPitch.payload=clip_mod::edit(7,clip_mod::Transpose,unlinked);
+        check(OpJournal(*m.store).commit(setGain).ok && OpJournal(*m.store).commit(setPitch).ok,
+              "seed linked and unlinked clip modulation lanes");
+        const auto times=[&](clip_mod::Lane lane) {
+            std::vector<std::int64_t> out;
+            const auto envelopes=clip_mod::read(mdb,7);
+            for(const auto& pt:envelopes.at(7)[lane].points)out.push_back(pt.time);
+            return out;
+        };
+        const auto verify=[&](const clip_edit::PreparedEdit& edit,const std::vector<std::int64_t>& expected,const char* label) {
+            const auto before=times(clip_mod::Gain);
+            if(!apply(m,edit,label))return;
+            check(times(clip_mod::Gain)==expected && times(clip_mod::Transpose)==std::vector<std::int64_t>{0,q},label);
+            check(mhistory.undo().ok && times(clip_mod::Gain)==before &&
+                  mhistory.redo().ok && times(clip_mod::Gain)==expected,
+                  "Undo and Redo carry linked clip modulation with the Warp map");
+        };
+        auto doubleBpm=m.options();doubleBpm.analysis.sourceBpm=480;
+        verify(clip_edit::prepareSetWarp(*m.store,7,doubleBpm,48000),{0,2*q,4*q},
+               "Change Source Tempo rescales linked clip modulation points and leaves unlinked points unchanged");
+        const auto pos=mdb.execAndGet("SELECT pos_ticks FROM clips WHERE id=7").getInt64();
+        const auto len=mdb.execAndGet("SELECT length_ticks FROM clips WHERE id=7").getInt64();
+        verify(clip_edit::prepareStretchWarpedClip(*m.store,7,pos,3*len/4,48000),{0,3*q/2,3*q},
+               "Stretch Clip rescales linked clip modulation points");
+        verify(clip_edit::prepareWarpAsLoop(*m.store,7,clip_edit::WarpLoopSelection{0,6*q},2*q,48000),{0,q/2,q},
+               "Warp Selection as Loop scales linked clip modulation inside the selection");
+        verify(clip_edit::prepareWarpAsLoop(*m.store,7,clip_edit::WarpLoopSelection{0,q/2},q,48000),{0,q,q+q/2},
+               "Warp Selection as Loop shifts linked clip modulation behind the selection");
+    }
+    // Warp From Here remaps both clip_beat_origins and linked clip_modulation past startTick.
+    {
+        Fixture wf;
+        auto& wdb=wf.store->db();
+        test::applyClipModulation(wdb);
+        History whistory(*wf.store);
+        if(!apply(wf,clip_edit::prepareSetWarp(*wf.store,7,wf.options(),48000),"warp clip for Warp From Here"))return;
+        if(!apply(wf,clip_edit::prepareBeatOrigin(*wf.store,7,2*q,48000),"set 1.1.1 past Warp From Here anchor"))return;
+        clip_mod::Envelope linked;
+        linked.linked=true;
+        linked.end=4*q;
+        linked.length=4*q;
+        linked.points={{0,0.25,0,1,0,0,1},{q,0.5,0,1,0,0,2},{2*q,1.0,0,1,0,0,3}};
+        OpRequest setGain;setGain.opType="audioClip.setEnvelope";setGain.payload=clip_mod::edit(7,clip_mod::Gain,linked);
+        check(OpJournal(*wf.store).commit(setGain).ok,"seed linked modulation for Warp From Here");
+        audio::AutoWarpOptions straight;
+        straight.detectTempoChanges=false;
+        straight.sourceBpm=480.0;
+        const auto beforeOrigin=wdb.execAndGet("SELECT origin_ticks FROM clip_beat_origins WHERE clip_id=7").getInt64();
+        if(apply(wf,clip_edit::prepareWarpFromHere(*wf.store,7,q,{},straight,48000),"Warp From Here at double tempo")) {
+            const auto afterOrigin=wdb.execAndGet("SELECT origin_ticks FROM clip_beat_origins WHERE clip_id=7").getInt64();
+            std::vector<std::int64_t> afterTimes;
+            const auto envelopes=clip_mod::read(wdb,7);
+            for(const auto& pt:envelopes.at(7)[clip_mod::Gain].points)afterTimes.push_back(pt.time);
+            check(afterOrigin==3*q && afterTimes==std::vector<std::int64_t>{0,q,3*q},
+                  "Warp From Here remaps 1.1.1 and linked clip_modulation breakpoints past startTick");
+            check(whistory.undo().ok &&
+                  wdb.execAndGet("SELECT origin_ticks FROM clip_beat_origins WHERE clip_id=7").getInt64()==beforeOrigin,
+                  "Undo restores 1.1.1 and linked modulation after Warp From Here");
+        }
+    }
 }
 void modesAndGuards() {
     Fixture f;auto& db=f.store->db();

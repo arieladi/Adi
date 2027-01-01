@@ -8,6 +8,7 @@
 #include "adi/clip_commands.hpp"
 #include "adi/clip_fade_shapes.hpp"
 #include "adi/clip_volume.hpp"
+#include "adi/clip_modulation.hpp"
 #include "adi/controller_maps.hpp"
 #include "adi/edit_plan.hpp"
 #include "adi/edit_rows.hpp"
@@ -145,6 +146,158 @@ void pasteGrooveAndModulation() {
                   other.db().execAndGet("SELECT count(*) FROM clip_modulation WHERE clip_id=20").getInt() == 1 :
                   edit.notice.find("modulation") != std::string::npos),
               "SC-217: paste audio with its envelope where supported and report its omission otherwise");
+    }
+    // Unlinked clip envelopes advance in song time across Split, Delete Range and left-edge Trim.
+    {
+        Project modProject;
+        auto& store = *modProject.store;
+        auto& db = store.db();
+        test::applyClipModulation(db);
+        const auto wav = modProject.temporary.path() / "unlinked.wav";
+        std::vector<float> samples(96000, 0.25f);
+        {
+            adi::audio::WavWriter writer(wav, 48000, 1, adi::audio::WavFormat::Float32);
+            writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+            writer.close();
+        }
+        clip_edit::ImportOptions imp;
+        imp.source = wav;
+        imp.track = 21;
+        imp.clipId = 19;
+        imp.mediaId = 91;
+        imp.at = {0, 0};
+        auto imported = clip_edit::prepareImportAudio(store, imp, 48000);
+        check(clip_edit::commitMaterial(store, imported).ok, "unlinked modulation fixture import");
+        const auto map = audio::writeWarpMap(std::vector<WarpMarker>{{0, 0}, {96000, 4 * q}}, 96000);
+        db.exec("UPDATE clips SET time_base=0,pos_ticks=0,length_ticks=" + std::to_string(4 * q) +
+                ",pos_ns=NULL,length_ns=NULL WHERE id=19");
+        SQLite::Statement warp(db, "UPDATE audio_clips SET warp_enabled=1,warp_mode='beats',warp_markers=? WHERE clip_id=19");
+        warp.bind(1, map.bytes.data(), static_cast<int>(map.bytes.size()));
+        warp.exec();
+        const auto addLane = [&](clip_mod::Lane laneId, bool loop, std::int64_t endTicks, std::int64_t loopLen,
+                                 std::vector<AutomationPoint> pts) {
+            clip_mod::Envelope e;
+            e.linked = false;
+            e.loop = loop;
+            e.start = 0;
+            e.end = endTicks;
+            e.loopStart = 0;
+            e.length = loopLen;
+            e.points = std::move(pts);
+            OpRequest req;
+            req.opType = "audioClip.setEnvelope";
+            req.payload = clip_mod::edit(19, laneId, e);
+            check(OpJournal(store).commit(req).ok, "seed unlinked clip modulation lane");
+        };
+        addLane(clip_mod::Gain, false, 4 * q, 4 * q, {{0, 0.0, 0, 1, 0, 0, 1}, {4 * q, 1.0, 0, 1, 0, 0, 2}});
+        addLane(clip_mod::Transpose, true, 4 * q, q, {{0, 0.0, 0, 1, 0, 0, 1}, {q, 12.0, 0, 1, 0, 0, 2}});
+        addLane(clip_mod::Offset, false, q, q, {{0, -4.0, 0, 1, 0, 0, 1}, {q, 6.0, 0, 1, 0, 0, 2}});
+        const auto before = digestProject(store).text;
+        const auto cutAt = 2 * q + q / 2;
+        const auto split = clip_edit::prepareSplit(store, 19, 20, {0, cutAt}, 48000);
+        check(split.ok && clip_edit::commitPrepared(store, split).ok, "split clip with unlinked modulation");
+        const auto leftLanes = clip_mod::read(db, 19).at(19);
+        const auto rightLanes = clip_mod::read(db, 20).at(20);
+        check(leftLanes[clip_mod::Gain].start == 0 && rightLanes[clip_mod::Gain].start == cutAt &&
+                  rightLanes[clip_mod::Gain].end == 4 * q,
+              "split advances non-looping unlinked Gain start_ticks on the right piece");
+        check(rightLanes[clip_mod::Transpose].start == q / 2 && rightLanes[clip_mod::Transpose].loop,
+              "split wraps looping unlinked Transpose start_ticks modulo its loop length");
+        check(rightLanes[clip_mod::Offset].start == q - 1 && rightLanes[clip_mod::Offset].end == q &&
+                  rightLanes[clip_mod::Offset].points.size() == 1 &&
+                  std::abs(rightLanes[clip_mod::Offset].points.front().value - 6.0) < 1e-9,
+              "split past a non-looping unlinked envelope end holds its final value");
+        History history(store);
+        check(history.undo().ok && digestProject(store).text == before && history.redo().ok &&
+                  clip_mod::read(db, 20).at(20)[clip_mod::Gain].start == cutAt,
+              "Undo and Redo preserve unlinked clip modulation across split");
+        check(history.undo().ok, "return to the unsplit clip before Delete Range");
+        const auto del = clip_edit::prepareDeleteRange(store, {{21}, {0, 0}, {0, cutAt}}, 48000);
+        check(del.ok && clip_edit::commitPrepared(store, del).ok &&
+                  clip_mod::read(db, 19).at(19)[clip_mod::Gain].start == cutAt &&
+                  clip_mod::read(db, 19).at(19)[clip_mod::Transpose].start == q / 2 &&
+                  clip_mod::read(db, 19).at(19)[clip_mod::Offset].start == q - 1,
+              "Delete Range persists advanced unlinked modulation on the surviving left-trimmed clip");
+        check(history.undo().ok && digestProject(store).text == before,
+              "Undo restores original unlinked modulation after Delete Range");
+        const auto trim = edit_plan::prepareTrim(
+            store, edit_plan::materialScope(std::array<std::int64_t, 1>{21}, edit_plan::PlacementClock::Ticks, {0, 4 * q}),
+            {19, {0, cutAt}}, edit_plan::Options{48000.0, {}});
+        check(trim.ok && clip_edit::commitPrepared(store, trim).ok &&
+                  clip_mod::read(db, 19).at(19)[clip_mod::Gain].start == cutAt &&
+                  clip_mod::read(db, 19).at(19)[clip_mod::Transpose].start == q / 2,
+              "left-edge prepareTrim advances unlinked clip modulation");
+        check(history.undo().ok && digestProject(store).text == before,
+              "Undo restores original unlinked modulation after prepareTrim");
+    }
+    // Reversing a warped audio clip mirrors linked clip_modulation envelopes across the Warp span.
+    {
+        Project revMod;
+        auto& store = *revMod.store;
+        auto& db = store.db();
+        test::applyClipModulation(db);
+        const auto wav = revMod.temporary.path() / "reverse-mod.wav";
+        std::vector<float> samples(96000, 0.25f);
+        {
+            adi::audio::WavWriter writer(wav, 48000, 1, adi::audio::WavFormat::Float32);
+            writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+            writer.close();
+        }
+        clip_edit::ImportOptions imp;
+        imp.source = wav;
+        imp.track = 21;
+        imp.clipId = 19;
+        imp.mediaId = 91;
+        imp.at = {0, 0};
+        auto imported = clip_edit::prepareImportAudio(store, imp, 48000);
+        check(clip_edit::commitMaterial(store, imported).ok, "reverse linked modulation fixture import");
+        const auto map = audio::writeWarpMap(std::vector<WarpMarker>{{0, 0}, {96000, 4 * q}}, 96000);
+        db.exec("UPDATE clips SET time_base=0,pos_ticks=0,length_ticks=" + std::to_string(4 * q) +
+                ",pos_ns=NULL,length_ns=NULL WHERE id=19");
+        SQLite::Statement warp(db, "UPDATE audio_clips SET warp_enabled=1,warp_mode='beats',warp_markers=? WHERE clip_id=19");
+        warp.bind(1, map.bytes.data(), static_cast<int>(map.bytes.size()));
+        warp.exec();
+        clip_mod::Envelope linked;
+        linked.linked = true;
+        linked.end = 4 * q;
+        linked.length = 4 * q;
+        linked.points = {{0, 0.2, 0, 0, 0, 0, 1}, {q, 0.5, 0, 1, 0, 0, 2}, {3 * q, 1.0, 0, 0, 0, 0, 3}};
+        clip_mod::Envelope unlinked;
+        unlinked.linked = false;
+        unlinked.end = 4 * q;
+        unlinked.length = 4 * q;
+        unlinked.points = {{0, 0.0, 0, 1, 0, 0, 1}, {4 * q, 12.0, 0, 1, 0, 0, 2}};
+        OpRequest setGain;
+        setGain.opType = "audioClip.setEnvelope";
+        setGain.payload = clip_mod::edit(19, clip_mod::Gain, linked);
+        OpRequest setPitch;
+        setPitch.opType = "audioClip.setEnvelope";
+        setPitch.payload = clip_mod::edit(19, clip_mod::Transpose, unlinked);
+        check(OpJournal(store).commit(setGain).ok && OpJournal(store).commit(setPitch).ok,
+              "seed linked and unlinked modulation lanes for Reverse");
+        const auto before = digestProject(store).text;
+        const std::array<std::int64_t, 1> clipId{19};
+        const auto rev = clip_edit::prepareReverse(store, clipId, {}, 48000);
+        check(rev.ok && clip_edit::commitPrepared(store, rev).ok, "reverse warped clip with linked modulation");
+        const auto afterLanes = clip_mod::read(db, 19).at(19);
+        const auto& revGain = afterLanes[clip_mod::Gain];
+        const auto& revPitch = afterLanes[clip_mod::Transpose];
+        check(std::abs(revGain.at(static_cast<double>(q / 2)) - 1.0) < 1e-9 &&
+                  std::abs(revGain.at(static_cast<double>(2 * q)) - 0.75) < 1e-9 &&
+                  std::abs(revGain.at(static_cast<double>(3 * q + q / 2)) - 0.2) < 1e-9 &&
+                  std::abs(revPitch.at(static_cast<double>(q)) - 3.0) < 1e-9,
+              "Reverse mirrors linked clip modulation across the Warp span and leaves unlinked lanes intact");
+        const auto revAgain = clip_edit::prepareReverse(store, clipId, {}, 48000);
+        check(revAgain.ok && clip_edit::commitPrepared(store, revAgain).ok,
+              "reversing a second time commits cleanly");
+        const auto backGain = clip_mod::read(db, 19).at(19)[clip_mod::Gain];
+        check(std::abs(backGain.at(static_cast<double>(q / 2)) - 0.2) < 1e-9 &&
+                  std::abs(backGain.at(static_cast<double>(2 * q)) - 0.75) < 1e-9 &&
+                  std::abs(backGain.at(static_cast<double>(3 * q + q / 2)) - 1.0) < 1e-9,
+              "reversing twice restores the original linked clip modulation curve");
+        History history(store);
+        check(history.undo().ok && history.undo().ok && digestProject(store).text == before,
+              "Undo restores original linked clip modulation after Reverse");
     }
 }
 void authoredManualFadeShapes() {
@@ -2826,6 +2979,49 @@ void consolidateMidi() {
               store.getNoteExpression(prepared.clip, 2, timbre) == secondTimbre,
           "SC-178 Redo restores the consolidated clip and exact remapped expression");
     check(digestProject(store).text == rowsAfter, "SC-178 Redo of Consolidate repeats every project row");
+    // MIDI Consolidate preserves a shared Groove Pool assignment and refuses mixed grooves.
+    {
+        Project grooved;
+        auto& gstore = *grooved.store;
+        auto& gdb = gstore.db();
+        test::applyGrooves(gdb);
+        gdb.exec("DELETE FROM clips;"
+                 "INSERT INTO tracks(id,kind,name) VALUES(22,'midi','Drums');"
+                 "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES"
+                 "(71,22,'midi',0,5765760),(72,22,'midi',5765760,5765760);");
+        const auto note = writeStream<NoteRecord>(FourCC::Notes, std::array{
+            NoteRecord{0, beat / 4, 1, 36, 100, 64, 0, 0, 10000, 0.f, 0}});
+        for (const auto& [gid, gname] : {std::pair{1, "Swing A"}, std::pair{2, "Swing B"}}) {
+            SQLite::Statement insert(gdb, "INSERT INTO groove_pool(id,name,length_ticks,base_ticks,data)"
+                                          " VALUES(?,?,5765760,1441440,?)");
+            insert.bind(1, gid);
+            insert.bind(2, gname);
+            insert.bind(3, note.data(), static_cast<int>(note.size()));
+            insert.exec();
+        }
+        gdb.exec("INSERT INTO clip_grooves(clip_id,groove_id) VALUES(71,1),(72,1);");
+        check(gstore.putEventStream(71, "notes", note) && gstore.putEventStream(72, "notes", note),
+              "seed grooved MIDI clips for Consolidate");
+        const auto beforeGroove = digestProject(gstore).text;
+        const auto shared = clip_edit::prepareMidiConsolidation(gstore, {{22}, {0, 0}, {0, 2 * beat}}, {}, {48000, {}});
+        check(shared.edit.ok && clip_edit::commitPrepared(gstore, shared.edit).ok &&
+                  gdb.execAndGet("SELECT count(*) FROM clip_grooves WHERE groove_id=1 AND clip_id=" + std::to_string(shared.clip)).getInt64() == 1,
+              "Consolidate preserves a shared Groove Pool assignment on the merged MIDI clip");
+        History ghistory(gstore);
+        check(ghistory.undo().ok && digestProject(gstore).text == beforeGroove &&
+                  ghistory.redo().ok &&
+                  gdb.execAndGet("SELECT count(*) FROM clip_grooves WHERE groove_id=1 AND clip_id=" + std::to_string(shared.clip)).getInt64() == 1,
+              "Undo and Redo restore exact MIDI clip_grooves rows across Consolidate");
+        check(ghistory.undo().ok, "restore source grooves before testing mismatched assignments");
+        gdb.exec("UPDATE clip_grooves SET groove_id=2 WHERE clip_id=72");
+        const auto mixed = clip_edit::prepareMidiConsolidation(gstore, {{22}, {0, 0}, {0, 2 * beat}}, {}, {48000, {}});
+        check(!mixed.edit.ok && mixed.edit.error.find("groove") != std::string::npos,
+              "Consolidate refuses MIDI clips assigned to different grooves");
+        gdb.exec("DELETE FROM clip_grooves WHERE clip_id=72");
+        const auto partial = clip_edit::prepareMidiConsolidation(gstore, {{22}, {0, 0}, {0, 2 * beat}}, {}, {48000, {}});
+        check(!partial.edit.ok && partial.edit.error.find("groove") != std::string::npos,
+              "Consolidate refuses mixing a grooved MIDI clip with an ungrooved MIDI clip");
+    }
 }
 } // namespace
 namespace {
