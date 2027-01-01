@@ -332,7 +332,7 @@ class ArrangementCanvas final : public juce::Component,
     };
     std::vector<LaneBody> laneBodies() const;
     bool hasAutomationSelection() const;
-    void clearAutomationSelection();
+    void clearAutomationSelection(bool keepChosenPoint = false);
     std::optional<std::vector<automation::LaneSpec>> automationRangeLanes() const;
     std::optional<AutomationTarget> automationCommandTarget() const;
     void selectAutomationSpan(std::int64_t begin, std::int64_t end);

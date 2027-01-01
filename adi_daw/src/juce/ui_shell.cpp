@@ -1232,9 +1232,13 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         }
         if (active_ != nullptr && active_->arrangement.canvas.hasAutomationSelection()) {
             const auto &selection = active_->arrangement.geometry.selection;
-            info.shortName = "Delete Automation Range";
-            info.setActive(selection.start != selection.end);
-            break;
+            const auto &canvas = active_->arrangement.canvas;
+            if (selection.start != selection.end ||
+                !(canvas.hasKeyboardFocus(true) && canvas.chosenAutomationPoint())) {
+                info.shortName = "Delete Automation Range";
+                info.setActive(selection.start != selection.end);
+                break;
+            }
         }
         // On a selected locator, Delete removes it (Live 12 manual 6.4).
         if (active_ != nullptr && active_->arrangement.selectedLocator != 0) {
@@ -9964,7 +9968,9 @@ bool AdiRootComponent::command(int id) {
             return arrangement.deleteTakeHeader();
         if (arrangement.isVisible() && arrangement.takeSelection)
             return false;
-        if (arrangement.canvas.hasAutomationSelection())
+        if (arrangement.canvas.hasAutomationSelection() &&
+            (arrangement.geometry.selection.start != arrangement.geometry.selection.end ||
+             !(arrangement.canvas.hasKeyboardFocus(true) && arrangement.canvas.chosenAutomationPoint())))
             return deleteAutomationRange();
         if (arrangement.selectedLocator != 0)
             return deleteLocator(arrangement.selectedLocator);

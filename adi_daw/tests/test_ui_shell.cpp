@@ -57788,9 +57788,15 @@ void automationKeyboardEdits(AppCommands &commands, const std::filesystem::path 
     check(root.command(AppCommands::Undo) && points(volume) == original, "Undo restores both Volume breakpoints");
     root.frame();
 
+    // Undo can restore a range whose stretch handle covers the next click.
+    canvas.clearAutomationSelection();
+    root.showAutomation(track, volume);
+    root.frame();
     mark(first.time);
-    check(canvas.keyPressed(enter) && picked(first) &&
-              canvas.keyPressed(juce::KeyPress(juce::KeyPress::upKey)),
+    check(canvas.hasAutomationSelection() && geometry.selection.insert == first.time,
+          "the Volume lane owns the insert marker after Undo");
+    check(canvas.keyPressed(enter) && picked(first), "reselect the restored Volume breakpoint");
+    check(canvas.keyPressed(juce::KeyPress(juce::KeyPress::upKey)),
           "Up begins adjusting the selected Volume breakpoint");
     check(canvas.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)),
           "Delete removes the adjusted breakpoint");
@@ -57810,8 +57816,14 @@ void automationKeyboardEdits(AppCommands &commands, const std::filesystem::path 
           "Enter stages an uncommitted new breakpoint draft");
     check(canvas.keyPressed(shiftRight) && geometry.selection.start != geometry.selection.end,
           "Shift+Right extends an automation range while a new-point draft is open");
+    canvas.keyPressed(enter);
+    check(points(volume) == original, "Enter over a range does not add a breakpoint");
+    check(canvas.keyPressed(juce::KeyPress(juce::KeyPress::leftKey)) &&
+              geometry.selection.start == geometry.selection.end && geometry.selection.insert == bar / 2,
+          "Left collapses the range to its start without stepping beyond it");
     check(canvas.keyPressed(enter) && points(volume) == original,
           "Shift+Right cleared the uncommitted new-point draft so Enter does not commit a ghost breakpoint");
+    canvas.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
 
     mark(first.time);
     check(canvas.keyPressed(enter) && picked(first), "Enter selects the first breakpoint before clearing");

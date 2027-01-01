@@ -7907,7 +7907,7 @@ bool ArrangementCanvas::hasAutomationSelection() const {
            selection.picked==automationSelection_->picked && selection.clip==0 && selection.pickedClips.empty() &&
            (selection.marked || selection.start!=selection.end);
 }
-void ArrangementCanvas::clearAutomationSelection() {
+void ArrangementCanvas::clearAutomationSelection(bool keepChosenPoint) {
     automationTransformHover_.reset();
     if (automationTransformDrag_)
         automationTransformDrag_->cancelled = true;
@@ -7917,6 +7917,11 @@ void ArrangementCanvas::clearAutomationSelection() {
     keyboardAutomationLane_.reset();
     keyboardAutomationFocus_.reset();
     keyboardAutomationDraft_.reset();
+    if (!keepChosenPoint) {
+        chosenPoint_.reset();
+        chosenSegment_.reset();
+        clearAutomationValueReadout();
+    }
 }
 namespace {
 constexpr float kAutomationTransformMinSize = 24.f;
@@ -8288,6 +8293,12 @@ std::optional<std::vector<automation::LaneSpec>> ArrangementCanvas::automationRa
     return lanes;
 }
 void ArrangementCanvas::selectAutomationSpan(std::int64_t begin, std::int64_t end) {
+    if (begin != end || !keyboardAutomationDraft_ || keyboardAutomationDraft_->address.point) {
+        chosenPoint_.reset();
+        chosenSegment_.reset();
+        keyboardAutomationDraft_.reset();
+        clearAutomationValueReadout();
+    }
     auto &sel = view.geometry.selection;
     sel.insert = sel.start = begin;
     sel.end = end;
@@ -10959,7 +10970,7 @@ void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
     }
     if (!panning && !fade && automationDown(e)) {
         if (!automationDrag_)
-            clearAutomationSelection();
+            clearAutomationSelection(pointDrag_.has_value());
         if(const auto point=automationValueAt(e.position,false,false))
             showAutomationValue(point->target,point->value,e.position);
         else if (automationAddDragIsCurrent())
@@ -11645,8 +11656,9 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
             if (dragged || drag.cancelled)
                 chosenPoint_.reset();
             else {
+                const auto clicked = chosenPoint_;
                 clearAutomationSelection();
-                if (const auto clicked = chosenPoint_)
+                if (clicked)
                     finishAutomationPointClick(*clicked);
             }
         }
@@ -12614,6 +12626,8 @@ bool ArrangementCanvas::deleteSelectedHandle() {
         !view.loopSelected && view.selectedLocator == 0 && view.selectedMeter < 0) {
         const auto chosen = *chosenPoint_;
         chosenPoint_.reset();
+        keyboardAutomationDraft_.reset();
+        clearAutomationValueReadout();
         if (automationPickIsCurrent(chosen))
             view.root.deleteAutomationPoint(chosen.track, chosen.target, chosen.point);
         repaint();
