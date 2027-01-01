@@ -313,6 +313,12 @@ double WarpArrangementClock::framesPerTickAt(double tick) const noexcept {
     return sampleRate_ * 60 / (ticksPerQuarter * bpm);
 }
 
+WarpArrangementClock::FrameInterval WarpArrangementClock::frameIntervalAt(double frame) const noexcept {
+    if (frame < 0) return {-std::numeric_limits<double>::infinity(), 0.0, false};
+    const auto& segment = segmentAtFrame(frame);
+    return {segment.startFrame, segment.endFrame, isRamp(segment.left, segment.right)};
+}
+
 std::pair<double, double> WarpArrangementClock::framesPerTickRange(double firstTick, double endTick) const noexcept {
     double minimum = framesPerTickAt(firstTick), maximum = minimum;
     const auto* end = segments_.data() + segments_.size();

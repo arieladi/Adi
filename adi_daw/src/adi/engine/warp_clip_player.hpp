@@ -285,6 +285,84 @@ private:
                     if (self.reverseEndTick > 0) { a=self.reverseEndTick-a; b=self.reverseEndTick-b; }
                     return self.modulation->meanPitch(self.modulationOrigin+a,self.modulationOrigin+b);
                 };
+                result.pitchDistance = [](const void* context, double start, double end) noexcept {
+                    const auto& self = *static_cast<const ClockView*>(context);
+                    if (start == end) return 0.0;
+                    const auto modTick = [&](double arrangementFrame) noexcept {
+                        const auto raw = self.framesPerTick != 0
+                            ? (arrangementFrame - self.originFrame) / self.framesPerTick
+                            : self.tempo->tickAtFrame(arrangementFrame) - self.originTick;
+                        const auto source = self.groove ? self.groove->map(raw, self.originTick) : raw;
+                        return self.modulationOrigin + source;
+                    };
+                    if (self.framesPerTick != 0 && !self.groove) {
+                        const auto a = self.reverseEndTick > 0
+                            ? static_cast<double>(self.reverseFrames) - start + self.originFrame
+                            : start + self.originFrame;
+                        const auto b = self.reverseEndTick > 0
+                            ? static_cast<double>(self.reverseFrames) - end + self.originFrame
+                            : end + self.originFrame;
+                        return (end - start) * self.modulation->meanPitch(modTick(a), modTick(b));
+                    }
+                    const double sign = end >= start ? 1.0 : -1.0;
+                    const double lo = std::min(start, end);
+                    const double hi = std::max(start, end);
+                    const double first = self.reverseEndTick > 0
+                        ? static_cast<double>(self.reverseFrames) - hi + self.originFrame
+                        : lo + self.originFrame;
+                    const double last = self.reverseEndTick > 0
+                        ? static_cast<double>(self.reverseFrames) - lo + self.originFrame
+                        : hi + self.originFrame;
+                    double total = 0.0;
+                    double pos = first;
+                    // Use fixed cells on each ramp so paging and playback integrate the same
+                    // prefix, even when a later Transpose step lowers the pitch.
+                    constexpr int rampSteps = 16;
+                    for (int guard = 0; pos < last && guard < 1024; ++guard) {
+                        const auto interval = self.tempo->frameIntervalAt(pos);
+                        const double stop = std::min(last, interval.endFrame);
+                        if (!(stop > pos)) {
+                            const auto next = std::nextafter(pos, last);
+                            if (!(next > pos)) break;
+                            pos = next;
+                            continue;
+                        }
+                        if (interval.ramp && std::isfinite(interval.endFrame - interval.startFrame) &&
+                            interval.endFrame > interval.startFrame) {
+                            const double span = interval.endFrame - interval.startFrame;
+                            const double step = span / static_cast<double>(rampSteps);
+                            const int firstStep = std::clamp(
+                                static_cast<int>(std::floor((pos - interval.startFrame) / step)),
+                                0, rampSteps - 1);
+                            const int lastStep = std::clamp(
+                                static_cast<int>(std::floor((stop - interval.startFrame) / step)),
+                                0, rampSteps - 1);
+                            for (int i = firstStep; i <= lastStep; ++i) {
+                                const double a = interval.startFrame + static_cast<double>(i) * step;
+                                const double b = i + 1 == rampSteps
+                                    ? interval.endFrame
+                                    : interval.startFrame + static_cast<double>(i + 1) * step;
+                                const double c = std::max(pos, a);
+                                const double d = std::min(stop, b);
+                                if (!(d > c)) continue;
+                                const double ta = modTick(a), tb = modTick(b);
+                                const double dt = tb - ta;
+                                if (dt > 0.0) {
+                                    const double tc = modTick(c), td = modTick(d);
+                                    total += ((b - a) / dt) * self.modulation->pitchIntegral(tc, td);
+                                } else {
+                                    total += (d - c) * self.modulation->meanPitch(modTick(c), modTick(d));
+                                }
+                            }
+                        } else {
+                            total += (stop - pos) * self.modulation->meanPitch(modTick(pos), modTick(stop));
+                        }
+                        pos = stop;
+                    }
+                    if (pos < last)
+                        total += (last - pos) * self.modulation->meanPitch(modTick(pos), modTick(last));
+                    return sign * total;
+                };
             }
             return result;
         }

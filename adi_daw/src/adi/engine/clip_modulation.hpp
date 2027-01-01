@@ -95,6 +95,7 @@ public:
         return value(clip_mod::Gain,clock.tickAtFrame(static_cast<double>(frame))-sourceOrigin);
     }
     double pitch(double tick) const noexcept {return ratio(value(clip_mod::Transpose,tick));}
+    double pitchIntegral(double a,double b) const noexcept {return unrolled(b)-unrolled(a);}
     double meanPitch(double a,double b) const noexcept {
         return std::abs(a-b)<1e-6?pitch(a):(unrolled(b)-unrolled(a))/(b-a);
     }

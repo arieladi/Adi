@@ -228,16 +228,21 @@ double StreamingWarp::beatsReadAt(double local, double span) const noexcept {
     return begin + std::min(phase, 2 * (body - 1) - phase);
 }
 
-static double pitchDistance(double start, double end, WarpStreamClock clock) noexcept {
+static double meanPitchDistance(double start, double end, WarpStreamClock clock) noexcept {
     if (!clock.meanPitch) return end - start;
     return (end-start)*clock.meanPitch(clock.context,clock.tickAtFrame(clock.context,start),
                                        clock.tickAtFrame(clock.context,end));
 }
 
+static double beatsPitchDistance(double start, double end, WarpStreamClock clock) noexcept {
+    return clock.pitchDistance ? clock.pitchDistance(clock.context, start, end)
+                               : meanPitchDistance(start, end, clock);
+}
+
 std::pair<double, double> StreamingWarp::beatsRange(double first, double last, SliceLocation slice,
                                                     WarpStreamClock clock) const noexcept {
-    const double localFirst = std::max(0.0, pitchDistance(slice.outputFrame, first, clock) * pitch_);
-    const double localLast = pitchDistance(slice.outputFrame, last, clock) * pitch_;
+    const double localFirst = std::max(0.0, beatsPitchDistance(slice.outputFrame, first, clock) * pitch_);
+    const double localLast = beatsPitchDistance(slice.outputFrame, last, clock) * pitch_;
     const double start = static_cast<double>(slices_[slice.index].frame);
     const double span = static_cast<double>(slices_[slice.next].frame - slices_[slice.index].frame);
     const double a = beatsReadAt(localFirst, span);
@@ -333,7 +338,7 @@ void StreamingWarp::renderTexture(double frame, WarpStreamInput input, WarpStrea
                 reverseTextureCenterTick(center, clock) : clock.tickAtFrame(clock.context, center);
             source = sourceAtTick(sourceTick);
         }
-        const double readAt = source + jitter + pitchDistance(center, frame, clock) * pitch_;
+        const double readAt = source + jitter + meanPitchDistance(center, frame, clock) * pitch_;
         sampleFrame(input, readAt, {grainPcm.data(), output.size()});
         for (std::uint16_t channel = 0; channel < output.size(); ++channel)
             mix[channel] += grainPcm[channel] * weight;
@@ -453,7 +458,7 @@ bool StreamingWarp::renderFrame(std::int64_t outputFrame, WarpStreamInput input,
         const auto slice = sliceAtFrame(frame, clock);
         const double start = static_cast<double>(slices_[slice.index].frame);
         const double span = static_cast<double>(slices_[slice.next].frame - slices_[slice.index].frame);
-        const double local = pitchDistance(slice.outputFrame, frame, clock) * pitch_;
+        const double local = beatsPitchDistance(slice.outputFrame, frame, clock) * pitch_;
         if (!(local >= 0)) return true;
         const double readAt = beatsReadAt(local, span);
         if (readAt < 0) return true;

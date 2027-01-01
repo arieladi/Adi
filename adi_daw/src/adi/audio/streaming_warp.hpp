@@ -37,6 +37,7 @@ struct WarpStreamClock {
     bool causalTextureCenters = false;
     double (*meanPitch)(const void*,double,double) noexcept = nullptr;
     double pitchBound = 1;
+    double (*pitchDistance)(const void*,double,double) noexcept = nullptr;
 };
 
 /// Scratch owned by a single consumer of one causal reversed Texture clock.

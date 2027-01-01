@@ -14,6 +14,12 @@ struct TempoMap;
 // curve math with TempoMap, with bounded per-frame lookup and inversion.
 class WarpArrangementClock {
 public:
+    struct FrameInterval {
+        double startFrame = 0;
+        double endFrame = 0;
+        bool ramp = false;
+    };
+
     WarpArrangementClock(const TempoMap&, double sampleRate);
     WarpArrangementClock(std::span<const rows::TempoEvent>, double sampleRate);
     ~WarpArrangementClock();
@@ -21,6 +27,7 @@ public:
     [[nodiscard]] double frameAtTick(double tick) const noexcept;
     [[nodiscard]] double tickAtFrame(double frame) const noexcept;
     [[nodiscard]] double framesPerTickAt(double tick) const noexcept;
+    [[nodiscard]] FrameInterval frameIntervalAt(double frame) const noexcept;
     /// Minimum and maximum over a half-open interval, including ramp limits.
     /// Used during owner-side source preparation.
     [[nodiscard]] std::pair<double, double> framesPerTickRange(double firstTick, double endTick) const noexcept;
