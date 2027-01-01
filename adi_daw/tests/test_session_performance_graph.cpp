@@ -201,6 +201,8 @@ void warpedFollowClock() {
     db.exec("UPDATE scenes SET follow_enabled=1,follow_duration_ticks=48048,follow_a=4 WHERE id=20;"
             "UPDATE scenes SET tempo_bpm=180,tempo_enabled=1 WHERE id=21;"
             "UPDATE clips SET length_ticks=600600 WHERE id=12;"
+            "UPDATE clips SET time_base=1,pos_ticks=NULL,pos_ns=0,length_ticks=NULL,length_ns=40000000 WHERE id=11;"
+            "INSERT INTO clip_playback_details(clip_id,content_offset_ns,source_end_ns) VALUES(11,0,40000000);"
             "INSERT INTO clip_launch(clip_id,ram_mode) VALUES(12,1);");
     {
         SQLite::Statement row(db, "UPDATE audio_clips SET media_id=4,warp_enabled=1,"
@@ -220,6 +222,9 @@ void warpedFollowClock() {
     require(comparison.transitions().size() == 2 && comparison.transitions()[1].sample == 300 &&
             *std::min_element(reference.begin() + 300, reference.end()) < -0.1f,
             "SC-2059: the authored change produces a real Warp reference at the same sample");
+    require(heard[100] == 0.25f && reference[100] == 0.25f &&
+            std::equal(heard.begin(), heard.begin() + 300, reference.begin()),
+            "SC-2059: hear the same physical one-shot before either change");
     if (heard != reference) {
         const auto mismatch = std::mismatch(heard.begin(), heard.end(), reference.begin());
         std::fprintf(stderr, "SC-2059 first different sample %lld, played %.9g, authored %.9g\n",
