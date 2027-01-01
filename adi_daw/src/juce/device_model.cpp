@@ -22,7 +22,13 @@ std::optional<double> parameterNumber(std::string_view text, std::string_view un
     text = text.substr(0, last + 1);
     if (text.ends_with(unit))
         text.remove_suffix(unit.size());
-    std::istringstream input{std::string(text)};
+    std::string normalized(text);
+    if (const auto comma = normalized.find(','); comma != std::string::npos) {
+        if (normalized.find('.') != std::string::npos || normalized.find(',', comma + 1) != std::string::npos)
+            return std::nullopt;
+        normalized[comma] = '.';
+    }
+    std::istringstream input{normalized};
     input.imbue(std::locale::classic());
     double number = 0;
     if (!(input >> number) || !std::isfinite(number))

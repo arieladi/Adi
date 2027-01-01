@@ -2,7 +2,7 @@
 #pragma once
 
 #include "ui_look.hpp"
-#include <charconv>
+#include "ui_decimal.hpp"
 #include <cmath>
 #include <functional>
 #include <optional>
@@ -10,20 +10,16 @@
 namespace adi::ui {
 inline std::optional<double> valueNumber(const juce::String &text) {
     const auto input = text.trim().toStdString();
-    const auto *first = input.data(), *last = first + input.size();
-    if (first != last && *first == '+')
-        ++first;
-    double value = 0;
-    const auto parsed = std::from_chars(first, last, value);
-    if (parsed.ec != std::errc{} || parsed.ptr != last || !std::isfinite(value))
-        return std::nullopt;
-    return value;
+    std::string_view number(input);
+    if (number.starts_with('+') && !number.starts_with("+-"))
+        number.remove_prefix(1);
+    return decimal::parseEntry(number);
 }
 
 inline juce::juce_wchar valueEntryStart(const juce::KeyPress &key) {
     const auto ch = key.getTextCharacter() != 0 ? key.getTextCharacter()
                                                 : static_cast<juce::juce_wchar>(key.getKeyCode());
-    return (ch >= '0' && ch <= '9') || ch == '-' || ch == '+' || ch == '.' ? ch : 0;
+    return (ch >= '0' && ch <= '9') || ch == '-' || ch == '+' || ch == '.' || ch == ',' ? ch : 0;
 }
 
 // Created when a value is edited, never during presentation of a control.

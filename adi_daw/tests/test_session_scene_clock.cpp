@@ -8,6 +8,8 @@
 #include "adi/engine/launcher.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/store.hpp"
+#include "adi/history.hpp"
+#include "adi/freeze_commands.hpp"
 #include "adi/textproj.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -83,7 +85,8 @@ struct Render {
     }
 };
 
-void exercise() {
+enum class ClockExit { Arrangement, Tempo, Meter, Stop, Freeze, External, Seek, Handover, Loop, Click, Ramp };
+void exercise(ClockExit action) {
     test::TempDirectory folder{"scene_clock", "project"};
     StoreError error{};
     auto store = Store::createEmpty(folder.path() / "clock.adi", error);
@@ -95,6 +98,16 @@ void exercise() {
         "INSERT INTO time_signature_map(id,pos_ticks,numerator,denominator) VALUES(1,0,4,4);"
         "INSERT INTO scenes(id,ord,tempo_bpm,tempo_enabled,signature_numerator,signature_denominator,signature_enabled) "
         "VALUES(10,0,140,1,4,4,0),(20,1,125,0,7,8,1),(30,2,120,0,4,4,0);");
+    const bool ramp = action == ClockExit::Ramp;
+    if (ramp)
+        store->db().exec("INSERT INTO tempo_map(id,pos_ticks,bpm,curve,tension) VALUES(2," +
+            std::to_string(10 * quarter) + ",120,2,0.5),(3," + std::to_string(14 * quarter) + ",160,0,0)");
+    if (action == ClockExit::Click) {
+        OpRequest metronome;
+        metronome.opType = "transport.setMetronome";
+        metronome.payload = {{"on", true}};
+        require(OpJournal(*store).commit(metronome).ok, "enable the click during hand-back");
+    }
     ClockProbe device;
     Session session;
     session.setSourcesFor([&](std::int64_t track) {
@@ -104,6 +117,7 @@ void exercise() {
     if (!session.load(*store, {}, {2, 48000, blockSize})) throw std::runtime_error(session.error());
     const auto incarnation = session.launchIncarnation();
     require(incarnation != 0, "publish persisted scene clock metadata");
+    const auto authoredBpm = session.beginRender().bpmAtTick(12 * quarter);
     LaunchRequest unprepared;
     unprepared.kind = LaunchRequestKind::ScenePress;
     unprepared.scene = 10;
@@ -153,12 +167,379 @@ void exercise() {
         render.scenes[2].tick == 8 * quarter + 7 * quarter / 2,
         "next ordinary scene launches on the actual 7/8 Global grid");
     require(store->db().execAndGet("SELECT bpm FROM tempo_map WHERE pos_ticks=0").getDouble() == 120 &&
-        store->db().execAndGet("SELECT count(*) FROM tempo_map").getInt() == 1 &&
+        store->db().execAndGet("SELECT count(*) FROM tempo_map").getInt() == (ramp ? 3 : 1) &&
         store->db().execAndGet("SELECT numerator FROM time_signature_map WHERE pos_ticks=0").getInt() == 4 &&
         store->db().execAndGet("SELECT count(*) FROM time_signature_map").getInt() == 1,
         "the effective clock leaves authored tempo and signature rows intact");
+    const auto currentBeat = [&] { return session.beginRender().tick(); };
+    const auto sameBeat = [&](std::int64_t previous, const char* message) {
+        const auto now = currentBeat();
+        require(std::abs(now - previous) <= (quarter + 18999) / 19000, message);
+    };
+    const auto checkClock = [&](double bpm, int numerator, const char* message) {
+        render.runThrough(session.transport().position() + 2 * blockSize);
+        const auto& heard = device.changes[device.count - 1];
+        const auto effective = session.beginRender().bpmAtTick(12 * quarter);
+        require(heard.bpm == bpm && heard.numerator == numerator && heard.denominator == 4 &&
+                    effective == bpm, message);
+    };
+    if (action == ClockExit::External) {
+        require(session.setExternalTempo(*store, 111.), "switch to an external clock after the scene");
+        LaunchRequest global;
+        global.kind = LaunchRequestKind::BackToArrangement;
+        global.incarnation = incarnation;
+        require(session.submitLaunchGesture(std::array{global}), "return during external sync");
+        checkClock(111., 4, "SC-727: dropping the scene meter preserves an independent external tempo");
+    } else if (action == ClockExit::Arrangement || action == ClockExit::Seek ||
+               action == ClockExit::Handover || action == ClockExit::Loop || action == ClockExit::Click || ramp) {
+        LaunchRequest stale;
+        stale.kind = LaunchRequestKind::BackToArrangement;
+        stale.incarnation = incarnation + 1;
+        require(!session.submitLaunchGesture(std::array{stale}), "SC-727: refuse a stale global return");
+        OpRequest back;
+        back.opType = "session.backToArrangement";
+        back.payload = {{"track", 1}, {"incarnation", incarnation}};
+        require(OpJournal(*store).commit(back).ok, "return an individual track");
+        render.runThrough(session.transport().position() + blockSize);
+        require(device.count == 3, "SC-727: returning one track leaves the global scene clock intact");
+        back.payload.erase("track");
+        if (action == ClockExit::Click) render.runThrough(256000);
+        const auto beat = currentBeat();
+        const auto sample = session.transport().position();
+        const auto rev = session.transport().revision();
+        constexpr auto pulse = quarter / 24;
+        const auto priorPulse = beat - beat % pulse;
+        const auto last = session.beginRender().sampleAtTick(priorPulse);
+        require(OpJournal(*store).commit(back).ok, "return all tracks");
+        sameBeat(beat, "SC-2046: global hand-back keeps the playhead beat within one sample");
+        if (ramp) {
+            const auto resumed = session.beginRender().bpmAtTick(12 * quarter);
+            require(authoredBpm > 120 && authoredBpm < 160 && std::abs(resumed - authoredBpm) < 1e-8,
+                    "SC-2046: returning inside a curve resumes its authored shape");
+            render.runThrough(sample + 4 * blockSize);
+            const auto later = currentBeat();
+            require(OpJournal(*store).commit(back).ok, "repeat a global return while the curve is running");
+            sameBeat(later, "SC-2046: a repeated return keeps the original hand-back point");
+            return;
+        }
+        const auto before = session.beginRender().sampleAtTick(priorPulse);
+        const auto after = session.beginRender().sampleAtTick(priorPulse + pulse);
+        const auto following = session.beginRender().sampleAtTick(priorPulse + 2 * pulse);
+        require(std::abs(before - last) <= 1 && before <= sample && after > sample &&
+                after - sample <= 1001 && std::abs(following - after - 1000) <= 1 &&
+                session.transport().revision() == rev,
+                "SC-2046: the 24 PPQN phase crosses the return without a missed or doubled pulse");
+        if (action == ClockExit::Click) {
+            // The 7/8 grid most recently clicked on the half-quarter. Switching
+            // grids between beats must not replay the previous 4/4 click.
+            const auto next = session.beginRender().sampleAtTick(12 * quarter);
+            const auto first = session.transport().position();
+            require(next > first + blockSize, "SC-2046: a partial beat remains before the next click");
+            unsigned onsets = 0;
+            while (session.transport().position() < next + blockSize) {
+                const auto start = session.transport().position();
+                render.runThrough(start);
+                for (std::size_t i = 0; i < render.left.size(); ++i) {
+                    const auto at = start + static_cast<std::int64_t>(i);
+                    if (std::abs(render.left[i]) <= 0.04f) continue;
+                    require(at >= next, "SC-2046: no doubled click when the scene meter retires");
+                    if (at < next + 40) ++onsets;
+                }
+            }
+            require(onsets > 0, "SC-2046: next authored beat has a click");
+        }
+        checkClock(120., 4, "SC-727: global Back to Arrangement restores authored tempo and meter");
+        if (action == ClockExit::Seek || action == ClockExit::Handover || action == ClockExit::Loop) {
+            const auto target = session.beginRender().sampleAtTick(6 * quarter);
+            if (action != ClockExit::Loop) session.transport().locate(target);
+            else session.transport().editLoop(target, session.transport().position() + 100, true);
+            float* out[]{render.left.data(), render.right.data()};
+            session.process(AudioIo{out, nullptr, 2, 0, blockSize, render.stream});
+            const auto located = currentBeat();
+            const auto nextTarget = session.beginRender().sampleAtTick(7 * quarter);
+            (void)session.tick(6000);
+            if (action == ClockExit::Handover) {
+                // The owner primed the replacement at the first seek. The driver
+                // still hears the performed map when a second Locate arrives.
+                const auto* published = session.graph().currentTransportState();
+                require(published && published != session.graph().adoptedTransportState() &&
+                        nextTarget != 7 * 24000, "SC-2046: authored graph awaits adoption on a different clock");
+                session.transport().locate(nextTarget);
+                sameBeat(7 * quarter, "SC-2046: handover uses the latest seek on the last heard clock");
+                require(session.graph().adoptedTransportState() == published &&
+                        std::abs(session.transport().position() - 7 * 24000) <= 1,
+                        "SC-2046: the driver adopts the authored graph and projects the new position once");
+            } else {
+                sameBeat(located, "SC-2046: retiring a hand-back after a seek or loop keeps the located beat");
+            }
+            const auto earlier = session.beginRender().bpmAtTick(6 * quarter);
+            require(earlier == 120., "SC-2046: seek or loop retires the elapsed performed map");
+        }
+    } else if (action == ClockExit::Stop || action == ClockExit::Freeze) {
+        session.transport().play(false);
+        float* out[]{render.left.data(), render.right.data()};
+        session.process(AudioIo{out, nullptr, 2, 0, blockSize, render.stream});
+        render.stream += blockSize;
+        if (action == ClockExit::Freeze) {
+            render::FreezeCaptureSpec spec;
+            spec.tracks = {1};
+            spec.endSample = 48000;
+            spec.session = {2, 48000, blockSize};
+            auto capture = render::captureFreezeAudio(*store, spec);
+            require(capture.ready(), "capture a cache with the authored map");
+            auto prepared = freeze::prepareFreeze(*store, capture, 0, 100);
+            require(prepared.ready() && freeze::commitFreeze(*store, prepared, 0).ok, "install the track cache");
+            require(session.refresh(*store), "SC-727: refresh the frozen track after Stop");
+            const auto effective = session.beginRender().bpmAtTick(12 * quarter);
+            require(effective == 120., "SC-727: a cached track after Stop uses the authored clock");
+            return;
+        }
+        const auto beat = currentBeat();
+        (void)session.tick(6000);
+        sameBeat(beat, "SC-2046: Stop retires history without moving the playhead beat");
+        session.transport().play();
+        checkClock(120., 4, "SC-727: restarting after Stop uses the Arrangement clock");
+    } else {
+        const bool tempo = action == ClockExit::Tempo;
+        OpRequest edit;
+        edit.opType = tempo ? "project.insertTempoEvent" : "project.insertTimeSignature";
+        edit.payload = tempo ? Payload{{"pos", quarter}, {"bpm", 95.}}
+                             : Payload{{"pos", quarter}, {"num", 5}, {"den", 4}};
+        const auto beat = currentBeat();
+        require(OpJournal(*store).commit(edit).ok && session.refresh(*store), "SC-727: edit the Arrangement clock");
+        sameBeat(beat, "SC-2046: a map edit retires history without moving the playhead beat");
+        checkClock(tempo ? 95. : 120., tempo ? 4 : 5, "SC-727: the edited clock replaces both scene overrides");
+        require(History(*store).undo().ok && session.refresh(*store), "SC-727: undo the clock edit");
+        checkClock(120., 4, "SC-727: Undo cannot revive a previously performed scene clock");
+    }
     require(allocations == 0 && audio::callbackFileIo == 0, "scene clock handling performs no allocation or file I/O on the driver");
     std::printf("PASS -- 120→140 at 96000, 7/8 at 178286, next scene at 250286, 0 callback allocations/file calls\n");
+}
+
+void backToArrangementCancelsPendingClock() {
+    test::TempDirectory folder{"scene_clock", "pending_back"};
+    StoreError error{};
+    auto store = Store::createEmpty(folder.path() / "pending_back.adi", error);
+    require(static_cast<bool>(store), "create pending Back to Arrangement project");
+    store->db().exec(
+        "INSERT INTO project(id,name,sample_rate) VALUES(1,'Pending back',48000);"
+        "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'audio','Clock probe',0),(9,'master','Main',1);"
+        "INSERT INTO tempo_map(id,pos_ticks,bpm) VALUES(1,0,120);"
+        "INSERT INTO time_signature_map(id,pos_ticks,numerator,denominator) VALUES(1,0,4,4);"
+        "INSERT INTO scenes(id,ord,tempo_bpm,tempo_enabled,signature_numerator,signature_denominator,signature_enabled) "
+        "VALUES(10,0,140,1,4,4,0),(20,1,125,0,7,8,1);");
+    ClockProbe device;
+    Session session;
+    session.setSourcesFor([&](std::int64_t track) {
+        return track == 1 ? std::vector<Node*>{&device} : std::vector<Node*>{};
+    });
+    session.graph().setFadeFrames(0);
+    if (!session.load(*store, {}, {2, 48000, blockSize})) throw std::runtime_error(session.error());
+    const auto incarnation = session.launchIncarnation();
+    const auto commit = [&](const char* op, Payload payload) {
+        payload["incarnation"] = incarnation;
+        OpRequest request;
+        request.opType = op;
+        request.payload = std::move(payload);
+        require(OpJournal(*store).commit(request).ok, "commit pending Back to Arrangement audit");
+    };
+    session.transport().play();
+    Render render{session};
+    render.runThrough(0);
+    const auto tempoAt = [&](std::int64_t tick) { return session.beginRender().bpmAtTick(tick); };
+
+    commit("session.launchScene", {{"scene", 10}});
+    render.runThrough(400);
+    commit("session.backToArrangement", Payload::object());
+    render.runThrough(96'500);
+    require(render.count == 0 && device.count == 1 && device.changes[0].bpm == 120 &&
+                tempoAt(12 * quarter) == 120.,
+            "global Back to Arrangement cancels a queued tempo scene");
+
+    commit("session.launchScene", {{"scene", 10}});
+    render.runThrough(192'500);
+    require(render.count == 1 && render.scenes[0].scene == 10 && device.changes[device.count - 1].bpm == 140.,
+            "perform scene 10 before queuing a second clock scene");
+    commit("session.launchScene", {{"scene", 20}});
+    render.runThrough(193'000);
+    commit("session.backToArrangement", Payload::object());
+    render.runThrough(300'000);
+    require(render.count == 1 && device.changes[device.count - 1].bpm == 120. &&
+                device.changes[device.count - 1].numerator == 4 &&
+                device.changes[device.count - 1].denominator == 4 &&
+                tempoAt(24 * quarter) == 120.,
+            "global Back to Arrangement cancels a queued scene and retires the prior scene clock");
+
+    require(session.setExternalTempo(*store, 111.), "set an independent external tempo before queuing a tempo scene");
+    render.runThrough(session.transport().position() + blockSize);
+    commit("session.launchScene", {{"scene", 10}});
+    render.runThrough(session.transport().position() + blockSize);
+    commit("session.backToArrangement", Payload::object());
+    render.runThrough(session.transport().position() + 120'000);
+    require(render.count == 1 && device.changes[device.count - 1].bpm == 111. &&
+                tempoAt(40 * quarter) == 111.,
+            "canceling a queued tempo scene via Back to Arrangement keeps an independent external clock");
+    require(allocations == 0 && audio::callbackFileIo == 0,
+            "pending Back to Arrangement performs no callback allocation or file I/O");
+    std::printf("PASS -- global Back to Arrangement cancels queued scene clocks and restores the prior clock\n");
+}
+
+void lateBackToArrangementPendingAudio(Store& store) {
+    constexpr std::int64_t cut = 96'000;
+    Session session;
+    session.graph().setFadeFrames(0);
+    if (!session.load(store, {}, {2, 48000, blockSize})) throw std::runtime_error(session.error());
+    const auto stamp = session.launchIncarnation();
+    const auto audit = [&](const char* operation, Payload payload) {
+        payload["incarnation"] = stamp;
+        OpRequest request;
+        request.opType = operation;
+        request.payload = std::move(payload);
+        require(OpJournal(store).commit(request).ok, "commit late Back to Arrangement audit");
+    };
+    audit("session.launchScene", {{"scene", 10}});
+    Render render{session};
+    render.runThrough(0);
+    audit("session.launchScene", {{"scene", 20}});
+    render.runThrough(cut - blockSize);
+    audit("session.backToArrangement", Payload::object());
+    render.runThrough(cut + 2 * blockSize);
+    const auto edges = std::span(render.clips).first(render.clipCount);
+    require(std::ranges::any_of(edges, [&](const LaunchTransition& edge) {
+                return edge.track == 1 && edge.arrangement && edge.sample <= cut;
+            }), "late global Back to Arrangement hands tracks back to Arrangement immediately");
+    require(std::ranges::none_of(edges, [](const LaunchTransition& edge) { return edge.newClip == 102; }),
+            "late global Back to Arrangement prevents queued scene audio followers from launching");
+    require(render.count == 2 && render.scenes[1].sample == cut,
+            "late global Back to Arrangement keeps the pinned clock transition paired when inside the final buffer");
+    (void)session.tick(6000);
+    render.runThrough(session.transport().position() + 2 * blockSize);
+    const auto effective = session.beginRender().bpmAtTick(8 * quarter);
+    require(effective == 120.,
+            "late global Back to Arrangement retires the settled scene clock on the next owner tick");
+    require(allocations == 0 && audio::callbackFileIo == 0,
+            "late Back to Arrangement performs no callback allocation or file I/O");
+    std::printf("PASS -- late global Back to Arrangement cancels followers, keeps paired edge, and retires clock\n");
+}
+
+void stopAndClockEditsCancelPendingClock() {
+    enum class PendingExit { Stop, Freeze, TempoEdit, MeterEdit };
+    const auto modeName = [](PendingExit m) {
+        switch (m) {
+        case PendingExit::Stop: return "Stop";
+        case PendingExit::Freeze: return "Freeze";
+        case PendingExit::TempoEdit: return "TempoEdit";
+        case PendingExit::MeterEdit: return "MeterEdit";
+        }
+        return "";
+    };
+    std::string firstError;
+    for (const auto mode : {PendingExit::Stop, PendingExit::Freeze, PendingExit::TempoEdit, PendingExit::MeterEdit}) {
+        try {
+            test::TempDirectory folder{"scene_clock", "pending_exit"};
+            StoreError error{};
+            auto store = Store::createEmpty(folder.path() / "pending_exit.adi", error);
+            require(static_cast<bool>(store), "create pending exit project");
+            store->db().exec(
+                "INSERT INTO project(id,name,sample_rate) VALUES(1,'Pending exit',48000);"
+                "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'audio','Clock probe',0),(9,'master','Main',1);"
+                "INSERT INTO tempo_map(id,pos_ticks,bpm) VALUES(1,0,120);"
+                "INSERT INTO time_signature_map(id,pos_ticks,numerator,denominator) VALUES(1,0,4,4);"
+                "INSERT INTO scenes(id,ord,tempo_bpm,tempo_enabled,signature_numerator,signature_denominator,signature_enabled) "
+                "VALUES(10,0,140,1,4,4,0),(20,1,125,0,7,8,1);");
+            ClockProbe device;
+            Session session;
+            session.setSourcesFor([&](std::int64_t track) {
+                return track == 1 ? std::vector<Node*>{&device} : std::vector<Node*>{};
+            });
+            session.graph().setFadeFrames(0);
+            if (!session.load(*store, {}, {2, 48000, blockSize})) throw std::runtime_error(session.error());
+            const auto incarnation = session.launchIncarnation();
+            const auto commit = [&](const char* op, Payload payload) {
+                payload["incarnation"] = incarnation;
+                OpRequest request;
+                request.opType = op;
+                request.payload = std::move(payload);
+                require(OpJournal(*store).commit(request).ok, "commit pending exit audit");
+            };
+            Render render{session};
+            const auto tempoAt = [&](std::int64_t tick) { return session.beginRender().bpmAtTick(tick); };
+            if (mode == PendingExit::Stop) {
+                // Launching a clock scene from stopped transport must still start playback.
+                commit("session.launchScene", {{"scene", 10}});
+                render.runThrough(0);
+                require(session.transport().playing() && render.count == 1 &&
+                            device.changes[device.count - 1].bpm == 140.,
+                        "launching a clock scene from stopped transport still starts playback and performs its tempo");
+                // Queue a second clock scene while playing, then press Stop before its boundary.
+                commit("session.launchScene", {{"scene", 20}});
+                render.runThrough(600);
+                session.transport().play(false);
+                float* out[]{render.left.data(), render.right.data()};
+                for (int block = 0; block < 2; ++block) {
+                    session.process(AudioIo{out, nullptr, 2, 0, blockSize, render.stream});
+                    render.stream += blockSize;
+                    require(!session.transport().playing(),
+                            "Stop while a clock scene is queued must not immediately restart transport");
+                }
+                (void)session.tick(6000);
+                session.transport().play();
+                render.runThrough(100'000);
+                const auto& heard = device.changes[device.count - 1];
+                require(render.count == 1 && heard.bpm == 120. && heard.numerator == 4 && heard.denominator == 4 &&
+                            tempoAt(24 * quarter) == 120.,
+                        "restarting after Stop cancels the queued scene and restores the Arrangement clock");
+            } else if (mode == PendingExit::Freeze) {
+                session.transport().play();
+                render.runThrough(0);
+                commit("session.launchScene", {{"scene", 10}});
+                render.runThrough(400);
+                session.transport().play(false);
+                float* out[]{render.left.data(), render.right.data()};
+                session.process(AudioIo{out, nullptr, 2, 0, blockSize, render.stream});
+                render.stream += blockSize;
+                require(!session.transport().playing(), "Stop before Freeze keeps transport stopped while scene is queued");
+                render::FreezeCaptureSpec spec;
+                spec.tracks = {1};
+                spec.endSample = 48000;
+                spec.session = {2, 48000, blockSize};
+                auto capture = render::captureFreezeAudio(*store, spec);
+                require(capture.ready(), "capture freeze cache after stopping a queued clock scene");
+                auto prepared = freeze::prepareFreeze(*store, capture, 0, 100);
+                require(prepared.ready() && freeze::commitFreeze(*store, prepared, 0).ok, "commit freeze cache");
+                require(session.refresh(*store), "refresh frozen track after stopping a queued clock scene");
+                require(tempoAt(12 * quarter) == 120.,
+                        "frozen track after stopping a queued clock scene uses the authored clock");
+            } else {
+                session.transport().play();
+                render.runThrough(0);
+                commit("session.launchScene", {{"scene", 10}});
+                render.runThrough(96'500);
+                commit("session.launchScene", {{"scene", 20}});
+                render.runThrough(97'000);
+                const bool tempo = mode == PendingExit::TempoEdit;
+                OpRequest edit;
+                edit.opType = tempo ? "project.insertTempoEvent" : "project.insertTimeSignature";
+                edit.payload = tempo ? Payload{{"pos", quarter}, {"bpm", 95.}}
+                                     : Payload{{"pos", quarter}, {"num", 5}, {"den", 4}};
+                require(OpJournal(*store).commit(edit).ok && session.refresh(*store),
+                        "edit Arrangement clock while a clock scene is queued");
+                render.runThrough(200'000);
+                const auto& heard = device.changes[device.count - 1];
+                require(render.count == 1 && heard.bpm == (tempo ? 95. : 120.) &&
+                            heard.numerator == (tempo ? 4 : 5) && heard.denominator == 4 &&
+                            tempoAt(24 * quarter) == (tempo ? 95. : 120.),
+                        "editing Arrangement tempo or meter while a clock scene is queued retires the queued and prior scene clocks");
+            }
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "FAIL (PendingExit::%s) -- %s\n", modeName(mode), error.what());
+            if (firstError.empty()) firstError = error.what();
+        }
+    }
+    if (!firstError.empty()) throw std::runtime_error(firstError);
+    require(allocations == 0 && audio::callbackFileIo == 0,
+            "Stop and Arrangement clock edits on queued scenes perform no callback allocation or file I/O");
+    std::printf("PASS -- Stop, Freeze after Stop, and Arrangement clock edits cancel queued scene clocks\n");
 }
 
 void stopPreparedScenes(Store& store) {
@@ -658,6 +1039,7 @@ void audioHandover() {
     verifyResidentTempoHistory(*store);
     stopPreparedScenes(*store);
     backToArrangementPreparedScenes(*store);
+    lateBackToArrangementPendingAudio(*store);
 }
 
 enum class RawClockCase { Seek, Retain, Stop };
@@ -800,14 +1182,27 @@ void rawAudioClockBank(RawClockCase variant) {
 } // namespace
 
 int main() {
-    try {
-        exercise();
-        audioHandover();
+    bool failed = false;
+    const auto run = [&](const char* name, auto&& fn) {
+        try {
+            fn();
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "FAIL (%s) -- %s\n", name, error.what());
+            failed = true;
+        }
+    };
+    run("exercise", [] {
+        for (const auto action : {ClockExit::Arrangement, ClockExit::Tempo, ClockExit::Meter, ClockExit::Stop, ClockExit::Freeze, ClockExit::External,
+                                  ClockExit::Seek, ClockExit::Handover, ClockExit::Loop, ClockExit::Click, ClockExit::Ramp})
+            exercise(action);
+    });
+    run("backToArrangementCancelsPendingClock", backToArrangementCancelsPendingClock);
+    run("stopAndClockEditsCancelPendingClock", stopAndClockEditsCancelPendingClock);
+    run("audioHandover", audioHandover);
+    run("rawAudioClockBank", [] {
         rawAudioClockBank(RawClockCase::Seek);
         rawAudioClockBank(RawClockCase::Stop);
         rawAudioClockBank(RawClockCase::Retain);
-    } catch (const std::exception& error) {
-        std::fprintf(stderr, "FAIL -- %s\n", error.what());
-        return 1;
-    }
+    });
+    return failed ? 1 : 0;
 }

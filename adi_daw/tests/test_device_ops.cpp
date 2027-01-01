@@ -25,6 +25,8 @@
 #include "chain_mix_fixture.hpp"
 
 #include "adi/digest.hpp"
+#include "adi/builtin_catalog.hpp"
+#include "adi/device_copy.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/history.hpp"
 #include "adi/ops.hpp"
@@ -1035,6 +1037,43 @@ void testRackChainMix() {
               history.undo().ok && mix(-9,.25), "a removed rack brings its chain's mix back on Undo");
 }
 
+void testRackDestinations() {
+    Scratch scratch("rack-destinations");
+    auto store = project(scratch / "rack.adi");
+    if (!store || !seedChainAndDevice(*store) || !test::installDrumChains(*store)) {
+        check(false, "SC-726: prepare rack destinations");
+        return;
+    }
+    auto& db = store->db();
+    db.exec("UPDATE tracks SET kind='midi' WHERE id=1;"
+            "UPDATE devices SET is_rack=1,rack_kind='drum' WHERE id=9;"
+            "INSERT INTO devices(id,chain_id,ord,is_rack,rack_kind) VALUES(10,5,3,1,'audio_effect');"
+            "INSERT INTO device_chains(id,parent_device_id,ord) VALUES(6,9,0),(7,9,1),(8,10,0);"
+            "INSERT INTO rack_drum_chains(chain_id,receive_note,play_note,is_return) VALUES"
+            "(6,42,60,0),(7,NULL,NULL,1);"
+            "INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES"
+            "(21,'clap','test.midi','MIDI','midi_effect'),(22,'clap','test.synth','Keys','instrument'),"
+            "(23,'clap','test.audio','FX','effect');"
+            "INSERT INTO devices(id,chain_id,ord,plugin_ref_id) VALUES"
+            "(21,5,0,21),(22,5,1,22),(23,5,4,23),(16,6,0,23),(17,7,0,23),(18,8,0,23)");
+    for (const int device : {21, 22, 23}) {
+        const auto copy = readDeviceCopy(*store, device);
+        if (!copy.ok || !copy.reference) {
+            check(false, "SC-726: copy device with its stored role");
+            continue;
+        }
+        for (const int chain : {6, 7, 8}) {
+            const bool allowed = chain == 6 || device == 23;
+            const auto insert = preparePluginInsert(*store, *copy.reference, 1, chain + 10);
+            const auto move = prepareDeviceMove(*store, DeviceMoveSource{device, 1, 5}, 1, chain + 10);
+            const auto paste = prepareDevicePaste(*store, copy, 100, chain, chain + 10);
+            check(insert.ok == allowed, "SC-726: insert respects the pad, return or audio chain");
+            check(move.ok == allowed, "SC-726: move respects the pad, return or audio chain");
+            check(paste.ok == allowed, "SC-726: paste respects the pad, return or audio chain");
+        }
+    }
+}
+
 void testDrumChainStorage() {
     section("SC-295 / SC-304 -- staged Drum Rack mapping and send ownership");
     Scratch scratch("drum-rows");
@@ -1308,6 +1347,7 @@ int main() {
     testLegacyDeviceMoveReplay();
     testRackChainMix();
     testDrumChainStorage();
+    testRackDestinations();
     testDrumEdits();
     testChainZones();
     testInsertRejectsVca();

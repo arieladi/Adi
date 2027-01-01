@@ -20,7 +20,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <windows.h>
+#include "windows_file.hpp"
 #else
 #include <cerrno>
 #include <fcntl.h>
@@ -206,7 +206,8 @@ std::optional<FileIdentity> windowsIdentityOf(NativeFile file,std::error_code& e
     BY_HANDLE_FILE_INFORMATION info{};
     if(!GetFileInformationByHandle(file,&info)){error=nativeError();return {};}
     if((info.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=0){error=std::make_error_code(std::errc::is_a_directory);return {};}
-    if(rejectReparse && (info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)!=0){
+    if(rejectReparse && (info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)!=0 &&
+       !detail::permitsWindowsFilter(file)){
         error=std::make_error_code(std::errc::operation_not_permitted);return {};
     }
     FILE_ID_INFO wide{};
@@ -769,6 +770,43 @@ std::error_code renameReplacing(const fs::path& source,const fs::path& target) n
     std::error_code error;fs::rename(source,target,error);return error;
 #endif
 }
+#if defined(_WIN32)
+bool detail::permitsWindowsFilter(HANDLE file) noexcept {
+    FILE_ATTRIBUTE_TAG_INFO info{};
+    return GetFileInformationByHandleEx(file, FileAttributeTagInfo, &info, sizeof(info)) &&
+           !rejectWindowsReparse(true, info.ReparseTag);
+}
+
+bool detail::openWindowsContents(HANDLE& file, const fs::path& path, DWORD sharing,
+                                 bool append, bool* filtered) noexcept {
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(file, &info) || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+        return false;
+    if (!(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return true;
+    std::error_code error;
+    const auto identity = windowsIdentityOf(file, error, true);
+    if (!identity) return false;
+
+    // Appending needs exclusive write access. Keep an attribute handle
+    // that denies deletion while exchanging the two writer handles.
+    NativeOwner pin;
+    if (append) {
+        pin.value = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (pin.value == invalidFile || windowsIdentityOf(pin.value, error, true) != identity) return false;
+        closeNative(file);
+        file = invalidFile;
+    }
+    NativeOwner content;
+    content.value = CreateFileW(path.c_str(), append ? FILE_APPEND_DATA | FILE_READ_ATTRIBUTES : GENERIC_READ,
+                                sharing, nullptr, OPEN_EXISTING, append ? FILE_ATTRIBUTE_NORMAL : FILE_FLAG_SEQUENTIAL_SCAN,
+                                nullptr);
+    if (content.value == invalidFile || windowsIdentityOf(content.value, error, true) != identity) return false;
+    std::swap(file, content.value);
+    if (filtered) *filtered = true;
+    return true;
+}
+#endif
 std::optional<FileIdentity> readFileIdentity(const fs::path& path,std::error_code& error) noexcept {
     if(audio::onAudioThread){error=std::make_error_code(std::errc::operation_not_permitted);return {};}
     return identityAt(path,error);
@@ -804,8 +842,25 @@ FileRevisionDigest blake3FileWithRevision(const fs::path& path, std::stop_token 
     if (file.value == invalidFile) return {{{}, HashError::open}, std::nullopt};
     const auto before = revisionOf(file.value, error);
     if (before != initial) return {{{}, HashError::read}, std::nullopt};
+#if defined(_WIN32)
+    bool filtered = false;
+    if (!detail::openWindowsContents(file.value, path, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                     false, &filtered))
+        return {{{}, HashError::read}, std::nullopt};
+#endif
     auto digest = detail::blake3Read(&file.value, readDigestChunk, stop);
     if (!digest) return {std::move(digest), std::nullopt};
+#if defined(_WIN32)
+    if (filtered) {
+        // Hydration can change ChangeTime during the read. Never cache a
+        // digest across this transition. Still reject replacement or edits.
+        const auto after = revisionOf(file.value, error);
+        if (!after || after->identity != before->identity || after->size != before->size ||
+            after->modified != before->modified || readFileRevision(path, error) != after)
+            return {{{}, HashError::read}, std::nullopt};
+        return {std::move(digest), std::nullopt};
+    }
+#endif
     const bool cacheable = cacheableRevision(file.value, *before);
     if (revisionOf(file.value, error) != before || readFileRevision(path, error) != before)
         return {{{}, HashError::read}, std::nullopt};
@@ -822,7 +877,9 @@ HashResult blake3FileNoBlock(const fs::path& path, std::stop_token stop) noexcep
                              FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (file.value == invalidFile) return {{}, HashError::open};
     std::error_code identityError;
-    if (!windowsIdentityOf(file.value, identityError, true)) return {{}, HashError::open};
+    if (!windowsIdentityOf(file.value, identityError, true) ||
+        !detail::openWindowsContents(file.value, path, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE))
+        return {{}, HashError::open};
 #else
     file.value = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (file.value == invalidFile) return {{}, HashError::open};
