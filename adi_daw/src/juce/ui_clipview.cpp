@@ -1704,7 +1704,10 @@ const engine::ClipNote* NoteEditor::markerAt(juce::Point<int> at, bool chance) c
         const double d = std::abs(lane.getX()+time.x(window.toArrangement(n.startTicks))-at.x);
         const double dy = chance ? std::abs(n.probability - 100*chanceAt(at.y))
                                  : std::abs(n.velocity - velocityAt(at.y,lane.getY()+6,lane.getHeight()-11));
-        if (d < nearest || (best && d == nearest && dy < vertical)) {
+        const bool sameX = best != nullptr && d == nearest;
+        const bool closerY = sameX && (dy < vertical ||
+            (dy == vertical && isSelected(n.id) && !isSelected(best->id)));
+        if (d < nearest || closerY) {
             nearest = d;
             vertical = dy;
             best = &n;
@@ -2971,17 +2974,8 @@ void NoteEditor::mouseDown(const juce::MouseEvent &e) {
             repaint();
             return;
         }
-        // The marker nearest the pointer, within a few pixels.
-        const auto window = ClipWindow::of(*clip);
-        const engine::ClipNote *best = nullptr;
-        double nearest = 6;
-        for (const auto &n : clip->notes) {
-            const double d = std::abs(lane.getX() + time.x(window.toArrangement(n.startTicks)) - from_.x);
-            if (d < nearest) {
-                nearest = d;
-                best = &n;
-            }
-        }
+        // The marker nearest the pointer, breaking chord ties by vertical height and selection.
+        const auto *best = markerAt(from_, false);
         if (best != nullptr && e.mods.isShiftDown()) {
             // Shift adds the marker to the selection, or takes it out (manual 10.5.12).
             if (isSelected(best->id))
