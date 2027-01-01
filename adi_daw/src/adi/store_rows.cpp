@@ -99,6 +99,20 @@ bool query(Model& m, const SQLite::Database& db, const char* table, const char* 
     }
 }
 
+template <typename Fn>
+void guarded(std::vector<std::string>& problems, const char* table, Fn fn) {
+    try {
+        fn();
+    } catch (const std::exception& e) {
+        problems.push_back(std::string(table) + ": " + e.what());
+    }
+}
+
+template <typename Fn>
+void guarded(Model& m, const char* table, Fn fn) {
+    guarded(m.problems, table, std::move(fn));
+}
+
 }  // namespace
 
 bool clipRamAvailable(const Store& store) {
@@ -146,7 +160,8 @@ void readClipNotesInto(const Store& store, std::int64_t clipId, std::vector<Note
                        std::vector<std::string>& problems) {
     const auto blob = store.getEventStream(clipId, "notes");
     if (!blob) return;
-    const auto variations = readNoteVariations(store.db(), clipId);
+    NoteVariations variations;
+    guarded(problems, "note_variations", [&] { variations = readNoteVariations(store.db(), clipId); });
 
     const StreamReader<NoteRecord> r(*blob, FourCC::Notes);
     if (!r.ok()) {
@@ -258,8 +273,10 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
         m.problems.push_back(std::string("read transaction: ") + e.what());
     }
 
-    const auto returnTaps=readReturnSendTaps(store);
-    const auto individualTaps = readIndividualSendTaps(db);
+    std::map<std::int64_t, ReturnSendTap> returnTaps;
+    guarded(m, "return_send_taps", [&] { returnTaps = readReturnSendTaps(store); });
+    std::map<std::int64_t, IndividualSendTap> individualTaps;
+    guarded(m, "routing_send_taps", [&] { individualTaps = readIndividualSendTaps(db); });
 
     query(m, db, "project",
           "SELECT name, sample_rate, ppq, length_ticks, author, notes "
@@ -356,7 +373,9 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
 
     std::map<std::int64_t,Track*> trackById;
     for(auto& track:m.tracks)trackById.emplace(track.id,&track);
-    if (hasTrackAudioInputStorage(store))
+    bool hasTrackInputs = false;
+    guarded(m, "track_inputs", [&] { hasTrackInputs = hasTrackAudioInputStorage(store); });
+    if (hasTrackInputs)
         query(m, db, "track_inputs", "SELECT * FROM track_inputs ORDER BY track_id",
               [&](const SQLite::Statement& st) {
                   const auto destination = st.getColumn(0).getInt64();
@@ -377,7 +396,9 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
                   }
                   receiver->second->audioInput = input;
               });
-    if (db.tableExists("track_outputs"))
+    bool hasTrackOutputs = false;
+    guarded(m, "track_outputs", [&] { hasTrackOutputs = db.tableExists("track_outputs"); });
+    if (hasTrackOutputs)
         query(m, db, "track_outputs", "SELECT track_id,mode,output_ref FROM track_outputs ORDER BY track_id",
               [&](const SQLite::Statement& st) {
                   const auto id = st.getColumn(0).getInt64();
@@ -393,13 +414,20 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
                       ? TrackAudioOutputMode::SendsOnly : TrackAudioOutputMode::ExtOut;
                   track->second->outputRef = ref;
               });
-    for (const auto& [id, output] : readMidiTrackOutputs(store))
-        if (const auto track = trackById.find(id); track != trackById.end())
-            track->second->midiTrackOutput = output;
-    for (const auto& [id, layout] : readControllerLayouts(store))
-        if (const auto track = trackById.find(id); track != trackById.end())
-            track->second->layout = layout;
-    query(m,db,"track_recording_options",trackRecordingOptionsQuery(store),
+    guarded(m, "midi_track_outputs", [&] {
+        for (const auto& [id, output] : readMidiTrackOutputs(store))
+            if (const auto track = trackById.find(id); track != trackById.end())
+                track->second->midiTrackOutput = output;
+    });
+    guarded(m, "track_controller_layouts", [&] {
+        for (const auto& [id, layout] : readControllerLayouts(store))
+            if (const auto track = trackById.find(id); track != trackById.end())
+                track->second->layout = layout;
+    });
+    std::string recordingSql;
+    guarded(m, "track_recording_options", [&] { recordingSql = trackRecordingOptionsQuery(store); });
+    if (!recordingSql.empty())
+        query(m,db,"track_recording_options",recordingSql.c_str(),
         [&](const SQLite::Statement& statement) {
             const auto found=trackById.find(statement.getColumn(0).getInt64());if(found==trackById.end())return;
             auto& options=found->second->recording;
@@ -454,17 +482,18 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
           });
 
     std::set<std::int64_t> slotted;
-    if (db.tableExists("clip_slots") &&
+    bool hasClipSlots = false;
+    guarded(m, "clip_slots", [&] { hasClipSlots = db.tableExists("clip_slots"); });
+    if (hasClipSlots &&
         !query(m, db, "clip_slots", "SELECT clip_id FROM main.clip_slots WHERE clip_id IS NOT NULL",
             [&](const SQLite::Statement& st) { slotted.insert(st.getColumn(0).getInt64()); }))
         return m; // A malformed ownership table cannot place unknown clips on the timeline.
 
     query(m, db, "clips",
-          "SELECT c.id,c.track_id,c.lane_id,c.kind,c.name,c.color,c.time_base,c.pos_ticks,"
-          "c.pos_ns,c.length_ticks,c.length_ns,c.loop_enabled,c.loop_start_ticks,c.loop_len_ticks,"
-          "c.content_offset_ticks,c.muted,c.gain_db,c.fade_in_ticks,c.fade_out_ticks,c.fade_in_curve,"
-          "c.fade_out_curve,c.alias_of,p.end_marker_ticks,p.signature_numerator,p.signature_denominator,"
-          "p.scale_root,p.scale_id,p.scale_mask FROM clips c LEFT JOIN clip_properties p ON p.clip_id=c.id",
+          "SELECT id,track_id,lane_id,kind,name,color,time_base,pos_ticks,"
+          "pos_ns,length_ticks,length_ns,loop_enabled,loop_start_ticks,loop_len_ticks,"
+          "content_offset_ticks,muted,gain_db,fade_in_ticks,fade_out_ticks,fade_in_curve,"
+          "fade_out_curve,alias_of FROM clips",
           [&](const SQLite::Statement& st) {
               Clip c;
               c.id = st.getColumn(0).getInt64();
@@ -489,9 +518,6 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
               c.fadeInCurve = st.getColumn(19).getInt64();
               c.fadeOutCurve = st.getColumn(20).getInt64();
               c.aliasOf = optInt(st, 21);
-              c.endMarkerTicks = optInt(st, 22);
-              c.signatureNumerator = optInt(st, 23); c.signatureDenominator = optInt(st, 24);
-              c.scaleRoot = optInt(st, 25); c.scaleId = optText(st, 26); c.scaleMask = optInt(st, 27);
               auto& list = slotted.contains(c.id) ? m.slotClips : m.clips;
               list.push_back(std::move(c));
           });
@@ -499,7 +525,39 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
     std::map<std::int64_t,Clip*> fadeClipOf;
     for(auto& clip:m.clips)fadeClipOf[clip.id]=&clip;
     for(auto& clip:m.slotClips)fadeClipOf[clip.id]=&clip;
-    if (db.tableExists("midi_clip_programs"))
+    // Read clip_properties independently after probing its columns so an absent
+    // or partial 2.x/N33 table never drops clips from the song.
+    std::set<std::string> clipPropColumns;
+    guarded(m, "clip_properties", [&] {
+        SQLite::Statement info(db, "PRAGMA table_info(clip_properties)");
+        while (info.executeStep()) clipPropColumns.insert(info.getColumn(1).getString());
+    });
+    if (clipPropColumns.contains("clip_id")) {
+        const auto colOrNull = [&](const char* name) -> std::string {
+            return clipPropColumns.contains(name) ? name : "NULL";
+        };
+        const std::string propSql =
+            "SELECT clip_id," + colOrNull("end_marker_ticks") + "," +
+            colOrNull("signature_numerator") + "," + colOrNull("signature_denominator") + "," +
+            colOrNull("scale_root") + "," + colOrNull("scale_id") + "," + colOrNull("scale_mask") +
+            " FROM clip_properties";
+        query(m, db, "clip_properties", propSql.c_str(),
+              [&](const SQLite::Statement& st) {
+                  if (const auto it = fadeClipOf.find(st.getColumn(0).getInt64()); it != fadeClipOf.end()) {
+                      it->second->endMarkerTicks = optInt(st, 1);
+                      it->second->signatureNumerator = optInt(st, 2);
+                      it->second->signatureDenominator = optInt(st, 3);
+                      it->second->scaleRoot = optInt(st, 4);
+                      it->second->scaleId = optText(st, 5);
+                      it->second->scaleMask = optInt(st, 6);
+                  }
+              });
+    } else if (!clipPropColumns.empty()) {
+        m.problems.push_back("clip_properties: missing clip_id column");
+    }
+    bool hasMidiClipPrograms = false;
+    guarded(m, "midi_clip_programs", [&] { hasMidiClipPrograms = db.tableExists("midi_clip_programs"); });
+    if (hasMidiClipPrograms)
         query(m,db,"midi_clip_programs","SELECT clip_id,bank,sub_bank,program FROM midi_clip_programs",
               [&](const SQLite::Statement& st) {
                   const auto it = fadeClipOf.find(st.getColumn(0).getInt64());
@@ -522,32 +580,21 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
               if(const auto it=fadeClipOf.find(st.getColumn(0).getInt64());it!=fadeClipOf.end())
                   for(std::size_t side=0;side<4;++side)it->second->fadeClockTicks[side]=optInt(st,1+static_cast<int>(side));
           });
-    for (auto& [clipId, shapes] : clip_fade_shapes::readProject(db))
-        if (const auto target = fadeClipOf.find(clipId); target != fadeClipOf.end())
-            target->second->manualFadeShapes.emplace(std::move(shapes));
+    guarded(m, "clip_fade_shapes", [&] {
+        for (auto& [clipId, shapes] : clip_fade_shapes::readProject(db))
+            if (const auto target = fadeClipOf.find(clipId); target != fadeClipOf.end())
+                target->second->manualFadeShapes.emplace(std::move(shapes));
+    });
 
-    // N33 is an independent additive schema branch. Honor a present End
-    // marker when a combined file is read; no properties row means legacy.
-    bool clipPropertiesPresent=false;
-    {
-        SQLite::Statement tables(db,"SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name='clip_properties' "
-            "UNION ALL SELECT 1 FROM sqlite_temp_master WHERE type IN ('table','view') AND name='clip_properties'");
-        clipPropertiesPresent=tables.executeStep();
-    }
-    if(clipPropertiesPresent) {
-        query(m,db,"clip_properties","SELECT clip_id,end_marker_ticks FROM clip_properties",
-              [&](const SQLite::Statement& st) {
-                  if(const auto it=fadeClipOf.find(st.getColumn(0).getInt64());it!=fadeClipOf.end())
-                      it->second->endMarkerTicks=optInt(st,1);
-              });
-    }
-
-    const auto warpSettings = readClipWarpSettings(db);
+    std::map<std::int64_t, ClipWarpSettings> warpSettings;
+    guarded(m, "clip_warp_settings", [&] { warpSettings = readClipWarpSettings(db); });
+    bool hasClipRam = false;
+    guarded(m, "clip_ram", [&] { hasClipRam = clipRamAvailable(store); });
     const std::string audioQuery =
           "SELECT clip_id, media_id, src_start_frames, src_len_frames, warp_enabled, "
           "       warp_mode, transpose_semis, formant_shift, reverse, channel_mode, length(warp_markers), "
           "       CASE WHEN typeof(warp_markers)='blob' AND length(warp_markers)<=67108864 THEN warp_markers END "
-          + std::string(clipRamAvailable(store) ? ",EXISTS(SELECT 1 FROM clip_ram r WHERE r.clip_id=audio_clips.clip_id)" : ",0") + " FROM audio_clips";
+          + std::string(hasClipRam ? ",EXISTS(SELECT 1 FROM clip_ram r WHERE r.clip_id=audio_clips.clip_id)" : ",0") + " FROM audio_clips";
     query(m, db, "audio_clips", audioQuery.c_str(),
           [&](const SQLite::Statement& st) {
               AudioClip a;
@@ -612,10 +659,13 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
           });
 
     std::map<std::int64_t,std::string> keyTaps;
-    if(db.tableExists("routing_key_taps"))
+    bool hasKeyTaps = false;
+    guarded(m, "routing_key_taps", [&] { hasKeyTaps = db.tableExists("routing_key_taps"); });
+    if(hasKeyTaps)
         query(m,db,"routing_key_taps","SELECT routing_id,tap FROM routing_key_taps",
               [&](const SQLite::Statement& st){keyTaps.emplace(st.getColumn(0).getInt64(),st.getColumn(1).getString());});
-    const bool allowMpe = midiMpeRoutingAvailable(store);
+    bool allowMpe = false;
+    guarded(m, "routing", [&] { allowMpe = midiMpeRoutingAvailable(store); });
     query(m, db, "routing",
           "SELECT id, src_kind, src_id, dst_kind, dst_id, kind, ord, gain_db, "
           "       pan, pre_fader, enabled, origin, channel_map FROM routing",
@@ -679,9 +729,12 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
 
     // Staged tables are optional: chain mix (1.43), chain colour (1.42), and
     // drum rack pads/returns (1.44). A missing one reads as no row.
-    const bool hasChainMix = db.tableExists("rack_chain_mix");
-    const bool hasChainColor = db.tableExists("device_chain_colors");
-    m.drumRackStorage = db.tableExists("rack_drum_chains");
+    bool hasChainMix = false, hasChainColor = false;
+    guarded(m, "device_chains", [&] {
+        hasChainMix = db.tableExists("rack_chain_mix");
+        hasChainColor = db.tableExists("device_chain_colors");
+        m.drumRackStorage = db.tableExists("rack_drum_chains");
+    });
     std::string chainSql =
         "SELECT c.id, parent_device_id, track_id, ord, name, muted, soloed, key_zone, vel_zone, chain_zone, ";
     chainSql += hasChainMix ? "coalesce(m.volume_db,0), coalesce(m.pan,0), " : "0, 0, ";
@@ -726,7 +779,10 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
               m.deviceChains.push_back(std::move(c));
           });
 
-    if (m.drumRackStorage && db.tableExists("rack_chain_sends")) {
+    bool hasRackChainSends = false;
+    if (m.drumRackStorage)
+        guarded(m, "rack_chain_sends", [&] { hasRackChainSends = db.tableExists("rack_chain_sends"); });
+    if (m.drumRackStorage && hasRackChainSends) {
         std::map<std::int64_t, DeviceChain*> branches;
         for (auto& branch : m.deviceChains)
             if (branch.drum && branch.parentDeviceId) branches.emplace(branch.id, &branch);
@@ -836,7 +892,9 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
                   if (p.deviceId == dev) { p.params.push_back(st.getColumn(1).getString()); break; }
           });
 
-    if (db.tableExists("device_mpe_zones"))
+    bool hasDeviceMpeZones = false;
+    guarded(m, "device_mpe_zones", [&] { hasDeviceMpeZones = db.tableExists("device_mpe_zones"); });
+    if (hasDeviceMpeZones)
         query(m, db, "device_mpe_zones", "SELECT device_id,zone,members FROM device_mpe_zones ORDER BY device_id",
               [&](const SQLite::Statement& st) {
                   const auto zone = st.getColumn(1).getString();
@@ -848,7 +906,7 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
                   m.deviceMpeZones.emplace(st.getColumn(0).getInt64(),
                       engine::MpeOutputZone{zone == "upper", static_cast<std::uint8_t>(count)});
               });
-    m.hasPanelAxesTable = db.tableExists("device_panel_axes");
+    guarded(m, "device_panel_axes", [&] { m.hasPanelAxesTable = db.tableExists("device_panel_axes"); });
     if (m.hasPanelAxesTable)
         query(m, db, "device_panel_axes",
               "SELECT device_id,x_param_id,y_param_id FROM device_panel_axes ORDER BY device_id",
@@ -931,13 +989,15 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
         m.automationData.push_back(std::move(d));
     }
 
-    auto controllerRows = controllers::readLanes(store);
-    if (!controllerRows.ok)
-        m.problems.push_back("event_streams controllers: " + controllerRows.error);
-    for (const auto &lane : controllerRows.lanes)
-        if (!lane.error.empty())
-            m.problems.push_back("event_streams controller " + std::to_string(lane.id) + ": " + lane.error);
-    m.controllers = std::move(controllerRows.lanes);
+    guarded(m, "event_streams controllers", [&] {
+        auto controllerRows = controllers::readLanes(store);
+        if (!controllerRows.ok)
+            m.problems.push_back("event_streams controllers: " + controllerRows.error);
+        for (const auto &lane : controllerRows.lanes)
+            if (!lane.error.empty())
+                m.problems.push_back("event_streams controller " + std::to_string(lane.id) + ": " + lane.error);
+        m.controllers = std::move(controllerRows.lanes);
+    });
 
     // Notes come through the Store's blob accessors rather than a SELECT,
     // because ADR-0009's granularity rule lives there and this should not be a
@@ -957,7 +1017,7 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
               m.automationSegmentRanges.push_back(range);
           });
 
-    if (pitchEdits) *pitchEdits = clip_edit::readProjectPitchEdits(store);
+    if (pitchEdits) guarded(m, "clip_pitch_edits", [&] { *pitchEdits = clip_edit::readProjectPitchEdits(store); });
     if (extractions) *extractions = readPitchExtractionRows(db);
 
     if (txn) {
