@@ -2894,8 +2894,8 @@ bool ProjectDocument::capturePluginStateImpl(std::optional<std::int64_t> deviceI
     if (!surfaceGestures_.empty()) {
         const auto pending = parameterOps_.pendingGestures();
         std::erase_if(surfaceGestures_, [&](const auto &item) {
-            return std::none_of(pending.begin(), pending.end(), [&](const auto &edit) {
-                return edit.owner && edit.owner->sameOwner(*item.second.owner);
+            return !item.second.settled && std::none_of(pending.begin(), pending.end(), [&](const auto &edit) {
+                return edit.owner && item.second.owner && edit.owner->sameOwner(*item.second.owner);
             });
         });
     }
@@ -6052,7 +6052,11 @@ bool ProjectDocument::parameterGesture(std::int64_t id, const std::string &param
     // older transaction is refused below, this caller reports failure and cannot
     // subsequently own/End the new gesture. Track core-issued identities, never
     // infer its owner from a device/parameter id after store reconciliation.
-    const auto before = kind == engine::ParamEventKind::Begin
+    const auto key = std::make_pair(id, param);
+    const auto initialHeld = surfaceGestures_.find(key);
+    const bool resumingSettled =
+        kind == engine::ParamEventKind::Value && initialHeld != surfaceGestures_.end() && initialHeld->second.settled;
+    const auto before = (kind == engine::ParamEventKind::Begin || resumingSettled)
                             ? parameterOps_.pendingGestures()
                             : std::vector<engine::PendingParameterGesture>{};
     if (kind == engine::ParamEventKind::Begin) {
@@ -6091,7 +6095,18 @@ bool ProjectDocument::parameterGesture(std::int64_t id, const std::string &param
                 configuration = !d->automatable && d->configurable;
                 break;
             }
-    const auto key=std::make_pair(id,param);
+    bool resume = false;
+    std::uint64_t resumedInstance = 0;
+    if (const auto held = surfaceGestures_.find(key); held != surfaceGestures_.end() && held->second.settled) {
+        resumedInstance = held->second.instance;
+        surfaceGestures_.erase(held);
+        if (kind == engine::ParamEventKind::End || kind == engine::ParamEventKind::Cancel) {
+            error_.clear();
+            return true;
+        }
+        if (kind == engine::ParamEventKind::Value)
+            resume = true;
+    }
     if (kind == engine::ParamEventKind::Cancel) {
         // Cancel only the owner issued on Begin, even if a different edit now has this ID.
         const auto held = surfaceGestures_.find(key);
@@ -6138,9 +6153,16 @@ bool ProjectDocument::parameterGesture(std::int64_t id, const std::string &param
             break;
         }
     }
-    const bool taken = configuration
-                           ? parameterOps_.uiConfigurationEvent(id, param, kind, normalized, captureNowMs(), requests)
-                           : parameterOps_.uiEvent(id, param, kind, normalized, captureNowMs(), requests);
+    const auto sendUi = [&](engine::ParamEventKind eventKind) {
+        return configuration
+                   ? parameterOps_.uiConfigurationEvent(id, param, eventKind, normalized, captureNowMs(), requests)
+                   : parameterOps_.uiEvent(id, param, eventKind, normalized, captureNowMs(), requests);
+    };
+    // A resumed Value immediately overrides the lane. Remember it first so Escape can restore it.
+    const auto laneBeforeBegin = !configuration && (kind == engine::ParamEventKind::Begin || resume)
+                                     ? activeDeviceAutomationLane(*store_, session_, id, param)
+                                     : std::nullopt;
+    const bool taken = (!resume || sendUi(engine::ParamEventKind::Begin)) && sendUi(kind);
     // The drain within uiEvent may also observe a native gesture. Find the
     // owned pass again before using it.
     if(write) {
@@ -6162,7 +6184,7 @@ bool ProjectDocument::parameterGesture(std::int64_t id, const std::string &param
         }
     }
     std::shared_ptr<const gesture::OwnerToken> newOwner;
-    if (taken && kind == engine::ParamEventKind::Begin)
+    if ((taken && kind == engine::ParamEventKind::Begin) || resume)
         for (const auto &pending : parameterOps_.pendingGestures())
             if (pending.owner && pending.deviceId == id && pending.parameterId == param &&
                 std::none_of(before.begin(), before.end(), [&](const auto &old) {
@@ -6173,16 +6195,14 @@ bool ProjectDocument::parameterGesture(std::int64_t id, const std::string &param
             }
     const bool appended = !requests.empty();
     const bool committed = commitCaptured(requests); // error_ says why when the store refused
-    if (!committed && newOwner) {
+    if ((!committed || !taken) && newOwner) {
         // cancelPending retains a pending restoration if the exact runtime is busy;
         // the normal owner pump retries it. Leave the older refusal and its error
         // untouched, and never send an End to an authored id's replacement.
         (void)parameterOps_.cancelPending(*newOwner, captureNowMs());
     }
-    if (committed && newOwner) {
-        const auto lane = configuration ? std::nullopt : activeDeviceAutomationLane(*store_, session_, id, param);
-        surfaceGestures_[key] = {0, newOwner, lane};
-    }
+    if (committed && taken && newOwner)
+        surfaceGestures_[key] = {resumedInstance, newOwner, laneBeforeBegin, false};
     if (committed && taken && kind == engine::ParamEventKind::End) surfaceGestures_.erase(key);
     // A value taken overrode its lane with no op (ADR-0162): the snapshot says so before any
     // frame, so Re-Enable Automation lights with the knob's move.
@@ -6558,16 +6578,17 @@ bool ProjectDocument::closeAutomationWrites(std::optional<std::int64_t> deviceId
             if (!endMixerDrag(binding) && !failure)
                 failure = error_;
     }
+    std::optional<std::pair<std::int64_t, std::string>> lastKey;
     for (;;) {
-        const auto found = deviceId ? parameterWrites_.lower_bound({*deviceId, {}}) : parameterWrites_.begin();
+        const auto found = lastKey ? parameterWrites_.upper_bound(*lastKey)
+                                   : deviceId ? parameterWrites_.lower_bound({*deviceId, {}})
+                                              : parameterWrites_.begin();
         if (found == parameterWrites_.end() || (deviceId && found->first.first != *deviceId))
             break;
         const auto key = found->first;
-        if (!commitParameterAutomation(key.first, key.second)) {
-            if (!failure)
-                failure = error_;
-            break;
-        }
+        lastKey = key;
+        if (!commitParameterAutomation(key.first, key.second) && !failure)
+            failure = error_;
     }
     const bool nativeClosed = finishNativeAutomation(true, deviceId);
     if (failure)
@@ -6781,6 +6802,14 @@ bool ProjectDocument::commitParameterAutomation(std::int64_t id,const std::strin
                 it = parameterWrites_.erase(it);
             } else ++it;
         }
+    }
+    for (auto &[key, surface] : surfaceGestures_) {
+        const bool same = owner ? (surface.owner && owner->sameOwner(*surface.owner))
+                                : (key.first == id && key.second == param);
+        if (!same) continue;
+        surface.settled = true;
+        surface.owner.reset();
+        surface.unoverriddenLane.reset();
     }
     return commitAutomation(std::move(passes));
 }

@@ -784,6 +784,7 @@ class ProjectDocument final : public engine::BlockProcessor {
         std::uint64_t instance = 0;
         std::shared_ptr<const gesture::OwnerToken> owner;
         std::optional<std::int64_t> unoverriddenLane;
+        bool settled = false;
     };
     std::map<std::pair<std::int64_t, std::string>, SurfaceGesture> surfaceGestures_;
     std::function<std::uint32_t(std::int32_t)> graphWorkerCount_;
