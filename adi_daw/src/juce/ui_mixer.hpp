@@ -17,8 +17,10 @@
 #include <utility>
 #include <functional>
 #include <juce_gui_basics/juce_gui_basics.h>
+#include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -387,6 +389,12 @@ class MixerStrip final : public juce::Component,
     int resizeDelta_ = 0;
     bool resizeMoved_ = false; // that press has moved past the shared drag threshold (movedPastSlop)
     bool resizeFromTop_ = false;
+    struct ResizeRestore {
+        int height = 0;
+        std::map<std::int64_t, int> heights;
+        std::set<std::int64_t> foldedTracks;
+    };
+    std::optional<ResizeRestore> resizeBefore_;
     struct TitleDrag {
         std::int64_t source;
         std::uint64_t generation;

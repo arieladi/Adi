@@ -282,6 +282,14 @@ class TrackHeaderList final : public juce::Component,
     bool laneButtonPressed_ = false;
     // The automation choosers' Show Automated Parameters Only: they list only what has automation.
     bool showAutomatedOnly_ = false;
+    struct ResizeRestore {
+        int height = 0;
+        std::map<std::int64_t, int> heights;
+        std::set<std::int64_t> foldedTracks;
+        int zoomHeight = 0;
+        int zoomedLaneExtra = 0;
+    };
+    std::optional<ResizeRestore> resizeBefore_;
     Drop drop_;
     int dropY_ = 0;
 };

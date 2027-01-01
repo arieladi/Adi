@@ -2338,6 +2338,7 @@ void MixerStrip::mouseUp(const juce::MouseEvent &e) {
     if (e.getDistanceFromDragStartY() != resizeDelta_ && (e.mouseWasDraggedSinceMouseDown() || movedPastSlop(e)))
         mouseDrag(e);
     resizeFrom_ = -1;
+    resizeBefore_.reset();
     dragging_ = false;
     panel_.root.arrangement.changed();
 }
@@ -2393,9 +2394,12 @@ void MixerStrip::mouseDown(const juce::MouseEvent &e) {
         panel_.previewTrackDrop(std::nullopt);
     if (const auto edge = splitLine(e); edge && !e.mods.isPopupMenu()) {
         // Kept bound to its track while the drag resizes the rows (MixerPanel::place).
-        resizeFrom_ = panel_.root.arrangement.geometry.heightFor(track_);
+        const auto &geo = panel_.root.arrangement.geometry;
+        resizeFrom_ = geo.heightFor(track_);
         resizeFromTop_ = *edge;
+        resizeBefore_.emplace(ResizeRestore{geo.height, geo.heights, geo.foldedTracks});
         dragging_ = true;
+        focusIfShowing(*this);
         return;
     }
     if (panel_.vertical() && shown_ > 0 && (!sends_.empty() || !returnSwitches_.empty()) &&
@@ -2738,6 +2742,20 @@ bool MixerStrip::cancelTitleDrag() {
 bool MixerStrip::keyPressed(const juce::KeyPress &key) {
     if (key == juce::KeyPress::escapeKey && cancelTitleDrag())
         return true;
+    if (key == juce::KeyPress::escapeKey && resizeFrom_ >= 0) {
+        if (resizeBefore_) {
+            auto &geo = panel_.root.arrangement.geometry;
+            geo.height = resizeBefore_->height;
+            geo.heights = std::move(resizeBefore_->heights);
+            geo.foldedTracks = std::move(resizeBefore_->foldedTracks);
+            panel_.root.arrangement.changed();
+        }
+        resizeFrom_ = -1;
+        resizeMoved_ = false;
+        dragging_ = false;
+        resizeBefore_.reset();
+        return true;
+    }
     // Esc during a drag puts every value back (MX-23).
     if (key == juce::KeyPress::escapeKey) {
         const juce::Component::SafePointer<MixerStrip> alive(this);

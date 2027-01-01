@@ -6054,8 +6054,13 @@ void TrackHeaderList::mouseDown(const juce::MouseEvent &e) {
     foldPressed_ = false;
     resizeId = moveId_ = 0;
     resizeLane_ = false;
+    resizeBefore_.reset();
     moving_ = false;
     selectOnUp_ = 0;
+    const auto snapshotResize = [&] {
+        const auto &geo = view.geometry;
+        resizeBefore_.emplace(ResizeRestore{geo.height, geo.heights, geo.foldedTracks, geo.zoomHeight, geo.zoomedLaneExtra});
+    };
     if (at < rows.size()) {
         const auto &row = rows[at];
         const auto track = row.track->id;
@@ -6071,6 +6076,7 @@ void TrackHeaderList::mouseDown(const juce::MouseEvent &e) {
                     view.selectAutomationLane(track, zoomed->second);
                     resizeLane_ = true;
                     initialHeight = view.geometry.zoomHeight;
+                    snapshotResize();
                     return;
                 }
             for (const auto &lane : view.root.additionalAutomationLanes(track)) {
@@ -6202,6 +6208,7 @@ void TrackHeaderList::mouseDown(const juce::MouseEvent &e) {
         if (split) {
             resizeId = t->id;
             resizeFromTop_ = anchored;
+            snapshotResize();
         } else if (!popup && at < rows.size() && !rows[at].place.main) {
             moveId_ = t->id;
             movingReturn_ = rows[at].place.ret;
@@ -6427,6 +6434,7 @@ void TrackHeaderList::mouseUp(const juce::MouseEvent &e) {
     const bool moved = moving_ || (dragged != 0 && movedPastSlop(e));
     resizeId = moveId_ = 0;
     resizeLane_ = false;
+    resizeBefore_.reset();
     moving_ = false;
     if (const auto selected = std::exchange(selectOnUp_, 0); selected != 0 && !moved) {
         view.geometry.selection.track = selected;
@@ -6449,8 +6457,20 @@ void TrackHeaderList::focusLost(FocusChangeType) {
     repaint();
 }
 bool TrackHeaderList::keyPressed(const juce::KeyPress &key) {
-    if (key == juce::KeyPress::escapeKey && moveId_ != 0) {
-        moveId_ = selectOnUp_ = 0;
+    if (key == juce::KeyPress::escapeKey && (moveId_ != 0 || resizeId != 0 || resizeLane_)) {
+        if ((resizeId != 0 || resizeLane_) && resizeBefore_) {
+            auto &geo = view.geometry;
+            geo.height = resizeBefore_->height;
+            geo.heights = std::move(resizeBefore_->heights);
+            geo.foldedTracks = std::move(resizeBefore_->foldedTracks);
+            geo.zoomHeight = resizeBefore_->zoomHeight;
+            geo.zoomedLaneExtra = resizeBefore_->zoomedLaneExtra;
+            view.syncLaneZoom();
+            view.changed();
+        }
+        resizeId = moveId_ = selectOnUp_ = 0;
+        resizeLane_ = false;
+        resizeBefore_.reset();
         moving_ = false;
         repaint();
         return true;
