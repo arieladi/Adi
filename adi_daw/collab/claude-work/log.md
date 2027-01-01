@@ -4,6 +4,62 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2027-01-01 22:21 UTC · The ready branches take in landing 41 (main b9c064597); the SC-211 branch fixes a Formants gap
+
+Each branch merged main `b9c064597` (landing 41, #1024). Each merge was checked by a separate checker in the other worktree.
+
+**`claude-work/schema-1.31-track-routing` at `82368a866`:**
+- Conflicts:
+  - `track_image.cpp`: main added `destinationParent` (SC-1342/SC-1973), 1.31 added `peers`. Both are kept, and every caller passes both. With either one dropped, 2 checks fail (seen).
+  - Four test files: both sides' tests are kept and run.
+- Overlaps, already consistent without change:
+  - SC-1971..1973 (copy and delete links) and 1.31's routing rows work on different tables in the same loop.
+  - SC-1976..1978: the 1.31 migration still runs before `upgradeBuiltinRanges`, and a rebase puts the -1031 marker back.
+  - SC-1979/1980: restoring a checkpoint keeps the Cue and Main Out refs.
+  - SC-1586: agent preview runs 1.31's loop check, then main's routing validator.
+- RESERVATIONS 1.31 rows now say "from main `b9c064597`".
+- migrate (999 checks, all five parts), store, cue_monitor (525), freeze suites, track_delete (307) and ui_document pass.
+- Check: ok. The nit: no committed test runs a 1.30 song whose v1 built-in is only in history through to 1.31; a probe showed it works.
+
+**`claude-work/answers-29-December` at `015e96f38`:**
+- Conflicts:
+  - `control/methods.cpp`: `armShown` and main's new response budget check are both kept, and the budget check counts `armShown`.
+  - `ops.describe`: main's structure plus the Session View hint.
+  - Two test files.
+- Main's SC-1961 (refuse agent edits of a plug-in with an open editor) lives in `live_project.cpp` and stands beside the Session View refusal.
+- Main's SC-1042 (an agent may not delete a marker with a prompt) met the branch's row screen in `changeset.cpp`; both now refuse.
+- Check: ok. Nit, older than the branch: a malformed `marker_details` row in an agent splice is answered with a raw library message.
+
+**`claude-work/default-clip-warp` at `97f23cbb8`:**
+- Landing 41 added refusals to Save Default Clip: modulation (SC-217), RAM (SC-219) and a Session clip in RAM mode (SC-2012). All are kept.
+- Only main's two refusals of Warp settings and 1.1.1 are dropped, because this branch now carries both.
+- New test `warpWithRefusals`: a Warp clip that is also refused for another reason stays refused, and saving the Warp settings works once that reason is gone.
+- Check: ok. Nit: SC-212's pointer still names the old refusal lines.
+
+**`claude-work/warp-from-here-origin` at `e04c0cc53`:**
+- Landing 41 had its own partial fix: main's SC-1061 (`7189dc6e4`) moves 1.1.1 in Warp From Here through a remap that keeps a 1.1.1 at or before the Warp From Here point on its exact tick.
+- The merge first took main's line out in favour of the branch's general rule, which dropped that part. The checker found it (medium), and repair `e04c0cc53` keeps it: at or before the point, 1.1.1 keeps its tick; after it, 1.1.1 follows its sound.
+- New probe: Warp From Here on a reversed clip keeps 1.1.1 on its sound.
+- Recheck: ok. The nit: a 1.1.1 less than half a source frame after the point still follows its sound to before it, where main's rounding put it on the new anchor.
+
+**`claude-work/sc211-complex-pro-envelope` at `a3bd8f1b1` (still waits for win on Envelope):**
+- Now holds a fix on main's code. The post pass for a pitched modulation curve built its own Warp render plan with a fixed 0.03 s grain and default formant preservation, so a clip's own Formants (Complex Pro) and Grain Size (Tones) were ignored there.
+- The settings part of `configureWarp` is now a shared helper, `applyWarpSettings`, used by both.
+- The other hand-built Warp render plans already go through it.
+- Test `preparedPitchFormants` fails without the fix (seen).
+- The SC-211 Where column is corrected.
+- Check: ok, two nits:
+  - the Tones half of the fix has no test of its own;
+  - one line pointer in the row's text is still stale.
+
+**Not run:** the full ctest set, macOS, Windows, and builds with Pure Data off.
+
+For win: ready: claude-work/schema-1.31-track-routing at 82368a866 (main b9c064597 merged in).
+For win: ready: claude-work/answers-29-December at 015e96f38 (main b9c064597 merged in).
+For win: ready: claude-work/default-clip-warp at 97f23cbb8 (main b9c064597 merged in).
+For win: ready: claude-work/warp-from-here-origin at e04c0cc53 (main b9c064597 merged in).
+For win: the Formants fix on claude-work/sc211-complex-pro-envelope at a3bd8f1b1 is ready; the branch's Envelope part still waits for your answer (entry of 1 January, 19:36).
+
 ## 2027-01-01 19:36 UTC · SC-211, Complex Pro's Envelope in the Clip View: not built, a question for win
 
 **Branch:** `claude-work/sc211-complex-pro-envelope` at `d2288a979`, from main `ab05b07d4`. It changes documentation only: a dated note on SC-211 and `ENGINE-WARP.md:20-25`. It merges cleanly with today's main `b9c064597`.
