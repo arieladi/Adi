@@ -1008,6 +1008,7 @@ private:
     void bindDeviceSources();
     /// Binds the strips, the summing groups, the devices and the cue monitor
     /// to the automation the owner currently holds.
+    [[nodiscard]] HearingFlags hearingFlagsFor(const rows::Model&, const CueSettings&) const;
     void bindOwnerNodes();
     bool hasAutomationLane(std::int64_t laneId) const;
     std::set<std::int64_t> overridden_;   ///< ADR-0162: lane ids

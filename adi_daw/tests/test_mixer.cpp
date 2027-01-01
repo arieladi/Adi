@@ -966,7 +966,8 @@ void testHearing() {
         // Soloing an actively monitored track receiving Audio From (Pre FX / Post FX / Plugin Output)
         // opens upstream feeders into the tapped source while keeping the tapped source's own StripNode
         // closed; unmonitored (Off or unarmed Auto), Post Mixer, and cyclic Audio From stay closed.
-        const auto runInput = [](Tap tap, std::int64_t monitorMode, bool recordArmed, bool cyclic = false) {
+        const auto runInput = [](Tap tap, std::int64_t monitorMode, bool recordArmed, bool cyclic = false,
+                                 const HearingFlags& flags = {}) {
             rows::Model mm;
             rows::Track master; master.id = 1; master.kind = "master"; master.name = "Master";
             rows::Track child; child.id = 4; child.kind = "audio"; child.name = "C"; child.parentId = 6;
@@ -997,7 +998,7 @@ void testHearing() {
             mm.tracks = {master, midi, synth, child, sibling, group, sender, ret, parallel, tapSynth, tapRet};
             rows::Routing s; s.id = 20; s.srcKind = s.dstKind = "track"; s.srcId = 7; s.dstId = 8; s.kind = "send";
             mm.routing = {s};
-            return hearing(mm, planGraph(mm));
+            return hearing(mm, planGraph(mm), flags);
         };
         const Hearing monitorIn = runInput(Tap::PostFx, 1, false);
         check(is(monitorIn.track, 9) && !is(monitorIn.track, 6) && is(monitorIn.track, 4) && is(monitorIn.track, 5) &&
@@ -1007,6 +1008,12 @@ void testHearing() {
         const Hearing armedAuto = runInput(Tap::PostFx, 2, true);
         check(is(armedAuto.track, 4) && is(armedAuto.track, 5) && is(armedAuto.track, 2) && is(armedAuto.send, 20),
               "soloed armed Monitor Auto Audio From opens upstream feeders");
+        HearingFlags live;
+        live.monitoredInputs.emplace().insert(9);
+        const auto liveArm = runInput(Tap::PostFx, 2, false, false, live);
+        const auto liveDisarm = runInput(Tap::PostFx, 2, true, false, live);
+        check(is(liveArm.track, 4) && !is(liveArm.track, 6) && !is(liveDisarm.track, 2) && !is(liveDisarm.send, 20),
+              "effective monitored inputs override both stored arm states");
         const Hearing monitorOff = runInput(Tap::PostFx, 0, false);
         check(is(monitorOff.track, 9) && !is(monitorOff.track, 4) && !is(monitorOff.track, 5) &&
                   !is(monitorOff.track, 2) && !is(monitorOff.send, 20),

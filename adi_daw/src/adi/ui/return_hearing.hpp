@@ -44,6 +44,9 @@ inline bool returnHeard(const engine::Snapshot& snapshot, const engine::TrackNod
         row.returnSendTap = t->returnSendTap;
         row.midiTrackOutput = t->midiTrackOutput;
         row.audioInput = t->audioInput;
+        row.monitorMode = t->monitorMode;
+        row.recordArmed = t->recordArmed;
+        row.frozen = t->frozen || t->frozenByGroup != 0;
         model.tracks.push_back(std::move(row));
         if (t->audioOutput) {
             rows::Routing mainRoute;

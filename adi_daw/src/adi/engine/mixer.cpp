@@ -656,41 +656,75 @@ Hearing hearing(const rows::Model& model, const GraphPlan& plan, const HearingFl
 
     // What a soloed track hears, whoever sends it: the soloed and what feeds
     // them over main routes, then, back over every send that carries into
-    // anything already in it, the sender -- and, when the sender's own
-    // output is not heard, what feeds the sender over main routes (a group's
-    // children), whose outputs open into it alone, its own staying closed.
-    // So a soloed return hears a group's send, and a send's send.
+    // anything already in it -- and every actively monitored non-PostMixer
+    // Audio From tap -- the sender, and when the sender's own output is not
+    // heard, what feeds the sender over main routes (a group's children, MIDI
+    // To senders), whose outputs open into it alone, its own staying closed.
+    // So a soloed return hears a group's send, a send's send, and a soloed
+    // monitored parallel track hears its Pre FX / Post FX / Plugin Output
+    // source's feeders.
+    const auto inputMonitored = [&](std::int64_t id) {
+        if (flags.monitoredInputs) return flags.monitoredInputs->contains(id);
+        const auto it = track.find(id);
+        if (it == track.end()) return false;
+        const rows::Track& row = *it->second;
+        if (row.kind != "audio" || row.frozen) return false;
+        if (row.monitorMode != 1 && !(row.monitorMode == 2 && row.recordArmed)) return false;
+        std::optional<std::int64_t> parent = row.parentId;
+        for (std::size_t depth = 0; parent && depth < n; ++depth) {
+            const auto pit = track.find(*parent);
+            if (pit == track.end()) break;
+            if (pit->second->frozen) return false;
+            parent = pit->second->parentId;
+        }
+        return true;
+    };
+    const auto reachesDown = [&](std::size_t start, std::size_t target) {
+        if (start == target) return true;
+        std::vector<bool> seen(n, false);
+        std::vector<std::size_t> todo{start};
+        seen[start] = true;
+        while (!todo.empty()) {
+            const std::size_t k = todo.back();
+            todo.pop_back();
+            for (const std::size_t next : down[k]) {
+                if (next == target) return true;
+                if (!seen[next]) { seen[next] = true; todo.push_back(next); }
+            }
+        }
+        return false;
+    };
+    std::vector<std::pair<std::size_t, std::size_t>> taps;
+    for (const auto& [receiver, input] : plan.trackInputs) {
+        if (input.tap == Tap::PostMixer || !inputMonitored(receiver)) continue;
+        const auto from = plan.indexOf(input.sourceTrack);
+        const auto to = plan.indexOf(receiver);
+        if (from && to && *from < n && *to < n && !reachesDown(*to, *from))
+            taps.emplace_back(*from, *to);
+    }
     std::vector<bool> feed = feeding, intoSender(n, false);
+    const auto hearSender = [&](std::size_t from, std::size_t to) {
+        if (!feed[to] || feed[from]) return false;
+        feed[from] = true;
+        if (heard[from]) return true;
+        std::vector<std::size_t> todo(up[from]);
+        while (!todo.empty()) {
+            const std::size_t k = todo.back();
+            todo.pop_back();
+            if (intoSender[k]) continue;
+            intoSender[k] = feed[k] = true;
+            for (const auto prev : up[k]) todo.push_back(prev);
+        }
+        return true;
+    };
     for (bool grew = true; grew;) {
         grew = false;
-        for (const PlannedSend& s : sends) {
-            if (!s.carries || !feed[s.to] || feed[s.from]) continue;
-            feed[s.from] = true;
-            grew = true;
-            if (heard[s.from]) continue;
-            std::vector<std::size_t> todo(up[s.from]);
-            while (!todo.empty()) {
-                const std::size_t k = todo.back();
-                todo.pop_back();
-                if (intoSender[k]) continue;
-                intoSender[k] = feed[k] = true;
-                for (const std::size_t prev : up[k]) todo.push_back(prev);
-            }
-        }
-        for (const DrumReturnSend& ds : drumSends) {
-            if (!(ds.gainDb > kSilenceDb) || !feed[ds.to] || feed[ds.from]) continue;
-            feed[ds.from] = true;
-            grew = true;
-            if (heard[ds.from]) continue;
-            std::vector<std::size_t> todo(up[ds.from]);
-            while (!todo.empty()) {
-                const std::size_t k = todo.back();
-                todo.pop_back();
-                if (intoSender[k]) continue;
-                intoSender[k] = feed[k] = true;
-                for (const std::size_t prev : up[k]) todo.push_back(prev);
-            }
-        }
+        for (const auto& s : sends)
+            if (s.carries && hearSender(s.from, s.to)) grew = true;
+        for (const auto& ds : drumSends)
+            if (ds.gainDb > kSilenceDb && hearSender(ds.from, ds.to)) grew = true;
+        for (const auto& [from, to] : taps)
+            if (hearSender(from, to)) grew = true;
     }
     for (std::size_t i = 0; i < n; ++i)
         out.track[plan.nodes[i].trackId] = !muted[i] && (heard[i] || intoSender[i]);

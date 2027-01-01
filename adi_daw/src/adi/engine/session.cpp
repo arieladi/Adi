@@ -4544,13 +4544,24 @@ void Session::attachTaps() {
     scopeRuntime_->dirty = false;
 }
 
+HearingFlags Session::hearingFlagsFor(const rows::Model& model, const CueSettings& cue) const {
+    HearingFlags flags;
+    flags.soloInPlace = cue.soloInPlace;
+    // Cue mode hides stored Solo switches even when the render has no live cue bus.
+    flags.soloIsCue = cue.cueMode;
+    flags.referenceTrack = cue.projectReferenceTrack;
+    auto& monitored = flags.monitoredInputs.emplace();
+    const bool render = !spec_.performanceState || spec_.exporting;
+    for (const auto& track : model.tracks) {
+        if (!track.audioInput || (render && track.audioInput->tap != Tap::PluginOutput)) continue;
+        if (inputMonitorEligible(track) && (track.monitorMode == 1 || (track.monitorMode == 2 && recordArmed(track))))
+            monitored.insert(track.id);
+    }
+    return flags;
+}
+
 void Session::bindOwnerNodes() {
-    HearingFlags hearingFlags;
-    hearingFlags.soloInPlace = cueSettings_.soloInPlace;
-    // Cue mode hides the stored Solo switches even when the render
-    // has no live cue bus. Keep the clean Main mix in both sessions.
-    hearingFlags.soloIsCue = cueSettings_.cueMode;
-    hearingFlags.referenceTrack = cueSettings_.projectReferenceTrack;
+    const auto hearingFlags = hearingFlagsFor(model_, cueSettings_);
     strips_.sync(model_, &transport_, stripAutomation_, spec_.delayCompensation, hearingFlags); // ADR-0163
     summing_.sync(model_);                                                                      // ADR-0174
     bindDeviceSources();                                                                        // ADR-0165
