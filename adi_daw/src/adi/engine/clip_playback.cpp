@@ -2415,6 +2415,7 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                 audio::WarpRenderPlan post;
                 post.mode = *warpMode == audio::WarpMode::ComplexPro ? audio::WarpMode::ComplexPro :
                             *warpMode == audio::WarpMode::Tones ? audio::WarpMode::Tones : audio::WarpMode::Complex;
+                post.formantPreservation = spec.formantPreservation;
                 post.grainSeconds = .03;
                 post.outputRate = clip->rate;
                 if (!clip->preparedLaps.empty()) {

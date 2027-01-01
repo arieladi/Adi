@@ -173,7 +173,7 @@ WarpR3Pages::WarpR3Pages(const audio::WarpRenderPlan& plan, std::uint32_t source
         // ends. Steady tiles retain their full shared source-clock history.
         if (steadyFramesPerTick_ == 0) {
             terminalInputFrame_ = unrolledSourceAt(endOutputFrame_);
-            if (loopLengthTicks_ > 0) {
+            if (inputClock_ == InputClock::Source && loopLengthTicks_ > 0) {
                 const auto laps = std::round((relativeTickAt(endOutputFrame_) - loopStartTick_) / loopLengthTicks_);
                 const auto edgeTick = originTick_ + loopStartTick_ + laps * loopLengthTicks_;
                 const auto edgeFrame = tempo_.frameAtTick(edgeTick) - originRounding_;
@@ -199,9 +199,19 @@ std::int32_t WarpR3Pages::latencySamples() const noexcept { return latency_; }
 
 std::int64_t WarpR3Pages::steadyLocalFrameAt(std::int64_t arrangementFrame) const noexcept {
     const auto local = arrangementFrame - firstOutputFrame_;
-    if (steadyLoopLength_ > 0 && local >= steadyLoopStart_)
-        return steadyLoopStart_ + (local - steadyLoopStart_) % steadyLoopLength_;
-    return local;
+    if (steadyLoopLength_ <= 0 || local < steadyLoopStart_) return local;
+    const double exactStart = loopStartTick_ * steadyFramesPerTick_;
+    const double exactLength = loopLengthTicks_ * steadyFramesPerTick_;
+    // Round each absolute boundary once. A sub-frame loop has only one playable sample.
+    if (exactLength <= 1.0) return steadyLoopStart_;
+    const auto boundary = [&](double lap) noexcept {
+        return static_cast<std::int64_t>(std::llround(exactStart + lap * exactLength));
+    };
+    auto lap = std::max(0.0, std::floor((static_cast<double>(local) + 0.5 - exactStart) / exactLength));
+    // At a half-frame tie, floating-point division can select the adjacent lap.
+    if (lap > 0 && boundary(lap) > local) --lap;
+    else if (boundary(lap + 1) <= local) ++lap;
+    return steadyLoopStart_ + (local - boundary(lap));
 }
 
 double WarpR3Pages::sourceFrameAt(std::int64_t arrangementFrame) const noexcept {

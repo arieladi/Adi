@@ -44,7 +44,7 @@ struct RealtimeWarpR3::Impl {
     Stretcher stretcher;
     const std::uint16_t channels;
     const std::size_t latency;
-    const double initialPitch, initialFormant;
+    const double initialPitch, initialFormant, formantPreservation;
     std::size_t discard = 0;
     std::int64_t next = 0;
     std::vector<float> scratch;
@@ -57,7 +57,8 @@ struct RealtimeWarpR3::Impl {
                     clampRatio(ratio), clampRatio(pitchScale(plan, sourceRate))),
           channels(channelCount), latency(stretcher.getStartDelay()),
           initialPitch(pitchScale(plan,sourceRate)),
-          initialFormant(plan.mode==WarpMode::ComplexPro ? plan.formantScale/std::exp2(plan.transposeSemis/12.) : 0.),
+          initialFormant(plan.mode==WarpMode::ComplexPro ? plan.compensatedFormants()/std::exp2(plan.transposeSemis/12.) : 0.),
+          formantPreservation(plan.formantPreservation),
           next(firstSourceFrame), scratch(static_cast<std::size_t>(channelCount) * quantum) {
         if (stretcher.getEngineVersion() != 3) throw std::runtime_error("R3 engine unavailable");
         for (std::size_t channel = 0; channel < channels; ++channel) {
@@ -65,7 +66,7 @@ struct RealtimeWarpR3::Impl {
             input[channel] = output[channel];
         }
         if (plan.mode == WarpMode::ComplexPro)
-            stretcher.setFormantScale(plan.compensatedFormants() / std::exp2(plan.transposeSemis / 12));
+            stretcher.setFormantScale(initialFormant);
         stretcher.setMaxProcessSize(quantum);
         prime(ratio);
     }
@@ -142,6 +143,9 @@ bool RealtimeWarpR3::restart(std::int64_t firstSourceFrame, double ratio) {
     if (onAudioThread || firstSourceFrame < -frameLimit || firstSourceFrame >= frameLimit ||
         !supportsRatio(ratio)) return false;
     impl_->stretcher.reset();
+    impl_->stretcher.setPitchScale(impl_->initialPitch);
+    if (impl_->initialFormant > 0)
+        impl_->stretcher.setFormantScale(impl_->initialFormant);
     impl_->next = firstSourceFrame;
     impl_->prime(ratio);
     return true;
@@ -179,7 +183,7 @@ bool RealtimeWarpR3::pull(std::span<float> frame, const R3WarpInput& source) {
             const auto factor=source.pitchFactor(source.context);
             if (!(factor>0) || !std::isfinite(factor)) return false;
             voice.stretcher.setPitchScale(voice.initialPitch*factor);
-            if (voice.initialFormant>0) voice.stretcher.setFormantScale(voice.initialFormant/factor);
+            if (voice.initialFormant>0) voice.stretcher.setFormantScale(voice.initialFormant/std::pow(factor,voice.formantPreservation));
         }
         voice.stretcher.setTimeRatio(clampRatio(ratio));
         const auto required = voice.stretcher.getSamplesRequired();
