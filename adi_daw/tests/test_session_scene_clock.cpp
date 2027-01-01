@@ -1191,6 +1191,34 @@ void followShort() {
             "SC-2052: a self-follow chains repeatedly inside a single callback");
 }
 
+void followLong() {
+    // At 180 BPM each repeat lasts 25/9 samples. Cross both the driver's
+    // compaction point and the owner's wrap, checking the absolute grid.
+    FollowRender live(48000, 64, "UPDATE scenes SET follow_duration_ticks=1001,follow_a=2 WHERE id=10;");
+    std::int64_t n = 0;
+    std::int64_t previousTick = 0;
+    for (int pass = 0; pass < 256; ++pass) {
+        live.count = 0;
+        const auto start = live.session.transport().position();
+        live.render();
+        const auto end = live.session.transport().position();
+        require(live.session.tickAtSample(start) == previousTick && live.session.tickAtSample(end) == live.tick,
+                "SC-2052: owner reads keep the previous anchor through clock history wrap");
+        previousTick = live.tick;
+        std::size_t index = pass == 0 ? 1 : 0;
+        for (; 200 + (25 * n + 4) / 9 < end; ++n) {
+            require(index < live.count, "SC-2052: missing a short scene at repeat " + std::to_string(n));
+            const auto& edge = live.edges[index++];
+            require(edge.scene == 10 && edge.tick == 48048 + n * 1001 &&
+                    edge.sample == 200 + (25 * n + 4) / 9 && edge.offset == edge.sample - start &&
+                    edge.tempoBpm == 180 && edge.signatureNumerator == 7,
+                    "SC-2052: repeated scene drifted at repeat " + std::to_string(n));
+        }
+        require(index == live.count, "SC-2052: no duplicate scene at the block edge");
+    }
+    require(n > 5800, "SC-2052: enough changes to wrap the clock history");
+}
+
 void followSelection() {
     FollowRender live(48000, 512,
         "UPDATE scenes SET follow_b=9,follow_b_scene_id=20,follow_b_chance=100 WHERE id=30;"
@@ -1342,6 +1370,7 @@ int main() {
             run("followBoundaries", [&] { followBoundaries(rate, frames, false); });
     run("followExternal", [] { followBoundaries(48000, 512, true); });
     run("followShort", followShort);
+    run("followLong", followLong);
     run("followSelection", followSelection);
     run("followEdit", [] { followEdit(false); });
     run("followUndo", [] { followEdit(true); });
