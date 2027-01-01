@@ -7619,7 +7619,7 @@ ProjectDocument::TakeLanded ProjectDocument::captureRecentMidi(std::int64_t posi
         })->endSample;
         auto start = std::max<std::int64_t>(0, positionTick);
         if (playing) {
-            const edit::TimeMap time(store_->db());
+            const edit::TimeMap time(store_->db(), edit::TimeMap::Prelude::Playback);
             const auto now = time.nanos(start);
             const double ago = static_cast<double>(latest - first) * 1e9 / histories.front().sampleRate;
             start = ago >= static_cast<double>(now) ? 0 : time.ticks(now - std::llround(ago));
