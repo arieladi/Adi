@@ -117,15 +117,26 @@ void clockSceneFollows() {
     p.edit("scene.setEnabled", {{"id", 12}, {"tempo", false}});
     follow["actionA"] = 4;
     p.edit("session.setFollowAction", follow);
-    require(p.refuses("scene.setEnabled", {{"id", 12}, {"signature", true}}),
-            "SC-733: enabling the target signature later also warns");
     p.edit("scene.setEnabled", {{"id", 13}, {"signature", true}});
-    require(p.refuses("scene.reorder", {{"scenes", Payload::array({11, 13, 12})}}) &&
-                p.refuses("scene.delete", {{"id", 12}}),
-            "SC-733: changing scene order cannot silently retarget Next to a clock scene");
+    const auto beforeDelete = p.rows();
+    p.edit("scene.delete", {{"id", 12}});
+    require(p.scalar("SELECT count(*) FROM scenes WHERE id=12") == 0,
+            "SC-2049: delete a scene even when Next now reaches a clock scene");
+    const auto deleted = p.rows();
+    p.undo();
+    require(p.rows() == beforeDelete, "SC-2049: Undo restores the original scene and follow target");
+    p.redo();
+    require(p.rows() == deleted, "SC-2049: Redo can still remove the scene");
+    p.undo();
+    p.edit("scene.reorder", {{"scenes", Payload::array({11, 13, 12})}});
+    require(p.refuses("session.setFollowAction", follow), "SC-2049: setting Next still checks its new clock target");
+    p.undo();
+    p.edit("scene.setEnabled", {{"id", 12}, {"signature", true}});
+    p.edit("scene.create", {{"id", 14}, {"ord", 3}});
+    require(p.refuses("session.setFollowAction", follow), "SC-2049: only setting the follow is refused");
     follow["enabled"] = false;
     p.edit("session.setFollowAction", follow);
-    p.edit("scene.setEnabled", {{"id", 12}, {"signature", true}});
+    p.edit("scene.setEnabled", {{"id", 12}, {"signature", false}});
     const auto disabled = p.rows();
     p.undo();
     p.redo();

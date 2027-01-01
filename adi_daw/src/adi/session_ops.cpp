@@ -564,17 +564,13 @@ bool apply(OpContext& context, const Payload& payload, std::string& error) {
         if (!payload.contains("_session")) {
             const auto packet = plan(context,payload,action);
             const bool sceneFollow = action == Action::Follow && present(payload, "scene");
-            if (context.replay || !(sceneFollow || action == Action::Enable || action == Action::Reorder ||
-                                    action == Action::Delete || action == Action::Create))
-                return applyPatch(context,packet,error);
-            const auto before = unsupportedSceneFollows(context.store);
             if (!applyPatch(context,packet,error)) return false;
-            // The journal rolls back the whole edit. Existing songs can still
-            // be repaired one setting at a time and replay their old history.
-            for (const auto source : unsupportedSceneFollows(context.store))
-                if (!before.contains(source) || (sceneFollow && source == identity(payload.at("scene"))))
-                    throw std::runtime_error("This Follow Action can launch a scene with an enabled tempo or time signature. "
-                                             "Disable those scene settings or choose another Follow Action.");
+            // Only the Follow Action being configured can refuse this edit.
+            // Existing actions must never prevent deleting or rearranging scenes.
+            if (!context.replay && sceneFollow &&
+                unsupportedSceneFollows(context.store).contains(identity(payload.at("scene"))))
+                throw std::runtime_error("This Follow Action can launch a scene with an enabled tempo or time signature. "
+                                         "Disable those scene settings or choose another Follow Action.");
             return true;
         }
         if (!context.replay || !context.replay->asInverse)
