@@ -704,10 +704,15 @@ void warpAsLoopClearsExpiredSplitFade() {
     check(db.execAndGet("SELECT content_offset_ticks FROM clips WHERE id=11").getInt64()==q &&
           db.execAndGet("SELECT fade_in_ticks FROM clips WHERE id=11").getInt64()==0,
           "split piece starts at source tick q with zero visible fade-in");
+    check(db.execAndGet("SELECT in_begin_ticks IS NULL AND in_end_ticks IS NULL FROM clip_warp_fade_domains WHERE clip_id=11").getInt()==1,
+          "a new split retires a fade-in that ended before the cut");
+    check(clip_edit::prepareWarpAsLoop(*f.store,11,std::nullopt,4*q,48000).ok,
+          "Warp Sample as Loop accepts the new split without an expired fade-in");
+    // Older songs can still carry the entire original fade on the right piece.
     {
-        SQLite::Statement dom(db,"SELECT in_begin_ticks,in_end_ticks FROM clip_warp_fade_domains WHERE clip_id=11");
-        check(dom.executeStep() && dom.getColumn(0).getInt64()==0 && dom.getColumn(1).getInt64()==q/2,
-              "split piece retains the expired fade-in domain from before the cut");
+        SQLite::Statement legacy(db,"UPDATE clip_warp_fade_domains SET in_begin_ticks=0,in_end_ticks=? WHERE clip_id=11");
+        legacy.bind(1,q/2);
+        check(legacy.exec()==1,"restore the expired domain of an older split for the loop and history checks");
     }
     const auto before=digestProject(*f.store).text;
     const auto loop=clip_edit::prepareWarpAsLoop(*f.store,11,std::nullopt,4*q,48000);
