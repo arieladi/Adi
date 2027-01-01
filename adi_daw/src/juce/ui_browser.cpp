@@ -325,6 +325,7 @@ void BrowserPanel::syncSearchClearButton() {
         search.setBorder(border);
 }
 void BrowserPanel::searchEdited() {
+    pendingLabel_.clear();
     clearRevealedSample();
     syncSearchClearButton();
     refill();
@@ -491,10 +492,19 @@ bool BrowserPanel::previewKey(const juce::KeyPress &key) {
 bool BrowserPanel::previewSelected(double fraction) {
     if (const auto *file = selectedSample(); file && root_.playSamplePreview) {
         canRepeatPreview_ = false;
+        previewAuditioning_ = true;
         root_.playSamplePreview(file->path, fraction);
         return true;
     }
     return false;
+}
+void BrowserPanel::visibilityChanged() {
+    if (!isVisible())
+        stopPreview();
+}
+void BrowserPanel::stopPreview() {
+    if (std::exchange(previewAuditioning_, false) && root_.stopSamplePreview)
+        root_.stopSamplePreview();
 }
 void BrowserPanel::updatePreviewSelection() {
     const auto *file = selectedSample();
@@ -505,6 +515,8 @@ void BrowserPanel::updatePreviewSelection() {
         return;
     previewSelection_ = path;
     setPreviewDisplay({}, {}, false);
+    if (!file || !root_.commands().browserPreviewEnabled())
+        stopPreview();
     if (root_.selectSamplePreview)
         root_.selectSamplePreview(path);
     if (file && root_.commands().browserPreviewEnabled())
@@ -512,6 +524,8 @@ void BrowserPanel::updatePreviewSelection() {
     root_.commands().manager.commandStatusChanged();
 }
 void BrowserPanel::setPreviewRowShown(bool show) {
+    if (!show)
+        stopPreview();
     if (std::exchange(previewRowShown_, show) != show) {
         resized();
         repaint();
@@ -520,6 +534,8 @@ void BrowserPanel::setPreviewRowShown(bool show) {
 void BrowserPanel::setPreviewDisplay(std::shared_ptr<const PreviewPeaks> peaks, std::optional<double> position,
                                      bool canRepeat) {
     canRepeatPreview_ = canRepeat;
+    if (canRepeat)
+        previewAuditioning_ = false;
     if (peaks != previewPeaks_ || position != previewPosition_) {
         previewPeaks_ = std::move(peaks);
         previewPosition_ = position;
@@ -800,10 +816,12 @@ void BrowserPanel::showPendingPlaces(std::span<const LibraryFolder> pending) {
 }
 void BrowserPanel::setLibrarySnapshot(std::shared_ptr<const BrowserLibrarySnapshot> library, bool ready,
                                       std::span<const LibraryFolder> pending) {
-    ready_ = ready;
+    const bool readyChanged = std::exchange(ready_, ready) != ready;
     if (library_ == library) {
         showPendingPlaces(pending);
         if (ready_) pendingLabel_.clear();
+        if (readyChanged && !search.isEmpty())
+            refill(-1, true);
         return;
     }
     const auto priorLabel = labelKey(selected_);
@@ -2016,7 +2034,8 @@ void BrowserPanel::noteEmptySearch() {
         return;
     const auto &chosen = sidebar_[static_cast<std::size_t>(selected_)];
     const bool library = chosen.samples || chosen.glyph == Templates || chosen.glyph == All || chosen.glyph == User ||
-                         chosen.glyph == Drums || chosen.glyph == Clips || !chosen.place.empty();
+                         chosen.glyph == Drums || chosen.glyph == Clips || chosen.glyph == Tunings ||
+                         chosen.glyph == Sounds || chosen.glyph == Grooves || !chosen.place.empty();
     rows_.push_back({nullptr, nullptr, !ready_ && library ? juce::String(kNoMatchesWhileIndexing)
                                                           : kNoMatchesIn + chosen.name});
 }
@@ -2545,8 +2564,13 @@ juce::var BrowserPanel::getDragSourceDescription(const juce::SparseSet<int> &row
             if (row.plugin != nullptr) {
                 if (!root_.loadPlugin)
                     return {};
-                return juce::var(juce::Array<juce::var>{"adi-plugin", juce::String(row.plugin->format),
-                                                       juce::String(row.plugin->uid)});
+                const juce::var shell = row.plugin->shellId
+                                            ? juce::var(static_cast<juce::int64>(*row.plugin->shellId))
+                                            : juce::var();
+                return juce::var(juce::Array<juce::var>{"adi-plugin",
+                                                        juce::String(row.plugin->format),
+                                                        juce::String(row.plugin->uid),
+                                                        shell});
             }
             // A device drags alone, the first one chosen; one this build cannot load drags nothing.
             if (row.device != nullptr)
@@ -2576,15 +2600,24 @@ std::string BrowserPanel::droppedDevice(const juce::var &description) {
 }
 const PluginEntry *BrowserPanel::draggedPlugin(const juce::DragAndDropTarget::SourceDetails &details) const {
     const auto *parts = details.description.getArray();
-    if (details.sourceComponent.get() != &list || parts == nullptr || parts->size() != 3 ||
+    if (details.sourceComponent.get() != &list || parts == nullptr ||
+        (parts->size() != 3 && parts->size() != 4) ||
         !(*parts)[0].isString() || (*parts)[0].toString() != "adi-plugin" ||
         !(*parts)[1].isString() || !(*parts)[2].isString())
         return nullptr;
+    std::optional<std::int64_t> shellId;
+    if (parts->size() == 4) {
+        const auto &shell = (*parts)[3];
+        if (shell.isInt64() || shell.isInt())
+            shellId = static_cast<std::int64_t>(static_cast<juce::int64>(shell));
+        else if (!shell.isVoid())
+            return nullptr;
+    }
     const auto format = (*parts)[1].toString().toStdString();
     const auto uid = (*parts)[2].toString().toStdString();
     const auto &entries = pluginScan_.listing.plugins;
     const auto found = std::find_if(entries.begin(), entries.end(), [&](const PluginEntry &entry) {
-        return entry.format == format && entry.uid == uid;
+        return entry.format == format && entry.uid == uid && entry.shellId == shellId;
     });
     return found != entries.end() ? &*found : nullptr;
 }
@@ -3336,18 +3369,19 @@ void BrowserPanel::sidebarClick(int row, const juce::MouseEvent &e) {
                 safe->removeUserLabel(key);
         });
     if (place != places.end()) {
+        const auto &configured = place->configuredRoot.empty() ? place->root : place->configuredRoot;
         addRevealItem(menu, place->root);
         // SC-142: a Place whose folder has gone is located again in its place.
         if (!place->problem.empty() && !place->userLibrary && !place->starterDrums && locateFolder) {
             const SafePointer<BrowserPanel> safe(this);
-            menu.addItem("Locate Folder...", [safe, path = place->root] {
+            menu.addItem("Locate Folder...", [safe, path = configured] {
                 if (safe && safe->locateFolder)
                     safe->locateFolder(path);
             });
         }
         if (!place->userLibrary && !place->starterDrums && removeFolder) {
             const SafePointer<BrowserPanel> safe(this);
-            menu.addItem("Remove from Places", [safe, path = place->root] {
+            menu.addItem("Remove from Places", [safe, path = configured] {
                 if (safe && safe->removeFolder)
                     safe->removeFolder(path);
             });
@@ -3480,6 +3514,7 @@ void BrowserPanel::searchAll() {
     cancelHotSwap();
     if (!alive)
         return;
+    pendingLabel_.clear();
     const int all = findLabel(kAllLabel);
     if (selected_ != all)
         choose(all);

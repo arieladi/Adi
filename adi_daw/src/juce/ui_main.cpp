@@ -727,7 +727,7 @@ class AdiApplication final : public juce::JUCEApplication,
         const auto updated = relocateContentFolder(current, gone, found);
         if (current == updated) {
             // A restored drive can put the Place back at its original path.
-            startLibrary();
+            startLibrary(true);
             return;
         }
         std::string error;

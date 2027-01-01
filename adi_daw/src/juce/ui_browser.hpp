@@ -171,6 +171,9 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     bool removeSelectedTuning();
     bool previewKey(const juce::KeyPress &);
     bool previewSelected(double fraction = 0.);
+    void stopPreview();
+    void visibilityChanged() override;
+    void notePreviewStopped() noexcept { previewAuditioning_ = false; }
     using PreviewPeaks = std::vector<media::PeakBin>;
     void setPreviewDisplay(std::shared_ptr<const PreviewPeaks>, std::optional<double> position,
                            bool canRepeat = false);
@@ -380,6 +383,7 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     std::shared_ptr<const PreviewPeaks> previewPeaks_;
     std::optional<double> previewPosition_;
     bool previewRowShown_ = false;
+    bool previewAuditioning_ = false;
     struct TuningSection final : juce::Label {
         void focusGained(FocusChangeType) override { repaint(); }
         void focusLost(FocusChangeType) override { repaint(); }

@@ -9703,6 +9703,8 @@ bool AdiRootComponent::command(int id) {
     case AppCommands::ToggleMixer:
         if (!toggle(id == AppCommands::ToggleBrowser ? Panel::Browser : Panel::Mixer))
             return false;
+        if (id == AppCommands::ToggleBrowser && state_.panels.find(Panel::Browser)->collapsed)
+            browser.stopPreview();
         break;
     case AppCommands::ToggleMixerView:
         state_.mixerView = !state_.mixerView;
@@ -9844,8 +9846,11 @@ bool AdiRootComponent::command(int id) {
         std::string why;
         if (!commands_.setBrowserPreviewEnabled(enable, why))
             return fail(why);
-        if (!enable && stopSamplePreview)
-            stopSamplePreview();
+        if (!enable) {
+            browser.notePreviewStopped();
+            if (stopSamplePreview)
+                stopSamplePreview();
+        }
         browser.syncPreviewToggle();
         commands_.manager.commandStatusChanged();
         return true;
