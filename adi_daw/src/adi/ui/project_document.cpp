@@ -1714,7 +1714,10 @@ void ProjectDocument::OpenJob::advance() {
             return;
         }
         doc.realisedGeneration_ = doc.view_.generation();
-        doc.parameterOps_.attachSession(doc.session_);
+        // A read-only store cannot register device edits. Its first writable attachment
+        // follows Save As in refreshSessionSources, with no failed replay to carry over.
+        if (!doc.store_->readOnly())
+            doc.parameterOps_.attachSession(doc.session_);
         doc.refreshBanks();
         doc.feed_.publish(doc.session_, doc.realisedGeneration_);
         doc.persistReportedLatencies();
@@ -2211,7 +2214,8 @@ void ProjectDocument::refreshSessionSources() {
         if (entry.retired && session_.entryFor(entry.deviceId) == &entry)
             parameterOps_.detach(entry.deviceId);
     }
-    parameterOps_.attachSession(session_);
+    if (!store_->readOnly())
+        parameterOps_.attachSession(session_);
     analysis_->refreshSources();
 }
 bool ProjectDocument::synchronise() {
@@ -2329,7 +2333,8 @@ std::size_t ProjectDocument::wakeMissingPlugins() {
     if (woke == 0)
         return 0;
     refreshLimiterReductionSources();
-    parameterOps_.attachSession(session_); // the woken plug-in's own edits become undo steps
+    if (!store_->readOnly())
+        parameterOps_.attachSession(session_); // the woken plug-in's own edits become undo steps
     analysis_->refreshSources();
     return woke;
 }
