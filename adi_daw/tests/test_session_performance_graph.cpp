@@ -253,7 +253,10 @@ void proof(bool captureClock, bool clipVolume = false, bool ramp = false, bool t
             : frame < static_cast<std::size_t>(edge) ? firstLevel : frame < 500 ? -0.375f : 0.0f;
         if (clipVolume && frame >= 100 && frame < static_cast<std::size_t>(edge))
             expected *= static_cast<float>(clip_volume::gain(volume, static_cast<double>(frame - 100)));
-        require(heard[frame] == expected, "heard the literal Session performance at its sample boundaries");
+        if (heard[frame] != expected)
+            throw std::runtime_error("Session PCM at frame " + std::to_string(frame) + " expected " +
+                std::to_string(expected) + " heard " + std::to_string(heard[frame]) +
+                " with " + std::to_string(scenes.size) + " scene receipts");
     }
     const auto plan = planLaunchCapture(buffer, {0, 0}, {frames, endTick}, {});
     require(plan.error == LaunchCaptureError::None && plan.spans.size() == 3, "fold the live capture edges");
@@ -751,8 +754,15 @@ int main() {
     try {
         proof(false);
         proof(true);
-        proof(true, false, true);
-        proof(true, false, false, true);
+        bool clockFailure = false;
+        for (const auto ramp : {true, false}) {
+            try { proof(true, false, ramp, !ramp); }
+            catch (const std::exception& error) {
+                std::fprintf(stderr, "FAIL -- SC-2047 %s: %s\n", ramp ? "ramp" : "two scenes", error.what());
+                clockFailure = true;
+            }
+        }
+        if (clockFailure) return 1;
         proof(false, true);
         followThroughGraph();
         fractionalRawLoop();
