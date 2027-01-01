@@ -1354,3 +1354,4 @@ Faults and small gaps found by checking ADI against the Live 12 public manual (c
 | SC-1792 | Changing Source Tempo, stretching audio or using Warp Selection as Loop keeps linked envelopes aligned with the sound. | A | **Done on branch** | `src/adi/warp_commands.cpp` | clips | 1 | `test_warp_actions.cpp` |
 | SC-1793 | Warp From Here keeps linked envelope points and 1.1.1 aligned with the new Warp map. | B | **Done on branch** | `src/adi/warp_commands.cpp` | clips | 2 | `test_warp_actions.cpp` |
 | SC-1794 | Reverse mirrors linked envelopes with warped audio. Unlinked envelopes keep playing forward. | B | **Done on branch** | `src/adi/clip_commands.cpp` | clips | 2 | `test_clip_edit.cpp` |
+| SC-1795 | Consolidating MIDI clips keeps a shared groove. Different or missing assignments prevent a merge that would lose the groove. | B | **Done on branch** | `src/adi/clip_commands.cpp` | clips | 2 | `test_clip_edit.cpp` |

@@ -2096,7 +2096,7 @@ MidiConsolidation prepareMidiConsolidation(Store& store, const RangeSelection& s
         };
         std::vector<CapturedClip> sources;
         std::set<std::uint64_t> reservedNoteIds;
-        Payload commonProgram, commonScale, commonMemory;
+        Payload commonProgram, commonScale, commonMemory, commonGroove;
         std::string name;
         OpContext context{store,db};
         edit::TimeMap time(db);
@@ -2175,6 +2175,12 @@ MidiConsolidation prepareMidiConsolidation(Store& store, const RangeSelection& s
                 commonProgram = std::move(program);
             else if (commonProgram != program)
                 throw std::runtime_error("Consolidate cannot combine clips with different Bank, Sub-Bank or Program settings.");
+            auto groove = sourceChildren.value("clip_grooves", Payload::array());
+            if (!groove.empty()) groove.front()["clip_id"] = output;
+            if (sources.empty())
+                commonGroove = std::move(groove);
+            else if (commonGroove != groove)
+                throw std::runtime_error("Consolidate cannot combine MIDI clips with different grooves.");
             if (sources.empty())
                 name = row.at("name").get<std::string>();
             auto& captured = sources.emplace_back();
@@ -2243,6 +2249,8 @@ MidiConsolidation prepareMidiConsolidation(Store& store, const RangeSelection& s
         }
         if (!commonProgram.empty())
             children["midi_clip_programs"] = std::move(commonProgram);
+        if (!commonGroove.empty())
+            children["clip_grooves"] = std::move(commonGroove);
         notes::Diff noteDiff;
         // Reserve every source ID before assigning any replacement. A note in
         // a later clip keeps its ID even if it is an early allocation candidate.
