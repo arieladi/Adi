@@ -374,7 +374,9 @@ void LiveMidiInput::render(const GraphHost::RenderBlock& block, const AudioIo& i
                     attack[i] = {mapped->key, mapped->tuningCents};
         }
         hold(item, attack);
-        if (capture) capture->record(item.sample, item.inputSample, event, item.port, attack, item.lateFrames);
+        const auto clampedDelay = std::max(io.streamTimeSamples - item.sample, std::int64_t{0});
+        if (capture)
+            capture->record(item.sample, item.inputSample, event, item.port, attack, item.lateFrames + clampedDelay);
         for (const auto& input : histories) {
             const auto& history = input.history;
             if (!history->filter.matches(item.port, event.channel)) continue;
