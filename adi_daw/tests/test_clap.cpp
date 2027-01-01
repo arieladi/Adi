@@ -3944,6 +3944,61 @@ void testTheAnswerIsReadAgainAtEachActivation() {
     }
 }
 
+void testBypassedParamCapture() {
+    section("SC-719: save a parameter change while the active plug-in is bypassed");
+    for (const bool silent : {false, true}) {
+        Fake fake;
+        fake.paramValue = 10010.0;
+        fake.applyParamValues = true;
+        fake.state.save = [](const clap_plugin_t* p, const clap_ostream_t* os) {
+            const double value = Fake::self(p).paramValue;
+            return os->write(os, &value, sizeof(value)) == static_cast<std::int64_t>(sizeof(value));
+        };
+        DeviceIdentity identity;
+        identity.format = "clap";
+        ClapDevice device(&fake.plugin, identity);
+        DeviceNode node(device);
+        WideConst source;
+        engine::Graph graph;
+        graph.setChannels(2);
+        const auto effect = graph.addNode(node);
+        if (!silent) graph.connect(graph.addNode(source), effect);
+        graph.setOutput(effect);
+        node.setBypassed(true);
+        graph.prepare(48000.0, 64);
+        check(graph.ok() && fake.starts == 1, "SC-719: prepare the active bypass fixture");
+
+        std::array<float, 64> left{}, right{};
+        float* out[] = {left.data(), right.data()};
+        engine::AudioIo io;
+        io.out = out;
+        io.numOut = 2;
+        io.frames = 64;
+        graph.process(io);
+        check(device.setParam("1234abcd", ParamValue::fromNormalized(0.75)) && device.hasPendingParamChanges(),
+              "SC-719: bypassed edit enters the active queue");
+        device.pumpMainThread();
+        check(fake.flushes == 0 && fake.paramValue == 10010.0, "SC-719: only the audio callback may deliver it");
+        graph.process(io);
+        const float dry = silent ? 0.f : 0.1f;
+        check(std::all_of(left.begin(), left.end(), [dry](float v) { return v == dry; }) &&
+                  std::all_of(right.begin(), right.end(), [dry](float v) { return v == dry; }) && fake.segments.empty(),
+              "SC-719: bypass keeps the dry samples and never runs the effect");
+        check(!device.hasPendingParamChanges() && fake.flushes == 1,
+              "SC-719: a bypassed control no longer blocks state capture");
+        const auto bytes = device.saveState("chunk");
+        double saved = 0.0;
+        if (bytes.size() == sizeof(saved)) std::memcpy(&saved, bytes.data(), sizeof(saved));
+        check(saved == 15005.0, "SC-719: the plug-in saves the accepted plain value");
+        graph.process(io);
+        check(fake.flushes == 1, "SC-719: later bypass blocks do not repeat the edit");
+        node.setBypassed(false);
+        graph.process(io);
+        check(fake.seenParams.empty() && fake.paramValue == 15005.0,
+              "SC-719: resuming active audio does not replay a bypassed edit");
+    }
+}
+
 void testA64BitClapThroughTheGraph() {
     section("ADR-0207 d2 -- a graph at 64 hands a 64-bit CLAP double, end to end");
 
@@ -4304,6 +4359,7 @@ int main() {
     testAReleaseWaitsForTheCallInFlight();
     testNothingReachesThePlugInWhileItIsReactivated();
     testADestroyedDeviceStopsOnlyWhatStarted();
+    testBypassedParamCapture();
     testA64BitClapThroughTheGraph();
     std::printf("\n%s -- %d checks, %d failure(s)\n",
                 g_failures ? "FAILED" : "PASS", g_checks, g_failures);

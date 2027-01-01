@@ -111,17 +111,32 @@ bool matchesControllerStream(SQLite::Database& db, std::int64_t stream, const Co
 
 engine::TempoMap captureClock(SQLite::Database& db) {
     engine::TempoMap clock;
-    SQLite::Statement tempo(db, "SELECT pos_ticks,bpm,curve FROM main.tempo_map ORDER BY pos_ticks");
+    SQLite::Statement tempo(db, "SELECT pos_ticks,bpm,curve,tension FROM main.tempo_map ORDER BY pos_ticks");
     while (tempo.executeStep()) {
         const auto tick = tempo.getColumn(0).getInt64();
         const auto bpm = tempo.getColumn(1).getDouble();
         if (clock.events.empty() && tick != 0) clock.events.push_back({0, 120, 0});
-        if (!std::isfinite(bpm) || bpm < 20 || bpm > 999 || tempo.getColumn(2).getInt() != 0)
-            throw std::runtime_error("exact Session capture needs an authored step-tempo map");
-        clock.events.push_back({tick, bpm, 0});
+        const auto curve = tempo.getColumn(2).getInt();
+        const auto tension = tempo.getColumn(3).getDouble();
+        if (!std::isfinite(bpm) || bpm < 20 || bpm > 999 || curve < 0 || curve > 2 || !std::isfinite(tension))
+            throw std::runtime_error("exact Session capture needs a valid authored tempo map");
+        clock.events.push_back({tick, bpm, curve, tension});
     }
     if (clock.events.empty()) clock.events.push_back({0, 120, 0});
     return clock;
+}
+
+// Only the half-open performed interval requires a clock receipt. A ramp can
+// cross the entire interval without either of its anchors being inside it.
+bool tempoVaries(const engine::TempoMap& clock, std::int64_t begin, std::int64_t end) {
+    for (std::size_t i = 1; i < clock.events.size(); ++i) {
+        const auto& left = clock.events[i - 1];
+        const auto& right = clock.events[i];
+        if (left.posTicks >= end) break;
+        if (right.posTicks > begin && left.bpm != right.bpm && (left.curve != 0 || right.posTicks < end))
+            return true;
+    }
+    return false;
 }
 
 MeterMap captureMeters(SQLite::Database& db) {
@@ -186,12 +201,7 @@ ClockPlan planClock(Store& store, const engine::TempoMap& authored, const MeterM
                     const std::optional<SessionPerformanceClock>& performance, std::uint32_t rate,
                     clip_edit::CopyIds& ids) {
     ClockPlan result{authored};
-    if (!performance) {
-        if (std::any_of(authored.events.begin(), authored.events.end(), [&](const auto& e) {
-                return e.bpm != authored.events.front().bpm;
-            })) throw std::runtime_error("varying Session tempo needs the performed clock receipts");
-        return result;
-    }
+    if (!performance) return result;
     const auto& performed = *performance;
     if (performed.end.tick <= performed.begin.tick || performed.end.sample <= performed.begin.sample ||
         !std::isfinite(performed.initialBpm) || performed.initialBpm < 20 || performed.initialBpm > 999 ||
@@ -234,15 +244,28 @@ ClockPlan planClock(Store& store, const engine::TempoMap& authored, const MeterM
         // setExternalTempoAt holds each performed scene's BPM until the next
         // receipt. Only the shadowed authored points inside that interval
         // are replaced. The existing authored point at capture end wins.
-        std::map<std::int64_t, double> prospective = replacements;
-        for (const auto& point : authored.events)
-            if (point.posTicks < first || point.posTicks >= end)
-                prospective.try_emplace(point.posTicks, point.bpm);
         result.clock.events.clear();
-        for (const auto& [tick, bpm] : prospective) result.clock.events.push_back({tick, bpm, 0});
+        for (const auto& point : authored.events)
+            if (point.posTicks < first) result.clock.events.push_back(point);
+        // A step cannot replace one end of an authored ramp without changing
+        // the music outside the performance. Never flatten that lead-in or tail.
+        if (!result.clock.events.empty() && result.clock.events.back().curve != 0) {
+            const auto next = result.clock.events.size();
+            if (next == authored.events.size() || authored.events[next].posTicks != first ||
+                authored.events[next].bpm != replacements.begin()->second)
+                throw std::runtime_error("the performed tempo would reshape the ramp before the scene");
+        }
+        if (storedStop == authored.events.end()) {
+            const auto after = std::ranges::upper_bound(authored.events, end, {}, &engine::TempoEvent::posTicks);
+            if (after != authored.events.end() && after != authored.events.begin() && (after - 1)->curve != 0)
+                throw std::runtime_error("the performed tempo would cut a ramp at the end of the capture");
+        }
+        for (const auto& [tick, bpm] : replacements) result.clock.events.push_back({tick, bpm, 0});
+        for (const auto& point : authored.events)
+            if (point.posTicks >= end) result.clock.events.push_back(point);
     }
     replaceClockRows(store.db(), "tempo_map", end, std::move(replacements),
-        [](double bpm) { return Payload{{"bpm", bpm}}; }, ids, rows);
+        [](double bpm) { return Payload{{"bpm", bpm}, {"curve", 0}, {"tension", 0.}}; }, ids, rows);
 
     // A performed signature starts a new meter at the launch boundary,
     // even when its numerator and denominator repeat an earlier signature.
@@ -372,7 +395,7 @@ std::vector<ControllerProof> checkHeldControllers(Store& store, const Payload& i
     // Read the actual Arrangement rounding and hold values from the shared
     // program prepared for this prospective clip window.
     for (const auto& tempo : clock.events)
-        model.tempo.push_back({tempo.posTicks, tempo.bpm, tempo.curve, 0.0});
+        model.tempo.push_back({tempo.posTicks, tempo.bpm, tempo.curve, tempo.tension});
     const engine::MidiControllerPrograms programs(model, rate);
     const auto program = programs.forTrack(span.track);
     if (!program || !programs.problems().empty() || program->size() != proofs.size())
@@ -567,9 +590,8 @@ Payload arrangeRun(Store& store, const Payload& image, const engine::LaunchCaptu
             (!audioCapture || audioCapture->precision != engine::Precision::Float32))
             throw std::runtime_error("authored Session clip volume needs an exact Float32 render receipt");
     }
-    if (!midi && !muted && std::any_of(authored.events.begin(), authored.events.end(), [&](const auto& point) {
-            return point.posTicks > span.begin.tick && point.posTicks < span.end.tick && point.bpm != fixed.bpmAt(0);
-        })) throw std::runtime_error("Session audio spanning a tempo change needs a performed source range trace");
+    if (!midi && !muted && !performedPcm && tempoVaries(authored, span.begin.tick, span.end.tick))
+        throw std::runtime_error("Session audio spanning a tempo change needs a performed source range trace");
     const auto& sourceChildren = image.at("children");
     const bool warped = audio && audio->at("warp_enabled") == 1;
     const auto extent = sourceExtent(image, fixed, !midi && !warped);
@@ -773,8 +795,10 @@ void validateCaptureRows(OpContext& context, const Payload& changes) {
                 const auto& row = change.at(part);
                 if (row.is_null()) continue;
                 const auto bpm = row.at("bpm").get<double>();
-                if (!std::isfinite(bpm) || bpm < 20 || bpm > 999 || row.at("curve") != 0)
-                    throw std::runtime_error("Session capture changes only exact step-tempo rows");
+                const auto curve = detail::signedInteger(row.at("curve"));
+                if (!std::isfinite(bpm) || bpm < 20 || bpm > 999 || curve < 0 || curve > 2 ||
+                    !std::isfinite(row.value("tension", 0.)))
+                    throw std::runtime_error("Session capture needs valid tempo rows");
             }
             continue;
         }
@@ -949,6 +973,7 @@ clip_edit::PreparedEdit prepareSessionPerformance(Store& store, const SessionPer
                 [&](const auto& range) { return range.clip != span.clip; }))
                 throw std::runtime_error("performed Session PCM refers to a different clip in the same run");
             const bool needsPcm = pcm != pcmByRun.end() && (row.at("loop_enabled") == 1 ||
+                tempoVaries(clock.clock, span.begin.tick, span.end.tick) ||
                 (audio && !audio->gainStayedAuthored) || std::ranges::any_of(pcm->second, [](const auto& range) {
                     return range.liveRegionEdit || range.playbackGain != 1.0f;
                 }));
@@ -997,6 +1022,8 @@ clip_edit::PreparedEdit prepareSessionPerformance(Store& store, const SessionPer
         }
         if (!pcmByRun.empty())
             throw std::runtime_error("performed Session PCM has no matching captured run");
+        if (!performed && !trackEnds.empty() && tempoVaries(clock.clock, first, last))
+            throw std::runtime_error("varying Session tempo needs the performed clock receipts");
         std::vector<std::int64_t> tracks;
         tracks.reserve(trackEnds.size());
         for (const auto& [track, end] : trackEnds) { (void)end; tracks.push_back(track); }

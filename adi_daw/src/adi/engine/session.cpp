@@ -2643,6 +2643,14 @@ bool Session::rebuild() {
     timing->prepareDeviceClockChanges();
     auto suspended = overridden_;
     suspended.insert(writingAutomation_.begin(), writingAutomation_.end());
+    // Prime and launch preparation consult clipProject_ before the candidate
+    // graph exists. Early exits must leave the last projection in place.
+    struct Projection {
+        std::shared_ptr<const ClipProject>& active;
+        std::shared_ptr<const ClipProject> previous;
+        bool published = false;
+        ~Projection() { if (!published) active = std::move(previous); }
+    } projection{clipProject_, clipProject_};
     std::shared_ptr<ClipPlayback> nextClips;
     try {
         clipProject_ = reprojectClipGrooves(clipProject_, playbackModel_, spec_.sampleRate, suspended);
@@ -2706,41 +2714,67 @@ bool Session::rebuild() {
         return false;
     }
     prepareSourceReadiness(*timing, *nextClips);
-    clips_ = std::move(nextClips);
-    stripAutomation_ = bindStripAutomation(program, suspended);
-    deviceAutomation_ = bindResolvedDeviceAutomation(program, suspended, model_);
-    const auto grooveLane = clipProject_ ? clipGrooveAmountLane(*clipProject_) : std::nullopt;
-    for (auto it = overridden_.begin(); it != overridden_.end();) {
-        bool known = grooveLane && *grooveLane == *it;
-        for (const auto& [key, laneId] : stripAutomation_->laneFor) known = known || laneId == *it;
-        for (const auto& [key, laneId] : stripAutomation_->sendLaneFor) known = known || laneId == *it;
-        for (const auto& [key, laneId] : deviceAutomation_->laneFor) known = known || laneId == *it;
-        it = known ? std::next(it) : overridden_.erase(it);
-    }
-    for (auto it = writingAutomation_.begin(); it != writingAutomation_.end();) {
-        bool known = grooveLane && *grooveLane == *it;
-        for (const auto& [key, laneId] : stripAutomation_->laneFor) known = known || laneId == *it;
-        for (const auto& [key, laneId] : stripAutomation_->sendLaneFor) known = known || laneId == *it;
-        for (const auto& [key, laneId] : deviceAutomation_->laneFor) known = known || laneId == *it;
-        it = known ? std::next(it) : writingAutomation_.erase(it);
-    }
-    for (const auto& track : model_.tracks) {
-        double db = 0.0;
-        for (const auto& strip : model_.strips)
-            if (strip.trackId == track.id) db = strip.inputGainDb;
-        if (db != 0.0 || inputGains_.contains(track.id)) {
-            auto& gain = inputGains_[track.id];
-            if (!gain) gain = std::make_unique<InputGainNode>();
-            gain->setDb(db);
-        }
-    }
-    strips_.setFormat(spec_.channels, spec_.maxFrames);    // a return's loop, for the graph built here
-    bindOwnerNodes();                                      // before the graph names them
-    auto laneBindings = strips_.captureLanes();
-    cueMonitor_.captureLanes(*laneBindings);
-    timing->stripLanes = std::move(laneBindings);
-    timing->generationControls=nativeGestureControls(*this);
+    // DeviceHost can request another graph independently of this call. Keep
+    // its old sources alive until the new reader and clock are published.
+    auto previousBindings = devices_.rebuildSpec();
+    auto previousClips = clips_;
+    auto previousMidi = midi_;
+    auto previousStripAutomation = stripAutomation_;
+    auto previousDeviceAutomation = deviceAutomation_;
+    auto previousOverridden = overridden_;
+    auto previousWriting = writingAutomation_;
+    auto previousHistories = midiHistories_;
+    auto previousVoices = midiInputVoices_;
+    std::set<const Node*> previousPreviews;
+    for (const auto& entry : midiPreviewVoices_) previousPreviews.insert(entry.first);
+    std::vector<RackNodes*> unvoicedRacks;
+    for (const auto& entry : racks_)
+        if (!entry.second->liveVoices) unvoicedRacks.push_back(entry.second.get());
+    std::map<std::int64_t, double> previousGains;
+    for (const auto& [id, gain] : inputGains_)
+        if (gain) previousGains.emplace(id, gain->targetGain());
+
+    const char* sourceFailure = nullptr;
+    std::size_t retainedSceneBanks = 0;
+    bool ok = false;
+    bool rebinding = false;
+    bool attached = false;
     try {
+        clips_ = std::move(nextClips);
+        stripAutomation_ = bindStripAutomation(program, suspended);
+        deviceAutomation_ = bindResolvedDeviceAutomation(program, suspended, model_);
+        const auto grooveLane = clipProject_ ? clipGrooveAmountLane(*clipProject_) : std::nullopt;
+        for (auto it = overridden_.begin(); it != overridden_.end();) {
+            bool known = grooveLane && *grooveLane == *it;
+            for (const auto& [key, laneId] : stripAutomation_->laneFor) known = known || laneId == *it;
+            for (const auto& [key, laneId] : stripAutomation_->sendLaneFor) known = known || laneId == *it;
+            for (const auto& [key, laneId] : deviceAutomation_->laneFor) known = known || laneId == *it;
+            it = known ? std::next(it) : overridden_.erase(it);
+        }
+        for (auto it = writingAutomation_.begin(); it != writingAutomation_.end();) {
+            bool known = grooveLane && *grooveLane == *it;
+            for (const auto& [key, laneId] : stripAutomation_->laneFor) known = known || laneId == *it;
+            for (const auto& [key, laneId] : stripAutomation_->sendLaneFor) known = known || laneId == *it;
+            for (const auto& [key, laneId] : deviceAutomation_->laneFor) known = known || laneId == *it;
+            it = known ? std::next(it) : writingAutomation_.erase(it);
+        }
+        for (const auto& track : model_.tracks) {
+            double db = 0.0;
+            for (const auto& strip : model_.strips)
+                if (strip.trackId == track.id) db = strip.inputGainDb;
+            if (db != 0.0 || inputGains_.contains(track.id)) {
+                auto& gain = inputGains_[track.id];
+                if (!gain) gain = std::make_unique<InputGainNode>();
+                gain->setDb(db);
+            }
+        }
+        rebinding = true;
+        strips_.setFormat(spec_.channels, spec_.maxFrames);    // a return's loop, for the graph built here
+        bindOwnerNodes();                                      // before the graph names them
+        auto laneBindings = strips_.captureLanes();
+        cueMonitor_.captureLanes(*laneBindings);
+        timing->stripLanes = std::move(laneBindings);
+        timing->generationControls=nativeGestureControls(*this);
         const auto* previousTiming =
             dynamic_cast<const TimingView*>(devices_.rebuildSpec().transportState.get());
         prepareMidiHardware(*timing, model_, previousTiming);
@@ -2750,57 +2784,75 @@ bool Session::rebuild() {
                                               spec_.performanceState && !spec_.exporting, &clipGrooves(*clipProject_), clipGrooveAmount(*clipProject_));
         if (timing->launchAudio) nextMidi->attachLaunchPlayback(timing->launchAudio);
         midi_ = std::move(nextMidi);
-    } catch (const std::exception& e) { error_ = e.what(); return false; }
-    prepareMidiInput(*timing, model_, *midi_);
-    const auto retainedSceneBanks = timing->launchAudio && sceneTempoBanks_ && !sceneTempoBanks_->periods.empty()
-        ? timing->launchAudio->tempoBankCount() : 0;
-    const auto* preparedTiming = timing.get();
-    attach(std::move(timing)); // publish the matching clock with this graph
-    gestureAudio_->stageReset(gestureGeneration); // tagged, inert until this graph is adopted
-    ++stats_.rebuilds;
-    const char* sourceFailure = nullptr;
-    const auto canPublish = [&] {
-        auto& work = *liveTempoPrime_->current;
-        // Preparing the graph can take longer than the original page window.
-        // Verify the current playhead again immediately before publication.
-        sourceFailure = primeExternalSources(*clips_, *preparedTiming, *primeExternalAt_,
-            primeExternalFollowDriver_, work.origin, std::chrono::milliseconds(0), *externalPublishGuard_);
-        return !sourceFailure && (*externalPublishGuard_)();
-    };
-    const bool ok = polledTempoSerial_ != 0 ? devices_.rebuildNow(canPublish) : devices_.rebuildNow();
-    if (!ok && polledTempoSerial_ != 0) {
+        prepareMidiInput(*timing, model_, *midi_);
+        retainedSceneBanks = timing->launchAudio && sceneTempoBanks_ && !sceneTempoBanks_->periods.empty()
+            ? timing->launchAudio->tempoBankCount() : 0;
+        const auto* preparedTiming = timing.get();
+        attach(std::move(timing)); // publish the matching clock with this graph
+        attached = true;
+        gestureAudio_->stageReset(gestureGeneration); // tagged, inert until this graph is adopted
+        ++stats_.rebuilds;
+        const auto canPublish = [&] {
+            auto& work = *liveTempoPrime_->current;
+            // Preparing the graph can take longer than the original page window.
+            // Verify the current playhead again immediately before publication.
+            sourceFailure = primeExternalSources(*clips_, *preparedTiming, *primeExternalAt_,
+                primeExternalFollowDriver_, work.origin, std::chrono::milliseconds(0), *externalPublishGuard_);
+            return !sourceFailure && (*externalPublishGuard_)();
+        };
+        ok = polledTempoSerial_ != 0 ? devices_.rebuildNow(canPublish) : devices_.rebuildNow();
+        if (!ok) error_ = sourceFailure ? sourceFailure : devices_.lastRebuildError();
+    } catch (const std::exception& e) {
+        error_ = e.what();
+    }
+    if (!ok) {
+        clips_ = std::move(previousClips);
+        midi_ = std::move(previousMidi);
+        stripAutomation_ = std::move(previousStripAutomation);
+        deviceAutomation_ = std::move(previousDeviceAutomation);
+        overridden_.swap(previousOverridden);
+        writingAutomation_.swap(previousWriting);
+        midiHistories_.swap(previousHistories);
+        midiInputVoices_.swap(previousVoices);
+        // Published preview routes hold raw pointers to map values. Remove
+        // only candidate entries, preserving the addresses of active voices.
+        std::erase_if(midiPreviewVoices_, [&](const auto& entry) {
+            return !previousPreviews.contains(entry.first);
+        });
+        for (auto* rack : unvoicedRacks) rack->liveVoices.reset();
+        std::erase_if(inputGains_, [&](const auto& entry) {
+            const auto found = previousGains.find(entry.first);
+            if (found == previousGains.end()) return true;
+            entry.second->setTargetGain(found->second);
+            return false;
+        });
+        strips_.setFormat(previousBindings.channels, previousBindings.maxFrames);
+        if (attached) devices_.attachHost(graph_, std::move(previousBindings));
+        if (rebinding) bindOwnerNodes();
         if (sourceFailure && (*externalPublishGuard_)()) {
             liveTempoPrime_->current->rebuilds = stats_.rebuilds;
             liveTempoPrime_->submit();
         }
-        error_ = sourceFailure ? sourceFailure : devices_.lastRebuildError();
         return false;
     }
-    if (!ok) {
-        error_ = devices_.lastRebuildError();
-        try {
-            attachTaps();
-            refreshProblems();
-        } catch (const std::exception&) { return false; }
-    } else {
-        live_ = true; // durable audio publication; later auxiliary work cannot undo it
-        if (driverFormatMatchesSpec_)
-            formatPlayable_ = true;
-        if (sceneTempoBanks_ && !sceneTempoBanks_->periods.empty()) {
-            if (retainedSceneBanks) {
-                auto& periods = sceneTempoBanks_->periods;
-                if (retainedSceneBanks < periods.size())
-                    periods.erase(periods.begin(),periods.end()-static_cast<std::ptrdiff_t>(retainedSceneBanks));
-                storedLaunchProject_.reset();
-                storedLaunchSource_.reset();
-            } else {
-                sceneTempoBanks_.reset();
-            }
+    projection.published = true;
+    live_ = true; // durable audio publication; later auxiliary work cannot undo it
+    if (driverFormatMatchesSpec_)
+        formatPlayable_ = true;
+    if (sceneTempoBanks_ && !sceneTempoBanks_->periods.empty()) {
+        if (retainedSceneBanks) {
+            auto& periods = sceneTempoBanks_->periods;
+            if (retainedSceneBanks < periods.size())
+                periods.erase(periods.begin(),periods.end()-static_cast<std::ptrdiff_t>(retainedSceneBanks));
+            storedLaunchProject_.reset();
+            storedLaunchSource_.reset();
+        } else {
+            sceneTempoBanks_.reset();
         }
-        gestureAudio_->publishedGeneration(gestureGeneration);
-        syncGraphPresentation();
     }
-    return ok;
+    gestureAudio_->publishedGeneration(gestureGeneration);
+    syncGraphPresentation();
+    return true;
 }
 
 void Session::syncGraphPresentation() {
@@ -2937,23 +2989,45 @@ bool Session::readPlayback(const Store &store) {
             read.emplace(db, SQLite::TransactionBehavior::DEFERRED);
         if (auto problem = store.essentialExtensionProblem(kPlaybackSchemaUserVersion); !problem.empty())
             throw std::runtime_error(problem);
-        model_ = rows::readModel(store);
-        deviceLayout_.emplace(model_);
+        auto nextModel = rows::readModel(store);
+        // Compare authored maps only. A clip edit or a seek must retain the
+        // performed history, including any prepared audio banks.
+        const bool authoredClockChanged =
+            !std::ranges::equal(model_.tempo, nextModel.tempo, [](const auto& a, const auto& b) {
+                return a.posTicks == b.posTicks && a.bpm == b.bpm && a.curve == b.curve &&
+                       a.tension == b.tension && a.rampSpan == b.rampSpan;
+            }) || !std::ranges::equal(model_.signatures, nextModel.signatures, [](const auto& a, const auto& b) {
+                return a.posTicks == b.posTicks && a.numerator == b.numerator && a.denominator == b.denominator;
+            });
+        const bool stoppedPending = sceneClockPending() && launchAudioDriver_ &&
+            launchAudioDriver_->stoppedPreparedSceneToken() >= preparedScene_->token &&
+            !playbackRunning_.load(std::memory_order_acquire);
+        const bool retireSceneClock = !externalPublishGuard_ &&
+            ((hasPerformedSceneClock() && (!playbackRunning_.load(std::memory_order_acquire) || authoredClockChanged)) ||
+             (sceneClockPending() && (stoppedPending || authoredClockChanged)));
+        std::optional<DeviceLayout> nextLayout;
+        nextLayout.emplace(nextModel);
         // A key edit reuses the MIDI devices but publishes a new playback clock.
-        scales_.reset();
-        if (!model_.keyTunings.empty() || std::ranges::any_of(model_.pluginRefs, [](const auto& ref) {
+        std::optional<ScaleTimeline> nextScales;
+        if (!nextModel.keyTunings.empty() || std::ranges::any_of(nextModel.pluginRefs, [](const auto& ref) {
                 return ref.format == "internal" && ref.subtype == "midi_effect";
             }))
-            scales_ = readScaleTimeline(store).timeline;
-        manualTrackArms_ = readManualTrackArms(db);
-        transportSettings_ = readTransportSettings(store);
-        cueSettings_ = readCueSettings(store);
+            nextScales = readScaleTimeline(store).timeline;
+        auto nextManualArms = readManualTrackArms(db);
+        auto nextTransport = readTransportSettings(store);
+        auto nextCue = readCueSettings(store);
         // Keep the verified cached sound when clip volume alone changed.
         // Other source changes still fail validation.
-        model_.staleFrozenTracks = freeze::staleVolumeTracks(const_cast<Store &>(store));
+        nextModel.staleFrozenTracks = freeze::staleVolumeTracks(const_cast<Store &>(store));
         freeze::remember(const_cast<Store &>(store));
         const auto cached = freeze::renders(const_cast<SQLite::Database &>(store.db()));
-        if((spec_.externalTempoBpm || !performedTempo_.empty()) && !cached.empty())
+        const bool keepExternalOnRetire = retireSceneClock && sceneClockPending() &&
+            sceneClockRollback_ && !sceneClockRollback_->sceneTempo;
+        const bool clearSceneTempo = retireSceneClock && sceneTempoActive_;
+        const bool nextHasExternalTempo = clearSceneTempo
+            ? (keepExternalOnRetire && (sceneClockRollback_->externalBpm || !sceneClockRollback_->tempo.empty()))
+            : (spec_.externalTempoBpm || !performedTempo_.empty());
+        if (nextHasExternalTempo && !cached.empty())
             throw std::runtime_error("unfreeze cached tracks before preparing an external tempo generation");
         std::set<std::int64_t> before, after;
         for (const auto &entry : frozenSources_)
@@ -2962,22 +3036,40 @@ bool Session::readPlayback(const Store &store) {
             after.insert(adi::detail::signedInteger(row.at("track_id")));
         if (loaded_ && playbackRunning_.load(std::memory_order_acquire) && before != after)
             throw std::runtime_error("stop playback before freezing or unfreezing");
-        playbackModel_ = model_;
-        playbackModel_.tempo = playbackTempo(model_);
-        frozenSources_.clear();
-        frozenGroupChildren_.clear();
+        auto nextPlayback = nextModel;
+        if (!clearSceneTempo) {
+            nextPlayback.tempo = playbackTempo(nextModel);
+        } else if (keepExternalOnRetire) {
+            if (!sceneClockRollback_->tempo.empty()) {
+                nextPlayback.tempo = sceneClockRollback_->tempo;
+                if (sceneClockRollback_->authoredResume) {
+                    const auto boundary = *sceneClockRollback_->authoredResume;
+                    std::erase_if(nextPlayback.tempo, [boundary](const auto& event) { return event.posTicks >= boundary; });
+                    appendAuthoredTempo(nextPlayback.tempo, nextModel.tempo, boundary);
+                }
+            } else if (sceneClockRollback_->externalBpm) {
+                nextPlayback.tempo = {rows::TempoEvent{0, *sceneClockRollback_->externalBpm, 0, 0}};
+            } else {
+                nextPlayback.tempo = nextModel.tempo;
+            }
+        } else {
+            nextPlayback.tempo = nextModel.tempo;
+        }
+        std::map<std::int64_t, std::pair<std::int64_t, std::int64_t>> nextFrozenSources;
+        std::set<std::int64_t> nextFrozenGroupChildren;
+        auto nextVerified = verifiedFrozenMedia_;
         for (const auto &[root, members] : freeze::groups(const_cast<SQLite::Database &>(store.db()))) {
             (void)root;
             for (const auto &member : members)
-                frozenGroupChildren_.insert(member.id);
+                nextFrozenGroupChildren.insert(member.id);
         }
-        std::erase_if(playbackModel_.clips,
-                      [&](const auto &clip) { return frozenGroupChildren_.contains(clip.trackId); });
+        std::erase_if(nextPlayback.clips,
+                      [&](const auto &clip) { return nextFrozenGroupChildren.contains(clip.trackId); });
         std::int64_t ordinal = 0;
         std::set<std::int64_t> used;
-        for (const auto &clip : model_.clips)
+        for (const auto &clip : nextModel.clips)
             used.insert(clip.id);
-        for (const auto &track : model_.tracks)
+        for (const auto &track : nextModel.tracks)
             used.insert(track.id);
         auto synthetic = [&] {
             while (used.contains(-1 - ordinal))
@@ -3003,7 +3095,7 @@ bool Session::readPlayback(const Store &store) {
                     {"abs_path_hint",
                      q.getColumn(2).isNull() ? Payload() : Payload(q.getColumn(2).getString())}};
                 const auto key = row.dump();
-                auto &verified = verifiedFrozenMedia_[mediaId];
+                auto &verified = nextVerified[mediaId];
                 std::error_code statusError;
                 const auto size = std::filesystem::file_size(verified.file, statusError);
                 bool current = !statusError && verified.row == key && verified.size == size;
@@ -3019,15 +3111,15 @@ bool Session::readPlayback(const Store &store) {
                 }
                 // Use the verified resolution in this private playback model;
                 // a missing relative path can have a valid original/collected fallback.
-                const auto entry = std::find_if(playbackModel_.media.begin(), playbackModel_.media.end(),
+                const auto entry = std::find_if(nextPlayback.media.begin(), nextPlayback.media.end(),
                                                 [mediaId](const auto &item) { return item.id == mediaId; });
-                if (entry == playbackModel_.media.end())
+                if (entry == nextPlayback.media.end())
                     throw std::runtime_error("freeze cache has no playback media row");
                 entry->relPath = media::pathUtf8(verified.file);
             }
             const auto dry = synthetic(), wet = synthetic();
-            frozenSources_.emplace(id, std::pair{dry, wet});
-            std::erase_if(playbackModel_.clips, [id](const auto &clip) { return clip.trackId == id; });
+            nextFrozenSources.emplace(id, std::pair{dry, wet});
+            std::erase_if(nextPlayback.clips, [id](const auto &clip) { return clip.trackId == id; });
             const auto frames = adi::detail::signedInteger(render.at("frames"));
             const auto rate = adi::detail::signedInteger(render.at("sample_rate"));
             if (static_cast<long double>(frames) * 1000000000.0L / static_cast<long double>(rate) >
@@ -3042,39 +3134,58 @@ bool Session::readPlayback(const Store &store) {
                 clip.posNs = 0;
                 clip.lengthNs = static_cast<std::int64_t>(
                     std::llround(static_cast<long double>(frames) * 1000000000.0L / static_cast<long double>(rate)));
-                playbackModel_.clips.push_back(clip);
+                nextPlayback.clips.push_back(clip);
                 rows::AudioClip audio;
                 audio.clipId = clip.id;
                 audio.mediaId = adi::detail::signedInteger(render.at(point ? "post_media_id" : "pre_media_id"));
                 audio.srcLenFrames = frames;
                 audio.warpEnabled = false;
-                playbackModel_.audioClips.push_back(audio);
+                nextPlayback.audioClips.push_back(audio);
             }
         }
-        for (const auto &track : model_.tracks)
-            if (track.frozen && !frozenSources_.contains(track.id))
+        for (const auto &track : nextModel.tracks)
+            if (track.frozen && !nextFrozenSources.contains(track.id))
                 throw std::runtime_error("legacy frozen flag has no verified cache; unfreeze first");
-        std::erase_if(playbackModel_.automationLanes, [&](const auto &lane) {
+        const auto nextParked = [&](const rows::Device &device) {
+            const auto track = nextLayout->trackOf(device.id);
+            return track && (nextFrozenSources.contains(*track) || nextFrozenGroupChildren.contains(*track));
+        };
+        std::erase_if(nextPlayback.automationLanes, [&](const auto &lane) {
             if (lane.ownerKind == "device") {
-                for (const auto &device : model_.devices)
+                for (const auto &device : nextModel.devices)
                     if (device.id == lane.ownerId)
-                        return parkedDevice(device);
+                        return nextParked(device);
             }
-            return lane.ownerKind == "track" && frozenSources_.contains(lane.ownerId) &&
+            return lane.ownerKind == "track" && nextFrozenSources.contains(lane.ownerId) &&
                    lane.paramRef == "input_gain";
         });
-        std::erase_if(auditionedTakeLanes_, [&](const auto& selection) {
-            return frozenSources_.contains(selection.first) || frozenGroupChildren_.contains(selection.first) ||
-                   std::none_of(model_.lanes.begin(), model_.lanes.end(), [&](const auto& lane) {
+        auto nextAuditions = auditionedTakeLanes_;
+        std::erase_if(nextAuditions, [&](const auto& selection) {
+            return nextFrozenSources.contains(selection.first) || nextFrozenGroupChildren.contains(selection.first) ||
+                   std::none_of(nextModel.lanes.begin(), nextModel.lanes.end(), [&](const auto& lane) {
                 return lane.trackId == selection.first && lane.id == selection.second &&
                        lane.kind == "take" && !lane.muted;
             });
         });
-        playbackModel_.auditionedTakeLanes = auditionedTakeLanes_;
+        nextPlayback.auditionedTakeLanes = nextAuditions;
         auto suspended = overridden_;
         suspended.insert(writingAutomation_.begin(), writingAutomation_.end());
-        clipProject_ = readClipProject(store, playbackModel_, storedLaunchIncarnation_ != 0, spec_.sampleRate, &suspended);
+        auto nextClipProject =
+            readClipProject(store, nextPlayback, storedLaunchIncarnation_ != 0, spec_.sampleRate, &suspended);
         if (read) read->commit();
+        if (retireSceneClock) clearSceneClock();
+        model_ = std::move(nextModel);
+        deviceLayout_.swap(nextLayout);
+        scales_ = std::move(nextScales);
+        manualTrackArms_ = std::move(nextManualArms);
+        transportSettings_ = std::move(nextTransport);
+        cueSettings_ = std::move(nextCue);
+        playbackModel_ = std::move(nextPlayback);
+        frozenSources_.swap(nextFrozenSources);
+        frozenGroupChildren_.swap(nextFrozenGroupChildren);
+        verifiedFrozenMedia_.swap(nextVerified);
+        auditionedTakeLanes_.swap(nextAuditions);
+        clipProject_ = std::move(nextClipProject);
         return true;
     } catch (const std::exception &e) {
         error_ = e.what();
@@ -3191,6 +3302,7 @@ std::optional<bool> Session::refreshDeviceKeys(const Store& store, const std::sh
             model_.routing.swap(next.routing);
             playbackModel_.routing.swap(playbackRoutes);
             problems_.swap(previousProblems);
+            bindOwnerNodes();
         }
         sessionProblems_.resize(diagnosticCount);
         for (auto change = changedIntents.rbegin(); change != changedIntents.rend(); ++change) {
@@ -3275,7 +3387,7 @@ std::optional<bool> Session::refreshDeviceKeys(const Store& store, const std::sh
 
 bool Session::refreshRackControls(const Store& store) {
     const auto& edits = endpoint_->engineEdits_;
-    if (!live_ || rackControlBasis_.empty() || !edits || !edits->rackSwitches || primeExternalAt_ ||
+    if (!live_ || rackControlBasis_.empty() || !edits || !edits->rackSwitches || externalPublishGuard_ ||
         isGestureCommittedRefresh(gestureRuntime_) ||
         !appliedSource_.sameConnection(adi::appliedSource(store)))
         return false;
@@ -3757,6 +3869,67 @@ bool Session::sceneClockPending() const noexcept {
     return launchAudioDriver_ && preparedScene_ && preparedScene_->token > launchAudioDriver_->performedSceneToken();
 }
 
+bool Session::hasPerformedSceneClock() const noexcept {
+    return (sceneTempoActive_ || !performedSignatures_.empty()) && !sceneClockPending();
+}
+
+void Session::clearSceneClock() {
+    const bool keepExternal = sceneClockPending() && sceneClockRollback_ && !sceneClockRollback_->sceneTempo;
+    auto externalTempo = keepExternal ? sceneClockRollback_->tempo : std::vector<rows::TempoEvent>{};
+    const auto externalBpm = keepExternal ? sceneClockRollback_->externalBpm : std::optional<double>{};
+    const auto externalResume = keepExternal ? sceneClockRollback_->authoredResume : std::optional<std::int64_t>{};
+    if (sceneTempoActive_) {
+        performedTempo_.clear();
+        spec_.externalTempoBpm.reset();
+        authoredResumeAt_.reset();
+        sceneTempoBanks_.reset();
+        sceneTempoActive_ = false;
+    }
+    if (keepExternal) {
+        performedTempo_ = std::move(externalTempo);
+        spec_.externalTempoBpm = externalBpm;
+        authoredResumeAt_ = externalResume;
+    }
+    performedSignatures_.clear();
+    preparedScene_.reset();
+    sceneClockRollback_.reset();
+    retireSceneClockAfterToken_ = 0;
+}
+
+bool Session::restoreArrangementClock(const Store& store, const std::function<bool()>& publishGuard) {
+    if (gestureHoldsExternalTempo(gestureRuntime_) || externalPublishGuard_) return false;
+    if (publishGuard && !publishGuard()) return false;
+    // A meter-only scene or unperformed tempo scene can sit over an independent external clock.
+    auto previousPlayback = playbackModel_;
+    auto previousProject = clipProject_;
+    auto prior = SceneClockRollback{performedTempo_, performedSignatures_, sceneTempoBanks_,
+        spec_.externalTempoBpm, authoredResumeAt_, sceneTempoActive_};
+    auto staged = preparedScene_;
+    auto rollback = std::move(sceneClockRollback_);
+    const auto previousRetireAfter = retireSceneClockAfterToken_;
+    clearSceneClock();
+    externalPublishGuard_ = &publishGuard;
+    bool restored = false;
+    try { restored = refresh(store); }
+    catch (const std::exception& failure) { error_ = failure.what(); }
+    catch (...) { error_ = "could not restore Arrangement clock"; }
+    externalPublishGuard_ = nullptr;
+    if (!restored) {
+        playbackModel_ = std::move(previousPlayback);
+        clipProject_ = std::move(previousProject);
+        performedTempo_ = std::move(prior.tempo);
+        performedSignatures_ = std::move(prior.signatures);
+        sceneTempoBanks_ = std::move(prior.banks);
+        spec_.externalTempoBpm = prior.externalBpm;
+        authoredResumeAt_ = prior.authoredResume;
+        sceneTempoActive_ = prior.sceneTempo;
+        preparedScene_ = std::move(staged);
+        sceneClockRollback_ = std::move(rollback);
+        retireSceneClockAfterToken_ = previousRetireAfter;
+    }
+    return restored;
+}
+
 bool Session::auditionTakeLane(const Store& store, std::int64_t track, std::int64_t lane) {
     if (audio::onAudioThread)
         return false;
@@ -3861,7 +4034,7 @@ bool Session::setExternalTempo(const Store& store, std::optional<double> bpm,
         performedTempo_ = std::move(previousHistory);
         authoredResumeAt_ = previousResume;
         sceneTempoBanks_ = std::move(previousBanks);
-    }
+    } else sceneTempoActive_ = false;
     return ok;
 }
 
@@ -3873,7 +4046,10 @@ bool Session::setExternalTempoAt(const Store& store, std::optional<double> bpm, 
         return false;
     }
     auto previousBanks = std::exchange(sceneTempoBanks_, std::nullopt);
-    if (applyPerformedTempoAt(store, bpm, tick, publishGuard)) return true;
+    if (applyPerformedTempoAt(store, bpm, tick, publishGuard)) {
+        sceneTempoActive_ = false;
+        return true;
+    }
     sceneTempoBanks_ = std::move(previousBanks);
     return false;
 }
@@ -4240,7 +4416,7 @@ bool Session::prepareSceneLaunch(const Store& store, std::int64_t scene, std::in
     const auto previousBanks = sceneTempoBanks_;
     auto previousSignatures = performedSignatures_;
     auto previousClock = SceneClockRollback{performedTempo_, previousSignatures, previousBanks,
-        spec_.externalTempoBpm, authoredResumeAt_};
+        spec_.externalTempoBpm, authoredResumeAt_, sceneTempoActive_};
     auto staged = std::make_shared<const PreparedSceneLaunch>(PreparedSceneLaunch{scene, tick, velocity,
         ++preparedSceneToken_, bpm.value_or(0), signature ? static_cast<std::int32_t>(signature->numerator) : 0,
         signature ? static_cast<std::int32_t>(signature->denominator) : 0});
@@ -4283,7 +4459,11 @@ bool Session::prepareSceneLaunch(const Store& store, std::int64_t scene, std::in
                                       ": No Stop needs unchanged unwarped source audio and clip gain at the scene tempo";
         else if (keepStreamingBank && storedLaunchProject_ && !followsSceneTempo(*storedLaunchProject_) && !launchProblems_.empty())
             error_ = launchProblems_.front();
-    } else sceneClockRollback_ = std::move(previousClock);
+    } else {
+        if (bpm) sceneTempoActive_ = true;
+        sceneClockRollback_ = std::move(previousClock);
+        retireSceneClockAfterToken_ = 0;
+    }
     return admitted;
 }
 
@@ -4308,6 +4488,7 @@ bool Session::cancelPreparedScene(const Store& store, std::int64_t scene) {
     std::swap(sceneTempoBanks_, prior.banks);
     std::swap(spec_.externalTempoBpm, prior.externalBpm);
     std::swap(authoredResumeAt_, prior.authoredResume);
+    std::swap(sceneTempoActive_, prior.sceneTempo);
     preparedScene_.reset();
     primeExternalAt_ = staged->tick;
     primeExternalFollowDriver_ = true;
@@ -4324,6 +4505,7 @@ bool Session::cancelPreparedScene(const Store& store, std::int64_t scene) {
         std::swap(sceneTempoBanks_, prior.banks);
         std::swap(spec_.externalTempoBpm, prior.externalBpm);
         std::swap(authoredResumeAt_, prior.authoredResume);
+        std::swap(sceneTempoActive_, prior.sceneTempo);
         preparedScene_ = staged;
     } else sceneClockRollback_.reset();
     return canceled;
@@ -4767,6 +4949,17 @@ bool Session::overrideDeviceAutomation(std::int64_t deviceId, const std::string&
 
 bool Session::tick(std::int64_t nowMs) {
     retryReaderSwap();
+    // Retire a completed, stopped-pending, or late-returned scene on the owner, never in the callback.
+    const bool stoppedPending = sceneClockPending() &&
+        launchAudioDriver_->stoppedPreparedSceneToken() >= preparedScene_->token &&
+        !playbackRunning_.load(std::memory_order_acquire);
+    const bool retireLateBack = retireSceneClockAfterToken_ != 0 && hasPerformedSceneClock() &&
+        launchAudioDriver_ && launchAudioDriver_->performedSceneToken() >= retireSceneClockAfterToken_;
+    if ((hasPerformedSceneClock() && !playbackRunning_.load(std::memory_order_acquire)) ||
+        stoppedPending || retireLateBack) {
+        if (const auto* store = adi::detail::appliedSourceStore(appliedSource_))
+            (void)restoreArrangementClock(*store);
+    }
     if (!presentationPending_) collectScopeTaps();
     if (launchAudioDriver_) launchAudioDriver_->collectSourceEdit();
     (void)applyLaunchedClipAutomationOverrides(true);
@@ -5727,6 +5920,38 @@ bool Session::postLaunchGesture(std::span<const LaunchRequest> requests) noexcep
     for (const auto& request : requests)
         if (request.kind == LaunchRequestKind::ScenePress && request.scene && timing->launchAudio->sceneClock(*request.scene))
             return false;
+    if ((hasPerformedSceneClock() || sceneClockPending()) && std::ranges::any_of(requests, [](const LaunchRequest& request) {
+            return request.kind == LaunchRequestKind::BackToArrangement && !request.track;
+        })) {
+        // Do not retire an audible or queued clock for a stale or refused gesture.
+        if (requests.size() != 1 || requests.front().incarnation != timing->launchAudio->incarnation() ||
+            !std::isfinite(requests.front().velocity) || !launchAudioDriver_->canPost(1)) return false;
+        const auto* store = adi::detail::appliedSourceStore(appliedSource_);
+        if (sceneClockPending()) {
+            auto request = requests.front();
+            const auto staged = preparedScene_;
+            request.preparedSceneToken = staged->token;
+            if (!launchAudioDriver_->post(std::span<const LaunchRequest>(&request, 1))) return false;
+            const auto sample = timing->sampleForTick(staged->tick);
+            const auto maxFrames = timing->spec.maxFrames;
+            DriverClock origin;
+            bool retired = false;
+            if (store && readDriverClock(origin)) {
+                const std::function<bool()> guard = [&] {
+                    DriverClock latest;
+                    return launchAudioDriver_->performedSceneToken() < staged->token && readDriverClock(latest) &&
+                        latest.revision == origin.revision && latest.sample <= sample &&
+                        (!latest.playing || sample - latest.sample >= maxFrames);
+                };
+                try { retired = restoreArrangementClock(*store, guard); }
+                catch (...) { retired = false; }
+            }
+            if (!retired) retireSceneClockAfterToken_ = std::max(retireSceneClockAfterToken_, staged->token);
+            return true;
+        }
+        try { return store && restoreArrangementClock(*store) && launchAudioDriver_->post(requests); }
+        catch (...) { return false; }
+    }
     const auto cancelsPrepared = [](const LaunchRequest& request) {
         return request.kind == LaunchRequestKind::StopTrack || request.kind == LaunchRequestKind::StopAll ||
             request.kind == LaunchRequestKind::BackToArrangement;
@@ -5750,13 +5975,11 @@ bool Session::submitLaunchGesture(std::span<const LaunchRequest> requests) {
     const auto* timing = dynamic_cast<const TimingView*>(graph_.currentTransportState());
     if (!launchAudioDriver_ || !timing || !timing->launchAudio) return false;
     const auto* store = adi::detail::appliedSourceStore(appliedSource_);
-    const bool cancelAllPrepared = requests.size() == 1 &&
-        (requests.front().kind == LaunchRequestKind::StopAll ||
-         (requests.front().kind == LaunchRequestKind::BackToArrangement && !requests.front().track));
-    if (cancelAllPrepared && sceneClockPending()) {
+    // Global Back to Arrangement handles withdrawal and the late deadline in postLaunchGesture.
+    if (requests.size() == 1 && requests.front().kind == LaunchRequestKind::StopAll && sceneClockPending()) {
         if (requests.front().incarnation != timing->launchAudio->incarnation() ||
             !postLaunchGesture(requests)) return false;
-        // Keep the stop or hand-back queued even when the clock has reached its publish deadline.
+        // Keep the stop queued even when the clock has reached its publish deadline.
         if (store) (void)cancelPreparedScene(*store, preparedScene_->scene);
         return true;
     }

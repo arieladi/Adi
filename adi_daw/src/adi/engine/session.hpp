@@ -742,6 +742,9 @@ private:
     std::vector<LaunchTempoBank> prepareSceneTempoBanks(const TimingView&, const rows::Model&);
     void prepareLaunchAudio(TimingView&, const rows::Model&, ClipPlayback&);
     [[nodiscard]] bool sceneClockPending() const noexcept;
+    [[nodiscard]] bool hasPerformedSceneClock() const noexcept;
+    void clearSceneClock();
+    bool restoreArrangementClock(const Store&, const std::function<bool()>& publishGuard = {});
     bool applyPerformedTempoAt(const Store&, std::optional<double>, std::int64_t,
                                const std::function<bool()>& publishGuard);
     bool readPlayback(const Store &);
@@ -898,8 +901,10 @@ private:
     std::int32_t storedLaunchBlockFrames_ = 0;
     std::vector<rows::TempoEvent> performedTempo_; // owner-only performance history
     std::vector<rows::TimeSignature> performedSignatures_;
+    bool sceneTempoActive_ = false;
     std::shared_ptr<const PreparedSceneLaunch> preparedScene_;
     std::uint64_t preparedSceneToken_ = 0;
+    std::uint64_t retireSceneClockAfterToken_ = 0;
     struct SceneTempoBanks {
         // Phase-continuous scenes retain a prepared outgoing bank. For
         // ordinary resident audio, retain the authored sequence of clocks.
@@ -916,6 +921,7 @@ private:
         std::optional<SceneTempoBanks> banks;
         std::optional<double> externalBpm;
         std::optional<std::int64_t> authoredResume;
+        bool sceneTempo = false;
     };
     std::optional<SceneClockRollback> sceneClockRollback_;
     std::optional<std::int64_t> authoredResumeAt_; // future authored map resumes here
