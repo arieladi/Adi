@@ -85,7 +85,7 @@ struct Render {
     }
 };
 
-enum class ClockExit { Arrangement, Tempo, Meter, Stop, Freeze, External, Seek, Loop, Click, Ramp };
+enum class ClockExit { Arrangement, Tempo, Meter, Stop, Freeze, External, Seek, Handover, Loop, Click, Ramp };
 void exercise(ClockExit action) {
     test::TempDirectory folder{"scene_clock", "project"};
     StoreError error{};
@@ -191,7 +191,7 @@ void exercise(ClockExit action) {
         require(session.submitLaunchGesture(std::array{global}), "return during external sync");
         checkClock(111., 4, "SC-727: dropping the scene meter preserves an independent external tempo");
     } else if (action == ClockExit::Arrangement || action == ClockExit::Seek ||
-               action == ClockExit::Loop || action == ClockExit::Click || ramp) {
+               action == ClockExit::Handover || action == ClockExit::Loop || action == ClockExit::Click || ramp) {
         LaunchRequest stale;
         stale.kind = LaunchRequestKind::BackToArrangement;
         stale.incarnation = incarnation + 1;
@@ -249,15 +249,29 @@ void exercise(ClockExit action) {
             require(onsets > 0, "SC-2046: next authored beat has a click");
         }
         checkClock(120., 4, "SC-727: global Back to Arrangement restores authored tempo and meter");
-        if (action == ClockExit::Seek || action == ClockExit::Loop) {
+        if (action == ClockExit::Seek || action == ClockExit::Handover || action == ClockExit::Loop) {
             const auto target = session.beginRender().sampleAtTick(6 * quarter);
-            if (action == ClockExit::Seek) session.transport().locate(target);
+            if (action != ClockExit::Loop) session.transport().locate(target);
             else session.transport().editLoop(target, session.transport().position() + 100, true);
             float* out[]{render.left.data(), render.right.data()};
             session.process(AudioIo{out, nullptr, 2, 0, blockSize, render.stream});
             const auto located = currentBeat();
+            const auto nextTarget = session.beginRender().sampleAtTick(7 * quarter);
             (void)session.tick(6000);
-            sameBeat(located, "SC-2046: retiring a hand-back after a seek or loop keeps the located beat");
+            if (action == ClockExit::Handover) {
+                // The owner primed the replacement at the first seek. The driver
+                // still hears the performed map when a second Locate arrives.
+                const auto* published = session.graph().currentTransportState();
+                require(published && published != session.graph().adoptedTransportState() &&
+                        nextTarget != 7 * 24000, "SC-2046: authored graph awaits adoption on a different clock");
+                session.transport().locate(nextTarget);
+                sameBeat(7 * quarter, "SC-2046: handover uses the latest seek on the last heard clock");
+                require(session.graph().adoptedTransportState() == published &&
+                        std::abs(session.transport().position() - 7 * 24000) <= 1,
+                        "SC-2046: the driver adopts the authored graph and projects the new position once");
+            } else {
+                sameBeat(located, "SC-2046: retiring a hand-back after a seek or loop keeps the located beat");
+            }
             const auto earlier = session.beginRender().bpmAtTick(6 * quarter);
             require(earlier == 120., "SC-2046: seek or loop retires the elapsed performed map");
         }
@@ -1179,7 +1193,7 @@ int main() {
     };
     run("exercise", [] {
         for (const auto action : {ClockExit::Arrangement, ClockExit::Tempo, ClockExit::Meter, ClockExit::Stop, ClockExit::Freeze, ClockExit::External,
-                                  ClockExit::Seek, ClockExit::Loop, ClockExit::Click, ClockExit::Ramp})
+                                  ClockExit::Seek, ClockExit::Handover, ClockExit::Loop, ClockExit::Click, ClockExit::Ramp})
             exercise(action);
     });
     run("backToArrangementCancelsPendingClock", backToArrangementCancelsPendingClock);
