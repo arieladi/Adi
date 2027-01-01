@@ -14,7 +14,7 @@ void flush(double &v) noexcept {
 }
 } // namespace
 void AutoFilterPath::prepare(double rate) {
-    rate_ = std::isfinite(rate) ? std::clamp(rate, 8000., 384000.) : 48000.;
+    rate_ = std::isfinite(rate) ? std::clamp(rate, 8000., 768000.) : 48000.;
     p_ = target_;
     smooth_ = std::exp(-1. / (.005 * rate_));
     beats_ = 0;

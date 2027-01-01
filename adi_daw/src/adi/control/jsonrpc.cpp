@@ -21,7 +21,11 @@ Incoming invalid(int code, std::string message, Json id = nullptr) {
     return m;
 }
 
-bool validId(const Json& id) { return id.is_string() || id.is_number(); }
+constexpr std::size_t kMaxIdBytes = 256;
+
+bool validId(const Json& id) {
+    return (id.is_string() && id.get_ref<const std::string&>().size() <= kMaxIdBytes) || id.is_number();
+}
 
 }  // namespace
 
@@ -60,7 +64,7 @@ Incoming parseMessage(std::string_view line, const WireLimits& limits) {
     const bool hasId = idIt != j.end();
     if (hasId) {
         if (!validId(*idIt))
-            return invalid(errc::InvalidRequest, "an id is a string or a number, never null");
+            return invalid(errc::InvalidRequest, "an id is a string of at most 256 bytes or a number, never null");
         id = *idIt;
     }
 

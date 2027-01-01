@@ -8,9 +8,12 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <system_error>
+#include <thread>
 #include <utility>
+#include <vector>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -18,7 +21,6 @@
 #endif
 #include <windows.h>
 #include <aclapi.h>
-#include <vector>
 #else
 #include <cerrno>
 #include <cstdio>
@@ -535,8 +537,38 @@ bool writeConsentFile(const fs::path& file, std::string_view contents) {
 bool withConsentFileLock(const fs::path& file, const std::function<void()>& action) {
     if (audio::onAudioThread || !action) return false;
     try {
-        const auto lock = lockPrivateFile(file, true);
+        if (!usablePath(file)) return false;
+        std::error_code ec;
+        fs::path key = fs::weakly_canonical(file, ec);
+        if (ec || key.empty()) key = file.lexically_normal();
+
+        thread_local std::vector<fs::path> heldLocks;
+        if (std::find(heldLocks.begin(), heldLocks.end(), key) != heldLocks.end()) return false;
+
+        constexpr auto kLockTimeout = std::chrono::milliseconds{2000};
+#if defined(_WIN32)
+        const auto lock = waitForPrivateFileLock(file, true, kLockTimeout);
+#else
+        PrivateFileLockAttempt lock;
+        const auto until = std::chrono::steady_clock::now() + kLockTimeout;
+        for (;;) {
+            lock = lockPrivateFile(file, true);
+            if (lock.lock || !lock.busy || std::chrono::steady_clock::now() >= until) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds{2});
+        }
+#endif
         if (!lock.lock) return false;
+
+        struct HoldGuard {
+            std::vector<fs::path>& list;
+            HoldGuard(std::vector<fs::path>& held, fs::path path) : list(held) {
+                list.push_back(std::move(path));
+            }
+            HoldGuard(const HoldGuard&) = delete;
+            HoldGuard& operator=(const HoldGuard&) = delete;
+            ~HoldGuard() { list.pop_back(); }
+        } guard(heldLocks, std::move(key));
+
         action();
         return true;
     } catch (...) {

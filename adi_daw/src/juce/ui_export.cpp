@@ -7,6 +7,7 @@
 #include "ui_controlbar.hpp"
 #include "ui_look.hpp"
 #include "ui_value_entry.hpp"
+#include "ui_place.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -1371,6 +1372,7 @@ void AudioExportWindow::fitToArea(juce::Rectangle<int> usableArea, juce::Compone
 }
 void AudioExportWindow::parentSizeChanged() {
     DialogWindow::parentSizeChanged();
+    keepReachable(*this, false);
     if (!native_)
         return;
     const auto &displays = juce::Desktop::getInstance().getDisplays();

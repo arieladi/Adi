@@ -11,6 +11,7 @@
 
 #include "adi/store.hpp"
 #include "adi/auto_filter_scale.hpp"
+#include "adi/cue_settings.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
 
@@ -119,6 +120,7 @@ bool applyOne(OpContext& ctx, const ChainOp& recorded, bool asInverse, std::stri
     replayContext.replay = OpReplayMetadata{recorded.opType, recorded.inverse,
                                            recorded.hasInverse, asInverse};
     if (!filter_scale::apply(*target, replayContext, *payload, err)) return false;
+    reconcileCueTargets(ctx.db, targetName);
     return applied == nullptr || applied->append(ctx.store, opType, targetName, *payload,
         recorded.seq, recorded.txnId, asInverse, err);
 }
@@ -429,8 +431,9 @@ History::Result History::undoStep(StoredRestore access, std::optional<std::int64
                 return r;
             }
         }
+        const auto tip = transientTxn ? std::nullopt : tipOf(db, here);
         const auto pending = history_detail::capturePendingRedoTip(
-            store_, !transientTxn && here && !childOf(db, here) ? here : std::nullopt);
+            store_, tip, tip && tip == here);
         detail::AppliedBatchBuilder applied(store_, r.sessionReloadRequired ? AppliedBatchKind::ReplayBaseReset
                                                                             : AppliedBatchKind::Undo, here);
 
@@ -685,7 +688,8 @@ History::Result History::moveTo(std::optional<std::int64_t> target, std::int64_t
         const auto targetTip =
             (tip && history_detail::isAncestorOf(db, target, tip)) ? tip : tipOf(db, target);
         auto pending = history_detail::capturePendingRedoTip(
-            store_, here == tip && tip == targetTip ? here : std::nullopt);
+            store_, targetTip && target != targetTip ? targetTip : std::nullopt,
+            here == targetTip);
         // A named snapshot keeps a stored root addressable through compaction.
         // An unheld childless root still needs a branch when its head moves.
         if (tip && tip != targetTip &&
@@ -698,12 +702,24 @@ History::Result History::moveTo(std::optional<std::int64_t> target, std::int64_t
             throw std::runtime_error("could not move the undo head");
         if (target && target == targetTip)
             history_detail::finishPendingRedoTip(db, *target);
+        bool upgradedCheckpoint = false;
         if (history_detail::upgradeBuiltinRangesForCheckpoint(store_, true)) {
+            if (!reset && access != StoredRestore::SessionReloadPrepared) {
+                r.sessionReloadRequired = true;
+                r.error = "stored history point requires a prepared document reload";
+                r.opsApplied = 0;
+                return r;
+            }
+            r.sessionReloadRequired = true;
+            upgradedCheckpoint = true;
             target = head();
             pending.reset();
         }
         freeze::validate(store_);
-        auto delivery = finishApplied(applied, store_, target);
+        std::optional<detail::AppliedBatchBuilder> upgradedApplied;
+        if (upgradedCheckpoint && !reset)
+            upgradedApplied.emplace(store_, AppliedBatchKind::ReplayBaseReset, here);
+        auto delivery = finishApplied(upgradedApplied ? *upgradedApplied : applied, store_, target);
         history_detail::recordPendingRedoTip(db, pending);
         txn.commit();
         freeze::remember(store_);
@@ -764,7 +780,8 @@ History::Result History::switchToBranch(std::int64_t branchId, StoredRestore acc
         const auto targetTip =
             (tip && history_detail::isAncestorOf(db, target, tip)) ? tip : tipOf(db, target);
         auto pending = history_detail::capturePendingRedoTip(
-            store_, here == tip && tip == targetTip ? here : std::nullopt);
+            store_, targetTip && target != targetTip ? targetTip : std::nullopt,
+            here == targetTip);
         if (tip && tip != here && tip != targetTip) {
             using namespace std::chrono;
             const auto nowUtc = duration_cast<microseconds>(system_clock::now().time_since_epoch());
@@ -785,13 +802,25 @@ History::Result History::switchToBranch(std::int64_t branchId, StoredRestore acc
         up.exec();
         if (target && target == targetTip)
             history_detail::finishPendingRedoTip(db, *target);
+        bool upgradedCheckpoint = false;
         if (history_detail::upgradeBuiltinRangesForCheckpoint(store_, true)) {
+            if (!reset && access != StoredRestore::SessionReloadPrepared) {
+                r.sessionReloadRequired = true;
+                r.error = "stored history point requires a prepared document reload";
+                r.opsApplied = 0;
+                return r;
+            }
+            r.sessionReloadRequired = true;
+            upgradedCheckpoint = true;
             target = head();
             pending.reset();
         }
         history_detail::syncCurrentRoot(store_);
         freeze::validate(store_);
-        auto delivery = finishApplied(applied, store_, target);
+        std::optional<detail::AppliedBatchBuilder> upgradedApplied;
+        if (upgradedCheckpoint && !reset)
+            upgradedApplied.emplace(store_, AppliedBatchKind::ReplayBaseReset, here);
+        auto delivery = finishApplied(upgradedApplied ? *upgradedApplied : applied, store_, target);
         history_detail::recordPendingRedoTip(db, pending);
         txn.commit();
         freeze::remember(store_);
@@ -1052,7 +1081,8 @@ History::Result History::revertToSnapshot(std::int64_t snapshotId, std::int64_t 
         const auto targetTip =
             (tip && history_detail::isAncestorOf(db, target, tip)) ? tip : tipOf(db, target);
         auto pending = history_detail::capturePendingRedoTip(
-            store_, here == tip && tip == targetTip ? here : std::nullopt);
+            store_, targetTip && target != targetTip ? targetTip : std::nullopt,
+            here == targetTip);
         if (tip && tip != targetTip)
             keepBranchTip(store_, here, *tip, "before revert to '" + name + "'", nowUtc);
 
@@ -1070,12 +1100,24 @@ History::Result History::revertToSnapshot(std::int64_t snapshotId, std::int64_t 
         if (hasEditorState) plugin_editor_save::activateSnapshot(db, snapshotId);
         if (target && target == targetTip)
             history_detail::finishPendingRedoTip(db, *target);
+        bool upgradedCheckpoint = false;
         if (history_detail::upgradeBuiltinRangesForCheckpoint(store_, true)) {
+            if (!reset && access != StoredRestore::SessionReloadPrepared) {
+                r.sessionReloadRequired = true;
+                r.error = "stored history point requires a prepared document reload";
+                r.opsApplied = 0;
+                return r;
+            }
+            r.sessionReloadRequired = true;
+            upgradedCheckpoint = true;
             target = head();
             pending.reset();
         }
         freeze::validate(store_);
-        auto delivery = finishApplied(applied, store_, target);
+        std::optional<detail::AppliedBatchBuilder> upgradedApplied;
+        if (upgradedCheckpoint && !reset)
+            upgradedApplied.emplace(store_, AppliedBatchKind::ReplayBaseReset, here);
+        auto delivery = finishApplied(upgradedApplied ? *upgradedApplied : applied, store_, target);
         history_detail::recordPendingRedoTip(db, pending);
         txn.commit();
         freeze::remember(store_);

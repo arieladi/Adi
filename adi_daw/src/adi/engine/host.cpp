@@ -326,7 +326,9 @@ std::uint64_t GraphHost::RenderBlock::generation() const noexcept {
     return valid() ? snapshot_->seq : 0;
 }
 std::int32_t GraphHost::RenderBlock::latencySamples() const noexcept {
-    return valid() ? snapshot_->graph().graph().latencySamples() : 0;
+    if (!valid()) return 0;
+    const auto& graph = snapshot_->graph().graph();
+    return graph.delayCompensation() ? graph.latencySamples() : 0;
 }
 const GraphTransportState* GraphHost::RenderBlock::transportState() const noexcept {
     return valid() ? snapshot_->transportState() : nullptr;
@@ -407,7 +409,9 @@ bool GraphHost::copyRenderedMain(const AudioIo& io) const noexcept {
 
 std::int32_t GraphHost::renderedLatency() const noexcept {
     const auto* adopted = lastSnap_.load(std::memory_order_relaxed);
-    return adopted ? adopted->graph().graph().latencySamples() : 0;
+    if (!adopted) return 0;
+    const auto& graph = adopted->graph().graph();
+    return graph.delayCompensation() ? graph.latencySamples() : 0;
 }
 
 }  // namespace adi::engine

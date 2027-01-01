@@ -2278,6 +2278,77 @@ void testALoopsWriterIsNeverCompensated() {
     eqi(static_cast<long long>(left.ringless), 0, "and the writer's is not found wanting a ring");
 }
 
+constexpr std::int32_t maxDelaySamples = 4'800'000;  // 100 seconds at 48 kHz
+
+void testExtremeSidechainLatency() {
+    section("a sidechain cannot wrap the sample delay when the key reports an extreme advance");
+    SaysLatency key((std::numeric_limits<std::int32_t>::min)());
+    SumNode direct, mix;
+    Graph g;
+    const auto nk = g.addNode(key);
+    const auto nd = g.addNode(direct);
+    const auto nm = g.addNode(mix);
+    g.connect(nd, nm);
+    g.connect(nk, nm, Bus::Sidechain);
+    g.setOutput(nm);
+    g.prepare(48000., 256);
+    check(g.ok(), "prepare with an extreme negative sidechain report");
+    eqi(g.compensationFor(nk, nm, Bus::Sidechain), maxDelaySamples,
+        "the early key receives a bounded nonnegative delay");
+    eqi(g.compensationFor(nd, nm), 0, "the direct path remains unchanged");
+}
+
+void testExtremePluginLatencyDoesNotOverflowOrCrash() {
+    section("extreme plug-in latency stays bounded without int32 overflow or bad_alloc");
+
+    RampNode src;
+    SaysLatency pluginA(64), pluginB(0);
+    SumNode direct, mix;
+    Graph g;
+    const NodeId ns = g.addNode(src);
+    const NodeId na = g.addNode(pluginA);
+    const NodeId nb = g.addNode(pluginB);
+    const NodeId nd = g.addNode(direct);
+    const NodeId nm = g.addNode(mix);
+    g.connect(ns, na);
+    g.connect(na, nb);
+    g.connect(nb, nm);
+    g.connect(ns, nd);
+    g.connect(nd, nm);
+    g.setOutput(nm);
+    g.setLatencyHeadroom(4096);
+    g.prepare(48000.0, 256);
+    check(g.ok(), "initial extreme-latency graph prepares");
+
+    // Escalating a live edge to INT32_MAX previously overflowed want + headroom
+    // into a negative capacity and threw std::length_error / std::bad_alloc.
+    pluginA.set((std::numeric_limits<std::int32_t>::max)());
+    check(!g.retapLatency(), "extreme latency exceeds initial headroom");
+    Graph::Unresolved left;
+    const std::size_t grown = g.escalateLatency(&left);
+    check(grown == 1 && left.ringless == 0, "escalation grows cleanly within the cap");
+    check(g.edgeLine(nd, nm, Bus::Main) != nullptr && g.edgeLine(nd, nm, Bus::Main)->limit() == maxDelaySamples,
+          "escalated ring limit clamps to kMaxCompensationSamples");
+    check(g.compensationBytes() <= static_cast<std::size_t>(2) *
+              static_cast<std::size_t>(maxDelaySamples + 1) * sizeof(float) * 4,
+          "escalated ring memory stays bounded");
+
+    // Initial prepare with two INT32_MAX plugins in series must also stay bounded.
+    pluginB.set((std::numeric_limits<std::int32_t>::max)());
+    Graph g2;
+    const NodeId s2 = g2.addNode(src), a2 = g2.addNode(pluginA), b2 = g2.addNode(pluginB);
+    const NodeId d2 = g2.addNode(direct), m2 = g2.addNode(mix);
+    g2.connect(s2, a2); g2.connect(a2, b2); g2.connect(b2, m2);
+    g2.connect(s2, d2); g2.connect(d2, m2);
+    g2.setOutput(m2);
+    g2.setLatencyHeadroom(4096);
+    g2.prepare(48000.0, 256);
+    check(g2.ok(), "prepare survives two INT32_MAX plugins in series");
+    check(g2.latencySamples() == maxDelaySamples &&
+          g2.compensationFor(d2, m2) == maxDelaySamples,
+          "arrivals and edge delays clamp cleanly to kMaxCompensationSamples");
+}
+
 }  // namespace
 
 int main() {
@@ -2326,6 +2397,8 @@ int main() {
     testAHandoverCarriesOnlyWhatTheOldRingHolds();
     testAGlideAskedForWhileItsConsumerSleepsSparesTheOnset();
     testAGlideUpWhileAMixDrainsPlaysWhatIsStillDue();
+    testExtremeSidechainLatency();
+    testExtremePluginLatencyDoesNotOverflowOrCrash();
     std::printf("\n%s -- %d checks, %d failure(s)\n",
                 g_failures ? "FAILED" : "PASS", g_checks, g_failures);
     return g_failures ? 1 : 0;

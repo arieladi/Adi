@@ -181,7 +181,7 @@ bool CueMonitor::publish(const CueSettings& settings,double rate,int maxFrames,i
         for(auto id:impl_->present){auto& feed=*impl_->feeds.at(id);scene->voices.push_back({&feed.aligned,&feed.cueMix,impl_->selected.contains(id)});}
         if(impl_->present.contains(settings.referenceTrack)) {
             auto& feed=*impl_->feeds.at(settings.referenceTrack);scene->reference=&feed.aligned;
-            if(prepared)if(const auto* line=prepared->edgeLine(prepared->find(feed.gain),prepared->find(feed.aligned),Bus::Main))scene->referenceWarmup=line->delay();
+            if(prepared)if(const auto* line=prepared->edgeLine(prepared->find(feed.gain),prepared->find(feed.aligned),Bus::Main))scene->referenceWarmup=line->target();
         }
     }
     impl_->scenes.publish(std::move(scene));collect();return true;

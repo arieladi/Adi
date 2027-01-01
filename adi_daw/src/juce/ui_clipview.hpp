@@ -231,6 +231,7 @@ class NoteEditor final : public juce::Component {
     // the insert marker is cut there; with notes selected, each is cut at the grid lines crossing it.
     // Join (Ctrl/Cmd+J): the selected notes of each key become one. One undo step each.
     bool quantize();
+    bool quantize(QuantizeSettings);
     bool splitOrChop();
     bool join();
     // Fit to Time Range (manual 10.5.5; Ctrl/Cmd+Alt+J): the selected notes begin and end with the
@@ -370,6 +371,9 @@ class NoteEditor final : public juce::Component {
     bool pianoPreviewHeld_ = false;
     void audition(std::int64_t track, int key, int velocity = 100, bool held = false);
     bool copyOrCutSelected(bool cut);
+    bool deleteSelectedNotes();
+    bool deactivateSelectedNotes();
+    void selectAllNotes();
     void auditionSelected();
     friend class ClipViewPanel;
     void releasePianoPreview();
@@ -717,7 +721,7 @@ class ClipViewPanel final : public juce::Component,
     bool chooseQuantize(int item);
     std::int64_t quantizeGrid(bool arrangementGrid = false) const noexcept;
     QuantizeSettings quantizeSettings() const noexcept;
-    bool showQuantizeSettings(std::function<bool()> apply = {});
+    bool showQuantizeSettings(std::function<bool(QuantizeSettings)> apply = {});
     std::function<void(std::unique_ptr<juce::Component>)> onQuantizeSettings;
     juce::Rectangle<int> quantizeChooserBox() const noexcept;
     juce::Rectangle<int> quantizeStartBox() const noexcept;

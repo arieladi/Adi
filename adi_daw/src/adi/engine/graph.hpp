@@ -469,6 +469,12 @@ public:
     /// `getPluginDescription()` builds a description full of `String`s --
     /// answers once at construction and returns the cached value here.
     [[nodiscard]] virtual EventFlow eventFlow() const noexcept { return EventFlow::Through; }
+    /// Whether a note-producing node resets its own sounding notes on transport
+    /// stop or discontinuity (as MIDI effects do). Pass-through gates leave
+    /// live keyboard notes and loop-spanning clip notes alive.
+    [[nodiscard]] virtual bool resetsNotesOnTransportDiscontinuity() const noexcept {
+        return true;
+    }
 
     [[nodiscard]] virtual const char* name() const noexcept { return "node"; }
 
@@ -732,7 +738,7 @@ public:
     /// Active target. A standalone glide/offer publishes it immediately;
     /// graph-managed requests become active with a complete physical PDC plan.
     [[nodiscard]] std::int32_t target() const noexcept {
-        return target_.load(std::memory_order_relaxed);
+        return target_.load(std::memory_order_acquire);
     }
 
     // --- growing the ring itself (ADR-0085) --------------------------------
@@ -1046,6 +1052,11 @@ class RenderWorkers;
 class Graph final : public BlockProcessor {
     friend struct GraphPdcTestAccess;
 public:
+    /// Upper bound on compensated delay per node/edge (~100 s at 48 kHz).
+    /// Prevents signed 32-bit overflow and multi-gigabyte allocations from a
+    /// plug-in reporting extreme or garbage latency.
+    static constexpr std::int32_t kMaxCompensationSamples = 4'800'000;
+
     Graph();
     ~Graph() override;
 
@@ -1181,6 +1192,10 @@ public:
     void addHardwareOutput(NodeId, int packed, bool mono, const AudioIo&) const noexcept;
     /// Cached arrival + node latency, at the same output point. No device call.
     [[nodiscard]] std::optional<std::int64_t> outputLatencyOf(NodeId) const noexcept;
+    /// Offline render output latency: arrival + own latency with PDC on,
+    /// or earliest non-loop main-input arrival + own latency with PDC off.
+    /// Reads one coherent applied PDC generation; incomplete publications return empty.
+    [[nodiscard]] std::optional<std::int64_t> offlineOutputLatencyOf(NodeId) const noexcept;
     /// Difference between two output points in one applied PDC generation.
     /// An incomplete retap publication gives no reading for this query.
     /// When supplied, `last` bounds the range of nodes whose declarations
@@ -1241,6 +1256,10 @@ public:
     /// publishing it (ADR-0019). No partial metadata or target change is exposed:
     /// the previous complete plan remains active until the new one is ready.
     bool retapLatency() noexcept;
+    /// Even for a complete physical PDC plan, odd during adoption.
+    [[nodiscard]] std::uint64_t appliedLatencySequence() const noexcept {
+        return appliedLatencySequence_.load(std::memory_order_acquire);
+    }
     /// Audio owner: admit one coherent metadata/delay plan at the physical
     /// callback boundary. Repeated logical slices with this ID retain that plan.
     /// Prepared storage only, bounded reads, no locks/allocation/refcounting.
@@ -1570,10 +1589,12 @@ private:
     std::vector<std::atomic<std::int32_t>> slotLatency_;
     /// Each slot's applied arrival, likewise.
     std::vector<std::atomic<std::int32_t>> slotArrival_;
+    /// Earliest non-loop main-input path arrival for uncompensated offline taps, likewise.
+    std::vector<std::atomic<std::int32_t>> slotMinArrival_;
     std::vector<std::atomic<bool>> slotLatencyKnown_;
     std::atomic<std::uint64_t> appliedLatencySequence_{0};
     // One owner writer publishes atomic scalar cells under an even/odd sequence.
-    // Layout: node latencies, arrivals, every main/side/dry target, declaration flags, graph latency.
+    // Layout: node latencies, arrivals, every main/side/dry target, declaration flags, min arrivals, graph latency.
     std::vector<std::atomic<std::int32_t>> pdcPending_;
     std::vector<std::int32_t> pdcOwner_,pdcCandidate_,pdcScratch_,pdcActiveLatency_,pdcActiveArrival_;
     std::vector<DelayLine*> pdcLines_;

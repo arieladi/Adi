@@ -125,6 +125,7 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
         ControllerCc source;
         AutomationTarget target;
         std::vector<int> values;
+        std::int64_t bindTxn = 0;
     };
     static constexpr std::size_t learnMessages = 8;
     AdiRootComponent &root;
@@ -239,8 +240,10 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
             const auto bound = std::ranges::find(bindings, id, &ControllerBinding::id);
             if (bound != bindings.end())
                 rows.selectRow(static_cast<int>(bound - bindings.begin()));
-            if (!source.note && target.stepCount != 2)
-                learning = Learning{id, source, target, {raw}};
+            if (!source.note && target.stepCount != 2) {
+                const auto step = root.submitter_.nextUndo();
+                learning = Learning{id, source, target, {raw}, step ? step->txnId : 0};
+            }
         }
         repaint();
     }
@@ -248,6 +251,7 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
     // The same Learn step: the mode is judged again from every message heard so far.
     void relearn(int raw, const ControllerPolicy &policy) {
         learning->values.push_back(raw);
+        const auto bindTxn = learning->bindTxn;
         const auto stored = std::ranges::find(bindings, learning->binding, &ControllerBinding::id);
         std::string error;
         auto op = stored == bindings.end()
@@ -259,9 +263,38 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
         if (!op || op->payload["binding"]["mode"] == stored->binding.at("mode"))
             return;
         const auto id = stored->id;
+        auto keep = learning;
+        // Replace the initial provisional Absolute Learn step so one Undo removes the Learn.
+        // If recording holds Undo history, commit the refined mode directly rather than dropping it.
+        const auto step = root.submitter_.nextUndo();
+        bool replacedProvisional = false;
+        // Keep Redo for a failed replacement. Check the transaction again after plug-in editors settle,
+        // without routing a user Undo through a live MIDI tool preview.
+        if (step && bindTxn && step->txnId == bindTxn && root.isEnabled() && !root.editHeld() &&
+            !root.recordingHoldsHistory() && root.submitter_.undo(bindTxn).ok) {
+            loaded.reset();
+            refresh();
+            const auto provisional = root.submitter_.nextRedo();
+            if (!provisional || provisional->txnId != bindTxn)
+                return;
+            replacedProvisional = true;
+        }
         if (commit(std::move(*op), head)) {
             moves.erase(id);
             triggerHigh.erase(id);
+            if (keep) {
+                if (replacedProvisional) {
+                    const auto replaced = root.submitter_.nextUndo();
+                    keep->bindTxn = replaced ? replaced->txnId : 0;
+                } else {
+                    keep->bindTxn = 0;
+                }
+                learning = std::move(keep);
+            }
+        } else if (replacedProvisional) {
+            if (const auto redo = root.submitter_.nextRedo(); redo && redo->txnId == bindTxn)
+                // Keep the original assignment if the replacement could not be saved.
+                (void)root.submitter_.redo();
         }
         repaint();
     }
@@ -338,7 +371,10 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
         }
         if (entry->continuous) {
             const auto range = automationRange(target);
-            const double before = std::clamp(root.bpm(), kMinTempo, kMaxTempo);
+            const auto live = root.current();
+            const double currentBpm =
+                live && live->tempo ? live->tempo->bpmAt(root.timelineTick()) : root.bpm();
+            const double before = std::clamp(currentBpm, kMinTempo, kMaxTempo);
             const auto value = moves[binding.id].update(
                 raw, mode, takeover, rmin, rmax, automationLevel(range, before), 0, false,
                 juce::ModifierKeys::getCurrentModifiers().isShiftDown());
@@ -810,9 +846,15 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
         }
         return false;
     }
-    void receive(const ControllerCc &source, int value, double timeMs) {
+    void receive(const ControllerCc &source, int value, double timeMs, const std::string &legacyPort = {}) {
         const auto policy = policyFor(root.commandSettings());
         refresh();
+        const bool hasLegacy = !legacyPort.empty() && legacyPort != source.port;
+        const ControllerCc legacySource{legacyPort, source.channel, source.number, source.note};
+        // A Focus Dial reservation always wins, including one saved under the
+        // legacy raw port id, during both MIDI Learn and normal dispatch.
+        if (hasLegacy && policy.focusDial && *policy.focusDial == legacySource)
+            return;
         if (isVisible()) {
             if (!armed && learning && learning->source == source)
                 relearn(value, policy);
@@ -822,8 +864,11 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
         }
         // A Focus Dial reservation always wins, including a conflicting
         // binding imported from another computer. No double dispatch.
-        (void)dispatchController(source, value, policy, bindings, {},
-                                 [this](const ControllerBinding &item, int raw) { move(item, raw); });
+        const auto dispatched = dispatchController(source, value, policy, bindings, {},
+                                                   [this](const ControllerBinding &item, int raw) { move(item, raw); });
+        if (dispatched != ControllerDispatch::FocusDial && hasLegacy)
+            (void)dispatchController(legacySource, value, policy, bindings, {},
+                                     [this](const ControllerBinding &item, int raw) { move(item, raw); });
     }
 };
 
@@ -837,13 +882,14 @@ bool AdiRootComponent::armMidiMap(const AutomationTarget &target) {
     if (!midiMap_) midiMap_ = std::make_shared<MidiMapPanel>(*this);
     return midiMap_->arm(target);
 }
-void AdiRootComponent::remoteMidi(const std::string &port, int channel, int number, int value, bool note, double timeMs) {
+void AdiRootComponent::remoteMidi(const std::string &port, int channel, int number, int value, bool note, double timeMs,
+                                  const std::string &legacyPort) {
     if (!isEnabled() || port.empty() || channel < 1 || channel > 16 || number < 0 || number > 127 ||
         value < 0 || value > 127 || (note && value == 0) || !std::isfinite(timeMs))
         return;
     try {
         if (!midiMap_) midiMap_ = std::make_shared<MidiMapPanel>(*this);
-        midiMap_->receive({port, channel, number, note}, value, timeMs);
+        midiMap_->receive({port, channel, number, note}, value, timeMs, legacyPort);
     } catch (const std::exception &error) {
         say(error.what());
     }

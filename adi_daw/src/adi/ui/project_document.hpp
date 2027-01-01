@@ -117,6 +117,9 @@ class ProjectDocument final : public engine::BlockProcessor {
     // document updates the daily version after committed history changes.
     using DailyHistoryClock = std::function<std::pair<std::int64_t, int>()>;
     void setDailyHistoryClock(DailyHistoryClock clock) { dailyHistoryClock_ = std::move(clock); }
+    // A reopened recovery source may still anchor a take on an unavailable drive.
+    [[nodiscard]] bool mayDiscardUntitled() const { return createdNew_ && pendingParameterGestures().empty(); }
+    [[nodiscard]] bool canRetireUntitled() const noexcept;
     // A replacement document on the same file still owns its open journal.
     [[nodiscard]] bool reopeningSameFile(const ProjectDocument &next) const noexcept {
         std::error_code error;
@@ -184,6 +187,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     // Save, Export and Quit keep stored state for an unreadable plug-in and
     // mark it stale. A hard storage failure is reported separately in error().
     bool capturePluginState(std::optional<std::int64_t> deviceId = {});
+    bool keepUnnamedInPlace();
     bool beginPluginEditorState(std::int64_t deviceId);
     bool endPluginEditorState(std::int64_t deviceId);
     void abandonPluginEditorState(std::int64_t deviceId) noexcept;
@@ -200,8 +204,16 @@ class ProjectDocument final : public engine::BlockProcessor {
     bool exporting() const noexcept { return store_->exportInProgress(); }
     // Structural edits require the device's live state before they proceed.
     bool requirePluginState();
-    bool requireTrackPluginState(std::span<const std::int64_t> tracks);
+    bool requireTrackPluginState(std::span<const std::int64_t> tracks, bool includeDescendants = true);
     bool synchronise();
+    // Continue the outgoing window's Undo history only when reopening the same song.
+    bool adoptWindowHistory(const ProjectDocument &outgoing);
+    // True when opening `target` would reopen `current` with no state change:
+    // read-only songs (which may now open writable) and songs with held-off
+    // plug-ins (which may reopen to reload plug-ins) are allowed to reopen.
+    [[nodiscard]] static bool isAlreadyOpen(const std::filesystem::path &current, bool readOnly,
+                                            bool pluginsHeldOff, const std::filesystem::path &target,
+                                            bool create);
     // SC-318: a plug-in scan has ended; every placeholder whose plug-in now loads wakes in its place.
     // Returns how many woke (the view then re-reads the session).
     std::size_t wakeMissingPlugins();
@@ -314,10 +326,12 @@ class ProjectDocument final : public engine::BlockProcessor {
     bool startRecording(std::int64_t insertTick, std::int32_t inputs, bool playing,
                         std::int64_t deviceLatencySamples = 0, const std::string &recordFolder = {},
                         audio::WavFormat format = audio::WavFormat::Float32, bool overdub = false,
-                        bool edgeFades = false);
+                        bool edgeFades = false, std::optional<media::FileIdentity> untitledSource = {});
     // The application owns launch discovery. Headless and transient document
     // hosts do not create entries in the application's recording registry.
     void enableRecordingRecovery() noexcept { recordingRecoveryEnabled_ = true; }
+    [[nodiscard]] std::optional<media::FileIdentity> untitledAtOpen(
+        bool create, const engine::recording_recovery::LaunchTake *startupTake) const;
     bool startTakeRecovery(const engine::recording_recovery::LaunchTake &);
     // The application replaces these routes when the device or its channel config changes.
     // An empty list means the device has no enabled inputs. The view lasts until the next set.
@@ -342,8 +356,6 @@ class ProjectDocument final : public engine::BlockProcessor {
     int phaseNudge() const noexcept { return phaseNudgeDirection_; }
     bool capturingAudioTake() const noexcept { return recording_ && recordingAudio_; }
     bool landingTake() const noexcept { return landing_; }
-    // SC-684: the engine keeps the frozen tracks it plays until Stop.
-    bool playbackHoldsFreeze() const noexcept;
     std::span<const LiveMidiTake> liveMidiTakes() const noexcept;
     // What the last take did, once: the clips it added (one undo step for all of them), or nothing and
     // the reason in `error()`. Empty until a take lands.
@@ -377,6 +389,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     bool endMixerDrag(std::optional<std::int64_t> binding = std::nullopt);
     void cancelMixerDrag(std::optional<std::int64_t> binding = std::nullopt);
     bool mixerDragging() const noexcept { return !mixerDrags_.empty(); }
+    // SC-684: the engine keeps the frozen tracks it plays until Stop.
+    bool playbackHoldsFreeze() const noexcept;
     // Auto Gain Stage (ADR-0195 d4): one offline command, one undo step.
     bool autoGainStage(bool lufs);
     // One track render at a time. The window thread owns plug-in life cycles
@@ -783,7 +797,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     void pollRecording(bool deviceStopped);
     void landTake();
     TakeLanded commitMidiTake(MidiRecording &, const std::string &audioProblem, const std::string &audioLocation,
-                              std::string *midiRefusal = nullptr);
+                              std::string *midiRefusal = nullptr, bool retainAudioRecovery = false);
     // SC-679: the audio of a mixed take cannot be added; the MIDI still is, and the message says why and
     // where the audio stayed. A plain take with no notes adds an empty MIDI clip, as a take whose audio is
     // added does. Keep both reasons if MIDI also fails. An empty loop has only the audio refusal.
@@ -797,7 +811,9 @@ class ProjectDocument final : public engine::BlockProcessor {
     bool recording_ = false, landing_ = false;
     bool recordEdgeFades_ = false; // the take's Create Fades on Clip Edges, as Record started
     bool recordingRecoveryEnabled_ = false;
+    bool createdNew_ = false;
     std::unique_ptr<RecoveryWork> recoveryWork_;
+    std::optional<media::FileIdentity> recoveringUntitled_;
     std::unique_ptr<MidiRecording> midiRecording_;
     std::optional<engine::AudioRecordingResult> audioTake_;
     bool recordingAudio_ = false;

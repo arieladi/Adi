@@ -98,6 +98,15 @@ class Store;
 }
 
 namespace adi::ui {
+inline bool changesRouting(const OpRequest& r) {
+    return r.opType == "device.move" || r.opType == "device.setEnabled" ||
+           r.opType == "routing.connect" || r.opType == "routing.disconnect" ||
+           r.opType == "routing.setEnabled" || r.opType == "routing.setSendTap" ||
+           r.opType == "routing.setTrackAudioInput" || r.opType == "routing.setTrackAudioOutputMode" ||
+           r.opType == "routing.setKeyTap" || r.opType == "chain.setDrumSend" ||
+           r.opType == "return.setSendTap" || r.opType == "track.setParent";
+}
+
 struct HistorySnapshotTarget { std::int64_t id; };
 struct HistoryHeadTarget { std::optional<std::int64_t> seq; };
 struct HistoryKeptRedoTarget { std::int64_t id; };
@@ -175,11 +184,16 @@ public:
     ///
     /// `selBefore` comes back untouched: restoring the selection is the view's
     /// business and ignoring it is always correct.
-    History::Result undo() {
+    /// A provisional edit can name its transaction to keep a newer editor change intact.
+    History::Result undo(std::optional<std::int64_t> expectedTxn = std::nullopt) {
         if (store_.exportInProgress()) return exportRefusal<History::Result>();
         History::Result refused;
         if (prepareUndo_ && !prepareUndo_(refused.error)) return refused;
         const auto step = nextUndo();
+        if (expectedTxn && (!step || step->txnId != *expectedTxn)) {
+            refused.error = "That step is no longer the latest edit.";
+            return refused;
+        }
         if (!step) {
             History::Result none;
             none.error = "Nothing to undo";
@@ -224,6 +238,7 @@ public:
 
     History::Result redo() {
         if (store_.exportInProgress()) return exportRefusal<History::Result>();
+        if (!History(store_).canRedo()) return History(store_).redo();
         History::Result refused;
         if (prepareRedo_ && !prepareRedo_(refused.error)) return refused;
         auto r = History(store_).redo();
@@ -550,14 +565,6 @@ private:
     }
 
     bool attachRoutingValidation(std::span<const OpRequest> batch, CommitOptions& options) const {
-        const auto changesRouting = [](const OpRequest& r) {
-            return r.opType == "device.move" || r.opType == "device.setEnabled" ||
-                   r.opType == "routing.connect" || r.opType == "routing.disconnect" ||
-                   r.opType == "routing.setEnabled" || r.opType == "routing.setSendTap" ||
-                   r.opType == "routing.setTrackAudioInput" || r.opType == "routing.setTrackAudioOutputMode" ||
-                   r.opType == "routing.setKeyTap" || r.opType == "chain.setDrumSend" ||
-                   r.opType == "return.setSendTap" || r.opType == "track.setParent";
-        };
         if (!validateRouting_ || std::none_of(batch.begin(), batch.end(), changesRouting)) return false;
         // A sealed batch cannot accept an extra hook. The document checks
         // the candidate of a prepared device key before submitting it.

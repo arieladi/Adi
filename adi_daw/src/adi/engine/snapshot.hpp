@@ -99,7 +99,7 @@ struct AudioMediaIdentity {
 };
 struct AudioClipSource {
     std::int64_t mediaId=0,sourceStartFrames=0,sourceLengthFrames=0,channelMode=0;
-    bool warpEnabled=false,reverse=false;
+    bool warpEnabled=false,reverse=false,hasPitchEdits=false;
     std::string warpMode;
     std::optional<std::vector<std::byte>> warpMarkers; // NULL differs from empty
     double transposeSemis=0,formantShift=0;

@@ -28,6 +28,7 @@
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cctype>
@@ -467,6 +468,12 @@ bool upgradeLiveV1Tables(Store& store, bool readOnly) {
     return true;
 }
 
+bool isLegacyBuiltinUid(std::string_view uid) {
+    for (const auto& info : builtinCatalog())
+        if (!info.oldRanges.empty() && info.uid == uid) return true;
+    return false;
+}
+
 bool hasLegacyBuiltinRef(SQLite::Database& db) {
     if (!db.tableExists("plugin_refs")) return false;
     for (const auto& info : builtinCatalog()) {
@@ -474,6 +481,112 @@ bool hasLegacyBuiltinRef(SQLite::Database& db) {
         SQLite::Statement legacy(db, "SELECT 1 FROM plugin_refs WHERE format='internal' AND uid=? AND version IN ('','1') LIMIT 1");
         legacy.bind(1, std::string(info.uid));
         if (legacy.executeStep()) return true;
+    }
+    return false;
+}
+
+bool checkpointHasLegacyBuiltin(const Payload& state) {
+    const auto tables = state.find("tables");
+    if (tables == state.end() || !tables->is_array()) return false;
+    for (const auto& table : *tables) {
+        if (!table.is_object() || table.value("name", std::string{}) != "plugin_refs") continue;
+        const auto cols = table.find("columns");
+        const auto rows = table.find("rows");
+        if (cols == table.end() || !cols->is_array() || rows == table.end() || !rows->is_array()) continue;
+        std::optional<std::size_t> fmtIdx, uidIdx, verIdx;
+        for (std::size_t i = 0; i < cols->size(); ++i) {
+            if (!(*cols)[i].is_string()) continue;
+            const auto name = (*cols)[i].get<std::string>();
+            if (name == "format") fmtIdx = i;
+            else if (name == "uid") uidIdx = i;
+            else if (name == "version") verIdx = i;
+        }
+        if (!fmtIdx || !uidIdx || !verIdx) continue;
+        const auto limit = std::max({*fmtIdx, *uidIdx, *verIdx});
+        const auto textCell = [](const Payload& cell) -> std::optional<std::string> {
+            if (cell.is_array() && cell.size() == 2 && cell[0].is_string() &&
+                cell[0].get<std::string>() == "text" && cell[1].is_string())
+                return cell[1].get<std::string>();
+            return std::nullopt;
+        };
+        for (const auto& row : *rows) {
+            if (!row.is_array() || row.size() <= limit) continue;
+            const auto fmt = textCell(row[*fmtIdx]);
+            const auto uid = textCell(row[*uidIdx]);
+            const auto ver = textCell(row[*verIdx]);
+            const bool nullVer = row[*verIdx].is_array() && row[*verIdx].size() == 2 &&
+                row[*verIdx][0].is_string() && row[*verIdx][0].get<std::string>() == "null";
+            if (fmt && *fmt == "internal" && uid && isLegacyBuiltinUid(*uid) &&
+                (nullVer || (ver && (ver->empty() || *ver == "1"))))
+                return true;
+        }
+    }
+    return false;
+}
+
+bool hasLegacyBuiltinHistory(SQLite::Database& db) {
+    if (hasLegacyBuiltinRef(db)) return true;
+    if (db.tableExists("ops")) {
+        SQLite::Statement rows(db,
+            "SELECT op_type, payload, inverse FROM ops "
+            "WHERE tags<>'ephemeral' AND op_type IN ('pluginRef.register','pluginRef.unregister')");
+        while (rows.executeStep()) {
+            const auto opType = rows.getColumn(0).getString();
+            const auto col = rows.getColumn(opType == "pluginRef.register" ? 1 : 2);
+            if (col.isNull() || col.getBytes() <= 0) continue;
+            std::string err;
+            const auto* data = static_cast<const std::byte*>(col.getBlob());
+            const auto decoded = decodeFromLog({data, static_cast<std::size_t>(col.getBytes())}, err);
+            if (!decoded || !decoded->is_object()) continue;
+            const auto row = decoded->find("row");
+            if (row == decoded->end() || !row->is_object()) continue;
+            const auto fmt = row->find("format");
+            const auto uid = row->find("uid");
+            const auto ver = row->find("version");
+            const bool legacyVer = ver == row->end() || ver->is_null() ||
+                (ver->is_string() && (ver->get<std::string>().empty() || ver->get<std::string>() == "1"));
+            if (fmt != row->end() && fmt->is_string() && fmt->get<std::string>() == "internal" &&
+                uid != row->end() && uid->is_string() && isLegacyBuiltinUid(uid->get<std::string>()) && legacyVer)
+                return true;
+        }
+    }
+    // Check stored baselines, kept branches and pending Redo tips. Self-upgrading
+    // history.restoreState entries upgrade on install and do not force a rebase on open.
+    try {
+        std::set<std::string> hashes;
+        const bool hasContent = db.tableExists("history_state_manifests") && db.tableExists("history_state_rows");
+        if (hasContent && db.tableExists("op_branches")) {
+            SQLite::Statement kept(db,
+                "SELECT m.value FROM op_branches b JOIN adi_meta m ON m.key='history.kept_redo.' || b.id "
+                "WHERE NOT EXISTS(SELECT 1 FROM adi_meta d WHERE d.key='history.dropped_branch.' || b.id) "
+                "UNION SELECT m.value FROM ops o JOIN adi_meta m ON m.key='history.pending_redo.' || o.seq "
+                "WHERE o.op_type<>'history.root'");
+            while (kept.executeStep()) hashes.insert(kept.getColumn(0).getString());
+        }
+        bool hasRoots = false;
+        if (hasContent && db.tableExists("history_roots")) {
+            SQLite::Statement roots(db, "SELECT state_hash FROM history_roots");
+            while (roots.executeStep()) {
+                hasRoots = true;
+                hashes.insert(roots.getColumn(0).getString());
+            }
+        }
+        for (const auto& hash : hashes)
+            if (checkpointHasLegacyBuiltin(history_detail::readCheckpointContent(db, hash))) return true;
+        if (!hasRoots && db.tableExists("history_checkpoint")) {
+            SQLite::Statement cp(db, "SELECT state FROM history_checkpoint WHERE id=1");
+            if (cp.executeStep()) {
+                const auto col = cp.getColumn(0);
+                if (!col.isNull() && col.getBytes() > 0) {
+                    std::string err;
+                    const auto* data = static_cast<const std::byte*>(col.getBlob());
+                    if (const auto decoded = decodeFromLog({data, static_cast<std::size_t>(col.getBytes())}, err);
+                        decoded && checkpointHasLegacyBuiltin(*decoded))
+                        return true;
+                }
+            }
+        }
+    } catch (const std::exception&) {
     }
     return false;
 }
@@ -516,6 +629,9 @@ void rebaseBuiltinHistory(Store& store) {
                                 "ON m.key='history.pending_redo.' || o.seq");
         while (q.executeStep()) pending.push_back(q.getColumn(0).getInt64());
     }
+    if (const auto tip = history_detail::redoTipOf(db, current);
+        tip && tip != current && std::find(pending.begin(), pending.end(), *tip) == pending.end())
+        pending.push_back(*tip);
     for (const auto tip : pending)
         (void)history_detail::keepRedoState(store, tip, "before built-in range upgrade", nowUtcMicros());
 
@@ -571,6 +687,9 @@ void rebaseBuiltinHistory(Store& store) {
     const auto oldMax = db.execAndGet("SELECT coalesce(max(seq),0) FROM ops").getInt64();
     db.exec("UPDATE op_branches SET head_seq=NULL WHERE is_current=0 AND EXISTS("
             "SELECT 1 FROM adi_meta WHERE key='history.dropped_branch.' || op_branches.id)");
+    db.exec("DELETE FROM adi_meta WHERE key GLOB 'history.kept_redo.*' AND EXISTS("
+            "SELECT 1 FROM adi_meta d WHERE d.key='history.dropped_branch.' || "
+            "substr(adi_meta.key, length('history.kept_redo.') + 1))");
     for (const auto& [seq, hash] : states) {
         const auto root = history_detail::materializeRoot(store, std::nullopt, hash);
         if (seq == origin) {
@@ -607,8 +726,8 @@ void rebaseBuiltinHistory(Store& store) {
 
 void upgradeBuiltinRanges(Store& store, const std::function<void()>& beforeRebase) {
     auto& db = store.db();
-    if (!hasLegacyBuiltinRef(db)) return;
     if (store.readOnly()) {
+        if (!hasLegacyBuiltinRef(db)) return;
         // The TEMP tables reference parents in main. Suspend foreign keys
         // only for the shadow copy. Failure discards this private connection.
         const bool enabled = db.execAndGet("PRAGMA foreign_keys").getInt() != 0;
@@ -621,6 +740,7 @@ void upgradeBuiltinRanges(Store& store, const std::function<void()>& beforeRebas
         if (enabled) db.exec("PRAGMA foreign_keys=ON");
         return;
     }
+    if (!hasLegacyBuiltinHistory(db)) return;
     SQLite::Transaction tx(db, SQLite::TransactionBehavior::IMMEDIATE);
     if (db.execAndGet("SELECT EXISTS(SELECT 1 FROM ops WHERE tags<>'ephemeral')").getInt() != 0) {
         const auto policy = history_detail::undoPolicy(db);
@@ -1385,6 +1505,29 @@ std::unique_ptr<Store> Store::createEmpty(const std::filesystem::path& path, Sto
 std::unique_ptr<Store> Store::open(const std::filesystem::path& path, StoreError& err,
                                    bool readOnly) {
     return openWithLease(path, err, readOnly, false);
+}
+
+void Store::adoptRecoveredUntitled(const media::FileIdentity& expected) noexcept {
+    // Only the lease on the original file can clean up after a durable first Save.
+    if (!readOnly_ && fileLease_ && !projectFileMoved())
+        (void)fileLease_->adoptPublished(expected);
+}
+
+void Store::inheritUntitledLease(const Store& previous) noexcept {
+    // Keep the new reader's own lock. Only carry creation rights across a
+    // history reload if the original owner still names the same file.
+    if (path_ == previous.path_ && previous.fileLease_ && previous.fileLease_->ownsCreatedFile() &&
+        !previous.projectFileMoved())
+        adoptRecoveredUntitled(previous.fileLease_->identity());
+}
+
+void Store::clearCreatedFileOwnership() noexcept {
+    if (fileLease_)
+        fileLease_->releaseCreatedOwnership();
+}
+
+bool Store::ownsCreatedFile() const noexcept {
+    return !readOnly_ && fileLease_ && fileLease_->ownsCreatedFile() && !projectFileMoved();
 }
 
 std::unique_ptr<Store> Store::openForHeadlessApply(const std::filesystem::path& path, StoreError& err) {

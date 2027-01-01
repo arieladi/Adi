@@ -45,6 +45,7 @@
 #include "adi/ui/automation_mode.hpp"
 #include "adi/library/index.hpp"
 #include "adi/sample_defaults.hpp"
+#include "juce/builtin_host.hpp"
 #include "juce/builtin_samples.hpp"
 #include "juce/builtin_values.hpp"
 #include "juce/mix_function_host.hpp"
@@ -166,7 +167,14 @@ struct ProjectDocument::MidiRecording {
             rec.span.starts.push_back(take.start);
             rec.span.ends.push_back(take.end);
         }
-        pendingJournal.push_back(std::move(rec));
+        // A crash can leave any prefix on disk. Put this pass's covering
+        // span ahead of its events, including when the pass ends at a wrap.
+        using Kind = engine::recording_recovery::MidiJournalRecord::Kind;
+        auto first = pendingJournal.end();
+        while (first != pendingJournal.begin() && (first - 1)->kind != Kind::Wrap &&
+               (first - 1)->kind != Kind::Span)
+            --first;
+        pendingJournal.insert(first, std::move(rec));
         journaledEnd = capturedEnd;
     }
     void flushJournal() {
@@ -355,11 +363,15 @@ struct ProjectDocument::MidiRecording {
                 ? monitorsAt(track)
                 : held != track.held.end() && held->second.monitored;
             // Live input goes directly to the instrument. A replayed clip passes through the upstream nodes first.
-            const auto sample = monitored ? packet.timelineSample - track.monitor->instrumentArrival : playedSample;
+            // Keep the monitoring buffer, but undo any extra delay from late delivery.
+            const auto sample = monitored ? packet.timelineSample - packet.lateFrames - track.monitor->instrumentArrival
+                                          : playedSample;
             const auto tick = monitored ? tickAt(sample) : played;
             const auto at = std::clamp(tick, capturedStart, capturedEnd - 1);
+            const bool beforeStart =
+                (monitored ? packet.streamSample - packet.lateFrames : packet.inputSample) < firstStreamSample;
             if (control) {
-                if (!monitored && packet.inputSample < firstStreamSample)
+                if (beforeStart)
                     continue;
                 auto &lane = track.capture.controllerPoints[{event.channel, static_cast<int>(address)}];
                 lane.push_back({lane.size() + 1, at - take.start, controlValue});
@@ -388,8 +400,7 @@ struct ProjectDocument::MidiRecording {
                                 std::max(1, velocity), 0, event.channel, pitch.cents};
                     pendingJournal.push_back(std::move(rec));
                 }
-            } else if (event.type == engine::EventType::NoteOff && held != track.held.end() && !monitored &&
-                       packet.inputSample < firstStreamSample) {
+            } else if (event.type == engine::EventType::NoteOff && held != track.held.end() && beforeStart) {
                 dropNote(i, track, take, held);
             } else if (held != track.held.end()) {
                 auto &material = owner(track, held->second);
@@ -580,6 +591,59 @@ struct ProjectDocument::MidiRecording {
                     }
                 }
                 break;
+            }
+        }
+        // Older journals wrote events before the span covering them. Recover
+        // the shortest interval that still includes all surviving material.
+        if (midi->started) {
+            auto requiredEnd = midi->capturedEnd;
+            for (std::size_t i = 0; i < midi->tracks.size(); ++i) {
+                const auto &material = midi->tracks[i].capture;
+                const auto start = midi->preview[i].start;
+                const auto cover = [&](std::int64_t offset, std::int64_t length) {
+                    constexpr auto limit = (std::numeric_limits<std::int64_t>::max)();
+                    if (offset > limit - start || start + offset > limit - length) return;
+                    requiredEnd = std::max(requiredEnd, start + offset + length);
+                };
+                for (const auto &note : material.notes)
+                    cover(note.start, note.duration);
+                for (const auto &[key, points] : material.expression) {
+                    if (points.empty() || key.first == 0 || key.first > material.notes.size()) continue;
+                    const auto &note = material.notes[static_cast<std::size_t>(key.first - 1)];
+                    cover(note.start, points.back().time_ticks);
+                }
+                for (const auto &lane : material.controllerPoints)
+                    for (const auto &point : lane.second)
+                        cover(point.timeTicks, 1);
+                if (midi->loop && midi->loopEndTick > midi->loopBeginTick) {
+                    const auto lapTicks = midi->loopEndTick - midi->loopBeginTick;
+                    for (const auto &[heldId, held] : midi->tracks[i].held) {
+                        (void)heldId;
+                        if (held.pass >= midi->tracks[i].completed.size()) continue;
+                        const auto &earlier = midi->tracks[i].completed[held.pass];
+                        if (held.index >= earlier.notes.size()) continue;
+                        const auto &note = earlier.notes[held.index];
+                        const auto laps = static_cast<std::int64_t>(midi->tracks[i].completed.size() - held.pass);
+                        if (laps > (std::numeric_limits<std::int64_t>::max)() / lapTicks) continue;
+                        const auto wrapped = laps * lapTicks;
+                        for (const auto &[key, points] : earlier.expression) {
+                            if (points.empty() || key.first != note.id) continue;
+                            const auto tail = points.back().time_ticks - wrapped;
+                            // closeHeldNotes measures from the recorded onset, even when
+                            // quantizePass has already moved the note in its completed pass.
+                            const auto onset = midi->preview[i].notes[shownIndex(midi->tracks[i], held)].start;
+                            if (tail <= 0 || onset <= (std::numeric_limits<std::int64_t>::max)() - tail)
+                                requiredEnd = std::max(requiredEnd, onset + tail);
+                        }
+                    }
+                }
+            }
+            if (midi->loop)
+                requiredEnd = std::min(requiredEnd, midi->loopEndTick);
+            if (requiredEnd > midi->capturedEnd) {
+                midi->capturedEnd = requiredEnd;
+                for (auto &take : midi->preview)
+                    take.end = midi->loop ? midi->loopEndTick : std::max(take.end, requiredEnd);
             }
         }
         midi->closeHeldNotes();
@@ -1095,21 +1159,31 @@ ProjectDocument::ProjectDocument(std::unique_ptr<Store> s, std::string name)
         const auto shown = view_.current();
         return shown ? shownTrackName(SnapshotReader(shown), id) : std::string{};
     };
-    ops_.prepareProjectUndo([this](std::string &reason) {
+    const auto allowNavigation = [this](std::string &reason) {
+        const auto guard = gesture::detail::beginNavigation(*store_);
+        if (guard.status.ok()) return true;
+        reason = guard.status.message;
+        return false;
+    };
+    ops_.prepareProjectUndo([this, allowNavigation](std::string &reason) {
         if (!freezeStepAllowed(false, reason)) return false;
+        if (!allowNavigation(reason)) return false;
         if (settlePluginEditors()) return true;
         reason = error_;
         return false;
     });
-    ops_.prepareProjectRedo([this](std::string &reason) {
+    ops_.prepareProjectRedo([this, allowNavigation](std::string &reason) {
         if (!freezeStepAllowed(true, reason)) return false;
+        if (!allowNavigation(reason)) return false;
         if (settlePluginEditors()) return true;
         reason = error_;
         return false;
     });
     ops_.prepareProjectHistoryJump(
-        [this](std::optional<std::int64_t> targetSeq, std::optional<std::int64_t> snapshotId, std::string &reason) {
+        [this, allowNavigation](std::optional<std::int64_t> targetSeq, std::optional<std::int64_t> snapshotId,
+                                std::string &reason) {
             if (!freezeHistoryJumpAllowed(targetSeq, snapshotId, reason)) return false;
+            if (!allowNavigation(reason)) return false;
             if (settlePluginEditors()) return true;
             reason = error_;
             return false;
@@ -1498,8 +1572,10 @@ ProjectDocument::HistoryReload ProjectDocument::reopenAtStoredHistory(HistoryRes
     const auto opening = store_->openingHistory();
     const auto reopen = [&](std::string& error) {
         auto document = open(store_->path(), false, renderLoader_, error, nullptr, {}, automationArmed());
-        if (document && opening)
-            document->store_->retainOpeningHistory(opening->seq);
+        if (document) {
+            document->store_->inheritUntitledLease(*store_);
+            if (opening) document->store_->retainOpeningHistory(opening->seq);
+        }
         return document;
     };
     out.document = reopen(out.error);
@@ -1580,6 +1656,7 @@ void ProjectDocument::OpenJob::prepare() {
     document_.reset(new ProjectDocument(std::move(store),
                                        std::string(reinterpret_cast<const char *>(stem.data()), stem.size())));
     auto &doc = *document_;
+    doc.createdNew_ = create_;
     if (!doc.recoverOpenPluginEditorStates()) {
         fail(doc.error_);
         return;
@@ -2159,6 +2236,31 @@ bool ProjectDocument::synchronise() {
     updateDailyHistory();
     return true;
 }
+bool ProjectDocument::adoptWindowHistory(const ProjectDocument &outgoing) {
+    if (!windowHistory_ || !outgoing.windowHistory_ || !reopeningSameFile(outgoing))
+        return true;
+    // The window continues on a new connection. Only its own observed commits
+    // belong to it. A third writer still establishes a boundary, as in pollProjectWrites.
+    try {
+        const auto version = store_->db().execAndGet("PRAGMA main.data_version").getInt64();
+        view_.refresh(*store_, session_.overriddenLanes());
+        windowHistory_->known = outgoing.windowHistory_->known;
+        windowHistory_->boundary = outgoing.windowHistory_->boundary;
+        windowHistory_->observeHead(History(*store_).head());
+        windowHistory_->version = version;
+    } catch (const std::exception &e) {
+        error_ = e.what();
+        return false;
+    }
+    return synchronise();
+}
+bool ProjectDocument::isAlreadyOpen(const std::filesystem::path &current, bool readOnly, bool pluginsHeldOff,
+                                    const std::filesystem::path &target, bool create) {
+    if (create || readOnly || pluginsHeldOff || current.empty() || target.empty())
+        return false;
+    std::error_code sameError;
+    return std::filesystem::equivalent(target, current, sameError) && !sameError;
+}
 // SC-305. Auto Select alone is not a song edit. Once the song changes, the
 // switches go into it too, so a changed song keeps them without Take Snapshot.
 // Rows that ops bring in, from a copied or restored rack, are read here.
@@ -2393,6 +2495,39 @@ bool ProjectDocument::capturePluginState(std::optional<std::int64_t> deviceId) {
         return false;
     return capturePluginStateImpl(deviceId, !deviceId);
 }
+bool ProjectDocument::keepUnnamedInPlace() {
+    if (refuseDuringExport()) return false;
+    if (store_->readOnly()) {
+        error_ = "Project is read-only.";
+        return false;
+    }
+    if (store_->projectFileMoved()) {
+        error_ = kProjectMoved;
+        return false;
+    }
+    if (!capturePluginState())
+        return false;
+    try {
+        const bool viewWasCurrent = view_.storeCurrent(*store_);
+        auto *database = store_->db().getHandle();
+        const auto before = sqlite3_total_changes64(database);
+        SQLite::Transaction transaction(store_->db());
+        store_->db().exec(
+            "INSERT INTO adi_meta(key,value) VALUES('untitled.saved_in_place','1') "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value");
+        transaction.commit();
+        const auto written = sqlite3_total_changes64(database) - before;
+        if (viewWasCurrent && written > 0)
+            view_.acknowledgeAdvisoryWrite(*store_, written);
+    } catch (const std::exception &failure) {
+        error_ = std::string("Could not save the project in place: ") + failure.what();
+        return false;
+    }
+    recoveringUntitled_.reset();
+    createdNew_ = false;
+    store_->clearCreatedFileOwnership();
+    return true;
+}
 bool ProjectDocument::beginPluginEditorState(std::int64_t deviceId) {
     if (refuseDuringExport()) return false;
     return capturePluginStateImpl(deviceId, false, nullptr, engine::ParamOps::EditorCapture::Open);
@@ -2408,15 +2543,16 @@ bool ProjectDocument::hasPluginEditorState(std::optional<std::int64_t> deviceId)
     return parameterOps_.hasPluginEditorState(deviceId);
 }
 bool ProjectDocument::settlePluginEditors() {
-    for (const auto deviceId : parameterOps_.openPluginEditors())
-        if (!capturePluginStateImpl(deviceId, false)) return false;
-    return true;
+    const auto open = parameterOps_.openPluginEditors();
+    if (open.empty()) return true;
+    if (open.size() == 1) return capturePluginStateImpl(open.front(), false);
+    return capturePluginStateImpl({}, false, nullptr, engine::ParamOps::EditorCapture::Settle, open);
 }
 bool ProjectDocument::requirePluginState() {
     if (refuseDuringExport()) return false;
     return settlePluginEditors() && capturePluginStateImpl({}, false);
 }
-bool ProjectDocument::requireTrackPluginState(std::span<const std::int64_t> tracks) {
+bool ProjectDocument::requireTrackPluginState(std::span<const std::int64_t> tracks, bool includeDescendants) {
     // Asked before what is held lands, so that a refused command changes nothing (SC-684).
     if (refuseDuringExport()) return false;
     try {
@@ -2429,6 +2565,8 @@ bool ProjectDocument::requireTrackPluginState(std::span<const std::int64_t> trac
         error_ = error.what();
         return false;
     }
+    if (!includeDescendants)
+        return requirePluginStateOn("SELECT id FROM device_chains WHERE track_id=?", tracks);
     // Both group descendants and rack chains disappear with their owner.
     return requirePluginStateOn("SELECT id FROM device_chains WHERE track_id IN ("
         "WITH RECURSIVE removed(id) AS (SELECT id FROM tracks WHERE id=? "
@@ -2720,8 +2858,14 @@ bool ProjectDocument::capturePluginStateImpl(std::optional<std::int64_t> deviceI
         error_ += captured.status.message.empty() ? "." : ": " + captured.status.message;
         return false;
     }
-    if (!removal.empty() && captured.stateOps != 0)
-        for (const auto id : removal) clearOpenPluginEditorSave(id);
+    if (!removal.empty() && captured.stateOps != 0) {
+        try {
+            for (const auto id : removal) clearOpenPluginEditorSave(id);
+        } catch (const std::exception &exception) {
+            error_ = exception.what();
+            return false;
+        }
+    }
     if (deviceId && (editorCapture == engine::ParamOps::EditorCapture::Close || captured.stateOps != 0)) {
         try {
             clearOpenPluginEditorSave(*deviceId);
@@ -3117,7 +3261,9 @@ bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track,
         job.project = store_->path();
         job.session.sampleRate = engineRate_;
         job.session.maxFrames = std::clamp(engineFrames_, 1, 4096);
+        // Permanent renders must compensate even when live playback does not.
         session_.copyRenderSettingsTo(job.session);
+        job.session.delayCompensation = true;
         job.encoding.format = audio::WavFormat::Float32;
 
         // SC-697: a refusal names each track as its header shows it, not its stored template.
@@ -3547,7 +3693,14 @@ void setClipboardDeviceState(DeviceCopy &copy, const device::DeviceInstance &ins
         const auto hash = media::blake3Bytes(bytes);
         if (!hash)
             throw std::runtime_error("The plug-in state could not be hashed for Copy.");
-        roles[role] = {{"role", role}, {"hash", hash.hex}, {"hint", instance.identity().format}};
+        std::string hint = instance.identity().format;
+        if (const auto existing = roles.find(role); existing != roles.end() &&
+            existing->second.contains("hint") && existing->second.at("hint").is_string()) {
+            const auto &savedHint = existing->second.at("hint").get_ref<const std::string &>();
+            if (!savedHint.empty())
+                hint = savedHint;
+        }
+        roles[role] = {{"role", role}, {"hash", hash.hex}, {"hint", std::move(hint)}};
         if (hashes.insert(hash.hex).second)
             copy.stateBlobs.push_back({hash.hex, std::move(bytes)});
     }
@@ -3695,9 +3848,14 @@ std::vector<DeviceMoveSource> ProjectDocument::deviceRange(std::span<const Devic
             };
             if (synchronise() && matches(matches, *feed_.current())) continue;
         }
-        if ((selected.size() > 1 && device.runtime.claimIdentity().expired()) ||
-            !deviceTargetCurrent(device.id, device.runtime, device.instance))
+        if (!deviceTargetCurrent(device.id, device.runtime, device.instance))
             throw std::runtime_error("One of the selected devices changed or belongs to another project.");
+        if (selected.size() > 1 && device.runtime.claimIdentity().expired()) {
+            const auto publication = feed_.current();
+            const auto *shown = publishedDevice(*publication, device.id, device.instance);
+            if (!shown || !shown->rack || shown->track != track || shown->chain != chain)
+                throw std::runtime_error("One of the selected devices changed or belongs to another project.");
+        }
     }
     auto &db = store_->db();
     if (track <= 0 || adi::detail::deviceChainOwner(db, chain) != track)
@@ -4012,7 +4170,8 @@ std::int64_t ProjectDocument::loadDevicePreset(preset::Preset presetValue, std::
         if (presetValue.device.format == "internal") {
             if (const auto *info = findBrowserDevice(presetValue.device.uid); info && !info->rackKind.empty()) {
                 if (refuseDuringExport() || !settleParameters()) return 0;
-                auto rack = preset::prepareChain(*store_, presetValue, track, before, retainedDeviceId(), resolvePresetPlugin);
+                auto rack = preset::prepareChain(*store_, presetValue, track, before, retainedDeviceId(),
+                                                 resolvePresetPlugin, device::mixFunctionAvailability);
                 return finishDevicePreset(std::move(rack.insert), {}, PresetLoad::Chain, std::move(rack.settings));
             }
             if (presetValue.device.shellId)
@@ -4135,6 +4294,62 @@ std::int64_t ProjectDocument::hotSwapPreset(const DevicePanelData &target, prese
     return finishDevicePreset(std::move(prepared), std::move(presetValue), inPlace ? PresetLoad::InPlace : PresetLoad::Insert);
 }
 
+// The parameter list is applied after the state. Convert its copies of old
+// positions with the same device code as playback, keeping explicit overrides.
+static void migratePresetPositions(SQLite::Database &db, const PreparedBuiltinInsert &prepared,
+                                   preset::Preset &values) {
+    const auto &uid = values.device.uid;
+    const auto state = values.state.find("state");
+    if (values.device.format != "internal" || values.parameters.empty() || state == values.state.end())
+        return;
+    const bool mapping = uid == "org.adidaw.builtin.echo" || uid == "org.adidaw.builtin.shifter" ||
+                         uid == "org.adidaw.builtin.redux";
+    if (!mapping && uid != "org.adidaw.builtin.reverb" && uid != "org.adidaw.builtin.auto-filter") return;
+    const auto *info = findBuiltin(uid);
+    if (!info || !info->available) return;
+    const auto saved = json_reader::fromCbor(state->second);
+    if (saved.value(mapping ? "mappingVersion" : "parameterVersion", 1) >= 2) return;
+    const auto &positions = saved.at("params");
+
+    rows::PluginRef target;
+    target.format = "internal";
+    target.uid = uid;
+    target.name = info->name;
+    target.version = info->parameterVersion;
+    if (!mapping) {
+        // In-place loads retain the song's version. A new registration in
+        // this transaction (possibly a rack child) is not yet in the table.
+        SQLite::Statement ref(db, "SELECT version FROM plugin_refs WHERE format='internal' "
+                                  "AND uid=? AND shell_id IS NULL");
+        ref.bind(1, uid);
+        if (ref.executeStep()) target.version = ref.getColumn(0).getString();
+        for (const auto &op : prepared.requests) {
+            if (op.opType != "pluginRef.register") continue;
+            const auto &row = op.payload.at("row");
+            if (row.at("format").get<std::string>() == target.format && row.at("uid").get<std::string>() == uid)
+                target.version = row.value("version", std::string{});
+        }
+    }
+    engine::DeviceRequest request;
+    request.ref = &target;
+    std::string error;
+    auto instance = device::makeBuiltinDevice(request, error);
+    std::vector<std::uint8_t> bytes(state->second.size());
+    std::transform(state->second.begin(), state->second.end(), bytes.begin(),
+                   [](std::byte v) { return std::to_integer<std::uint8_t>(v); });
+    if (!instance || !instance->loadState("state", bytes))
+        throw std::runtime_error("The built-in preset state could not be migrated.");
+    // A float in the device state can be half an ulp away from its stored double.
+    for (auto &[id, position] : values.parameters) {
+        // Type has its own ten-choice conversion below, including parameter-only presets.
+        if (uid == "org.adidaw.builtin.auto-filter" && id != "2") continue;
+        const auto old = positions.find(id);
+        if (position >= 0 && position <= 1 && old != positions.end() && old->is_number() && instance->findParam(id) &&
+            std::abs(position - old->get<double>()) <= 6.e-8)
+            position = instance->getParam(id).normalized;
+    }
+}
+
 void ProjectDocument::appendDevicePreset(PreparedBuiltinInsert &prepared, preset::Preset &presetValue,
                                          bool inPlace, OpTransactionInputs &inputs) {
     const auto device = prepared.deviceId;
@@ -4232,6 +4447,7 @@ void ProjectDocument::appendDevicePreset(PreparedBuiltinInsert &prepared, preset
                 addState(role, std::move(old->second));
         }
     }
+    migratePresetPositions(store_->db(), prepared, presetValue);
     // device.setParam follows loadState. Convert the preset's explicit Channel as well,
     // before moving the state bytes. A first registration is still pending in this batch.
     if (presetValue.device.format == "internal" && presetValue.device.uid == "org.adidaw.builtin.utility") {
@@ -4408,7 +4624,8 @@ SubmitResult ProjectDocument::submitNewTrack(std::vector<OpRequest> requests) {
 
         const auto source = appliedSource(*store_);
         const auto label = requests.front().label;
-        auto load = preset::prepareTrackDefault(*store_, std::move(requests), *chain, retainedDeviceId(), resolvePresetPlugin);
+        auto load = preset::prepareTrackDefault(*store_, std::move(requests), *chain, retainedDeviceId(),
+                                                resolvePresetPlugin, device::mixFunctionAvailability);
         auto &prepared = load.insert;
         OpTransactionInputs inputs;
         for (auto &[id, values] : load.settings) {
@@ -6653,7 +6870,8 @@ bool ProjectDocument::setPhaseNudge(int direction) {
 }
 bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t inputs, bool playing,
                                      std::int64_t deviceLatencySamples, const std::string &recordFolder,
-                                     audio::WavFormat format, bool overdub, bool edgeFades) {
+                                     audio::WavFormat format, bool overdub, bool edgeFades,
+                                     std::optional<media::FileIdentity> untitledSource) {
     if (refuseDuringExport()) return false;
     if (recording_ || landing_) {
         error_ = recording_ ? "Recording is already running." : "The last take is still being saved.";
@@ -6758,7 +6976,6 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
                 timing.layout = node->controllerLayout.value_or(ControllerLayout::All);
                 timing.quantizeGrid = recordQuantizeGrids(node->recording);
             }
-            timing.monitor = session_.midiRecordMonitor(track);
         }
     }
     if ((!armed.audio.empty() || (midi && recordingRecoveryEnabled_ && recordFolder.empty())) &&
@@ -6779,14 +6996,6 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
             return false;
         }
     }
-    // A loop pass is corrected too: it reads the shared file the round trip later (loopPassPlacement).
-    // Delay compensation sends Main out the song's delay late (a slow device anywhere), and the player
-    // plays to what they hear: the input arrives that much later too (SC-694).
-    const auto *realized = session_.graph().current();
-    const auto *graph = session_.graph().currentGraph();
-    const std::int64_t songDelay = (graph && graph->delayCompensation()) ? graph->latencySamples() : 0;
-    spec.placementOffsetSamples = deviceLatencySamples + songDelay;
-    spec.songDelaySamples = songDelay; // it moves the audio, never the clip's start (recordingPlacementRange)
     spec.sampleRate = static_cast<std::uint32_t>(std::lround(engineRate_));
     spec.maxFrames = static_cast<std::uint32_t>(std::max<std::int32_t>(1, engineFrames_));
     spec.format = format;
@@ -6794,17 +7003,14 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
     spec.ringFrames = std::max<std::uint32_t>(spec.sampleRate * 2, spec.maxFrames * 8);
     for (const auto id : armed.audio) {
         if (const auto* input = stagedAudioInput(id)) {
-            const auto tap = realized ? realized->recordingTapFor(id, *input) : engine::kInvalidNode;
-            const std::int64_t tapDelay = (graph && graph->delayCompensation() && tap != engine::kInvalidNode)
-                ? graph->outputLatencyOf(tap).value_or(std::int64_t{0}) : 0;
-            spec.targets.push_back({id, {0, 1}, tapDelay, engine::RecordingSource::TrackTap, *input});
+            spec.targets.push_back({id, {0, 1}, std::nullopt, engine::RecordingSource::TrackTap, *input});
             continue;
         }
         const auto *track = current->findTrack(id);
         if (track && track->inputRef == kResamplingInput) {
             // Main is on the project's callback clock, the song's delay late. The hardware
             // input's round-trip correction does not apply to this stereo bus.
-            spec.targets.push_back({id, {0, 1}, songDelay, engine::RecordingSource::MainMix});
+            spec.targets.push_back({id, {0, 1}, std::nullopt, engine::RecordingSource::MainMix});
             continue;
         }
         const auto channels = track ? channelsForInput(track->inputRef, inputs) : std::span<const std::uint32_t>{};
@@ -6823,6 +7029,8 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
     }
     std::string why;
     if ((!spec.targets.empty() || midi) && recordingRecoveryEnabled_) {
+        if (canRetireUntitled())
+            spec.untitledSource = untitledSource;
         const bool viewWasCurrent = view_.storeCurrent(*store_);
         if (!recording::configureRecovery(*store_, spec, why)) {
             error_ = "Recording recovery could not be prepared. " + why;
@@ -6842,7 +7050,51 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
             spec.midi = std::move(mp);
         }
     }
+    std::vector<std::pair<std::int64_t, std::int64_t>> clearedAuditions;
+    clearedAuditions.reserve(armed.audio.size() + armed.midi.size());
+    const auto restoreAuditions = [&] {
+        for (const auto &[trackId, laneId] : clearedAuditions)
+            (void)session_.auditionTakeLane(*store_, trackId, laneId);
+    };
+    const auto clearAudition = [&](const std::vector<std::int64_t> &tracks) {
+        for (const auto id : tracks)
+            if (const auto lane = session_.auditionedTakeLane(id)) {
+                if (!session_.auditionTakeLane(*store_, id, 0))
+                    return false;
+                clearedAuditions.emplace_back(id, *lane);
+            }
+        return true;
+    };
+    if (!clearAudition(armed.audio) || !clearAudition(armed.midi)) {
+        error_ = "Recording did not start: " + session_.error();
+        restoreAuditions();
+        return false;
+    }
+    // Clearing a take audition can rebuild the graph. Read all recording
+    // clocks from that graph, after the last audition change.
+    // A loop pass is corrected too: it reads the shared file the round trip later (loopPassPlacement).
+    // Delay compensation sends Main out the song's delay late (a slow device anywhere), and the player
+    // plays to what they hear: the input arrives that much later too (SC-694).
+    const auto *realized = session_.graph().current();
+    const auto *graph = session_.graph().currentGraph();
+    const std::int64_t songDelay = (graph && graph->delayCompensation()) ? graph->latencySamples() : 0;
+    spec.placementOffsetSamples = deviceLatencySamples + songDelay;
+    spec.songDelaySamples = songDelay; // it moves the audio, never the clip's start (recordingPlacementRange)
+    for (auto &target : spec.targets) {
+        if (target.source == engine::RecordingSource::MainMix) {
+            target.placementOffsetSamples = songDelay;
+        } else if (target.source == engine::RecordingSource::TrackTap && target.trackTap) {
+            const auto tap = realized ? realized->recordingTapFor(target.trackId, *target.trackTap) : engine::kInvalidNode;
+            target.placementOffsetSamples = graph && graph->delayCompensation() && tap != engine::kInvalidNode
+                ? graph->outputLatencyOf(tap).value_or(std::int64_t{0}) : 0;
+        }
+    }
+    if (midi) {
+        for (std::size_t i = 0; i < armed.midi.size(); ++i)
+            midi->tracks[i].monitor = session_.midiRecordMonitor(armed.midi[i]);
+    }
     if (!spec.targets.empty() && !session_.startRecording(spec, why)) {
+        restoreAuditions();
         error_ = "Recording did not start: " + why;
         return false;
     }
@@ -6862,6 +7114,7 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
                 midi->recoveryOwnership = std::move(owned.owned.ownership);
                 midi->ownsRecoveryDir = true;
             } catch (const std::exception &failure) {
+                restoreAuditions();
                 error_ = std::string("Recording recovery could not be prepared. ") + failure.what();
                 return false;
             }
@@ -6875,6 +7128,7 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
             landing_ = true;
             captureReady_.store(true, std::memory_order_release);
         }
+        restoreAuditions();
         error_ = "MIDI recording did not start: " + why;
         return false;
     }
@@ -6889,6 +7143,7 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
         }
         cancelTake_ = true;
         landing_ = true;
+        restoreAuditions();
         error_ = "Transport command queue is full";
         return false;
     }
@@ -6937,6 +7192,32 @@ std::span<const LiveMidiTake> ProjectDocument::liveMidiTakes() const noexcept {
         return {};
     return midi->preview;
 }
+bool ProjectDocument::canRetireUntitled() const noexcept {
+    return store_ && store_->ownsCreatedFile();
+}
+std::optional<media::FileIdentity> ProjectDocument::untitledAtOpen(
+    bool create, const engine::recording_recovery::LaunchTake *startupTake) const {
+    if (create) {
+        std::error_code error;
+        return media::readFileIdentity(store_->path(), error);
+    }
+    // First Save can retire the source. A name or project UUID alone also fits a saved copy.
+    if (!startupTake || !startupTake->untitledSource || store_->readOnly() || !store_->fileLease_ ||
+        store_->fileLease_->identity() != *startupTake->untitledSource || store_->projectFileMoved() ||
+        startupTake->projectUuid.empty() || store_->projectUuid() != startupTake->projectUuid)
+        return std::nullopt;
+    try {
+        // A user may have deferred recovery or saved the unnamed song in place.
+        if (deviceCopyIdentity() != startupTake->sourceProject ||
+            store_->db().execAndGet(
+                "SELECT EXISTS(SELECT 1 FROM history_snapshots WHERE auto=0) OR "
+                "EXISTS(SELECT 1 FROM adi_meta WHERE key='untitled.saved_in_place')").getInt() != 0)
+            return std::nullopt;
+    } catch (const SQLite::Exception &) {
+        return std::nullopt;
+    }
+    return startupTake->untitledSource;
+}
 bool ProjectDocument::startTakeRecovery(const engine::recording_recovery::LaunchTake &take) {
     if (refuseDuringExport()) return false;
     if (recording_ || landing_ || store_->readOnly()) {
@@ -6949,6 +7230,7 @@ bool ProjectDocument::startTakeRecovery(const engine::recording_recovery::Launch
     }
     const auto project = store_->path();
     try {
+        const auto unnamed = untitledAtOpen(false, &take);
         auto work = std::make_unique<RecoveryWork>();
         work->result = std::async(std::launch::async, [project, take, stop = work->stop.get_token()] {
             StoreError opened{};
@@ -6958,6 +7240,7 @@ bool ProjectDocument::startTakeRecovery(const engine::recording_recovery::Launch
             return recording::prepareInterrupted(*snapshot, take.directory.parent_path(), take.directory,
                                                  take.recordingId, stop);
         });
+        recoveringUntitled_ = unnamed;
         recoveryWork_ = std::move(work);
         landing_ = true;
         error_.clear();
@@ -6971,7 +7254,15 @@ bool ProjectDocument::startTakeRecovery(const engine::recording_recovery::Launch
 void ProjectDocument::pollRecording(bool deviceStopped) {
     struct ReleaseSettled {
         ProjectDocument &doc;
-        ~ReleaseSettled() { if (!doc.recording_ && !doc.landing_) doc.recordingActivity_.release(); }
+        ~ReleaseSettled() {
+            if (doc.recording_ || doc.landing_) return;
+            // Recovery can finish here or after the audio writer has published.
+            // A refused take must keep its original project for a later retry.
+            if (const auto source = std::exchange(doc.recoveringUntitled_, std::nullopt);
+                source && doc.landed_ && !doc.landed_->warns())
+                doc.store_->adoptRecoveredUntitled(*source);
+            doc.recordingActivity_.release();
+        }
     } releaseSettled{*this};
     if (!recording_ && !landing_)
         return;
@@ -7214,7 +7505,7 @@ void ProjectDocument::finishMidiTake(const MidiRecording &midi, const recording:
 }
 ProjectDocument::TakeLanded ProjectDocument::commitMidiTake(MidiRecording &midi, const std::string &audioProblem,
                                                             const std::string &audioLocation,
-                                                            std::string *midiRefusal) {
+                                                            std::string *midiRefusal, bool retainAudioRecovery) {
     const auto fail = [&](const std::string &why) -> TakeLanded {
         if (midiRefusal)
             *midiRefusal = why;
@@ -7246,10 +7537,17 @@ ProjectDocument::TakeLanded ProjectDocument::commitMidiTake(MidiRecording &midi,
                 outcome.message += " MIDI recording ended: " + problem + ".";
             return outcome;
         }
-        if (midi.ownsRecoveryDir && !midi.recoveryId.empty()) {
-            edit.attachMidiRecovery(midi.recoveryId, midi.recoveryProjectUuid, midi.recoveryDir,
-                                    std::move(midi.recoveryOwnership), midi.recoveredTake);
-            midi.ownsRecoveryDir = false;
+        if (!midi.recoveryId.empty()) {
+            if (midi.ownsRecoveryDir) {
+                edit.attachMidiRecovery(midi.recoveryId, midi.recoveryProjectUuid, midi.recoveryDir,
+                                        std::move(midi.recoveryOwnership), midi.recoveredTake);
+                midi.ownsRecoveryDir = false;
+            } else {
+                // When audio failed temporarily, keep it recoverable with a MIDI-only receipt
+                // so retries never duplicate MIDI; unplaceable audio retires the take.
+                edit.attachMidiRecovery(midi.recoveryId, midi.recoveryProjectUuid, {}, {},
+                                        midi.recoveredTake, retainAudioRecovery);
+            }
         }
         outcome.clips.reserve(edit.midiLandings.size());
         outcome.message = midi.recoveredTake
@@ -7277,7 +7575,7 @@ ProjectDocument::TakeLanded ProjectDocument::keepMidiWithoutAudio(MidiRecording 
                                                                   const std::string &reason, bool outsideRange) {
     const auto location = retainedCaptureLocation(recorded);
     std::string midiRefusal;
-    auto outcome = commitMidiTake(midi, {}, location, &midiRefusal);
+    auto outcome = commitMidiTake(midi, {}, location, &midiRefusal, !outsideRange);
     if (!outcome.ok) {
         outcome.message = attachmentFailure(recorded, reason);
         if (!midiRefusal.empty()) {

@@ -3489,7 +3489,7 @@ juce::PopupMenu DevicePanelView::commands() {
     };
     m.addItem(std::move(renameItem));
     if (strip.root.hasObjectInfo())
-        m.addItem("Edit Info Text", [safe, epoch] {
+        m.addItem("Edit Info Text", !strip.root.editStore().readOnly(), false, [safe, epoch] {
             if (!safe || safe->menuEpoch_ != epoch) return;
             safe->endInteraction(Interaction::Menu);
             if (safe && safe->validTarget())
@@ -3570,7 +3570,8 @@ juce::PopupMenu DevicePanelView::commands() {
             if (strip.saveChainPreset && data->uid != kDrumRackUid)
                 menu.addItem(juce::String::fromUTF8("Save Preset\xe2\x80\xa6"), [apply] { apply(ChainCommand::Save); });
             if (strip.root.hasObjectInfo())
-                menu.addItem("Edit Info Text", [apply] { apply(ChainCommand::Info); });
+                menu.addItem("Edit Info Text", !strip.root.editStore().readOnly(), false,
+                             [apply] { apply(ChainCommand::Info); });
             if (rack.colors) {
                 addPalette(menu, chain.color.value_or(-1), [apply](int index) { apply(ChainCommand::Color, index); });
                 menu.addItem("No Colour", chain.color.has_value(), false, [apply] { apply(ChainCommand::Color); });

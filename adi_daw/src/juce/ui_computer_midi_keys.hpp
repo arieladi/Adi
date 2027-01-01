@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 
+#include "adi/ui/computer_midi_keyboard.hpp"
 #include "juce/ui_input_clock.hpp"
+#include <cctype>
 
 namespace adi::ui {
 #if JUCE_WINDOWS
@@ -105,6 +107,34 @@ inline juce::KeyPress stripShiftForDigit(const juce::KeyPress &key, bool layoutS
 
 inline juce::KeyPress stripShiftForDigit(const juce::KeyPress &key) noexcept {
     return stripShiftForDigit(key, digitNeedsShiftOnActiveLayout(key.getKeyCode()));
+}
+
+// Honor an explicit mapping before trying the physical letter or a digit
+// for which the active layout requires Shift.
+inline juce::CommandID mappedEditorCommand(const juce::KeyPressMappingSet &mappings, const juce::KeyPress &key) {
+    if (const auto direct = mappings.findCommandForKeyPress(key); direct != 0)
+        return direct;
+    const auto latin = nonLatinShortcutFallback(key);
+    if (latin != key)
+        if (const auto mapped = mappings.findCommandForKeyPress(latin); mapped != 0)
+            return mapped;
+    return isShiftedDigitKey(key) ? mappings.findCommandForKeyPress(stripShiftForDigit(key)) : 0;
+}
+
+inline int computerMidiToggleKey(int physical, int keyCode) noexcept {
+    return physical != 0 ? physical : keyCode;
+}
+
+inline juce::KeyPress computerMidiShiftedKey(const juce::KeyPress &key, int physical) noexcept {
+    const int code = key.getKeyCode();
+    const int ascii = code > 0 && code < 128 ? std::tolower(static_cast<unsigned char>(code)) : 0;
+    const int physAscii = physical > 0 && physical < 128 ? std::tolower(static_cast<unsigned char>(physical)) : 0;
+    if (ComputerMidiKeyboard::recognizes(physical) || ascii == 'b' || ascii == 'p' || ascii == 'q' ||
+        physAscii == 'b' || physAscii == 'p' || physAscii == 'q') {
+        const int mapped = (code > 127 && physAscii >= 'a' && physAscii <= 'z') ? physAscii : code;
+        return juce::KeyPress(mapped);
+    }
+    return key;
 }
 
 inline bool computerMidiKeyDown(const InputClock &input, int letter) {
