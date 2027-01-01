@@ -4,6 +4,22 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2027-01-01 00:46 UTC · default-clip-warp takes in landings 39 and 40
+
+**Branch:** `claude-work/default-clip-warp` at `78f9ffb20`, a merge of main `ab05b07d4` (landing 40) into `eeb917612` (entry of 31 December, 13:08).
+
+**Merge:**
+- `test_sample_defaults.cpp` conflicted. Main's `unwarpedTransposed` is kept unchanged, and one block is added to it: a pitched-down unwarped clip with a version 2 default keeps its length, all nine Warp controls, the 1.1.1 position and the same sound.
+- `sample_defaults.cpp` and `library/index.cpp` merged by themselves. Main's pitched sample rate and the unreadable-folder scan came through.
+
+**In the same merge commit, the last checker's two points:**
+- The choice not to check the 1.1.1 position against the end of the Warp map now rests on the rule of `clip_beat_origins` (0 to 2^50), not on the Warp From Here bug, in ENGINE-SAMPLE-SETTINGS.md and the test comment.
+- An unknown key inside the version 2 Warp object is refused with the plain sentence "its saved default holds a setting this ADI does not know", with a test.
+
+**Check:** a separate checker, starting from the pushed branch alone because the merging agent's report was lost when the machine was replaced, passed it with no problems. `git diff origin/main...HEAD` touches only the feature's ten files. It ran sample_settings, sample_defaults, library, material_commands, warp_actions, ui_document and the six validators.
+
+For win: ready: claude-work/default-clip-warp at 78f9ffb20 (main ab05b07d4 merged in).
+
 ## 2026-12-31 13:29 UTC · Job 11, step 1.31 takes in landings 39 and 40
 
 **Branch:** `claude-work/schema-1.31-track-routing` at `a4f721833`. On top of the ready tip `49bd1668c` (entry of 30 December):
