@@ -1462,6 +1462,37 @@ bool ClapDevice::outPush(const clap_output_events_t* list, const clap_event_head
     return true;
 }
 
+std::size_t ClapDevice::appendPendingParams(std::int32_t offset, std::int32_t frames) noexcept {
+    auto read = pendingRead_.load(std::memory_order_relaxed);
+    const auto pendingEnd = pendingWrite_.load(std::memory_order_acquire);
+    while (read != pendingEnd && !events_.full()) {
+        if (pending_[read].pairStart && events_.remaining() < 2) break;
+        engine::Event e;
+        e.type = engine::EventType::ParamValue;
+        e.paramId = static_cast<std::uint32_t>(pending_[read].id);
+        e.value = pending_[read].value;
+        e.frame = offset;
+        if (!events_.add(e, offset, frames)) break;
+        read = read+1 == pending_.size() ? 0 : read+1;
+    }
+    return read;
+}
+
+// SC-719: the graph owns the dry output and skips process() while bypassed.
+// An active plug-in still receives queued controls on the audio thread.
+void ClapDevice::processBypassTransition(const engine::NodeIo& io) noexcept {
+    const audio::CallbackScope callback;
+    const ReactivationGate::Pass pass(gate_);
+    if (!pass || !activated_ || !processing_ || !plugin_ || !paramsExt_ || !paramsExt_->flush || io.frames <= 0)
+        return;
+    events_.clear();
+    const auto read = appendPendingParams(io.blockOffset, io.frames);
+    if (read == pendingRead_.load(std::memory_order_relaxed)) return;
+    paramsExt_->flush(plugin_, events_.inputEvents(), &outEvents_);
+    pendingRead_.store(read, std::memory_order_release);
+    events_.clear();
+}
+
 void ClapDevice::process(const engine::NodeIo& io) noexcept {
     const audio::CallbackScope callback;
     // A reactivation in progress on the message thread owns the plug-in and
@@ -1616,18 +1647,7 @@ void ClapDevice::process(const engine::NodeIo& io) noexcept {
     // are sample-accurate and this is the floor of that, not the ceiling:
     // once the graph drives them per segment they carry a real offset and
     // nothing here changes (ADR-0042).
-    auto read = pendingRead_.load(std::memory_order_relaxed);
-    const auto pendingEnd = pendingWrite_.load(std::memory_order_acquire);
-    while (read != pendingEnd && !events_.full()) {
-        if (pending_[read].pairStart && events_.remaining() < 2) break;
-        engine::Event e;
-        e.type = engine::EventType::ParamValue;
-        e.paramId = static_cast<std::uint32_t>(pending_[read].id);
-        e.value = pending_[read].value;
-        e.frame = io.blockOffset;      // segment start, once the offset goes
-        if (!events_.add(e, io.blockOffset, n)) break;
-        read = read+1 == pending_.size() ? 0 : read+1;
-    }
+    const auto read = appendPendingParams(io.blockOffset, n);
 
     // CLAP requires input events in time order, and the list above was built
     // from three sources. Queued parameters went in last at the segment's
