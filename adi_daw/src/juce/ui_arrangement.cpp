@@ -1834,7 +1834,8 @@ bool ArrangementView::moveTabFocus(bool backwards, bool wrap) {
     const auto *track = reader().findTrack(id);
     if (!track || (track->kind != "midi" && track->kind != "audio") || !geometry.shown(id))
         return false;
-    const auto *snapshot = reader().get();
+    // A second key can arrive after Delete and before the next frame is painted.
+    const auto snapshot = root.current();
     auto markers = snapshot ? locatorsOf(*snapshot) : std::vector<Locator>{};
     if (backwards)
         std::reverse(markers.begin(), markers.end());
@@ -1854,6 +1855,14 @@ bool ArrangementView::moveTabFocus(bool backwards, bool wrap) {
         const auto marker = std::ranges::find(markers, selectedLocator, &Locator::id);
         if (marker != markers.end() && std::next(marker) != markers.end())
             return focusMarker(*std::next(marker));
+        if (marker == markers.end()) {
+            const auto tick = geometry.selection.insert;
+            const auto adjacent = std::ranges::find_if(markers, [tick, backwards](const Locator &item) {
+                return backwards ? item.pos < tick : item.pos > tick;
+            });
+            if (adjacent != markers.end())
+                return focusMarker(*adjacent);
+        }
     }
     std::vector<juce::Component *> stops{&canvas, &setLocator_, &previousLocator_, &nextLocator_};
     scrub.setWantsKeyboardFocus(!markers.empty() || focused == &scrub);

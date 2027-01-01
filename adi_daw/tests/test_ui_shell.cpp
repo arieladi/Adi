@@ -53207,9 +53207,16 @@ void arrangementTabOrder(AppCommands &commands, const std::filesystem::path &dir
         check(peer->handleKeyPress(back) && juce::Component::getCurrentlyFocusedComponent() &&
                   juce::Component::getCurrentlyFocusedComponent()->getTitle() == "Next Locator",
               "SC-786: moving back past the first locator returns to the Next button");
-        check(peer->handleKeyPress(tab) && peer->handleKeyPress(juce::KeyPress(juce::KeyPress::deleteKey)) &&
-                  !view.reader().get()->findMarker(earlyMarker) && view.reader().get()->findMarker(laterMarker),
+        check(peer->handleKeyPress(tab) && view.scrub.hasKeyboardFocus(false) && view.selectedLocator == earlyMarker,
+              "SC-786: Tab returns to the first locator");
+        check(peer->handleKeyPress(juce::KeyPress(juce::KeyPress::deleteKey)) && view.selectedLocator == 0 &&
+                  !root.current()->findMarker(earlyMarker) && root.current()->findMarker(laterMarker),
               "SC-786: Delete on the scrub area removes only the focused locator");
+        check(peer->handleKeyPress(tab) && view.selectedLocator == laterMarker,
+              "SC-786: the next Tab does not revisit a deleted locator before the next frame");
+        root.frame();
+        check(!view.reader().get()->findMarker(earlyMarker) && view.reader().get()->findMarker(laterMarker),
+              "SC-786: the next frame shows only the surviving locator");
         if (view.reader().get()->findMarker(earlyMarker)) root.deleteLocator(earlyMarker);
         if (view.reader().get()->findMarker(laterMarker)) root.deleteLocator(laterMarker);
         root.frame();
