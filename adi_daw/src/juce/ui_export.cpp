@@ -1372,6 +1372,7 @@ void AudioExportWindow::fitToArea(juce::Rectangle<int> usableArea, juce::Compone
 }
 void AudioExportWindow::parentSizeChanged() {
     DialogWindow::parentSizeChanged();
+    keepReachable(*this, false);
     if (!native_)
         return;
     const auto &displays = juce::Desktop::getInstance().getDisplays();
@@ -1384,10 +1385,6 @@ void AudioExportWindow::parentSizeChanged() {
 void AudioExportWindow::closeButtonPressed() {
     if (onClose)
         onClose();
-}
-void AudioExportWindow::parentSizeChanged() {
-    DialogWindow::parentSizeChanged();
-    keepReachable(*this, false);
 }
 bool AudioExportWindow::keyPressed(const juce::KeyPress &key) {
     if (key == juce::KeyPress::escapeKey) {

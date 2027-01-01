@@ -9526,7 +9526,7 @@ bool AdiRootComponent::command(int id) {
             if (id == AppCommands::Redo) return false;
             return clipView.cancelMarkerDrag();
         }
-        if (!takingBackOwnStep_ && clipView.hasToolPreview()) {
+        if (clipView.hasToolPreview()) {
             if (id == AppCommands::Redo) return false;
             clipView.cancelTool();
             return true;

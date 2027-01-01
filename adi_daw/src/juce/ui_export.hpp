@@ -259,7 +259,6 @@ class AudioExportWindow final : public juce::DialogWindow {
     void closeButtonPressed() override;
     void parentSizeChanged() override;
     bool keyPressed(const juce::KeyPress &) override;
-    void parentSizeChanged() override;
     // Clamp the window to the display's usable area and scroll the page when the screen is smaller.
     void fitToArea(juce::Rectangle<int> usableArea, juce::Component *centreOn = nullptr);
     // The page's own tooltips, plain: why a line cannot be ticked, said when the pointer rests on it. The
