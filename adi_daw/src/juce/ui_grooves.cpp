@@ -251,10 +251,19 @@ void GroovePoolView::Table::mouseUp(const juce::MouseEvent& e) {
     if (column>0 && column<columns && *values(preview)[static_cast<std::size_t>(column-1)]!=original)
         panel.write(selected,preview);
 }
-bool GroovePoolView::Table::keyPressed(const juce::KeyPress& key) {
-    if (key == juce::KeyPress::escapeKey && field > 0 && field < columns) {
+void GroovePoolView::Table::cancelDrag() {
+    if (field > 0 && field < columns) {
         field = -1;
         repaint();
+    }
+}
+void GroovePoolView::cancelDrags() {
+    amount.cancelValueDrag();
+    table_.cancelDrag();
+}
+bool GroovePoolView::Table::keyPressed(const juce::KeyPress& key) {
+    if (key == juce::KeyPress::escapeKey && field > 0 && field < columns) {
+        cancelDrag();
         return true;
     }
     if (key != juce::KeyPress::deleteKey && key != juce::KeyPress::backspaceKey) return false;
