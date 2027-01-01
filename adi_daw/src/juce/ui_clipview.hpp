@@ -265,6 +265,7 @@ class NoteEditor final : public juce::Component {
     RulerPart rulerSelection() const noexcept { return picked_; }
     bool hasRulerDrag() const noexcept;
     bool cancelRulerDrag();
+    void cancelDrags();
     // Where a marker stands in the ruler, as shown: the Start marker, or the End marker.
     int markerX(bool end) const noexcept;
     // The time selection (manual 10.5.2): from the insert marker to where a drag across empty space,
@@ -437,7 +438,7 @@ class NoteEditor final : public juce::Component {
     mutable std::vector<juce::Rectangle<int>> labels_;
     Selection selected_;
     std::vector<std::uint64_t> bandBase_, bandHits_;
-    std::map<std::int64_t, Selection> otherSelected_;
+    std::map<std::int64_t, Selection> otherSelected_, otherBandBase_;
     std::optional<std::int64_t> insert_, head_;
     std::optional<std::pair<std::int64_t, std::int64_t>> selectedNoteSpan() const;
     std::optional<std::int64_t> wheelZoomAnchor() const;

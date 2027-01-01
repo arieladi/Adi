@@ -1477,9 +1477,36 @@ bool NoteEditor::cancelRulerDrag() {
     repaint();
     return active;
 }
+void NoteEditor::cancelDrags() {
+    const bool ruler = cancelRulerDrag();
+    const bool active = ruler || drag_ != Drag::None || stretchPart_ != StretchPart::None ||
+                        handle_ != LaneHandle::None || !shapePreview_.empty() || !otherShapePreview_.empty() ||
+                        !trimPreview_.empty() || !melody_.empty() || !stretchNotes_.empty() ||
+                        !stretchOtherNotes_.empty();
+    drag_ = Drag::None;
+    pastSlop_ = false;
+    dragTicks_ = 0;
+    dragKeys_ = 0;
+    dragRows_ = 0;
+    copying_ = false;
+    shapePreview_.clear();
+    otherShapePreview_.clear();
+    trimPreview_.clear();
+    handle_ = LaneHandle::None;
+    stretchNotes_.clear();
+    stretchOtherNotes_.clear();
+    stretchPart_ = StretchPart::None;
+    melody_.clear();
+    bandBase_.clear();
+    otherBandBase_.clear();
+    bandHits_.clear();
+    releasePianoPreview();
+    if (active)
+        repaint();
+}
 void NoteEditor::visibilityChanged() {
     if (!isVisible())
-        cancelRulerDrag();
+        cancelDrags();
 }
 bool NoteEditor::rulerKey(const juce::KeyPress &k) {
     const auto *clip = panel.details();
@@ -3058,6 +3085,7 @@ void NoteEditor::mouseDown(const juce::MouseEvent &e) {
             head_.reset();
         }
         bandBase_ = selected();
+        otherBandBase_ = otherSelected_;
         drag_ = Drag::Band;
     }
     repaint();
@@ -3314,6 +3342,7 @@ void NoteEditor::mouseUp(const juce::MouseEvent &e) {
     const int rowsBy = std::exchange(dragRows_, 0);
     repaint();
     if (clip == nullptr) {
+        cancelDrags();
         mouseMove(e);
         return;
     }
@@ -3478,8 +3507,7 @@ void NoteEditor::mouseDoubleClick(const juce::MouseEvent &e) {
     const auto *clip = panel.details();
     if (clip == nullptr || e.mods.isPopupMenu())
         return;
-    cancelRulerDrag();
-    drag_ = Drag::None;
+    cancelDrags();
     if (const auto* n = markerAt(e.getPosition(),false); n && n->variation.deviation) {
         applyVariation({{n->id,0}},false);
         return;
@@ -3510,22 +3538,17 @@ void NoteEditor::mouseDoubleClick(const juce::MouseEvent &e) {
 }
 bool NoteEditor::keyPressed(const juce::KeyPress &key) {
     // Cancel the edit before ordinary Escape can clear the selection it acts on.
-    if (key == juce::KeyPress::escapeKey &&
-        (drag_ == Drag::Move || drag_ == Drag::Start || drag_ == Drag::End || drag_ == Drag::Draw ||
-         drag_ == Drag::Velocity || drag_ == Drag::LaneDraw || drag_ == Drag::Shape || drag_ == Drag::Handle ||
-         drag_ == Drag::Trim || drag_ == Drag::Stretch || drag_ == Drag::Chance || drag_ == Drag::Deviation)) {
-        drag_ = Drag::None;
-        dragTicks_ = 0;
-        dragKeys_ = 0;
-        copying_ = false;
-        shapePreview_.clear();
-        trimPreview_.clear();
-        handle_ = LaneHandle::None;
-        stretchNotes_.clear();
-        stretchPart_ = StretchPart::None;
-        melody_.clear();
-        releasePianoPreview();
-        repaint();
+    if (key.getKeyCode() == juce::KeyPress::escapeKey &&
+        (drag_ == Drag::Move || drag_ == Drag::Start || drag_ == Drag::End || drag_ == Drag::Band ||
+         drag_ == Drag::Draw || drag_ == Drag::Velocity || drag_ == Drag::LaneDraw || drag_ == Drag::Shape ||
+         drag_ == Drag::Handle || drag_ == Drag::Trim || drag_ == Drag::Stretch || drag_ == Drag::Chance ||
+         drag_ == Drag::Deviation)) {
+        if (drag_ == Drag::Band) {
+            selected_.set(bandBase_);
+            otherSelected_ = otherBandBase_;
+            head_.reset();
+        }
+        cancelDrags();
         return true;
     }
     if (panel.toolsTab() >= 3 && panel.midiTools() && panel.midiTools()->keyPressed(key)) return true;
@@ -3875,9 +3898,8 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
     return false;
 }
 void NoteEditor::showClip() {
-    cancelRulerDrag();
+    cancelDrags();
     picked_ = RulerPart::None;
-    releasePianoPreview();
     fitPending_ = true;
     resized();
 }
@@ -6095,6 +6117,7 @@ void ClipViewPanel::numberChanged(Field field, bool typed) {
 void ClipViewPanel::visibilityChanged() {
     if (!isVisible()) {
         cancelMarkerDrag();
+        notes.cancelDrags();
         envelopes.cancelGesture();
         audioEnvelopes.cancelDrag();
         closeEditor();
@@ -6107,7 +6130,7 @@ void ClipViewPanel::showEnvelopes(bool show) {
     envelopesShown_ = show;
     if (show) {
         cancelMarkerDrag();
-        notes.releasePianoPreview();
+        notes.cancelDrags();
     } else
         envelopes.cancelGesture();
     resized();
@@ -6449,7 +6472,9 @@ void ClipViewPanel::frame(const SnapshotReader &reader) {
         generation_ = generation;
         read_ = true;
         read(reader);
-        if (!details_ || !notes.hasRulerDrag())
+        if (!details_)
+            notes.cancelDrags();
+        else if (!notes.hasRulerDrag())
             notes.cancelRulerDrag();
         if (!details_ || !sample.hasMarkerDrag())
             sample.cancelMarkerDrag();
@@ -6459,7 +6484,7 @@ void ClipViewPanel::frame(const SnapshotReader &reader) {
         if (other) {
             closeEditor();
             cancelFieldDrag();
-            notes.cancelRulerDrag();
+            notes.cancelDrags();
             notes.select({});
             if (midi())
                 notes.showClip();

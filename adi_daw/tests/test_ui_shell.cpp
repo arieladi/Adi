@@ -30005,6 +30005,8 @@ void clipViewMulti(AppCommands &commands, const std::filesystem::path &dir) {
     // Escape during a multi-clip Drag::Band restores secondary-clip selections as well as primary selection.
     {
         const auto multiArea = ed.notesArea();
+        const auto beforeBandLeft = ed.time.left;
+        const auto beforeBandScroll = ed.keys.scrollY;
         const juce::Point<float> bandStart(static_cast<float>(multiArea.getX() + 2), static_cast<float>(multiArea.getY() + 2));
         const juce::Point<float> bandEnd(static_cast<float>(multiArea.getRight() - 2), static_cast<float>(multiArea.getBottom() - 2));
         ed.mouseDown(pressAt(ed, bandStart));
@@ -30014,6 +30016,8 @@ void clipViewMulti(AppCommands &commands, const std::filesystem::path &dir) {
         check(ed.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) && ed.selected().empty() && ed.selectedIn(12).empty(),
               "Escape cancels multi-clip Drag::Band and restores secondary-clip selection");
         ed.mouseUp(dragAt(ed, bandStart, bandEnd));
+        ed.time.left = beforeBandLeft;
+        ed.keys.scrollY = beforeBandScroll;
     }
 
     // Focus: N, or the header's switch.
