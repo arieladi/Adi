@@ -562,8 +562,10 @@ inline std::vector<std::string> exportBatchFileNames(const ExportBatch &b,
                 context.counter = ++counter;
                 try {
                     const auto tempo = tempoAt ? tempoAt(part->start) : std::string();
-                    files.push_back(render::resolveName(exportNameTemplate(b, source, *part, *format, tempo), context) +
-                                    exportSuffix(*format));
+                    auto resolved = render::resolveName(exportNameTemplate(b, source, *part, *format, tempo), context) +
+                                    exportSuffix(*format);
+                    render::validateOutputName(media::pathFromUtf8(resolved));
+                    files.push_back(std::move(resolved));
                 } catch (const std::exception &e) {
                     if (why && why->empty())
                         *why = e.what();

@@ -1003,7 +1003,11 @@ class AdiApplication final : public juce::JUCEApplication,
             line.depth = static_cast<int>(row.place.depth);
             line.colour = root_->arrangement.colourFor(at).getARGB();
             line.frozen = track.frozen;
-            line.hardwareMidi = track.midiOutput.has_value();
+            const render::Source hardwareSource{line.id, engine::OfflineTap::PostFader};
+            line.hardwareMidi = track.midiOutput.has_value() &&
+                                !render::offlineAdmissionError(document_->session(), std::span(&hardwareSource, 1),
+                                                               render::OfflineAdmission::Foreground)
+                                     .empty();
             tracks.push_back(std::move(line));
         }
         meters = root_->reader().meters();

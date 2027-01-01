@@ -626,6 +626,7 @@ void ExportAdvanced::edit(int card) {
         cardLoudness.setSelectedId(level, juce::dontSendNotification);
         cardPeak.setText(juce::String(f.normalization.truePeakCeilingDb, 1) + " dBTP", false);
         cardShownPeak_ = cardPeak.getText();
+        cardExactPeak_ = f.normalization.truePeakCeilingDb;
         cardPeak.applyFontToAllText(look::font(look::fontLabel));
         setExportEncodingChoices(cardDepth, cardRate, cardDither, cardLoudness, f.container == "MP3",
                                  f.container == "FLAC", f.bitDepth, batch_->projectRate, true);
@@ -665,7 +666,9 @@ void ExportAdvanced::readCard() {
     // The ceiling as typed; one that is no level the renderer takes is kept as typed and refused by the card's
     // reason (exportFormatRefusal), never left at its old value without a word.
     const auto typed = cardPeak.getText().trim();
-    if (cardPeak.getText() != cardShownPeak_)
+    if (cardPeak.getText() == cardShownPeak_)
+        f.normalization.truePeakCeilingDb = cardExactPeak_;
+    else
         f.normalization.truePeakCeilingDb = typed.containsAnyOf("0123456789") ? typed.getDoubleValue() : kNoCeiling;
     setExportEncodingChoices(cardDepth, cardRate, cardDither, cardLoudness, f.container == "MP3",
                                  f.container == "FLAC", f.bitDepth, batch_->projectRate, true);
