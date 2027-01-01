@@ -18,11 +18,7 @@ The six engines follow ADR-0188 d2:
 | Complex Pro | R3 with independently preserved/scaled formants |
 
 R3's coarse Tones window choice and missing Complex Pro Envelope control are
-the approved parity gaps in ADR-0188. R3 estimates the formant envelope with
-a fixed cepstral cutoff of sample rate / 650, and Rubber Band v4.0.0 has no
-setter for it (setFrequencyCutoff is R2 only). So the clip's stored Envelope
-(8 to 256, default 128) reaches no stretcher; Formants does, through
-setFormantScale. The current native Beats tail starts
+the approved parity gaps in ADR-0188. The current native Beats tail starts
 after a 10-ms attack; Texture defaults to 65-ms grains and 25-percent jitter.
 Native controls and sound still need comparison with Live. Generated tests
 check frame placement, spectra, loop direction, stereo coherence and seeded

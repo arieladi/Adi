@@ -45,9 +45,6 @@ struct RealtimeWarpR3::Impl {
     const std::uint16_t channels;
     const std::size_t latency;
     const double initialPitch, initialFormant;
-    // Complex Pro's Formants applies to the whole pitch move, the clip's
-    // transpose times its modulation curve, as on a prepared render.
-    const double formantScale, formantPreservation, transposeRatio;
     std::size_t discard = 0;
     std::int64_t next = 0;
     std::vector<float> scratch;
@@ -61,8 +58,6 @@ struct RealtimeWarpR3::Impl {
           channels(channelCount), latency(stretcher.getStartDelay()),
           initialPitch(pitchScale(plan,sourceRate)),
           initialFormant(plan.mode==WarpMode::ComplexPro ? plan.formantScale/std::exp2(plan.transposeSemis/12.) : 0.),
-          formantScale(plan.formantScale), formantPreservation(plan.formantPreservation),
-          transposeRatio(std::exp2(plan.transposeSemis/12.)),
           next(firstSourceFrame), scratch(static_cast<std::size_t>(channelCount) * quantum) {
         if (stretcher.getEngineVersion() != 3) throw std::runtime_error("R3 engine unavailable");
         for (std::size_t channel = 0; channel < channels; ++channel) {
@@ -73,11 +68,6 @@ struct RealtimeWarpR3::Impl {
             stretcher.setFormantScale(plan.compensatedFormants() / std::exp2(plan.transposeSemis / 12));
         stretcher.setMaxProcessSize(quantum);
         prime(ratio);
-    }
-
-    double modulatedFormants(double factor) const noexcept {
-        if (formantPreservation == 1) return initialFormant/factor;
-        return formantScale*std::pow(transposeRatio*factor, -formantPreservation);
     }
 
     void prime(double ratio) {
@@ -189,7 +179,7 @@ bool RealtimeWarpR3::pull(std::span<float> frame, const R3WarpInput& source) {
             const auto factor=source.pitchFactor(source.context);
             if (!(factor>0) || !std::isfinite(factor)) return false;
             voice.stretcher.setPitchScale(voice.initialPitch*factor);
-            if (voice.initialFormant>0) voice.stretcher.setFormantScale(voice.modulatedFormants(factor));
+            if (voice.initialFormant>0) voice.stretcher.setFormantScale(voice.initialFormant/factor);
         }
         voice.stretcher.setTimeRatio(clampRatio(ratio));
         const auto required = voice.stretcher.getSamplesRequired();

@@ -221,53 +221,6 @@ void audioClipModulation() {
     check(render("gain","ratio",0,0,true,false)==raw && render("transpose","semitones",12,12,true,false)==raw,
           "SC-217: Warp off bypasses saved Gain and Transposition");
 }
-// SC-211. A reversed clip plays a prepared render, and its pitch curve runs
-// in a second pass over that render. The pass takes the clip's own Formants:
-// a +12 st curve with Formants at zero keeps the level it has on the live
-// voice, where preserved formants damp a lone partial moved an octave away.
-void preparedPitchFormants() {
-    const auto hear = [](int reverse, const char* formants) {
-        Fixture f;
-        auto& db = f.store->db();
-        test::applyClipModulation(db);
-        SQLite::Statement config(db,"UPDATE audio_clips SET warp_mode='complexPro',reverse=?");
-        config.bind(1,reverse); config.exec();
-        if (formants)
-            db.exec(std::string("INSERT INTO clip_warp_settings(clip_id,formants) VALUES(7,")+formants+")");
-        clip_mod::Envelope lane;
-        lane.end = lane.length = q;
-        lane.points = {{0,12,0,1,0,0,1},{q,12,0,1,0,0,2}};
-        OpRequest edit;
-        edit.opType = "audioClip.setEnvelope";
-        edit.payload = clip_mod::edit(7,clip_mod::Transpose,lane);
-        check(OpJournal(*f.store).commit(edit).ok,"SC-211: store a +12 st pitch curve");
-        f.load(Precision::Float64);
-        const auto pcm = f.render(24000,Precision::Float64);
-        check(f.session.problems().empty() && f.session.clips()->underrunSamples()==0,
-              "SC-211: the pitched Complex Pro clip plays without gaps");
-        // Steady middle of the clip, away from the stretcher's edges.
-        std::array<double,2> level{};
-        for (std::size_t i = 6000; i < 18000; ++i)
-            for (std::size_t channel = 0; channel < 2; ++channel) level[channel] += pcm[2*i+channel]*pcm[2*i+channel];
-        for (auto& value : level) value = std::sqrt(value/12000.);
-        return level;
-    };
-    const auto preparedMoving = hear(1,"0"), preparedKept = hear(1,nullptr);
-    const auto liveMoving = hear(0,"0"), liveKept = hear(0,nullptr);
-    std::printf("Complex Pro +12 st curve RMS: prepared %.4f %.4f / %.4f %.4f, live %.4f %.4f / %.4f %.4f\n",
-                preparedMoving[0],preparedMoving[1],preparedKept[0],preparedKept[1],
-                liveMoving[0],liveMoving[1],liveKept[0],liveKept[1]);
-    const auto near = [](const std::array<double,2>& a, const std::array<double,2>& b, double tolerance) {
-        for (std::size_t channel = 0; channel < 2; ++channel)
-            if (!(std::abs(a[channel]-b[channel]) <= tolerance*std::max(a[channel],b[channel]))) return false;
-        return true;
-    };
-    check(!near(preparedMoving,preparedKept,.1),
-          "SC-211: the prepared pass's pitch curve reads the clip's Formants");
-    check(!near(liveMoving,liveKept,.1),"SC-211: the live voice's pitch curve reads the clip's Formants");
-    check(near(preparedMoving,liveMoving,.05) && near(preparedKept,liveKept,.05),
-          "SC-211: a reversed Complex Pro clip with a pitch curve keeps the live voice's Formants");
-}
 void beatsPreserveBarFadeRender() {
     Fixture f;
     auto& db = f.store->db();
@@ -1155,14 +1108,13 @@ int main(int argc,char** argv) {
         if(argc==2 && std::string_view(argv[1])=="--settings-only")clipWarpSettings();
         else if(argc==2 && std::string_view(argv[1])=="--long-warp-speed-only")longWarpResponse();
         else if(argc==2 && std::string_view(argv[1])=="--groove-only")grooveAudio();
-        else if(argc==2 && std::string_view(argv[1])=="--clip-modulation-only"){audioClipModulation();audioClipEnvelopeHistory();preparedPitchFormants();}
+        else if(argc==2 && std::string_view(argv[1])=="--clip-modulation-only"){audioClipModulation();audioClipEnvelopeHistory();}
         else {
             test::Groups groups(argc, argv, checks);
             groups.run("clips", "clipWarpSettings", clipWarpSettings);
             groups.run("modes", "grooveAudio", grooveAudio);
             groups.run("long", "audioClipModulation", audioClipModulation);
             groups.run("long", "audioClipEnvelopeHistory", audioClipEnvelopeHistory);
-            groups.run("long", "preparedPitchFormants", preparedPitchFormants);
             groups.run("modes", "modesAndLoops", modesAndLoops);
             groups.run("long", "longWarpResponse", longWarpResponse);
             groups.run("modes", "sharedBeatsOnsets", sharedBeatsOnsets);

@@ -73,6 +73,40 @@ void moveBeatOrigin(SQLite::Database& db,edit::RowEdits& plan,std::int64_t clipI
     (*row)["origin_ticks"]=position(integer(*row,"origin_ticks"));
     plan.set("clip_beat_origins",clipId,std::move(row));
 }
+// The same interpolation as mapPosition, without rounding, so a position
+// that maps through an unchanged interval comes back to the same tick.
+long double mapExact(std::span<const WarpMarker> markers,long double value,
+                     std::int64_t WarpMarker::*from,std::int64_t WarpMarker::*to) {
+    if(value<=static_cast<long double>(markers.front().*from))return static_cast<long double>(markers.front().*to);
+    if(value>=static_cast<long double>(markers.back().*from))return static_cast<long double>(markers.back().*to);
+    const auto right=std::upper_bound(markers.begin(),markers.end(),value,
+        [from](long double position,const WarpMarker& point){return position<static_cast<long double>(point.*from);});
+    const auto left=right-1;
+    const auto fraction=(value-static_cast<long double>((*left).*from))/
+                        static_cast<long double>((*right).*from-(*left).*from);
+    return static_cast<long double>((*left).*to)+fraction*static_cast<long double>((*right).*to-(*left).*to);
+}
+// An edit that rewrites the map moves 1.1.1 to the tick where its source
+// frame now plays. A reversed clip counts its ticks from the other end. A
+// 1.1.1 already past the end names no sound: it takes the last tick that
+// Set 1.1.1 Here allows. A 1.1.1 whose map tick is at or before keepThrough
+// keeps that map tick: Warp From Here leaves the music before its point alone.
+void followBeatOrigin(SQLite::Database& db,edit::RowEdits& plan,std::int64_t clipId,
+                      std::span<const WarpMarker> before,std::span<const WarpMarker> after,bool reverse,
+                      std::int64_t keepThrough=-1) {
+    if(std::ranges::equal(before,after))return;
+    const auto oldEnd=before.back().tick,newEnd=after.back().tick;
+    moveBeatOrigin(db,plan,clipId,[&](std::int64_t origin) {
+        const auto last=std::max<std::int64_t>(0,newEnd-1);
+        if(origin>=oldEnd)return last;
+        const auto mapTick=reverse?oldEnd-origin:origin;
+        if(mapTick<=keepThrough)return std::clamp<std::int64_t>(reverse?newEnd-mapTick:mapTick,0,last);
+        const auto frame=mapExact(before,static_cast<long double>(mapTick),
+                                  &WarpMarker::tick,&WarpMarker::sourceFrame);
+        const auto tick=std::llround(mapExact(after,frame,&WarpMarker::sourceFrame,&WarpMarker::tick));
+        return std::clamp<std::int64_t>(reverse?newEnd-tick:tick,0,last);
+    });
+}
 Payload capturedWarpMap(std::span<const WarpMarker> markers,std::uint64_t frames) {
     const auto blob=audio::writeWarpMap(markers,frames);
     if(!blob)throw std::runtime_error("cannot capture the Warp markers");
@@ -183,6 +217,7 @@ PreparedEdit prepareWarpChange(Store& store,std::int64_t clipId,const WarpOption
         const auto physicalToTicks=[&](std::int64_t nanos){return time.ticks(edit::addTime(beginNs,nanos))-origin;};
         std::vector<WarpMarker> markers;
         long double ratio=1;
+        bool freshMap=false;
         if(retiming) {
             markers=storedMap().markers;
             const auto spanTicks=base==0?integer(root,"length_ticks"):
@@ -231,6 +266,7 @@ PreparedEdit prepareWarpChange(Store& store,std::int64_t clipId,const WarpOption
             std::int64_t trimmed=0;
             bool enableLoop=false;
             if(source.at("warp_markers").is_null()) {
+                freshMap=true;
                 auto analysisOptions=options.analysis;
                 if(options.shortSamplePolicy)
                     analysisOptions.transientSensitivity=options.shortSamplePolicy->transientSensitivity;
@@ -348,6 +384,9 @@ PreparedEdit prepareWarpChange(Store& store,std::int64_t clipId,const WarpOption
             plan.set("clip_warp_fade_domains",clipId,domain);
         }
         moveBeatOrigin(store.db(),plan,clipId,[&](std::int64_t tick){return scaleWarpTicks(tick,ratio);});
+        // A 1.1.1 kept from a map that is gone names no sound in the new analysis.
+        if(freshMap && tablePresent(store.db(),"clip_beat_origins") && plan.current("clip_beat_origins",clipId))
+            plan.set("clip_beat_origins",clipId,std::nullopt);
         capture(plan,stretch?"Stretch Clip":retiming?"Change Source Tempo":options.enabled?"Enable Warp":"Disable Warp");
         if(!stretch)
             result.options.beforeCommit=[file,expected=std::move(expectedHash),stop=options.stop](SQLite::Database&,std::int64_t,std::string& error) {
@@ -403,9 +442,11 @@ void promoteTransients(std::vector<WarpMarker>& markers,const Payload& source,
     }
     markers=std::move(expanded);
 }
+// FollowSound: 1.1.1 stays on its source frame. Own: the edit decides where 1.1.1 goes.
+enum class BeatOrigin {FollowSound,Own};
 template<class Transform>
 PreparedEdit prepareWarpMapEdit(Store& store,std::int64_t clipId,double referenceRate,const char* label,
-                                Transform transform,bool writeMap=true) {
+                                Transform transform,bool writeMap=true,BeatOrigin originRule=BeatOrigin::FollowSound) {
     PreparedEdit result;
     try {
         if(store.readOnly())throw std::runtime_error("project is read-only");
@@ -443,7 +484,10 @@ PreparedEdit prepareWarpMapEdit(Store& store,std::int64_t clipId,double referenc
         const auto samplesAt=[&](std::int64_t offsetTicks,std::int64_t tick) {
             return engine::warpSourceSamples(tempo,origin-offsetTicks,tick,referenceRate);
         };
+        const auto before=map.markers;
         transform(map.markers,source,image,plan,samplesAt);
+        if(writeMap && originRule==BeatOrigin::FollowSound)
+            followBeatOrigin(store.db(),plan,clipId,before,map.markers,integer(source,"reverse")!=0);
         if(writeMap)source["warp_markers"]=capturedWarpMap(map.markers,static_cast<std::uint64_t>(frames));
         const auto offset=integer(root,"content_offset_ticks");
         if(offset<0 || engine::projectWarpAnchors(map.markers,tempo,origin-offset,referenceRate).back().outputFrame>0x7fffffffULL)
@@ -739,7 +783,7 @@ PreparedEdit prepareQuantizeWarpMarkers(Store& store,std::int64_t clipId,std::in
             // Keep clips valid when close markers would otherwise land on the same grid point.
             markers[i].tick=std::clamp(snapped,markers[i-1].tick+1,markers[i+1].tick-1);
         }
-    });
+    },true,BeatOrigin::Own); // The grid counts from 1.1.1: moving it would move the next Quantize's grid.
 }
 PreparedEdit prepareWarpMarkersAtTransients(Store& store,std::int64_t clipId,std::span<const std::uint64_t> fileFrames,
                                            double referenceRate) {
@@ -796,7 +840,9 @@ PreparedEdit prepareWarpFromHere(Store& store,std::int64_t clipId,std::int64_t s
                 const auto moved=mapPosition(markers,frame,&WarpMarker::sourceFrame,&WarpMarker::tick);
                 return std::min(moved,newEnd-1);
             };
-            moveBeatOrigin(store.db(),plan,clipId,remap);
+            // A 1.1.1 at or before the point keeps its tick; after it, 1.1.1
+            // follows its sound. A reversed clip counts from the other end.
+            followBeatOrigin(store.db(),plan,clipId,oldMarkers,markers,integer(source,"reverse")!=0,startTick);
             if(newEnd>=oldEnd)return;
 
             // Playback rounds both edges on the source clock. Even a
@@ -882,7 +928,7 @@ PreparedEdit prepareWarpFromHere(Store& store,std::int64_t clipId,std::int64_t s
                 if(changed)plan.set("clip_warp_fade_domains",clipId,std::move(domain));
             }
             plan.set("clips",clipId,root);
-        });
+        },true,BeatOrigin::Own);
 }
 PreparedEdit prepareWarpAsLoop(Store& store,std::int64_t clipId,std::optional<WarpLoopSelection> selection,
                               std::int64_t lengthTicks,double referenceRate) {
@@ -963,6 +1009,6 @@ PreparedEdit prepareWarpAsLoop(Store& store,std::int64_t clipId,std::optional<Wa
                 if(clearedFadeIn)plan.set("clips",clipId,root);
                 plan.set("clip_warp_fade_domains",clipId,std::move(row));
             }
-        });
+        },true,BeatOrigin::Own);
 }
 }
