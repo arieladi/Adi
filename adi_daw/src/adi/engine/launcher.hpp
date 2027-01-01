@@ -129,6 +129,7 @@ struct LaunchSceneTransition {
     std::uint64_t preparedToken = 0;
     double tempoBpm = 0; // filled by the graph when the receipt applies tempo
     std::int32_t signatureNumerator = 0, signatureDenominator = 0;
+    bool clockOnly = false; // A late update keeps the ordinal of the original launch.
 };
 
 enum class LaunchTrackSource : std::uint8_t { Arrangement, Session, Silence };

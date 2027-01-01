@@ -5235,19 +5235,21 @@ void Session::TimingView::performFollow(LaunchSceneTransition& edge) const noexc
     }
 }
 
-void Session::TimingView::beginFollowBlock(std::int32_t frames) const noexcept {
+bool Session::TimingView::beginFollowBlock(std::int32_t frames, LaunchSceneTransition& edge) const noexcept {
     const auto& transport = session->transport_;
     const auto sample = transport.sampleAt(0);
     followClock->begin(sample, transport.playing(), transport.revision(), frames);
-    if (!followClock->late || gestureGeneration == followClock->lateGeneration) return;
+    if (!followClock->late || gestureGeneration == followClock->lateGeneration) return false;
     const auto pending = *followClock->late;
     followClock->late.reset();
     const auto* clock = launchAudio->sceneClock(pending.scene);
     if (!clock || ((outerTempo || clock->bpm.value_or(0) == pending.tempoBpm) &&
         (!clock->signature || (clock->signature->numerator == pending.signatureNumerator &&
-                               clock->signature->denominator == pending.signatureDenominator)))) return;
-    LaunchSceneTransition edge{pending.scene, sample, renderClock().tickAt(sample), 0, pending.ordinal, true};
+                               clock->signature->denominator == pending.signatureDenominator)))) return false;
+    edge = {pending.scene, sample, renderClock().tickAt(sample), 0, pending.ordinal, true};
+    edge.clockOnly = true;
     performFollow(edge);
+    return true;
 }
 
 LaunchBlock Session::TimingView::launchBlock(std::int32_t frames) const noexcept {
@@ -5827,7 +5829,12 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
     auto* launchDriver = session_.launchAudioDriver_.get();
     if (launchAudio && launchDriver)
         launchAudio->startIfQueued(*launchDriver, timing->launchBlock(io.frames), session_.transport_);
-    if (timing && timing->followClock) timing->beginFollowBlock(io.frames);
+    if (timing && timing->followClock) {
+        LaunchSceneTransition update;
+        if (timing->beginFollowBlock(io.frames, update) && sceneObserver_ && io.streamTimeSamples >= 0 &&
+            io.streamTimeSamples <= std::numeric_limits<std::int64_t>::max() - io.frames)
+            sceneObserver_(sceneObserverContext_, update, io.streamTimeSamples);
+    }
     const auto& transport = session_.transport_;
     const auto remaining = transport.countInRemaining();
     auto [prefix, punch, punchWindow] = recordingDriverSlice(io.frames, timing, transport, captureRecording);

@@ -864,7 +864,7 @@ private:
         std::shared_ptr<SceneFollowClock> followClock; // owner allocates, single driver reads and writes
         bool outerTempo = false;
         [[nodiscard]] ScenePlaybackClock renderClock() const noexcept;
-        void beginFollowBlock(std::int32_t frames) const noexcept;
+        bool beginFollowBlock(std::int32_t frames, LaunchSceneTransition&) const noexcept;
         void performFollow(LaunchSceneTransition&) const noexcept;
         [[nodiscard]] std::span<const rows::TimeSignature> metersAt(std::int64_t sample) const noexcept;
         std::shared_ptr<const ClipProject> launchSource;
