@@ -400,6 +400,7 @@ public:
         }
         current_.assign(descriptors_.size(),0.0);offset_.assign(descriptors_.size(),0.0);
         parameterSnapshot_.reserve(descriptors_.size());
+        linkParamIndex_=info.uid=="org.adidaw.builtin.delay"?findIndex("9"):info.uid=="org.adidaw.builtin.echo"?findIndex("10"):descriptors_.size();
         samples_.declare(declarations_.samples);sampleBlock_.declare(declarations_.samples);
         if(info_.midi && !native_->usesTypedMidi())midi_.resize(4096);
     }
@@ -895,7 +896,10 @@ public:
                 hold.emplace(gate_);
             }
             extra_=std::move(value);
+            pairRevision_.fetch_add(1,std::memory_order_acq_rel);
             for(const auto& [index,target]:pending)store(index,target);
+            stateRevision_.fetch_add(1,std::memory_order_release);
+            pairRevision_.fetch_add(1,std::memory_order_release);
             parameterRevision_.fetch_add(1,std::memory_order_release);
             return true;
         }catch(const std::exception&){return false;}
@@ -917,6 +921,7 @@ private:
         if(!forceParameterRefresh_ && revision==appliedRevision_)return;
         const auto pairRevision=pairRevision_.load(std::memory_order_acquire);
         if((pairRevision & 1u)!=0)return;
+        const auto stateRevision=stateRevision_.load(std::memory_order_acquire);
         parameterSnapshot_.clear();
         for(std::size_t i=0;i<descriptors_.size();++i) {
             // DF-E61: an edit is counted, not compared: a stored value that
@@ -929,15 +934,26 @@ private:
                 parameterSnapshot_.push_back({i,edits,targets_[i].load(std::memory_order_acquire)});
         }
         if (pairRevision != pairRevision_.load(std::memory_order_acquire)) return;
+        const bool forced=forceParameterRefresh_;
+        const bool stateChanged=stateRevision!=appliedStateRevision_;
         appliedRevision_=revision;
+        appliedStateRevision_=stateRevision;
         forceParameterRefresh_=false;
+        bool sentLink=false;
         for (const auto& change:parameterSnapshot_) {
             appliedEdits_[change.index]=change.edits;
             // The stored value (the user's knob) changed: it is the value
             // in force again until the lane's next event (DF-E50).
             current_[change.index]=change.target;
             send(change.index);
+            if (change.index == linkParamIndex_) sentLink = true;
         }
+        // Delay and Echo track live right-channel edits while Link is on, and
+        // restore Left as leader when Link arrives last in a snapshot. A state
+        // recall on a prepared device may leave Link unchanged, so resend Link
+        // after the changed parameters without disturbing any active lane.
+        if (stateChanged && !forced && !sentLink && linkParamIndex_ < descriptors_.size())
+            send(linkParamIndex_);
     }
     /// Message side: a new stored value. Only a change counts as an edit, so
     /// a write of the value already stored leaves a lane's value in force.
@@ -997,7 +1013,9 @@ private:
     /// Audio thread (DF-E50): the normalized value in force, the stored target
     /// or the lane's latest, and the modulation offset on it, per parameter.
     std::vector<double> current_,offset_;
+    std::size_t linkParamIndex_=0;
     std::atomic<std::uint64_t> parameterRevision_{0};std::uint64_t appliedRevision_=0;
+    std::atomic<std::uint64_t> stateRevision_{0};std::uint64_t appliedStateRevision_=0;
     std::atomic<std::uint64_t> pairRevision_{0};
     struct ParameterSnapshot {std::size_t index;std::uint64_t edits;float target;};
     std::vector<ParameterSnapshot> parameterSnapshot_;

@@ -5731,14 +5731,15 @@ bool Session::postLaunchGesture(std::span<const LaunchRequest> requests) noexcep
         return request.kind == LaunchRequestKind::StopTrack || request.kind == LaunchRequestKind::StopAll ||
             request.kind == LaunchRequestKind::BackToArrangement;
     };
-    if (timing->preparedScene && timing->preparedScene->token > launchAudioDriver_->performedSceneToken() &&
+    const auto preparedToken = timing->preparedScene ? timing->preparedScene->token : preparedSceneToken_;
+    if (preparedToken > launchAudioDriver_->performedSceneToken() &&
         std::ranges::any_of(requests, cancelsPrepared)) {
         std::array<LaunchRequest, LaunchGestureQueue::capacity> stamped;
         if (requests.size() > stamped.size()) return false;
         const auto gesture = std::span(stamped).first(requests.size());
         std::ranges::copy(requests, gesture.begin());
         for (auto& request : gesture)
-            if (cancelsPrepared(request)) request.preparedSceneToken = timing->preparedScene->token;
+            if (cancelsPrepared(request)) request.preparedSceneToken = preparedToken;
         return launchAudioDriver_->post(gesture);
     }
     return launchAudioDriver_->post(requests);

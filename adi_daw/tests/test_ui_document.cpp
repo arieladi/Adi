@@ -16904,6 +16904,20 @@ void outsideWhenQuiet(const std::filesystem::path &dir) {
         check(pair.follows("cutoff", 0.8) && pair.savesCleanly(),
               "a quiet device catches up without another database change");
     }
+    {
+        SharedWindows pair(dir / "busy-retry-format-change.adi");
+        auto *device = pair.instance(*pair.first);
+        device->pending = device->getParam("gain");
+        pair.turn(*pair.other, "cutoff", 0.8);
+        pair.first->tick(200);
+        check(device->pending && pair.follows("cutoff", 0.5),
+              "busy control defers outside edit before a format change");
+        device->processPending();
+        check(pair.first->session().setPrecision(engine::Precision::Float64),
+              "same-instance format change advances the runtime token before retry");
+        check(pair.savesCleanly() && pair.follows("cutoff", 0.8),
+              "Save retries a deferred outside edit immediately after a format change");
+    }
 }
 
 void outsideBuiltinSample(const std::filesystem::path &dir) {
@@ -17181,6 +17195,32 @@ void outsideFirstUndo(const std::filesystem::path &dir) {
               "outside Undo restores the original state and its gain after partial refusal");
         check(pair.follows("cutoff", 0.5),
               "outside Undo restores a knob kept outside the state bytes after partial refusal");
+    }
+    {
+        SharedWindows pair(dir / "outside-state-keeps-matching-knob.adi");
+        const auto start = History(pair.other->store()).head();
+        pair.turn(*pair.other, "gain", 0.8);
+        pair.turn(*pair.other, "cutoff", 0.7);
+        pair.first->tick(100);
+        check(pair.follows("gain", 0.8) && pair.follows("cutoff", 0.7),
+              "the first window follows both an in-state and an outside-state knob");
+        check(pair.other->ops().restoreHistoryHead(start, 200).ok && pair.other->synchronise(),
+              "undo both knobs before saving a new opaque state");
+        pair.other->tick(200);
+        pair.instance(*pair.other)->patch = 9;
+        check(pair.instance(*pair.other)->setParam("gain", device::ParamValue::fromNormalized(0.8)) &&
+                  pair.other->capturePluginState() &&
+                  std::abs(pair.instance(*pair.other)->getParam("gain").normalized - 0.8) < 1e-6,
+              "save an opaque state whose in-state gain legitimately matches the previous live value");
+        pair.first->tick(300);
+        check(pair.instance(*pair.first)->patch == 9,
+              "outside state recall loads the new opaque patch");
+        check(pair.follows("gain", 0.8),
+              "outside state recall keeps a matching in-state knob");
+        check(pair.follows("cutoff", 0.5),
+              "outside state recall still restores an outside-state knob");
+        check(pair.savesCleanly(),
+              "outside state recall leaves the first window clean to save");
     }
 }
 
