@@ -3744,10 +3744,15 @@ juce::PopupMenu DevicePanelView::commands() {
     }
     return m;
 }
-void DevicePanelView::contextMenu(juce::Point<int> where) {
+void DevicePanelView::contextMenu(juce::Point<int> where, bool keyboard) {
     if (!beginInteraction(Interaction::Menu)) return;
     auto safe = SafePointer<DevicePanelView>(this);
     const auto epoch = menuEpoch_;
+    if (keyboard && strip.root.keyboardMenuPresenter) {
+        strip.root.keyboardMenuPresenter(*this, commands());
+        if (safe && safe->menuEpoch_ == epoch) safe->endInteraction(Interaction::Menu);
+        return;
+    }
     commands().showMenuAsync(juce::PopupMenu::Options{}.withTargetScreenArea({where.x, where.y, 1, 1}),
                              [safe, epoch](int) {
                                  if (safe && safe->menuEpoch_ == epoch) safe->endInteraction(Interaction::Menu);

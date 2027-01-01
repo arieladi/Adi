@@ -2287,6 +2287,20 @@ NoteEditor::ContextEntry NoteEditor::contextEntry(int item) const {
         return {{}, false, false};
     }
 }
+bool NoteEditor::keyboardMenu() {
+    if (!panel.details()) return false;
+    laneMenu_ = false;
+    auto menu = contextMenu();
+    if (panel.root.keyboardMenuPresenter)
+        panel.root.keyboardMenuPresenter(*this, menu);
+    else
+        menu.showMenuAsync(juce::PopupMenu::Options{}.withTargetComponent(this),
+                           [safe = SafePointer<NoteEditor>(this), clipId = panel.clip()](int item) {
+                               if (safe && item > 0 && safe->panel.clip() == clipId)
+                                   safe->chooseContextItem(item);
+                           });
+    return true;
+}
 juce::PopupMenu NoteEditor::contextMenu() const {
     juce::PopupMenu menu;
     if (panel.details() == nullptr)
@@ -4680,12 +4694,7 @@ void SampleEditor::mouseDown(const juce::MouseEvent &e) {
         if (onWarpContextMenu) {
             onWarpContextMenu(at);
         } else {
-            juce::Component::SafePointer<SampleEditor> safe(this);
-            warpContextMenu().showMenuAsync(juce::PopupMenu::Options().withTargetComponent(this),
-                [safe, clipId = clip->id, anchor = warpContextTick_, range = sourceRange_](int item) {
-                    if (safe && safe->panel.clip() == clipId && safe->warpContextTick_ == anchor && safe->sourceRange_ == range)
-                        safe->chooseWarpContextItem(item);
-                });
+            showWarpMenu(false);
         }
         return;
     }
@@ -4974,6 +4983,29 @@ void SampleEditor::chooseLoopLength(bool selection) {
             }
             safe->warpAsLoop(selection, bars);
         }), true);
+}
+bool SampleEditor::keyboardMenu() {
+    if (!panel.details()) return false;
+    warpContextTick_.reset();
+    if (selectedWarpFrame_)
+        if (const auto marker = std::ranges::find(markers_, *selectedWarpFrame_, &WarpMarker::sourceFrame);
+            marker != markers_.end())
+            warpContextTick_ = marker->tick;
+    showWarpMenu(true);
+    return true;
+}
+void SampleEditor::showWarpMenu(bool keyboard) {
+    auto menu = warpContextMenu();
+    if (keyboard && panel.root.keyboardMenuPresenter) {
+        panel.root.keyboardMenuPresenter(*this, menu);
+        return;
+    }
+    const SafePointer<SampleEditor> safe(this);
+    menu.showMenuAsync(juce::PopupMenu::Options{}.withTargetComponent(this),
+        [safe, clipId = panel.clip(), anchor = warpContextTick_, range = sourceRange_](int item) {
+            if (safe && safe->panel.clip() == clipId && safe->warpContextTick_ == anchor && safe->sourceRange_ == range)
+                safe->chooseWarpContextItem(item);
+        });
 }
 juce::PopupMenu SampleEditor::warpContextMenu() {
     juce::PopupMenu menu;

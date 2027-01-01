@@ -2725,6 +2725,26 @@ bool MixerStrip::cancelTitleDrag() {
     panel_.previewTrackDrop(std::nullopt);
     return true;
 }
+bool MixerStrip::keyboardMenu() {
+    if (volume.hasKeyboardFocus(true))
+        volumeMenu();
+    else if (pan.hasKeyboardFocus(true))
+        panMenu();
+    else if (active.hasKeyboardFocus(true) && active.onMenu)
+        active.onMenu();
+    else if (solo.hasKeyboardFocus(true))
+        panel_.showContextMenu(soloMenu(), juce::PopupMenu::Options{}.withTargetComponent(&solo));
+    else {
+        for (std::size_t i = 0; i < sends_.size(); ++i)
+            if (sends_[i] && sends_[i]->hasKeyboardFocus(true)) {
+                sendMenu(i);
+                return true;
+            }
+        if (!hasKeyboardFocus(false)) return false;
+        trackTitleMenu(getScreenBounds().getCentre());
+    }
+    return true;
+}
 bool MixerStrip::keyPressed(const juce::KeyPress &key) {
     if (key == juce::KeyPress::escapeKey && cancelTitleDrag())
         return true;
@@ -3157,7 +3177,9 @@ bool MixerPanel::keyPressed(const juce::KeyPress &key) {
     // The panel keeps focus while scrolling can recycle or hide the source strip.
     if (key != juce::KeyPress::escapeKey)
         return false;
-    return std::any_of(strips_.begin(), strips_.end(), [](const auto &strip) { return strip->cancelTitleDrag(); });
+    if (std::any_of(strips_.begin(), strips_.end(), [](const auto &strip) { return strip->cancelTitleDrag(); }))
+        return true;
+    return hasKeyboardFocus(true) && root.arrangement.headers.focusSelected();
 }
 bool MixerPanel::submit(const std::string &op, Payload payload, const char *label) {
     return root.submitEdit(op, std::move(payload), label);

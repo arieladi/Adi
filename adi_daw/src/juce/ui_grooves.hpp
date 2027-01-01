@@ -26,6 +26,7 @@ public:
     bool write(Id, const groove::Pattern&);
     bool setAmount(double);
     bool tableSelected() const;
+    bool keyboardMenu();
     bool removeSelected();
     std::optional<groove::Pattern> patternFor(Id key) const;
     const groove::Pool& pool() const { return pool_; }
@@ -52,6 +53,7 @@ private:
     juce::TextButton swap_{"Swap"};
     std::optional<std::uint64_t> seen_;
     Id swapId_ = 0, swapClip_ = 0;
+    juce::PopupMenu tableMenu();
     bool remove(Id);
 };
 }

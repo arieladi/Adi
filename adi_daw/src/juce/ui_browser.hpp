@@ -96,6 +96,7 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     bool keyPressed(const juce::KeyPress &) override;
     void focusGained(FocusChangeType) override;
     void focusLost(FocusChangeType) override;
+    bool keyboardMenu();
     // Live 12's focus ring round the sidebar, where the keyboard put the focus.
     bool focusRing() const noexcept { return ring_; }
     struct Entry {
@@ -326,7 +327,9 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     int sidebarCursor() const noexcept;
     std::filesystem::path dropFolderAt(juce::Point<int> point, bool currentProject = true) const;
     void sidebarClick(int row, const juce::MouseEvent &);
-    void presentContextMenu(juce::PopupMenu, const juce::MouseEvent &);
+    void listMenu(int, juce::Point<int>);
+    void sidebarMenu(int, juce::Point<int>);
+    void presentContextMenu(juce::PopupMenu, juce::Point<int>);
     void addRevealItem(juce::PopupMenu &, const std::filesystem::path &, bool builtin = false);
     void addRescanItem(juce::PopupMenu &);
     void searchEdited();

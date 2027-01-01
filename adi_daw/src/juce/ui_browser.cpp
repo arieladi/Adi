@@ -2386,7 +2386,7 @@ void BrowserPanel::headerClick(const juce::MouseEvent &e) {
             if (safe)
                 safe->setShowExtensions(!safe->showExtensions());
         });
-        presentContextMenu(std::move(menu), e);
+        presentContextMenu(std::move(menu), e.getScreenPosition());
         return;
     }
     for (std::size_t c = 0; c < kColumnNames.size(); ++c) {
@@ -2873,35 +2873,51 @@ bool BrowserPanel::hitFolderDisclosure(int row, int x) const {
     const int indent = kFolderIndent * entry.depth;
     return entry.folds() && x >= indent && x < indent + kFolderDisclosureWidth;
 }
+bool BrowserPanel::keyboardMenu() {
+    if (list.hasKeyboardFocus(true)) {
+        const int row = list.getSelectedRow();
+        if (row < 0 || row >= getNumRows()) return false;
+        listMenu(row, list.localPointToGlobal(list.getRowPosition(row, true).getCentre()));
+        return true;
+    }
+    const auto row = sidebarCursor();
+    if (!hasKeyboardFocus(false) || hotSwap_ || addFolderFocused_ || row < 0 || row >= static_cast<int>(sidebar_.size()))
+        return false;
+    sidebarMenu(row, localPointToGlobal(sidebarRowBounds(row).getCentre()));
+    return true;
+}
+void BrowserPanel::listMenu(int row, juce::Point<int> where) {
+    if (row < 0 || row >= getNumRows())
+        return;
+    const auto &entry = rows_[static_cast<std::size_t>(row)];
+    if (!entry.file && !entry.folder && !entry.savedPreset && !entry.plugin && !entry.device)
+        return;
+    juce::PopupMenu menu;
+    std::filesystem::path path;
+    if (entry.file)
+        path = entry.file->path;
+    else if (entry.folder && selected_ >= 0) {
+        const auto &places = listing().places;
+        const auto &volume = sidebar_[static_cast<std::size_t>(selected_)].place;
+        const auto place = std::ranges::find(places, volume, &LibraryPlace::volumeId);
+        if (place != places.end())
+            path = place->root / entry.folder->path;
+    } else if (entry.savedPreset)
+        path = entry.savedPreset->path;
+    else if (entry.plugin)
+        path = media::pathFromUtf8(entry.plugin->path);
+    addRevealItem(menu, path, entry.device != nullptr);
+    if (entry.file || entry.folder)
+        addRescanItem(menu);
+    if (appendFavoritesToMenu && !entry.folder)
+        appendFavoritesToMenu(menu, entry);
+    presentContextMenu(std::move(menu), where);
+}
 void BrowserPanel::listBoxItemClicked(int row, const juce::MouseEvent &event) {
     if (event.getNumberOfClicks() != 1)
         return;
     if (event.mods.isPopupMenu()) {
-        if (row < 0 || row >= getNumRows())
-            return;
-        const auto &entry = rows_[static_cast<std::size_t>(row)];
-        if (!entry.file && !entry.folder && !entry.savedPreset && !entry.plugin && !entry.device)
-            return;
-        juce::PopupMenu menu;
-        std::filesystem::path path;
-        if (entry.file)
-            path = entry.file->path;
-        else if (entry.folder && selected_ >= 0) {
-            const auto &places = listing().places;
-            const auto &volume = sidebar_[static_cast<std::size_t>(selected_)].place;
-            const auto place = std::ranges::find(places, volume, &LibraryPlace::volumeId);
-            if (place != places.end())
-                path = place->root / entry.folder->path;
-        } else if (entry.savedPreset)
-            path = entry.savedPreset->path;
-        else if (entry.plugin)
-            path = media::pathFromUtf8(entry.plugin->path);
-        addRevealItem(menu, path, entry.device != nullptr);
-        if (entry.file || entry.folder)
-            addRescanItem(menu);
-        if (appendFavoritesToMenu && !entry.folder)
-            appendFavoritesToMenu(menu, entry);
-        presentContextMenu(std::move(menu), event);
+        listMenu(row, event.getScreenPosition());
         return;
     }
     if (hitFolderDisclosure(row, event.x)) {
@@ -3318,6 +3334,10 @@ void BrowserPanel::sidebarClick(int row, const juce::MouseEvent &e) {
         }
         return;
     }
+    sidebarMenu(row, e.getScreenPosition());
+}
+void BrowserPanel::sidebarMenu(int row, juce::Point<int> where) {
+    const auto &entry = sidebar_[static_cast<std::size_t>(row)];
     if (entry.heading)
         return;
     const auto &places = listing().places;
@@ -3355,12 +3375,11 @@ void BrowserPanel::sidebarClick(int row, const juce::MouseEvent &e) {
     }
     if (place != places.end() || entry.glyph == All || entry.samples || entry.glyph == User)
         addRescanItem(menu);
-    presentContextMenu(std::move(menu), e);
+    presentContextMenu(std::move(menu), where);
 }
-void BrowserPanel::presentContextMenu(juce::PopupMenu menu, const juce::MouseEvent &e) {
+void BrowserPanel::presentContextMenu(juce::PopupMenu menu, juce::Point<int> where) {
     if (menu.getNumItems() == 0)
         return;
-    const auto where = e.getScreenPosition();
     if (onContextMenu) {
         onContextMenu(std::move(menu), where);
         return;

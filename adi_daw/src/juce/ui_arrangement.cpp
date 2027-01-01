@@ -358,6 +358,20 @@ void ArrangementOverview::mouseMagnify(const juce::MouseEvent &e, float factor) 
 void ArrangementOverview::mouseWheelMove(const juce::MouseEvent &e, const juce::MouseWheelDetails &w) {
     view.mouseWheelMove(e, w);
 }
+bool ScrubArea::keyStateChanged(bool down) { return view.menuKeyChanged(down, false); }
+bool ScrubArea::keyPressed(const juce::KeyPress &key) {
+    if (!hasKeyboardFocus(false))
+        return false;
+    if (key == juce::KeyPress(juce::KeyPress::F10Key, juce::ModifierKeys::shiftModifier, 0))
+        return view.selectedLocator != 0 && view.selectionMenu(false);
+    if (view.root.commands().manager.getKeyMappings()->findCommandForKeyPress(
+            view.root.computerMidiShortcut(key)) == AppCommands::DeleteTrack) {
+        if (view.selectedLocator != 0 && view.root.deleteLocator(view.selectedLocator))
+            setTitle("Scrub area");
+        return true;
+    }
+    return false;
+}
 ScrubArea::ScrubArea(ArrangementView &v) : view(v) {
     setTitle("Scrub area");
     setTooltip("Click to play from that point. Click a time signature marker to select it; "
@@ -1820,8 +1834,30 @@ bool ArrangementView::moveTabFocus(bool backwards, bool wrap) {
     const auto *track = reader().findTrack(id);
     if (!track || (track->kind != "midi" && track->kind != "audio") || !geometry.shown(id))
         return false;
-    std::vector<juce::Component *> stops{&canvas, &setLocator_, &previousLocator_, &nextLocator_,
-                                         &bar.automation, &bar.lock, &headers};
+    const auto *snapshot = reader().get();
+    auto markers = snapshot ? locatorsOf(*snapshot) : std::vector<Locator>{};
+    if (backwards)
+        std::reverse(markers.begin(), markers.end());
+    const auto focusMarker = [this](const Locator &marker) {
+        selectedLocator = marker.id;
+        selectedMeter = -1;
+        loopSelected = false;
+        canvas.clearAutomationSelection();
+        showInsertMarkerAt(marker.pos);
+        scrub.setTitle("Locator " + juce::String::fromUTF8(marker.name.c_str()));
+        root.keyboardMovedFocus();
+        scrub.grabKeyboardFocus();
+        scrub.repaint();
+        return true;
+    };
+    if (focused == &scrub) {
+        const auto marker = std::ranges::find(markers, selectedLocator, &Locator::id);
+        if (marker != markers.end() && std::next(marker) != markers.end())
+            return focusMarker(*std::next(marker));
+    }
+    std::vector<juce::Component *> stops{&canvas, &setLocator_, &previousLocator_, &nextLocator_};
+    scrub.setWantsKeyboardFocus(!markers.empty() || focused == &scrub);
+    stops.insert(stops.end(), {&scrub, &bar.automation, &bar.lock, &headers});
     for (const auto &strip : root.mixer.strips())
         if (strip->isShowing() && strip->track() == id) {
             strip->appendArrangementStops(stops);
@@ -1852,6 +1888,8 @@ bool ArrangementView::moveTabFocus(bool backwards, bool wrap) {
             return true;
         next = stops.begin();
     }
+    if (*next == &scrub && !markers.empty())
+        return focusMarker(markers.front());
     root.keyboardMovedFocus();
     if (*next == &headers)
         headers.focusSelected();
@@ -6350,15 +6388,20 @@ bool TrackHeaderList::keyPressed(const juce::KeyPress &key) {
     const bool nothingElse = !view.loopSelected && view.selectedLocator == 0 && view.selectedMeter < 0 &&
                              selection.clip == 0 && selection.pickedClips.empty() &&
                              selection.start == selection.end && !view.takeSelection;
-    if ((code == juce::KeyPress::leftKey || code == juce::KeyPress::rightKey) &&
-        !key.getModifiers().isAnyModifierKeyDown() && renaming_ == 0 && selection.track != 0 &&
-        (keyboardFocus_ || nothingElse)) {
-        const bool fold = code == juce::KeyPress::leftKey;
+    const auto mods = key.getModifiers();
+    const bool groupKey = !mods.isCommandDown() && !mods.isCtrlDown() && !mods.isAltDown() &&
+                          ((code == '-' && !mods.isShiftDown()) || code == '+' || (code == '=' && mods.isShiftDown())) &&
+                          view.tree().isGroup(selection.track);
+    const bool arrow = (code == juce::KeyPress::leftKey || code == juce::KeyPress::rightKey) &&
+                       !mods.isAnyModifierKeyDown() && (keyboardFocus_ || nothingElse);
+    if ((arrow || groupKey) && renaming_ == 0 && selection.track != 0) {
+        const bool fold = code == juce::KeyPress::leftKey || code == '-';
         const auto &groups = view.root.state().foldedGroups;
         const auto &tracks = view.geometry.foldedTracks;
         const auto selected = view.geometry.selectedTracks(view.reader());
         for (const auto id : selected)
-            if (view.geometry.shown(id) && (view.tree().isGroup(id) ? groups : tracks).contains(id) != fold)
+            if (view.geometry.shown(id) && (!groupKey || view.tree().isGroup(id)) &&
+                (view.tree().isGroup(id) ? groups : tracks).contains(id) != fold)
                 view.toggleFold(id);
         return true;
     }

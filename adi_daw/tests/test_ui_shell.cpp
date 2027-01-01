@@ -2057,6 +2057,13 @@ void groupTracks(AppCommands &commands, const std::filesystem::path &dir) {
         headers.mouseDown(pressAt(headers, at));
         root.frame();
         check(root.state().foldedGroups.empty() && lanes.heightFor(17) > 0, "a second click unfolds it");
+        lanes.selection.track = 16;
+        check(headers.keyPressed(juce::KeyPress('-')) && root.state().foldedGroups.contains(16) &&
+                  headers.keyPressed(juce::KeyPress('-')) && root.state().foldedGroups.contains(16) &&
+                  headers.keyPressed(juce::KeyPress('+')) && !root.state().foldedGroups.contains(16) &&
+                  headers.keyPressed(juce::KeyPress('+')) && !root.state().foldedGroups.contains(16),
+              "SC-786: minus hides and plus shows grouped tracks without toggling on repeat");
+        if (root.state().foldedGroups.contains(16)) root.arrangement.toggleFold(16);
         // The same switch on a plain track keeps its row and selection while folding its height.
         lanes.selection.track = 16;
         const auto bassSwitch = headers.foldSwitch(1, topOf(14)).getCentre();
@@ -13623,6 +13630,14 @@ void toolEditKeys(AdiRootComponent &root, UiPeerRoot &peer, ProjectDocument &doc
     select(C::Split);
     root.clipView.sample.grabKeyboardFocus();
     juce::ApplicationCommandInfo split(C::Split);
+    bool sampleMenu = false;
+    root.keyboardMenuPresenter = [&](juce::Component &owner, const juce::PopupMenu &items) {
+        for (juce::PopupMenu::MenuItemIterator it(items); it.next();)
+            if (&owner == &root.clipView.sample && it.getItem().text == "Quantize Audio") sampleMenu = true;
+    };
+    check(peer.getPeer()->handleKeyPress(juce::KeyPress(juce::KeyPress::F10Key, juce::ModifierKeys::shiftModifier, 0)) &&
+              sampleMenu, "SC-786: focused sample opens the audio menu");
+    root.keyboardMenuPresenter = {};
     commands.getCommandInfo(C::Split, split);
     const auto before = head();
     check((split.flags & juce::ApplicationCommandInfo::isDisabled) == 0 && root.command(C::Split) && head() != before,
@@ -17764,6 +17779,26 @@ void browserContextMenus(AppCommands &commands, const std::filesystem::path &dir
     check(placeIndex >= 0 && invoke("Show in File Manager") && revealed == place &&
               invoke("Remove from Places") && removed == place && invoke("Rescan Library") && rescans == 2,
           "SC-129: a Place's popup offers reveal, removal and the installed rescan action");
+    UiPeerRoot surface;
+    surface.setSize(1300, 780);
+    surface.addAndMakeVisible(root);
+    root.setBounds(surface.getLocalBounds());
+    surface.setVisible(true);
+    surface.addToDesktop(0);
+    if (!browser.isVisible()) root.command(AppCommands::ToggleBrowser);
+    root.frame();
+    const juce::KeyPress menuKey(juce::KeyPress::F10Key, juce::ModifierKeys::shiftModifier, 0);
+    choose("Context Library");
+    browser.grabKeyboardFocus();
+    const auto previousMenus = menus;
+    check(surface.getPeer() && surface.getPeer()->handleKeyPress(menuKey) && menus == previousMenus + 1 &&
+              item("Remove from Places"), "SC-786: the Browser sidebar opens the selected Place menu");
+    choose("Samples");
+    browser.list.selectRow(0);
+    browser.list.grabKeyboardFocus();
+    check(surface.getPeer() && surface.getPeer()->handleKeyPress(menuKey) && menus == previousMenus + 2 &&
+              item("Add to Favorites") && !item("Remove from Places") && invoke("Show in File Manager") &&
+              revealed == wave, "SC-786: the content menu acts on the keyboard-selected sample");
 }
 void browserClearSearch(AppCommands &commands, const std::filesystem::path &dir) {
     std::string why;
@@ -27664,6 +27699,36 @@ void arrangementKeyboardNavigation(AppCommands &commands, const std::filesystem:
     root.frame();
     check(peer->handleKeyPress(juce::KeyPress('3', alt, 0)) && root.clipView.notes.hasKeyboardFocus(false),
           "Alt+3 still focuses the clip's Note Editor");
+    int noteMenus = 0;
+    root.keyboardMenuPresenter = [&](juce::Component &owner, const juce::PopupMenu &items) {
+        if (&owner != &root.clipView.notes) return;
+        for (juce::PopupMenu::MenuItemIterator it(items); it.next();)
+            if (it.getItem().itemID == NoteEditor::kQuantize) ++noteMenus;
+    };
+    check(peer->handleKeyPress(menu) && noteMenus == 1 && headerMenus.empty(),
+          "SC-786: Shift+F10 in the Note Editor opens the note menu and leaves the lanes alone");
+#if JUCE_WINDOWS || JUCE_LINUX || JUCE_BSD
+    menuKeyDown = true;
+    root.input.keyDown = [&](int code) { return menuKeyDown && code == ArrangementView::kMenuKey; };
+    peer->handleKeyUpOrDown(true);
+    peer->handleKeyUpOrDown(true);
+    menuKeyDown = false;
+    peer->handleKeyUpOrDown(false);
+    root.input.keyDown = {};
+    check(noteMenus == 2 && headerMenus.empty(), "SC-786: physical Menu on the editor opens only once per press");
+#endif
+    {
+        auto &metronome = root.transport.metronome;
+        const auto saved = metronome.onDropdown;
+        int clicks = 0;
+        metronome.onDropdown = [&] { ++clicks; };
+        metronome.grabKeyboardFocus();
+        check(metronome.hasKeyboardFocus(false) && peer->handleKeyPress(menu) && clicks == 1,
+              "SC-786: Shift+F10 on the metronome requests its dropdown");
+        metronome.onDropdown = saved;
+        root.clipView.notes.grabKeyboardFocus();
+    }
+    root.keyboardMenuPresenter = {};
     root.clipView.foldPanels(true);
     check(peer->handleKeyPress(juce::KeyPress('p', alt | juce::ModifierKeys::shiftModifier, 0)) &&
               root.clipView.hasKeyboardFocus(false) && !root.clipView.panelsFolded(),
@@ -37128,6 +37193,14 @@ void groovePoolRelease(AdiRootComponent &root, std::int64_t grooveId, AppCommand
         table->mouseDown(pressAt(*table, {32.f, 31.f}, juce::ModifierKeys::leftButtonModifier));
         table->mouseUp(pressAt(*table, {32.f, 31.f}));
         check(table->hasKeyboardFocus(true), "SC-240: a row has the keyboard");
+        bool grooveMenu = false;
+        root.keyboardMenuPresenter = [&](juce::Component &owner, const juce::PopupMenu &items) {
+            grooveMenu = &owner == table && items.getNumItems() == 2;
+        };
+        check(peer.getPeer()->handleKeyPress(juce::KeyPress(juce::KeyPress::F10Key, juce::ModifierKeys::shiftModifier, 0)) &&
+                  grooveMenu && root.grooves.pool().patterns.contains(grooveId),
+              "SC-786: the focused groove offers its popup without running an action");
+        root.keyboardMenuPresenter = {};
         if (!byKey)
             checkPanelClipboard(commands, root, peer, "the Groove Pool table");
         if (byKey && mappings->findCommandForKeyPress(remapped) == 0) {
@@ -43834,10 +43907,20 @@ void deviceClipboard(AppCommands &commands, const std::filesystem::path &dir) {
         root.devices.panels[i]->grabKeyboardFocus();
         return root.devices.panels[i]->hasKeyboardFocus(true);
     };
+    int deviceMenus = 0;
+    root.keyboardMenuPresenter = [&](juce::Component &owner, const juce::PopupMenu &items) {
+        if (&owner == root.devices.panels[0].get() && items.getNumItems() > 0) ++deviceMenus;
+    };
+    const juce::KeyPress menuKey(juce::KeyPress::F10Key, juce::ModifierKeys::shiftModifier, 0);
+    check(peer && focus(0) && peer->handleKeyPress(menuKey) && deviceMenus == 1,
+          "SC-786: a focused device opens its own commands");
     // While a device's name is being edited the keys are the editor's: no device is chosen.
     check(focus(0) && root.devices.panels[0]->beginRename() && !root.devices.focusedDevice() &&
               !root.devices.canClipboard(Clip::Duplicate),
           "while its name is edited, the device is not the clipboard's: Ctrl/Cmd+D stays the editor's");
+    root.keyPressed(menuKey);
+    check(deviceMenus == 1, "SC-786: rename keeps its own editing menu");
+    root.keyboardMenuPresenter = {};
     root.devices.panels[0]->rename.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
     const auto opsBefore = document->store().db().execAndGet("SELECT count(*) FROM ops").getInt();
     check(focus(0) && key('c') && clipboard.has_value() && chain() == std::vector<std::int64_t>{3} &&
@@ -52708,6 +52791,19 @@ void arrangementTabOrder(AppCommands &commands, const std::filesystem::path &dir
     };
     check(walk(audio, true, true) && view.geometry.selection.track == 4,
           "SC-590: audio forward and reverse include only the selected track, volume, pan and sends");
+    if (audio) {
+        juce::PopupMenu volumeItems;
+        root.mixer.contextMenuPresenter = [&](juce::PopupMenu items) { volumeItems = std::move(items); };
+        audio->volume.grabKeyboardFocus();
+        check(peer->handleKeyPress(juce::KeyPress(juce::KeyPress::F10Key, juce::ModifierKeys::shiftModifier, 0)) &&
+                  volumeItems.getNumItems() > 0 && audio->volume.hasKeyboardFocus(false),
+              "SC-786: the Mixer volume menu opens on the focused fader");
+        root.mixer.contextMenuPresenter = {};
+        audio->volume.grabKeyboardFocus();
+        check(audio->volume.hasKeyboardFocus(false) && peer->handleKeyPress(juce::KeyPress(juce::KeyPress::escapeKey)) &&
+                  view.headers.hasKeyboardFocus(false) && view.geometry.selection.track == 4,
+              "SC-786: Escape from the idle Mixer goes to the same track's title");
+    }
     root.setAutomationMode(true);
     check(walk(select(2), false, true) && view.geometry.selection.track == 2,
           "SC-590: MIDI skips the audio controls and the automation choosers");
@@ -52729,6 +52825,30 @@ void arrangementTabOrder(AppCommands &commands, const std::filesystem::path &dir
     root.frame();
     check(!root.setLocatorDeletes() && view.selectedLocator == 0 && locator && locator->getTitle() == "Set Locator",
           "SC-590: deleting the selected locator restores the Set name");
+    {
+        check(root.addLocatorAt(textproj::kWhole), "SC-786: a later locator");
+        const auto laterMarker = view.selectedLocator;
+        check(root.addLocatorAt(textproj::kPPQ), "SC-786: an earlier locator");
+        const auto earlyMarker = view.selectedLocator;
+        root.frame();
+        if (locator) locator->grabKeyboardFocus();
+        check(peer->handleKeyPress(tab) && peer->handleKeyPress(tab) && peer->handleKeyPress(tab) &&
+                  view.scrub.hasKeyboardFocus(true) && view.selectedLocator == earlyMarker &&
+                  view.geometry.selection.insert == textproj::kPPQ,
+              "SC-786: Tab after the three buttons reaches the earliest locator regardless of creation order");
+        check(peer->handleKeyPress(tab) && view.selectedLocator == laterMarker &&
+                  peer->handleKeyPress(back) && view.selectedLocator == earlyMarker,
+              "SC-786: Tab and Shift+Tab walk individual locators in both directions");
+        check(peer->handleKeyPress(back) && juce::Component::getCurrentlyFocusedComponent() &&
+                  juce::Component::getCurrentlyFocusedComponent()->getTitle() == "Next Locator",
+              "SC-786: moving back past the first locator returns to the Next button");
+        check(peer->handleKeyPress(tab) && peer->handleKeyPress(juce::KeyPress(juce::KeyPress::deleteKey)) &&
+                  !view.reader().get()->findMarker(earlyMarker) && view.reader().get()->findMarker(laterMarker),
+              "SC-786: Delete on the scrub area removes only the focused locator");
+        if (view.reader().get()->findMarker(earlyMarker)) root.deleteLocator(earlyMarker);
+        if (view.reader().get()->findMarker(laterMarker)) root.deleteLocator(laterMarker);
+        root.frame();
+    }
     bar.width.grabKeyboardFocus();
     check(peer->handleKeyPress(tab), "SC-590: reach the loop region with wrapping off");
     auto *region = juce::Component::getCurrentlyFocusedComponent();
@@ -61752,6 +61872,11 @@ void settingsInfoView(const std::filesystem::path &dir) {
         panel.pageList.grabKeyboardFocus();
         check(peer && peer->handleKeyPress(backwards) && panel.defaults.hasKeyboardFocus(false),
               "SC-589: Shift+Tab from the page chooser wraps back to Restore Defaults");
+        check(tabSettings.set("lookfeel.tabMovesFocus", false, {}, why),
+              "SC-786: turn off Tab navigation in the main window");
+        check(peer && peer->handleKeyPress(tab) && panel.pageList.hasKeyboardFocus(false) &&
+                  peer->handleKeyPress(backwards) && panel.defaults.hasKeyboardFocus(false),
+              "SC-786: Settings still wraps in both directions");
         check(tabSettings.set("lookfeel.wrapTabNavigation", false, {}, why), "turn off Wrap Tab Navigation");
         panel.pageList.grabKeyboardFocus();
         check(peer && peer->handleKeyPress(backwards) && panel.pageList.hasKeyboardFocus(false),

@@ -270,7 +270,7 @@ class DevicePanelView final : public juce::Component,
     juce::PopupMenu commands();
     enum class KeyMenu { All, Source, Tap };
     juce::PopupMenu sidechainMenu(KeyMenu = KeyMenu::All);
-    void contextMenu(juce::Point<int>);
+    void contextMenu(juce::Point<int>, bool keyboard = false);
     // Rename (Ctrl/Cmd+R, the menu): edit the name in the title bar, as Live does.
     bool beginRename();
     RenameEditor rename;

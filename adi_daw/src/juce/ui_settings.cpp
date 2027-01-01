@@ -899,7 +899,7 @@ bool SettingsPanel::keyPressed(const juce::KeyPress &k) {
     const auto mods = k.getModifiers();
     const bool plainTab = k.isKeyCode(juce::KeyPress::tabKey) && !mods.isCommandDown() &&
                           !mods.isCtrlDown() && !mods.isAltDown();
-    if (plainTab && defaults.isEnabled() && store.get("lookfeel.tabMovesFocus") == true) {
+    if (plainTab && defaults.isEnabled()) {
         auto *focused = juce::Component::getCurrentlyFocusedComponent();
         const bool backwards = mods.isShiftDown();
         if ((backwards && focused == &pageList) || (!backwards && focused == &defaults)) {

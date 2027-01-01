@@ -149,6 +149,7 @@ class NoteEditor final : public juce::Component {
     ContextEntry contextEntry(int item) const;
     juce::PopupMenu contextMenu() const;
     bool chooseContextItem(int item);
+    bool keyboardMenu();
     // What a right-click does before its menu opens: a note under it that is not selected is selected.
     void contextClick(juce::Point<int> at);
     // MIDI Note Stretch (manual 10.5.6). With two or more notes selected, or time selected over
@@ -509,6 +510,8 @@ class SampleEditor final : public juce::Component {
     bool deleteWarpMarker();
     juce::PopupMenu warpContextMenu();
     bool chooseWarpContextItem(int);
+    bool keyboardMenu();
+    void showWarpMenu(bool keyboard);
     std::function<void(juce::Point<int>)> onWarpContextMenu;
     void mouseDown(const juce::MouseEvent &) override;
     void mouseDoubleClick(const juce::MouseEvent &) override;

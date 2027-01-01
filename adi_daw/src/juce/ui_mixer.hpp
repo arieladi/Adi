@@ -116,6 +116,7 @@ class MixerStrip final : public juce::Component,
     bool hitTest(int x, int y) override;
     std::unique_ptr<juce::AccessibilityHandler> createAccessibilityHandler() override;
     std::int64_t track() const noexcept { return track_; }
+    bool keyboardMenu();
     bool dragging() const noexcept { return dragging_; }
     // What each meter column draws after the window's ballistics, in linear units.
     float peak(std::size_t channel) const noexcept { return levels_[channel].peak; }

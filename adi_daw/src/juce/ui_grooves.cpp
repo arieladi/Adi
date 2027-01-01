@@ -125,6 +125,24 @@ std::optional<groove::Pattern> GroovePoolView::patternFor(Id key) const {
 bool GroovePoolView::tableSelected() const {
     return table_.hasKeyboardFocus(true) && table_.selected != 0;
 }
+juce::PopupMenu GroovePoolView::tableMenu() {
+    juce::PopupMenu menu;
+    const auto id = table_.selected;
+    if (!pool_.patterns.contains(id)) return menu;
+    const SafePointer<GroovePoolView> safe(this);
+    menu.addItem("Hot-Swap Groove", [safe, id] { if (safe) safe->swap(id, 0); });
+    menu.addItem("Delete", [safe, id] { if (safe) safe->remove(id); });
+    return menu;
+}
+bool GroovePoolView::keyboardMenu() {
+    auto menu = tableMenu();
+    if (!menu.getNumItems()) return false;
+    if (root_.keyboardMenuPresenter)
+        root_.keyboardMenuPresenter(table_, menu);
+    else
+        menu.showMenuAsync(juce::PopupMenu::Options{}.withTargetComponent(&table_));
+    return true;
+}
 bool GroovePoolView::removeSelected() {
     return tableSelected() && remove(table_.selected);
 }
@@ -211,8 +229,7 @@ void GroovePoolView::Table::mouseDown(const juce::MouseEvent& e) {
         juce::PopupMenu menu;
         const juce::Component::SafePointer<GroovePoolView> safe(&panel);
         if (e.mods.isPopupMenu()) {
-            menu.addItem("Hot-Swap Groove",[safe,id=selected]{if (safe) safe->swap(id,0);});
-            menu.addItem("Delete",[safe,id=selected]{if (safe) safe->remove(id);});
+            menu = panel.tableMenu();
         } else {
             for (const auto division : groove::divisions) {
                 menu.addItem(division.label,true,preview.base==division.ticks,

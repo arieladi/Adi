@@ -69,6 +69,8 @@ class RenameEditor final : public juce::TextEditor {
 class ScrubArea final : public juce::Component, public juce::SettableTooltipClient {
   public:
     explicit ScrubArea(ArrangementView &);
+    bool keyPressed(const juce::KeyPress &) override;
+    bool keyStateChanged(bool) override;
     void paint(juce::Graphics &) override;
     void mouseEnter(const juce::MouseEvent &) override;
     void mouseMove(const juce::MouseEvent &) override;

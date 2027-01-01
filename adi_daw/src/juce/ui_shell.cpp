@@ -3594,9 +3594,43 @@ void AdiRootComponent::paintOverChildren(juce::Graphics &g) {
         g.fillRect(owner->getX() + 4, owner->getY() + 1, std::min(32, owner->getWidth() - 8), 2);
     }
 }
+bool AdiRootComponent::keyboardMenu() {
+    auto *focus = juce::Component::getCurrentlyFocusedComponent();
+    if (!focus || !isParentOf(focus) || !focus->isEnabled() || dynamic_cast<juce::TextEditor *>(focus) ||
+        focus->findParentComponentOfClass<juce::TextEditor>())
+        return false;
+    if (browser.hasKeyboardFocus(true))
+        return browser.keyboardMenu();
+    if (focus == &clipView.notes)
+        return clipView.notes.keyboardMenu();
+    if (focus == &clipView.sample)
+        return clipView.sample.keyboardMenu();
+    if (grooves.tableSelected())
+        return grooves.keyboardMenu();
+    if (focus == &transport.metronome && transport.metronome.onDropdown) {
+        transport.metronome.onDropdown();
+        return true;
+    }
+    for (auto *item : {&transport.cpu, &transport.scaleRoot, &transport.scaleName})
+        if (focus == item && item->onClick) {
+            item->onClick();
+            return true;
+        }
+    for (auto *owner = focus; owner && owner != this; owner = owner->getParentComponent()) {
+        if (auto *strip = dynamic_cast<MixerStrip *>(owner))
+            return strip->keyboardMenu();
+        if (auto *panel = dynamic_cast<DevicePanelView *>(owner)) {
+            panel->contextMenu(panel->getScreenBounds().getCentre(), true);
+            return true;
+        }
+    }
+    return false;
+}
 bool AdiRootComponent::keyPressed(const juce::KeyPress &key) {
     if (!isEnabled())
         return true;
+    if (key == juce::KeyPress(juce::KeyPress::F10Key, juce::ModifierKeys::shiftModifier, 0))
+        return keyboardMenu();
     if (midiMapMode() && midiMapKey(key))
         return true;
     if (key == juce::KeyPress(juce::KeyPress::escapeKey) && clipView.cancelMarkerDrag())
@@ -3871,6 +3905,13 @@ bool AdiRootComponent::keyStateChanged(bool isKeyDown) {
         [this](const engine::Event &event) { if (sendComputerMidi) sendComputerMidi(event); });
     // A latching key let go: after a hold, the window goes back (Live 42.25).
     bool handled = releasedMidi;
+#if JUCE_WINDOWS || JUCE_LINUX || JUCE_BSD
+    const bool menuDown = input.down(ArrangementView::kMenuKey);
+    const bool menuPressed = isKeyDown && menuDown && !menuKeyHeld_;
+    menuKeyHeld_ = menuDown;
+    if (menuPressed && isEnabled() && !juce::ModifierKeys::getCurrentModifiers().isAnyModifierKeyDown())
+        handled = keyboardMenu() || handled;
+#endif
     if (latch_.held() && !input.down(latch_.key()))
         handled = latchKey(0, latch_.key(), false, now) || handled;
     return handled || juce::Component::keyStateChanged(isKeyDown);

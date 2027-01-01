@@ -646,6 +646,7 @@ class AdiRootComponent final : public juce::Component,
     // The ★ Reference's key comes up: a hold ends (ADR-0209 d9). A latching key comes up: a hold
     // of 500 ms or more goes back (Live 42.25).
     bool keyStateChanged(bool isKeyDown) override;
+    std::function<void(juce::Component &, const juce::PopupMenu &)> keyboardMenuPresenter;
     bool command(int);
     // Live's Insert Return Track (§18.4; Ctrl/Cmd+Alt+T): a return after the others, named by its
     // letter, selected; the returns shown again if they were hidden. With `group`, Insert Return Track
@@ -1622,6 +1623,8 @@ class AdiRootComponent final : public juce::Component,
     bool takeBackOwnStep();
     bool takingBackOwnStep_ = false;
     TapTempo tap_;
+    bool keyboardMenu();
+    [[maybe_unused]] bool menuKeyHeld_ = false;
     std::optional<int> tapKey_;
     std::uint16_t tapsToPlay_ = 0;
     std::optional<std::int64_t> tapPlayAtMs_;
