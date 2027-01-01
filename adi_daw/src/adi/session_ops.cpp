@@ -4,8 +4,6 @@
 #include "adi/clip_image.hpp"
 #include "adi/edit_rows.hpp"
 #include "adi/engine/launch_data.hpp"
-#include "adi/engine/launch_follow_playback.hpp"
-#include "adi/engine/launch_store.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/store.hpp"
 
@@ -522,61 +520,11 @@ bool applyPatch(OpContext& context, const Payload& packet, std::string& error) {
     return true;
 }
 
-// A scene clock needs owner-side preparation. The audio thread cannot
-// prepare one at a Follow boundary. Check both reachable branches before
-// committing a new configuration, including indirect changes to scene order.
-std::set<std::int64_t> unsupportedSceneFollows(const Store& store) {
-    const auto scenes = launch::readLaunchScenes(store);
-    std::vector<std::int64_t> ids;
-    std::vector<std::optional<std::int64_t>> targets;
-    std::set<std::int64_t> clocks, unsupported;
-    for (const auto& scene : scenes) {
-        ids.push_back(scene.id);
-        targets.push_back(scene.id);
-        if (scene.tempoEnabled || scene.signatureEnabled) clocks.insert(scene.id);
-    }
-    if (clocks.empty()) return unsupported;
-    for (std::size_t i = 0; i < scenes.size(); ++i) {
-        const auto& scene = scenes[i];
-        const auto& follow = scene.follow;
-        if (!follow.enabled) continue;
-        const auto needsClock = [&](const launch::FollowChoice& choice) {
-            if (choice.action == engine::FollowAction::Any) return true;
-            if (choice.action == engine::FollowAction::Other)
-                return clocks.size() > 1 || !clocks.contains(scene.id);
-            // Use playback's own boundary and Jump rules, with this choice forced.
-            auto forced = follow;
-            forced.first = choice;
-            forced.secondChancePercent = 0.;
-            const auto decision = engine::resolveFollowPlaybackTarget(forced, ids, targets, i, {});
-            return decision.target && clocks.contains(decision.target->clip);
-        };
-        if ((follow.secondChancePercent < 100. && needsClock(follow.first)) ||
-            (follow.secondChancePercent > 0. && needsClock(follow.second)))
-            unsupported.insert(scene.id);
-    }
-    return unsupported;
-}
-
 template<Action action>
 bool apply(OpContext& context, const Payload& payload, std::string& error) {
     try {
-        if (!payload.contains("_session")) {
-            const auto packet = plan(context,payload,action);
-            const bool sceneFollow = action == Action::Follow && present(payload, "scene");
-            if (context.replay || !(sceneFollow || action == Action::Enable || action == Action::Reorder ||
-                                    action == Action::Delete || action == Action::Create))
-                return applyPatch(context,packet,error);
-            const auto before = unsupportedSceneFollows(context.store);
-            if (!applyPatch(context,packet,error)) return false;
-            // The journal rolls back the whole edit. Existing songs can still
-            // be repaired one setting at a time and replay their old history.
-            for (const auto source : unsupportedSceneFollows(context.store))
-                if (!before.contains(source) || (sceneFollow && source == identity(payload.at("scene"))))
-                    throw std::runtime_error("This Follow Action can launch a scene with an enabled tempo or time signature. "
-                                             "Disable those scene settings or choose another Follow Action.");
-            return true;
-        }
+        if (!payload.contains("_session"))
+            return applyPatch(context, plan(context, payload, action), error);
         if (!context.replay || !context.replay->asInverse)
             throw std::runtime_error("captured Session state is only used by Undo");
         return applyPatch(context,payload.at("_session"),error);
