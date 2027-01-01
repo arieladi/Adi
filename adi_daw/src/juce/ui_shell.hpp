@@ -1033,6 +1033,7 @@ class AdiRootComponent final : public juce::Component,
     FloatingHost *pluginHost = nullptr;
     bool openPluginWindow(std::int64_t device);
     bool togglePluginWindow(std::int64_t device, bool several);
+    bool openingPluginWindow() const noexcept { return openingPluginWindow_; }
     bool pluginWindowOpen(std::int64_t device) const;
     static std::string pluginWindowKey(std::int64_t device);
     // Each frame: Auto-Hide and Show/Hide applied, Always on Top followed.

@@ -714,9 +714,10 @@ void FloatingHost::requestClose(const std::string &key) {
         it->second->window->setVisible(false);
 }
 bool FloatingHost::changingWindows() const noexcept {
-    return closingAll_ || std::any_of(entries_.begin(), entries_.end(), [](const auto &item) {
-        return item.second->inUse() || item.second->finalizing;
-    });
+    return closingAll_ || root_.openingPluginWindow() ||
+           std::any_of(entries_.begin(), entries_.end(), [](const auto &item) {
+               return item.second->inUse() || item.second->finalizing;
+           });
 }
 void FloatingHost::collect() {
     if (changingWindows())

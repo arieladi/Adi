@@ -1351,3 +1351,4 @@ Faults and small gaps found by checking ADI against the Live 12 public manual (c
 |---|---|---|---|---|---|---|---|
 | SC-1760 | Frozen tracks and tracks in frozen groups refuse file drops, conversion and MIDI clip insertion before anything changes. | B | **Done on branch** | `src/adi/ui/audio_drop.hpp`, `src/adi/ui/clip_edits.hpp`, `src/adi/ui/midi_tracks.hpp` | edit | 1 | `test_ui_note_edits.cpp` and `test_ui_seams.cpp` |
 | SC-1761 | Dragging or drawing a clip volume curve pauses Follow. Dragging beyond the left edge stays safe. | A | **Done on branch** | `src/juce/ui_arrangement.cpp` | edit | 1 | `test_ui_shell.cpp` |
+| SC-1762 | Opening a plug-in editor delays new project requests until the editor returns. | A | **Done on branch** | `src/juce/ui_floating.cpp`, `src/juce/ui_shell.hpp` | window | 1 | `test_ui_shell.cpp` |
