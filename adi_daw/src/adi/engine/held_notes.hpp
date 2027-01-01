@@ -47,6 +47,15 @@ public:
 
     [[nodiscard]] bool any() const noexcept { return count_ > 0 || untracked_ > 0; }
     [[nodiscard]] std::int32_t count() const noexcept { return count_ + untracked_; }
+    [[nodiscard]] bool holds(const Event& e) const noexcept {
+        for (std::int32_t i = 0; i < count_; ++i) {
+            const auto k = static_cast<std::size_t>(i);
+            if (ids_[k] == e.noteId && owners_[k] == e.paramId &&
+                (e.noteId != 0 || (keys_[k] == e.dim && channels_[k] == e.channel)))
+                return true;
+        }
+        return false;
+    }
 
     // Owner/UI read of the driver's published key state. Neither the note IDs nor
     // the audio thread's mutable key table are exposed across threads.

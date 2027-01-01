@@ -9,6 +9,7 @@
 #include "adi/engine/snapshot.hpp"
 #include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/engine/warp_projection.hpp"
+#include "adi/textproj.hpp"
 #include "adi/engine/clip_details.hpp"
 #include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/media/blake3.hpp"
@@ -379,16 +380,66 @@ std::vector<std::byte> recordingWarpMap(const engine::TempoMap& tempo, std::int6
                                          std::int64_t lastTick, std::int64_t frames, std::uint32_t rate) {
     if (frames > std::numeric_limits<std::int32_t>::max())
         return {}; // preserve long takes beyond the current Warp renderer's frame limit
-    std::vector<WarpMarker> markers{{0, 0}};
+    std::vector<WarpMarker> knots{{0, 0}};
     for (const auto& point : tempo.events) {
         if (point.posTicks <= firstTick || point.posTicks >= lastTick)
             continue;
         const auto tick = point.posTicks - firstTick;
         const auto source = engine::warpSourceSamples(tempo, firstTick, tick, rate);
-        if (source > markers.back().sourceFrame && source < frames)
-            markers.push_back({source, tick});
+        if (source > knots.back().sourceFrame && source < frames)
+            knots.push_back({source, tick});
     }
-    markers.push_back({frames, lastTick - firstTick});
+    knots.push_back({frames, lastTick - firstTick});
+    std::vector<WarpMarker> markers;
+    const bool hasRamps = std::any_of(tempo.events.begin(), tempo.events.end(),
+        [](const engine::TempoEvent& point) { return point.curve == 1 || point.curve == 2; });
+    if (!hasRamps) {
+        markers = std::move(knots);
+    } else {
+        const auto seconds = [&](std::int64_t ticks) {
+            return ticks < 0 ? static_cast<double>(ticks) / textproj::kPPQ * 60.0 / tempo.bpmAt(0)
+                             : tempo.ticksToSeconds(ticks);
+        };
+        const double originSeconds = seconds(firstTick);
+        const auto exactFrame = [&](std::int64_t tick) {
+            return (seconds(firstTick + tick) - originSeconds) * static_cast<double>(rate);
+        };
+        constexpr std::size_t kMaxMarkers = 1000000;
+        markers.reserve(knots.size());
+        markers.push_back(knots.front());
+        const auto subdivide = [&](auto&& self, const WarpMarker& left, double leftFrame,
+                                   const WarpMarker& right, double rightFrame) -> void {
+            if (markers.size() < kMaxMarkers) {
+                const auto source = left.sourceFrame + (right.sourceFrame - left.sourceFrame) / 2;
+                if (source > left.sourceFrame && source < right.sourceFrame) {
+                    const auto progress = static_cast<long double>(source - left.sourceFrame) /
+                                          static_cast<long double>(right.sourceFrame - left.sourceFrame);
+                    const auto tick = left.tick +
+                                      std::llround(progress * static_cast<long double>(right.tick - left.tick));
+                    if (tick > left.tick && tick < right.tick) {
+                        const auto midFrame = exactFrame(tick);
+                        if (std::isfinite(midFrame) && midFrame >= 0.0 && midFrame <= 0x1p50) {
+                            const auto rounded = std::llround(midFrame);
+                            if (rounded > left.sourceFrame && rounded < right.sourceFrame &&
+                                std::abs(midFrame - std::lerp(leftFrame, rightFrame, static_cast<double>(progress))) > 0.25) {
+                                const WarpMarker middle{rounded, tick};
+                                self(self, left, leftFrame, middle, midFrame);
+                                self(self, middle, midFrame, right, rightFrame);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            if (markers.size() < kMaxMarkers) markers.push_back(right);
+        };
+        double previous = exactFrame(knots.front().tick);
+        for (std::size_t i = 1; i < knots.size(); ++i) {
+            const double next = exactFrame(knots[i].tick);
+            subdivide(subdivide, knots[i - 1], previous, knots[i], next);
+            previous = next;
+        }
+    }
     // Compensated placement is already sample-exact. Keep the original PCM if the
     // current clock cannot reproduce that exact interval through the Warp renderer.
     try {
@@ -698,6 +749,13 @@ bool prepareOverdub(Store& store, const MidiLinearTake& take, Payload& image, cl
                     throw std::runtime_error(error);
                 highestNoteId = std::max(highestNoteId, note->id);
             }
+            if (captured.ok) {
+                const auto& existing = notes::detail::SnapshotAccess::get(captured)->captured;
+                for (const auto& row : existing.expressionRows)
+                    highestNoteId = std::max(
+                        highestNoteId,
+                        notes::detail::expressionNoteId(row.at("note_id").get<std::int64_t>()));
+            }
             if (captured.ok && highestNoteId <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) - take.notes.size()) {
                 std::map<std::uint64_t, std::uint64_t> remap;
                 auto& children = image.at("children");
@@ -750,6 +808,7 @@ bool prepareOverdub(Store& store, const MidiLinearTake& take, Payload& image, cl
         landing = {clipId, 0, {}, false};
         return true;
     }
+    ids.reserve("clips", take.clip);
     const auto lane = ids.next("lanes");
     auto laneOp = createTakeLane(store, lane, take.track, "Overdub Take");
     laneOp.label = label;
@@ -1096,14 +1155,21 @@ RecoveryTake prepareInterrupted(Store& store,const fs::path& recordingRoot,const
         bool hasAudioStart = !owned.plan.targets.empty() && fs::exists(ownedDirectory / "start.json");
         std::optional<RecoveredMidi> midiRecovered;
         if(owned.plan.midi && !midiAlreadyPlaced) {
-            auto journal = engine::recording_recovery::readMidiJournal(ownedDirectory, owned.plan.recordingId);
-            const bool hasEvents = std::any_of(journal.records.begin(), journal.records.end(), [](const auto& rec) {
-                return rec.kind == engine::recording_recovery::MidiJournalRecord::Kind::NoteOn ||
-                       rec.kind == engine::recording_recovery::MidiJournalRecord::Kind::Controller;
-            });
-            if(hasEvents) {
-                midiRecovered = RecoveredMidi{*owned.plan.midi, std::move(journal), owned.plan.recordingId,
-                                              owned.plan.projectUuid, ownedDirectory, owned.plan.sampleRate, {}, false};
+            try {
+                auto journal = engine::recording_recovery::readMidiJournal(ownedDirectory, owned.plan.recordingId);
+                const bool hasEvents = std::any_of(journal.records.begin(), journal.records.end(), [](const auto& rec) {
+                    return rec.kind == engine::recording_recovery::MidiJournalRecord::Kind::NoteOn ||
+                           rec.kind == engine::recording_recovery::MidiJournalRecord::Kind::Controller;
+                });
+                if(hasEvents) {
+                    midiRecovered = RecoveredMidi{*owned.plan.midi, std::move(journal), owned.plan.recordingId,
+                                                  owned.plan.projectUuid, ownedDirectory, owned.plan.sampleRate, {}, false};
+                }
+            } catch(const std::exception& unreadable) {
+                if(!hasAudioStart)throw;
+                const auto warning=std::string("The MIDI recorded beside this take could not be recovered (")+
+                                   unreadable.what()+").";
+                owned.warning=owned.warning.empty()?warning:owned.warning+" "+warning;
             }
         }
         // A crash before the first audio block reached the disk leaves only empty files. The launch

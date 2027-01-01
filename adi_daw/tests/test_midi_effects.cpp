@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/builtin_catalog.hpp"
 #include "adi/history.hpp"
+#include "adi/engine/realize.hpp"
 #include "adi/engine/transport.hpp"
+#include <algorithm>
 #include "adi/store.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -717,6 +719,256 @@ void mpeControl() {
     f.play({note(EventType::NoteOff, 7)});
     check(!f.instrument.heldNotes().any(), "MPE release stays with its transformed identity");
 }
+void delayedReleaseSurvivesRebuild() {
+    struct LatentProducer final : Node {
+        explicit LatentProducer(std::int32_t delaySamples) : delay(delaySamples) { enableNoteOutput(); }
+        std::int32_t delay = 0;
+        bool emitOn = false;
+        bool emitOff = false;
+        [[nodiscard]] std::int32_t latencySamples() const noexcept override { return delay; }
+        void process(const NodeIo& io) noexcept override {
+            if (io.blockOffset != 0 || !io.noteOutput) return;
+            if (emitOn) {
+                io.noteOutput->note(0, true, 0, 60, 17, .8);
+                emitOn = false;
+            }
+            if (emitOff) {
+                io.noteOutput->note(16, false, 0, 60, 17, 0.);
+                emitOff = false;
+            }
+        }
+    };
+
+    // A delayed release can wait on the instrument itself or on a temporary
+    // track head. Removing the last producer must release exactly once.
+    enum class Path { Direct, ReplacedHead, Removed };
+    for (const auto route : {Path::Direct, Path::ReplacedHead, Path::Removed}) {
+        LatentProducer producer(200);
+        MixNode head1, head2;
+        Instrument instrument;
+        const auto prepare = [&](Graph& graph, MixNode& head, bool remove) {
+            const NodeId ni = graph.addNode(instrument, std::nullopt, 2);
+            if (!remove) {
+                const NodeId np = graph.addNode(producer, std::nullopt, 1);
+                if (route == Path::Direct) {
+                    graph.connect(np, ni);
+                } else {
+                    const NodeId nh = graph.addNode(head, std::nullopt, 2);
+                    graph.connect(np, nh);
+                    graph.connect(nh, ni);
+                }
+            }
+            graph.setOutput(ni);
+            graph.prepare(48000., 128);
+            check(graph.ok(), "prepare graph for delayed release");
+        };
+
+        Graph first;
+        prepare(first, head1, false);
+        TransportInfo clock;
+        clock.playing = true;
+        AudioIo io;
+        io.frames = 128;
+        io.transport = &clock;
+        const auto playBlock = [&](Graph& graph) {
+            audio::CallbackScope cb;
+            graph.process(io);
+            clock.timelineSample += io.frames;
+        };
+        producer.emitOn = true;
+        playBlock(first);
+        playBlock(first);
+        check(instrument.heldNotes().any(), "delayed producer note-on reaches instrument");
+        producer.emitOff = true;
+        playBlock(first);
+        check(instrument.heldNotes().any(), "delayed producer note-off is still in flight");
+
+        Graph rebuilt;
+        prepare(rebuilt, head2, route == Path::Removed);
+        {
+            audio::CallbackScope cb;
+            (void)rebuilt.adoptNodeHistory(first);
+            (void)rebuilt.releaseArrivedNotes(first);
+        }
+        playBlock(rebuilt);
+        playBlock(rebuilt);
+        const auto& events = instrument.received;
+        const auto releases = std::count_if(events.begin(), events.begin() + instrument.count,
+            [](const auto& e) { return e.type == EventType::NoteOff; });
+        check(!instrument.heldNotes().any() && releases == 1,
+              route == Path::Direct ? "delayed producer note-off survives graph rebuild instead of sticking forever" :
+              route == Path::ReplacedHead ? "delayed note-off in replaced MixNode rehomes to the surviving instrument" :
+              "removing the last producer releases once without replaying the pending note-off");
+    }
+
+    // Rehoming a legacy noteId == 0 NoteOff from a replaced Track 2 MixNode must
+    // release Track 2's instrument without killing an unrelated same-key note on Track 1.
+    {
+        struct LegacyProducer final : Node {
+            explicit LegacyProducer(std::int32_t delaySamples) : delay(delaySamples) { enableNoteOutput(); }
+            std::int32_t delay = 0;
+            bool emitOn = false;
+            bool emitOff = false;
+            [[nodiscard]] std::int32_t latencySamples() const noexcept override { return delay; }
+            void process(const NodeIo& io) noexcept override {
+                if (io.blockOffset != 0 || !io.noteOutput) return;
+                if (emitOn) {
+                    (void)io.noteOutput->events.push(
+                        {io.blockOffset, EventType::NoteOn, 0, 60, 0, io.noteOutput->owner, .8});
+                    emitOn = false;
+                }
+                if (emitOff) {
+                    (void)io.noteOutput->events.push(
+                        {io.blockOffset + 16, EventType::NoteOff, 0, 60, 0, io.noteOutput->owner, 0.});
+                    emitOff = false;
+                }
+            }
+        };
+
+        LegacyProducer producer2(200);
+        MixNode head1, head2;
+        Instrument track1Instrument, track2Instrument;
+        SumNode mainBus;
+        Graph first;
+        const NodeId ni1 = first.addNode(track1Instrument, std::nullopt, 1);
+        const NodeId np2 = first.addNode(producer2, std::nullopt, 2);
+        const NodeId nh2 = first.addNode(head1, std::nullopt, 3);
+        const NodeId ni2 = first.addNode(track2Instrument, std::nullopt, 3);
+        const NodeId nm = first.addNode(mainBus, std::nullopt, 9);
+        first.connect(ni1, nm);
+        first.connect(np2, nh2);
+        first.connect(nh2, ni2);
+        first.connect(ni2, nm);
+        first.setOutput(nm);
+        first.prepare(48000., 128);
+
+        TransportInfo clock;
+        clock.playing = true;
+        AudioIo io;
+        io.frames = 128;
+        io.transport = &clock;
+
+        check(first.pushInputEvent(ni1, {0, EventType::NoteOn, 0, 60, 0, 0, .8}),
+              "queue unrelated noteId == 0 note-on on track 1");
+        producer2.emitOn = true;
+        { audio::CallbackScope cb; first.process(io); }
+        clock.timelineSample += 128;
+        { audio::CallbackScope cb; first.process(io); }
+        clock.timelineSample += 128;
+        check(track1Instrument.heldNotes().any() && track2Instrument.heldNotes().any(),
+              "both instruments hold pitch 60 with noteId == 0 from distinct owners");
+
+        producer2.emitOff = true;
+        { audio::CallbackScope cb; first.process(io); }
+        clock.timelineSample += 128;
+
+        Graph rebuilt;
+        const NodeId rni1 = rebuilt.addNode(track1Instrument, std::nullopt, 1);
+        const NodeId rnp2 = rebuilt.addNode(producer2, std::nullopt, 2);
+        const NodeId rnh2 = rebuilt.addNode(head2, std::nullopt, 3);
+        const NodeId rni2 = rebuilt.addNode(track2Instrument, std::nullopt, 3);
+        const NodeId rnm = rebuilt.addNode(mainBus, std::nullopt, 9);
+        rebuilt.connect(rni1, rnm);
+        rebuilt.connect(rnp2, rnh2);
+        rebuilt.connect(rnh2, rni2);
+        rebuilt.connect(rni2, rnm);
+        rebuilt.setOutput(rnm);
+        rebuilt.prepare(48000., 128);
+        {
+            audio::CallbackScope cb;
+            (void)rebuilt.adoptNodeHistory(first);
+            (void)rebuilt.releaseArrivedNotes(first);
+            rebuilt.process(io);
+        }
+        clock.timelineSample += 128;
+        { audio::CallbackScope cb; rebuilt.process(io); }
+        check(!track2Instrument.heldNotes().any(),
+              "replaced MixNode legacy noteId == 0 note-off still releases its owning track instrument");
+        check(track1Instrument.heldNotes().any(),
+              "rehoming a noteId == 0 note-off does not kill an unrelated track's same-key note");
+    }
+
+    // Reordering a persistent Through node past the instrument on the same track
+    // must still rehome delayed producer and live releases to the surviving holder.
+    for (const bool liveNote : {false, true}) {
+        struct LatentThrough final : Node {
+            explicit LatentThrough(std::int32_t delaySamples) : delay(delaySamples) {}
+            std::int32_t delay = 0;
+            [[nodiscard]] std::int32_t latencySamples() const noexcept override { return delay; }
+            void process(const NodeIo&) noexcept override {}
+        };
+        LatentProducer producer(200);
+        LatentThrough latentThrough(200);
+        MixNode persistentFx;
+        Instrument instrument;
+
+        Graph first;
+        const NodeId ns = first.addNode(liveNote ? static_cast<Node&>(latentThrough) : static_cast<Node&>(producer),
+                                        std::nullopt, 1);
+        const NodeId ne = first.addNode(persistentFx, std::nullopt, 1);
+        const NodeId ni = first.addNode(instrument, std::nullopt, 1);
+        first.connect(ns, ne);
+        first.connect(ne, ni);
+        first.setOutput(ni);
+        first.prepare(48000., 128);
+        check(first.ok(), "prepare graph before reordering persistent Through node");
+
+        TransportInfo clock;
+        clock.playing = true;
+        AudioIo io;
+        io.frames = 128;
+        io.transport = &clock;
+        const auto playBlock = [&](Graph& graph) {
+            audio::CallbackScope cb;
+            graph.process(io);
+            clock.timelineSample += io.frames;
+        };
+
+        constexpr std::uint64_t liveId = kLiveNoteIdPrefix | 7u;
+        if (liveNote) {
+            check(first.pushInputEvent(ns, {0, EventType::NoteOn, 0, 60, liveId, 0, .8}),
+                  "push delayed live note-on before persistent Through node");
+        } else {
+            producer.emitOn = true;
+        }
+        playBlock(first);
+        playBlock(first);
+        check(instrument.heldNotes().any(), "delayed note-on reaches instrument through persistent node");
+
+        if (liveNote) {
+            check(first.pushInputEvent(ns, {16, EventType::NoteOff, 0, 60, liveId, 0, 0.}),
+                  "push delayed live note-off into persistent Through node");
+        } else {
+            producer.emitOff = true;
+        }
+        playBlock(first);
+        check(instrument.heldNotes().any(), "delayed note-off waits on persistent Through node");
+
+        Graph rebuilt;
+        const NodeId rns = rebuilt.addNode(liveNote ? static_cast<Node&>(latentThrough) : static_cast<Node&>(producer),
+                                           std::nullopt, 1);
+        const NodeId rni = rebuilt.addNode(instrument, std::nullopt, 1);
+        const NodeId rne = rebuilt.addNode(persistentFx, std::nullopt, 1);
+        rebuilt.connect(rns, rni);
+        rebuilt.connect(rni, rne);
+        rebuilt.setOutput(rne);
+        rebuilt.prepare(48000., 128);
+        check(rebuilt.ok(), "prepare graph after moving persistent Through node past instrument");
+        {
+            audio::CallbackScope cb;
+            (void)rebuilt.adoptNodeHistory(first);
+            (void)rebuilt.releaseArrivedNotes(first);
+        }
+        playBlock(rebuilt);
+        playBlock(rebuilt);
+        const auto& events = instrument.received;
+        const auto releases = std::count_if(events.begin(), events.begin() + instrument.count,
+            [](const Event& e) { return e.type == EventType::NoteOff; });
+        check(!instrument.heldNotes().any() && releases == 1,
+              liveNote ? "reordering a persistent Through node past the instrument still delivers a delayed live note-off"
+                       : "reordering a persistent Through node past the instrument still delivers a delayed producer note-off");
+    }
+}
 void disarmFlushesThroughMidiEffect() {
     struct Probe final : DeviceInstance {
         DeviceIdentity id{"vst3", "test.probe", "Probe", "ADI", "1"};
@@ -835,6 +1087,7 @@ int main() {
     mpeControl();
     lifetime("mpe-control");
     disarmFlushesThroughMidiEffect();
+    delayedReleaseSurvivesRebuild();
     check(!allocations, "MIDI effects allocate nothing on the audio thread");
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "temp_directory.hpp"
 #include "adi/engine/audio_recording.hpp"
+#include "adi/engine/recording_recovery_plan.hpp"
 #include "adi/engine/transport.hpp"
+#include "adi/media/publish_file.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/engine/midi_input_capture.hpp"
 #include "adi/ops.hpp"
@@ -872,6 +874,37 @@ void punchCapturesOnlyTheBrace() {
     punch.payload["out"] = true;
     if(!OpJournal(*store).commit(punch).ok || !session.refresh(*store))
         throw std::runtime_error("could not restore Punch-Out");
+
+    startBoth();
+    io.frames = 32;
+    io.streamTimeSamples += 32;
+    session.process(io); // Both recorders now own [13,32).
+    session.transport().locate(0); // Seek before Punch-In while still rolling.
+    io.frames = 4;
+    io.streamTimeSamples += 32;
+    session.process(io);
+    const bool midiDiscontinued = session.midiInputCapture().state() == MidiCaptureState::Discontinuity;
+    check(midiDiscontinued,
+          "seeking before Punch-In ends active linear MIDI capture with Discontinuity");
+    if (!midiDiscontinued) {
+        session.midiInputCapture().stop();
+        io.streamTimeSamples += io.frames;
+        session.process(io);
+    }
+    const auto seekedMidiCount = session.midiInputCapture().drain(packets);
+    check(seekedMidiCount == 1 && packets[0].timelineSample == start && packets[0].frames == 32 - start,
+          "seeking before Punch-In preserves the accepted linear MIDI prefix");
+    (void)recorder.poll();
+    recorder.stop();
+    io.streamTimeSamples += io.frames;
+    session.process(io);
+    auto seeked = finish(recorder);
+    check(seeked.failure == RecordingFailure::Discontinuity &&
+          seeked.hasAttachableAudio() &&
+          seeked.frames == static_cast<std::uint64_t>(32 - start),
+          "seeking before Punch-In ends active linear audio capture with Discontinuity and keeps the prefix");
+    seeked.discard();
+    io.frames = 32;
 
     // Both authored ticks map to the same sample. The one-frame minimum for
     // running a loop must not allow a linear take through the punch boundary.
@@ -1744,6 +1777,47 @@ void loopDiscontinuities() {
         result.discard();
     }
 }
+void recoveryWarningsAppendInsteadOfOverwrite() {
+    test::TempDirectory directory{"audio_recording", "recovery_warnings"};
+    StoreError storeError{};
+    auto store = Store::createEmpty(directory.path() / "song.adi", storeError);
+    if (!store) throw std::runtime_error(toString(storeError));
+    store->db().exec("INSERT INTO tracks(id,kind,name,record_armed) VALUES(21,'audio','Audio',1),(9,'master','Main',0)");
+    auto request = spec(directory.path() / "work");
+    request.targets = {{21, {0}}};
+    std::string error;
+    if (!recording::configureRecovery(*store, request, error))
+        throw std::runtime_error(error);
+
+    struct ResetSync {
+        ~ResetSync() { media::injectSyncFaultsForTest({}); }
+    } reset;
+    const auto unsupported = std::make_error_code(std::errc::operation_not_supported);
+    media::injectSyncFaultsForTest({unsupported, unsupported});
+    AudioInputRecorder recorder;
+    check(recorder.start(request, error), "start recoverable take with unsupported file flush");
+    media::injectSyncFaultsForTest({});
+    // Freeze a conflicting start sample before the first block so writeRecoveryStart fails
+    // and records a second warning alongside the earlier flush-unsupported durability warning.
+    (void)recording_recovery::writeStart(recorder.recoveryDirectory(), recorder.recoveryId(), 9999);
+    std::array<float, 8> samples{0.25f, -0.25f, 0.5f, -0.5f, 0.25f, -0.25f, 0.5f, -0.5f};
+    const float* channels[]{samples.data()};
+    AudioIo block;
+    block.in = channels;
+    block.numIn = 1;
+    block.frames = 8;
+    Transport transport;
+    transport.play();
+    input(recorder, transport, block);
+    recorder.stop();
+    input(recorder, transport, block);
+    auto result = finish(recorder);
+    const auto& warning = result.recoveryWarning();
+    check(warning.find("cannot flush") != std::string::npos &&
+          warning.find("could not be made recoverable") != std::string::npos,
+          "a later recovery start warning preserves an earlier durability warning");
+    result.discard();
+}
 }
 int main() {
     try {
@@ -1759,7 +1833,7 @@ int main() {
 #endif
         stoppedDriverReleasesRetiredCapture();actualSessionBothWidths();punchCapturesOnlyTheBrace();punchInKeepsHeldKeysOnlyAtRecord();
         linearTakeStartsAfterTheCountIn();sessionLoopPasses();loopPunchKeepsEveryPass();loopClockChangeKeepsTheCapturedPrefix();
-        loopBoundsAndCapacity();loopDiscontinuities();
+        loopBoundsAndCapacity();loopDiscontinuities();recoveryWarningsAppendInsteadOfOverwrite();
     } catch(const std::exception& error) {
         check(false,error.what());
     }

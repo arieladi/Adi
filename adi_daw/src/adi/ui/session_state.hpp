@@ -50,6 +50,8 @@ class SessionState {
     // Always takes effect for this session; written to the file when it can be (a
     // read-only project keeps its selection in memory). False only on a write error.
     bool select(const Selection &, std::string &error);
+    // In-memory reconciliation for frame() without touching SQLite (safe during Save As / Export).
+    void reconcile(const Selection &);
     // The advisory blob for an op's `sel_before` (ADR-0021).
     Payload advisory() const;
     // After an undo: the selection the undone transaction recorded, if any.
