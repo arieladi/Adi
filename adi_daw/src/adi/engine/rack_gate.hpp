@@ -35,6 +35,7 @@ public:
     RackChoke choke;
     void release() override { count_ = 0; choke.reset(); }
     bool canProcessOnWorker() const noexcept override { return true; }
+    bool resetsNotesOnTransportDiscontinuity() const noexcept override { return false; }
     bool processesDouble() const noexcept override { return true; }
     std::int64_t tailSamples() const noexcept override { return 0; }
     const char* name() const noexcept override { return "rack chain gate"; }

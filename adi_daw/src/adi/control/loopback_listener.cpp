@@ -33,7 +33,7 @@ using Close = httplib::ws::CloseStatus;
 
 constexpr std::size_t kConnections = 8;
 constexpr std::size_t kInFlight = 8;
-constexpr std::size_t kFrameBytes = 240 * 1024;
+constexpr std::size_t kFrameBytes = LoopbackListener::kFrameBytes;
 constexpr std::size_t kReplies = 8;
 constexpr std::size_t kEvents = 8;
 constexpr auto kDeadline = 10s;
@@ -134,10 +134,13 @@ struct Peer {
         if (entry == pending.end() || closing) return;
         if (frame && frame->size() > kFrameBytes) {
             const auto request = parseMessage(entry->second.request);
-            if (request.kind == Incoming::Kind::Request)
+            if (request.kind == Incoming::Kind::Request) {
                 frame = encodeError(request.id, {errc::OverLimit, "the response exceeds the frame limit"});
-            else
+                if (frame->size() > kFrameBytes)
+                    frame = encodeError(nullptr, {errc::OverLimit, "the response exceeds the frame limit"});
+            } else {
                 frame.reset();
+            }
         }
         pending.erase(entry);
         if (frame) {

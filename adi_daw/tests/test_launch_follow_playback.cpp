@@ -673,6 +673,28 @@ void queuedSceneSurvivesReorder() {
           context.count == 4 && context.edges[3].scene == 30 && context.edges[3].sample == 30,
           "a newly performed scene uses the reordered Next target");
 }
+
+void linkedFollowPastClipLength() {
+    FollowFixture fixture;
+    fixture.settings[0].follow.linked = true;
+    fixture.settings[0].follow.loopCount = 1;
+    fixture.settings[0].follow.first.action = FollowAction::Next;
+    // Mirrors Duplicate Loop / clip.setLoop where loop_len extends past clips.length_ticks.
+    fixture.runtimeSlots[0].endTick = 2 * quarter;
+    fixture.runtimeSlots[0].loopStartTick = 0;
+    fixture.runtimeSlots[0].loopEndTick = 4 * quarter;
+    const auto player = fixture.player();
+    check(player.has_value(), "prepare linked Follow Action with extended loop brace");
+    if (!player) return;
+    Launcher launcher(1);
+    FollowTrace trace{*player, fixture.view()};
+    const auto expectedSample = 4 * beatSamples;
+    check(launchSlot(launcher, 10, 50) &&
+          trace.processUntil(launcher, 0, expectedSample + 1, 257, adi::LaunchQuantization::None) &&
+          trace.clipCount == 2 && trace.clips[1].oldClip == 50 && trace.clips[1].newClip == 51 &&
+          trace.clips[1].sample == expectedSample && trace.clips[1].tick == 4 * quarter,
+          "linked Follow Action fires at loopEndTick even when loopEndTick exceeds endTick");
+}
 } // namespace
 
 int main() {
@@ -685,6 +707,7 @@ int main() {
     provisionalActionsAndGlobalEnable();
     preparedPlayer();
     queuedSceneSurvivesReorder();
+    linkedFollowPastClipLength();
     std::printf("%d follow playback checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

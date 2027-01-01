@@ -11,6 +11,7 @@
 
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <map>
@@ -87,9 +88,9 @@ SlotMidiContent readSlotMidi(const engine::launch::SlotRecordingResult& capture,
         if (active == held.end()) continue; // The matching onset can precede the launch boundary.
         auto& note = content.notes[active->second];
         if (event.type == engine::EventType::NoteOff) {
-            if (event.dim != note.key || event.channel != note.channel || tick <= note.start)
-                throw std::runtime_error("slot MIDI release mismatches its onset or has no duration");
-            note.duration = tick - note.start;
+            if (event.dim != note.key || event.channel != note.channel || tick < note.start)
+                throw std::runtime_error("slot MIDI release mismatches its onset or precedes it");
+            note.duration = std::min(std::max<std::int64_t>(1, tick - note.start), length - note.start);
             note.releaseVelocity = capturedVelocity(event.value, false);
             held.erase(active);
         } else if (event.type == engine::EventType::NoteExpression) {

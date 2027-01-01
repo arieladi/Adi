@@ -11,6 +11,17 @@
 #include <stdexcept>
 
 namespace adi::engine {
+
+bool WarpR3Pages::supportsRatios(std::span<const WarpMarker> markers, double minimum, double maximum) noexcept {
+    for (std::size_t i=1; i<markers.size(); ++i) {
+        const double ticksPerSourceFrame = static_cast<double>(markers[i].tick-markers[i-1].tick) /
+            static_cast<double>(markers[i].sourceFrame-markers[i-1].sourceFrame);
+        if (!audio::RealtimeWarpR3::supportsRatio(ticksPerSourceFrame*minimum) ||
+            !audio::RealtimeWarpR3::supportsRatio(ticksPerSourceFrame*maximum)) return false;
+    }
+    return true;
+}
+
 namespace {
 
 constexpr std::int64_t frameLimit = std::int64_t{1} << 50;

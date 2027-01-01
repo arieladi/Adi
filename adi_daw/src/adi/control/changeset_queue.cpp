@@ -52,12 +52,30 @@ ChangesetQueue::ChangesetQueue(std::function<std::string()> newId, Observer obse
 std::string ChangesetQueue::nextId() { return newId_(); }
 
 std::optional<QueuedChangeset> ChangesetQueue::findByKey(const std::string& credential,
-                                                         const std::string& key) const {
+                                                         const std::string& key,
+                                                         std::shared_ptr<ProposalReplay>& replay) {
     if (key.empty()) return std::nullopt;
     std::lock_guard lock(mutex_);
-    for (const auto& e : entries_)
-        if (e.credential == credential && e.idempotencyKey == key) return e;
+    if (replay && replay->evicted && replay->evicted->credential == credential &&
+        replay->evicted->idempotencyKey == key)
+        return replay->evicted;
+    for (auto& e : entries_) {
+        if (e.credential != credential || e.idempotencyKey != key) continue;
+        replay = e.replay.lock();
+        if (!replay) {
+            replay = std::make_shared<ProposalReplay>();
+            e.replay = replay;
+        }
+        return e;
+    }
     return std::nullopt;
+}
+
+bool ChangesetQueue::hasKey(const std::string& credential, const std::string& key) const {
+    std::lock_guard lock(mutex_);
+    return std::any_of(entries_.begin(), entries_.end(), [&](const QueuedChangeset& entry) {
+        return entry.credential == credential && entry.idempotencyKey == key;
+    });
 }
 
 std::optional<QueuedChangeset> ChangesetQueue::find(std::string_view id, const std::string& credential) const {
@@ -85,6 +103,7 @@ void ChangesetQueue::add(QueuedChangeset entry) {
             settled->state = Review::Expired;
             if (observer_) observer_(*settled, false, "system", "queue capacity");
         }
+        if (auto replay = settled->replay.lock()) replay->evicted.emplace(std::move(*settled));
         entries_.erase(settled);
     }
 }
