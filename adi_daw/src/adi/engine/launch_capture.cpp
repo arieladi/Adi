@@ -37,12 +37,26 @@ LaunchCaptureBuffer::LaunchCaptureBuffer(std::span<LaunchTransition> storage,
 }
 
 bool LaunchCaptureBuffer::append(const LaunchTransition& transition) noexcept {
-    if (size_ == storage_.size()) {
+    if (size_ + returnCount_ == storage_.size()) {
         overflowed_ = true;
         return false;
     }
     storage_[size_++] = transition;
     return true;
+}
+
+void LaunchCaptureBuffer::noteClockReturn(std::int64_t sample, std::int64_t tick) noexcept {
+    if (size_ + returnCount_ == storage_.size()) {
+        overflowed_ = true;
+        return;
+    }
+    auto& point = storage_[storage_.size() - ++returnCount_];
+    point.sample = sample;
+    point.tick = tick;
+}
+
+std::span<const LaunchTransition> LaunchCaptureBuffer::clockReturnsNewestFirst() const noexcept {
+    return storage_.last(returnCount_);
 }
 
 void LaunchCaptureBuffer::notePcmTimeline(std::int64_t firstSample, std::int64_t endSample) noexcept {
@@ -131,6 +145,12 @@ LaunchCapturePlan planLaunchCapture(const LaunchCaptureBuffer& trace, LaunchCapt
 
     LaunchCapturePlan plan;
     plan.pcmTraceEnabled = trace.capturesPcm();
+    const auto returns = trace.clockReturnsNewestFirst();
+    for (auto it = returns.rbegin(); it != returns.rend(); ++it) {
+        if (it->sample < begin.sample || it->sample > end.sample || it->tick < begin.tick || it->tick > end.tick)
+            return {LaunchCaptureError::InvalidRange, {}};
+        plan.clockReturns.push_back({it->sample, it->tick});
+    }
     const auto close = [&](std::int64_t track, const TrackRun& run, LaunchCaptureTime at) {
         if (!run.arrangement && at.sample > run.begin.sample)
             plan.spans.push_back({track, run.clip, run.sourceTick, run.begin, at,

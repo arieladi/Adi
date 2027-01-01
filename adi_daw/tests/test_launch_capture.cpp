@@ -74,6 +74,19 @@ void capture() {
     const auto overflowed = planLaunchCapture(trace, begin, end, initial);
     check(overflowed.error == LaunchCaptureError::Overflow && overflowed.spans.empty(),
           "overflow cannot submit an apparently valid partial edit");
+
+    std::array<LaunchTransition, 3> small{};
+    LaunchCaptureBuffer mixed(small);
+    mixed.noteClockReturn(2070, 6210);
+    check(mixed.append(handover), "a clip edge fits beside an independent clock return");
+    mixed.noteClockReturn(2300, 6900);
+    const auto full = planLaunchCapture(mixed, begin, end, initial);
+    check(full.error == LaunchCaptureError::None && full.spans.size() == 2 &&
+          full.clockReturns == std::vector<LaunchCaptureTime>{{2070, 6210}, {2300, 6900}},
+          "SC-2047: returns retain driver order and do not overwrite the clip trace");
+    mixed.noteClockReturn(2500, 7500);
+    check(mixed.overflowed() && planLaunchCapture(mixed, begin, end, initial).error == LaunchCaptureError::Overflow,
+          "SC-2047: an overflowing clock edge rejects the entire recording");
 }
 
 void badTrace() {

@@ -746,7 +746,8 @@ private:
     [[nodiscard]] bool sceneClockPending() const noexcept;
     [[nodiscard]] bool hasPerformedSceneClock() const noexcept;
     void clearSceneClock();
-    bool restoreArrangementClock(const Store&, const std::function<bool()>& publishGuard = {});
+    bool restoreArrangementClock(const Store&, const std::function<bool()>& publishGuard = {}, bool handBack = true);
+    [[nodiscard]] bool returnedClockDiscontinuous() const noexcept;
     bool applyPerformedTempoAt(const Store&, std::optional<double>, std::int64_t,
                                const std::function<bool()>& publishGuard);
     bool readPlayback(const Store &);
@@ -854,6 +855,7 @@ private:
         ClipPlayback::Readiness delayedSourceReadiness;
         std::uint64_t tempoRevision=0;
         bool authoredPerformanceTempo=false;
+        bool hasSceneTempo=false;
         bool protectExternalSessionAudio=false;
         bool protectCompatiblePinnedPages = false;
         bool preparedPinnedRestart = false;
@@ -869,6 +871,7 @@ private:
         [[nodiscard]] std::span<const rows::TimeSignature> metersAt(std::int64_t sample) const noexcept;
         std::shared_ptr<const ClipProject> launchSource;
         std::shared_ptr<const PreparedSceneLaunch> preparedScene;
+        mutable std::optional<std::int64_t> clockReturnTick; // consumed once by the driver
         double sampleRate = 48000.0;
         double lastTickSeconds = 0.0;
         SessionSpec spec;
@@ -911,6 +914,8 @@ private:
     std::vector<rows::TempoEvent> performedTempo_; // owner-only performance history
     std::vector<rows::TimeSignature> performedSignatures_;
     bool sceneTempoActive_ = false;
+    std::optional<std::int64_t> preparingClockReturn_;
+    std::optional<DriverClock> returnedAt_; // owner: retire elapsed history on the next discontinuity
     std::shared_ptr<const PreparedSceneLaunch> preparedScene_;
     std::uint64_t preparedSceneToken_ = 0;
     std::uint64_t retireSceneClockAfterToken_ = 0;
@@ -931,6 +936,7 @@ private:
         std::optional<double> externalBpm;
         std::optional<std::int64_t> authoredResume;
         bool sceneTempo = false;
+        std::optional<DriverClock> returnedAt;
     };
     std::optional<SceneClockRollback> sceneClockRollback_;
     std::optional<std::int64_t> authoredResumeAt_; // future authored map resumes here

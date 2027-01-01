@@ -24,6 +24,7 @@
 #include "juce/clap_host.hpp"
 #include "adi/engine/audio_recording.hpp"
 #include "adi/engine/launch_audio_runtime.hpp"
+#include "adi/engine/launch_capture.hpp"
 #include "adi/engine/launch_follow_playback.hpp"
 #include "adi/engine/scene_follow_clock.hpp"
 #include "adi/engine/launch_ops.hpp"
@@ -2646,6 +2647,8 @@ bool Session::rebuild() {
     timing->outputSlice.resize(static_cast<std::size_t>(std::max(64, spec_.channels)));
     timing->outputSlice64.resize(timing->outputSlice.size());
     timing->tempo = TempoMap::fromRows(playbackModel_.tempo);
+    timing->clockReturnTick = preparingClockReturn_;
+    timing->hasSceneTempo = sceneTempoActive_ || (sceneClockPending() && preparedScene_->tempoBpm > 0);
     timing->scales = scales_;
     const auto loopSample = [&](std::int64_t ticks) { return timing->sampleForTick(ticks); };
     timing->setBraceSamples(loopSample(transportSettings_.loopStartTicks), loopSample(transportSettings_.loopEndTicks));
@@ -3003,8 +3006,8 @@ bool Session::readPlayback(const Store &store) {
         if (auto problem = store.essentialExtensionProblem(kPlaybackSchemaUserVersion); !problem.empty())
             throw std::runtime_error(problem);
         auto nextModel = rows::readModel(store);
-        // Compare authored maps only. A clip edit or a seek must retain the
-        // performed history, including any prepared audio banks.
+        // Unrelated edits retain active scene banks. After hand-back the
+        // elapsed map is only needed for this uninterrupted stretch of playback.
         const bool authoredClockChanged =
             !std::ranges::equal(model_.tempo, nextModel.tempo, [](const auto& a, const auto& b) {
                 return a.posTicks == b.posTicks && a.bpm == b.bpm && a.curve == b.curve &&
@@ -3016,7 +3019,8 @@ bool Session::readPlayback(const Store &store) {
             launchAudioDriver_->stoppedPreparedSceneToken() >= preparedScene_->token &&
             !playbackRunning_.load(std::memory_order_acquire);
         const bool retireSceneClock = !externalPublishGuard_ &&
-            ((hasPerformedSceneClock() && (!playbackRunning_.load(std::memory_order_acquire) || authoredClockChanged)) ||
+            ((hasPerformedSceneClock() && (!playbackRunning_.load(std::memory_order_acquire) ||
+                                            authoredClockChanged || returnedClockDiscontinuous())) ||
              (sceneClockPending() && (stoppedPending || authoredClockChanged)));
         std::optional<DeviceLayout> nextLayout;
         nextLayout.emplace(nextModel);
@@ -3907,25 +3911,60 @@ void Session::clearSceneClock() {
     preparedScene_.reset();
     sceneClockRollback_.reset();
     retireSceneClockAfterToken_ = 0;
+    returnedAt_.reset();
 }
 
-bool Session::restoreArrangementClock(const Store& store, const std::function<bool()>& publishGuard) {
+bool Session::returnedClockDiscontinuous() const noexcept {
+    if (!returnedAt_) return false;
+    DriverClock now;
+    if (!readDriverClock(now)) return false;
+    // A locate starts a new revision. A loop turn preserves the revision,
+    // but position and the monotonically streamed frame count diverge.
+    return now.revision != returnedAt_->revision ||
+        now.sample - returnedAt_->sample != now.streamedFrames - returnedAt_->streamedFrames;
+}
+
+bool Session::restoreArrangementClock(const Store& store, const std::function<bool()>& publishGuard, bool handBack) {
     if (gestureHoldsExternalTempo(gestureRuntime_) || externalPublishGuard_) return false;
     if (publishGuard && !publishGuard()) return false;
+    // The elapsed prefix still belongs to the scene, but the authored
+    // clock has already taken over. A repeated Back only returns clips.
+    if (handBack && returnedAt_ && !sceneClockPending() && performedSignatures_.empty() &&
+        !returnedClockDiscontinuous()) return true;
     // A meter-only scene or unperformed tempo scene can sit over an independent external clock.
     auto previousPlayback = playbackModel_;
     auto previousProject = clipProject_;
     auto prior = SceneClockRollback{performedTempo_, performedSignatures_, sceneTempoBanks_,
-        spec_.externalTempoBpm, authoredResumeAt_, sceneTempoActive_};
+        spec_.externalTempoBpm, authoredResumeAt_, sceneTempoActive_, returnedAt_};
     auto staged = preparedScene_;
-    auto rollback = std::move(sceneClockRollback_);
+    const bool pending = sceneClockPending();
+    const bool playedTempo = pending ? sceneClockRollback_ && sceneClockRollback_->sceneTempo : prior.sceneTempo;
+    DriverClock position;
+    const bool playedMeter = pending ? sceneClockRollback_ && !sceneClockRollback_->signatures.empty()
+                                     : !prior.signatures.empty();
+    if (handBack && (playedTempo || playedMeter) && !readDriverClock(position)) return false;
+    // clearSceneClock still needs the rollback's external tempo history.
+    auto rollback = sceneClockRollback_;
     const auto previousRetireAfter = retireSceneClockAfterToken_;
     clearSceneClock();
+    if (handBack && position.playing) preparingClockReturn_ = tickAtSample(position.sample);
+    if (preparingClockReturn_ && playedTempo) {
+        // The position is in samples of the performed map. Keep its prefix
+        // so that this very sample still means the same beat. playbackTempo
+        // rejoins the authored curve (including its original span) here.
+        const auto& heard = pending ? *rollback : prior;
+        performedTempo_ = heard.tempo;
+        authoredResumeAt_ = heard.authoredResume ? heard.authoredResume : preparingClockReturn_;
+        if (heard.authoredResume && !playedMeter) preparingClockReturn_.reset();
+        sceneTempoActive_ = true;
+        returnedAt_ = position;
+    }
     externalPublishGuard_ = &publishGuard;
     bool restored = false;
     try { restored = refresh(store); }
     catch (const std::exception& failure) { error_ = failure.what(); }
     catch (...) { error_ = "could not restore Arrangement clock"; }
+    preparingClockReturn_.reset();
     externalPublishGuard_ = nullptr;
     if (!restored) {
         playbackModel_ = std::move(previousPlayback);
@@ -3939,6 +3978,7 @@ bool Session::restoreArrangementClock(const Store& store, const std::function<bo
         preparedScene_ = std::move(staged);
         sceneClockRollback_ = std::move(rollback);
         retireSceneClockAfterToken_ = previousRetireAfter;
+        returnedAt_ = prior.returnedAt;
     }
     return restored;
 }
@@ -4047,7 +4087,10 @@ bool Session::setExternalTempo(const Store& store, std::optional<double> bpm,
         performedTempo_ = std::move(previousHistory);
         authoredResumeAt_ = previousResume;
         sceneTempoBanks_ = std::move(previousBanks);
-    } else sceneTempoActive_ = false;
+    } else {
+        sceneTempoActive_ = false;
+        returnedAt_.reset();
+    }
     return ok;
 }
 
@@ -4061,6 +4104,7 @@ bool Session::setExternalTempoAt(const Store& store, std::optional<double> bpm, 
     auto previousBanks = std::exchange(sceneTempoBanks_, std::nullopt);
     if (applyPerformedTempoAt(store, bpm, tick, publishGuard)) {
         sceneTempoActive_ = false;
+        returnedAt_.reset();
         return true;
     }
     sceneTempoBanks_ = std::move(previousBanks);
@@ -4429,7 +4473,7 @@ bool Session::prepareSceneLaunch(const Store& store, std::int64_t scene, std::in
     const auto previousBanks = sceneTempoBanks_;
     auto previousSignatures = performedSignatures_;
     auto previousClock = SceneClockRollback{performedTempo_, previousSignatures, previousBanks,
-        spec_.externalTempoBpm, authoredResumeAt_, sceneTempoActive_};
+        spec_.externalTempoBpm, authoredResumeAt_, sceneTempoActive_, returnedAt_};
     auto staged = std::make_shared<const PreparedSceneLaunch>(PreparedSceneLaunch{scene, tick, velocity,
         ++preparedSceneToken_, bpm.value_or(0), signature ? static_cast<std::int32_t>(signature->numerator) : 0,
         signature ? static_cast<std::int32_t>(signature->denominator) : 0});
@@ -4476,6 +4520,7 @@ bool Session::prepareSceneLaunch(const Store& store, std::int64_t scene, std::in
         if (bpm) sceneTempoActive_ = true;
         sceneClockRollback_ = std::move(previousClock);
         retireSceneClockAfterToken_ = 0;
+        returnedAt_.reset();
     }
     return admitted;
 }
@@ -4520,7 +4565,10 @@ bool Session::cancelPreparedScene(const Store& store, std::int64_t scene) {
         std::swap(authoredResumeAt_, prior.authoredResume);
         std::swap(sceneTempoActive_, prior.sceneTempo);
         preparedScene_ = staged;
-    } else sceneClockRollback_.reset();
+    } else {
+        returnedAt_ = prior.returnedAt;
+        sceneClockRollback_.reset();
+    }
     return canceled;
 }
 
@@ -4968,10 +5016,10 @@ bool Session::tick(std::int64_t nowMs) {
         !playbackRunning_.load(std::memory_order_acquire);
     const bool retireLateBack = retireSceneClockAfterToken_ != 0 && hasPerformedSceneClock() &&
         launchAudioDriver_ && launchAudioDriver_->performedSceneToken() >= retireSceneClockAfterToken_;
-    if ((hasPerformedSceneClock() && !playbackRunning_.load(std::memory_order_acquire)) ||
-        stoppedPending || retireLateBack) {
+    if ((hasPerformedSceneClock() && (!playbackRunning_.load(std::memory_order_acquire) ||
+                                     returnedClockDiscontinuous())) || stoppedPending || retireLateBack) {
         if (const auto* store = adi::detail::appliedSourceStore(appliedSource_))
-            (void)restoreArrangementClock(*store);
+            (void)restoreArrangementClock(*store, {}, retireLateBack);
     }
     if (!presentationPending_) collectScopeTaps();
     if (launchAudioDriver_) launchAudioDriver_->collectSourceEdit();
@@ -5466,7 +5514,25 @@ bool Session::TimingView::readyToAdopt(const GraphTransportState* before) const 
     // readiness after a jump. Ordinary edits still wait on the active reader.
     const bool relocated = playing && primedPlaying && session->transport_.revision() != primedRevision;
     if (!relocated && readerSwap && readerSwap->awaitingPrime()) return false;
-    const auto position = session->transport_.position();
+    const auto oldPosition = session->transport_.position();
+    // Only the driver can move its transport. Use the last graph actually
+    // heard, even if the owner published several tempo edits in one block.
+    const bool retiring = previous->hasSceneTempo && authoredPerformanceTempo &&
+                          previous->tempoRevision != tempoRevision && previous->sampleRate == sampleRate;
+    const auto projectSample = [&](std::int64_t sample) noexcept {
+        return sampleForTick(previous->tempo.secondsToTicks(static_cast<double>(sample) / previous->sampleRate));
+    };
+    const auto position = retiring ? projectSample(oldPosition) : oldPosition;
+    const auto projectPosition = [&](Transport& transport) noexcept {
+        if (!retiring) return;
+        const auto remaining = transport.playbackRemaining();
+        if (oldPosition != position) {
+            transport.locate(position);
+            if (remaining > 0) transport.setPlaybackEnd(projectSample(oldPosition + remaining));
+        }
+        if (!settings.hasLoop && transport.loopEnd() > transport.loopBegin())
+            transport.retimeLoop(projectSample(transport.loopBegin()), projectSample(transport.loopEnd()), transport.looping());
+    };
     const auto protectExternal = playing && protectExternalSessionAudio;
     // Compare with the graph that actually played. The owner's prior publication
     // can have been superseded before its page reader ever reached the driver.
@@ -5484,6 +5550,7 @@ bool Session::TimingView::readyToAdopt(const GraphTransportState* before) const 
     // unless an explicit Locate/Play jump invalidated the pre-jump prime.
     if (playing && checkReplacement && !relocated && compatibleFormat && previous->spec.precision == spec.precision) {
         auto requested = session->transport_;
+        projectPosition(requested);
         (void)projectLoop(requested);
         if (!sourceReadiness(requested, spec.maxFrames, true)) return false;
     }
@@ -5496,6 +5563,7 @@ bool Session::TimingView::readyToAdopt(const GraphTransportState* before) const 
         (void)projectLoop(requested);
         if (!delayedSourceReadiness(requested,spec.maxFrames,true)) return false;
     }
+    projectPosition(session->transport_);
     if (driver) {
         driver->discardIncompatiblePinnedRuns(compatibleFormat ? launchAudio.get() : nullptr,position);
         if (dropped && launchAudio) driver->retainPinnedRuns(*previous->launchAudio,*launchAudio,position);
@@ -5922,6 +5990,12 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
         auto* runtime = call.timing ? call.timing->launchAudio.get() : nullptr;
         auto* launcher = liveSession.launchAudioDriver_.get();
         if (runtime && launcher) {
+            if (call.timing->clockReturnTick) {
+                const auto tick = *call.timing->clockReturnTick;
+                call.timing->clockReturnTick.reset();
+                if (call.driver.launchCapture_)
+                    call.driver.launchCapture_->noteClockReturn(call.timing->sampleForTick(tick), tick);
+            }
             runtime->begin(*launcher, call.timing->launchBlock(call.block.frames), liveSession.transport_,
                            call.block.streamTimeSamples, call.driver.launchObserverContext_, call.driver.launchObserver_,
                            call.driver.sceneObserverContext_, call.driver.sceneObserver_, call.driver.launchCapture_);
@@ -6508,7 +6582,9 @@ void Session::renderMetronome(const TimingView& timing, const AudioIo& io, bool 
         previous = sample;
         const bool adjacent = clickWasPlaying_ && sample > 0 && clickLastSample_ == sample - 1;
         const bool atBoundary = std::abs(static_cast<double>(sample) - boundary) <= 1.01;
-        if ((adjacent && beatTick != clickLastBeat_) || (!adjacent && atBoundary))
+        // A meter hand-back can change the preceding beat between clicks.
+        // Only an actual boundary starts a new voice.
+        if (atBoundary && (!adjacent || beatTick != clickLastBeat_))
             triggerClick(accented, timing);
         const double click = nextClickSample(rate);
         if (clickEnvelope_ < 1e-12) clickEnvelope_ = 0;
