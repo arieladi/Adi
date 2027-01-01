@@ -4656,8 +4656,13 @@ std::int64_t SampleEditor::startMarker() const noexcept {
 std::int64_t SampleEditor::endMarker() const noexcept {
     const auto *node = panel.node();
     const auto *clip = panel.details();
-    if (node && node->audio && !node->audio->warpEnabled && node->sourceEndNs && clip && clip->endMarkerTicks)
-        return sourceSecondsToTicks(static_cast<double>(*node->sourceEndNs) * 1e-9);
+    if (node && node->audio && !node->audio->warpEnabled && clip) {
+        if (node->sourceEndNs && clip->endMarkerTicks)
+            return sourceSecondsToTicks(static_cast<double>(*node->sourceEndNs) * 1e-9);
+        if (!clip->endMarkerLocal && node->contentOffsetNs)
+            return sourceSecondsToTicks(static_cast<double>(*node->contentOffsetNs) * 1e-9 +
+                                        sourceTicksToSeconds(node->lengthTicks));
+    }
     return clip ? endMarkerOf(*clip) : 0;
 }
 double SampleEditor::frameAt(std::int64_t tick, double rate, const engine::AudioClipSource &audio) const noexcept {
