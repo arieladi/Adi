@@ -6,6 +6,7 @@
 #include "adi/edit_plan.hpp"
 #include "adi/warp_commands.hpp"
 #include "ui_controls.hpp"
+#include "ui_computer_midi_keys.hpp"
 #include "ui_decimal.hpp"
 #include "ui_groove_file.hpp"
 #include "ui_shell.hpp"
@@ -86,8 +87,14 @@ juce::String sourceClockText(std::int64_t milliseconds) {
 }
 std::optional<std::int64_t> parseSourceClock(const juce::String &text) {
     const std::string_view clock(text.toRawUTF8());
-    const auto colon = clock.find(':'), point = clock.find('.');
-    if (colon == clock.npos || point == clock.npos || colon == 0 || point <= colon + 1 || point + 1 >= clock.size())
+    const auto colon = clock.find(':');
+    if (colon == clock.npos || colon == 0)
+        return std::nullopt;
+    const auto dot = clock.find('.', colon + 1), comma = clock.find(',', colon + 1);
+    if ((dot != clock.npos) == (comma != clock.npos))
+        return std::nullopt;
+    const auto point = dot != clock.npos ? dot : comma;
+    if (point <= colon + 1 || point + 1 >= clock.size())
         return std::nullopt;
     const auto fraction = clock.substr(point + 1);
     if (fraction.size() > 3)
@@ -3297,6 +3304,33 @@ void NoteEditor::updateDrag(const juce::MouseEvent &e, bool scroll) {
     }
     repaint();
 }
+void NoteEditor::cancelDrags() {
+    if (drag_ == Drag::None && stretchPart_ == StretchPart::None && rulerDrag_ == RulerPart::None &&
+        !loopPreview_ && !markerPreview_)
+        return;
+    const bool rulerCancelled = cancelRulerDrag();
+    const bool active = rulerCancelled || drag_ != Drag::None || stretchPart_ != StretchPart::None ||
+                        rulerDrag_ != RulerPart::None || loopPreview_ || markerPreview_;
+    drag_ = Drag::None;
+    pastSlop_ = false;
+    dragTicks_ = 0;
+    dragKeys_ = dragRows_ = 0;
+    copying_ = false;
+    stretchPart_ = StretchPart::None;
+    rulerDrag_ = RulerPart::None;
+    picked_ = RulerPart::None;
+    priorPicked_ = RulerPart::None;
+    loopPreview_.reset();
+    markerPreview_.reset();
+    melody_.clear();
+    shapePreview_.clear();
+    otherShapePreview_.clear();
+    trimPreview_.clear();
+    handle_ = LaneHandle::None;
+    releasePianoPreview();
+    if (active)
+        repaint();
+}
 void NoteEditor::mouseUp(const juce::MouseEvent &e) {
     releasePianoPreview();
     // Finish the marker at the release height. A plain click only selects it.
@@ -3530,7 +3564,7 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
     if (!panel.finishTool()) return true;
     if (panel.root.playComputerMidiKey(key))
         return true;
-    const auto k = panel.root.computerMidiShortcut(key);
+    const auto k = nonLatinShortcutFallback(panel.root.computerMidiShortcut(key));
     const auto *clip = panel.details();
     if (clip == nullptr)
         return false;
@@ -3549,10 +3583,13 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
     {
         // A velocity typed for the selected notes (manual 10.5.12): digits, then Enter. A 0 typed
         // first is the deactivate key, as before.
-        const int digit = code >= '0' && code <= '9'                                              ? code - '0'
-                          : code >= juce::KeyPress::numberPad0 && code <= juce::KeyPress::numberPad9 ? code - juce::KeyPress::numberPad0
-                                                                                                     : -1;
-        if (digit >= 0 && !mods.isAnyModifierKeyDown() && anySelected() && (chanceFocus_ || digit != 0 || typedVelocity_.isNotEmpty())) {
+        const auto digitKey = isShiftedDigitKey(k) ? stripShiftForDigit(k) : k;
+        const auto digitCode = digitKey.getKeyCode();
+        const auto digitMods = digitKey.getModifiers();
+        const int digit = digitCode >= '0' && digitCode <= '9'                                              ? digitCode - '0'
+                          : digitCode >= juce::KeyPress::numberPad0 && digitCode <= juce::KeyPress::numberPad9 ? digitCode - juce::KeyPress::numberPad0
+                                                                                                               : -1;
+        if (digit >= 0 && !digitMods.isAnyModifierKeyDown() && anySelected() && (chanceFocus_ || digit != 0 || typedVelocity_.isNotEmpty())) {
             if (typedVelocity_.length() < 3)
                 typedVelocity_ << digit;
             repaint();
@@ -3590,7 +3627,10 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
             return true;
         }
     }
-    const auto mappedCommand = panel.root.commands().manager.getKeyMappings()->findCommandForKeyPress(k);
+    const auto *mappings = panel.root.commands().manager.getKeyMappings();
+    auto mappedCommand = mappings->findCommandForKeyPress(k);
+    if (mappedCommand == 0 && isShiftedDigitKey(k))
+        mappedCommand = mappings->findCommandForKeyPress(stripShiftForDigit(k));
     if (insert_ && mappedCommand == AppCommands::PlayStop) {
         const auto range = timeSelection();
         panel.root.playOrStopFrom(range ? range->first : *insert_);
@@ -3935,11 +3975,25 @@ bool NoteEditor::resizeNoteLane(const juce::MouseEvent& e, float factor) {
 void NoteEditor::mouseWheelMove(const juce::MouseEvent &e, const juce::MouseWheelDetails &w) {
     if (resizeNoteLane(e,1.f+w.deltaY)) return;
     const auto area = notesArea();
-    if (e.mods.isAltDown())
+    if (e.mods.isAltDown()) {
         // Alt/Option and the wheel zoom the key tracks (manual 10.2).
-        keys.zoom(keys.keyHeight + (w.deltaY > 0 ? 2 : -2), e.y - area.getY(), area.getHeight());
-    else if (!timeWheel(time, e, w, area, panel.root.commands().zoomOnSelection(),
-                        [this] { return wheelZoomAnchor(); }))
+        if (w.deltaY == 0.f) return;
+        int steps = w.deltaY > 0 ? 1 : -1;
+        if (w.isSmooth) {
+            constexpr double kSmoothZoomStep = 0.15;
+            if ((smoothKeyHeightWheel_ > 0. && w.deltaY < 0.f) || (smoothKeyHeightWheel_ < 0. && w.deltaY > 0.f))
+                smoothKeyHeightWheel_ = 0.;
+            smoothKeyHeightWheel_ += static_cast<double>(w.deltaY);
+            steps = static_cast<int>(std::trunc(smoothKeyHeightWheel_ / kSmoothZoomStep));
+            if (steps == 0)
+                return;
+            smoothKeyHeightWheel_ -= static_cast<double>(steps) * kSmoothZoomStep;
+        } else {
+            smoothKeyHeightWheel_ = 0.;
+        }
+        keys.zoom(keys.keyHeight + steps * 2, e.y - area.getY(), area.getHeight());
+    } else if (!timeWheel(time, e, w, area, panel.root.commands().zoomOnSelection(),
+                          [this] { return wheelZoomAnchor(); }))
         keys.scrollBy(static_cast<int>(std::lround(-w.deltaY * 180.f)), area.getHeight());
     else {
         panel.root.arrangement.followPaused = true; // a scroll or zoom in time pauses Follow
@@ -4017,7 +4071,7 @@ void NoteEditor::paint(juce::Graphics &g) {
         // The loop brace (manual 8.2.2): over the loop's window, lit while the clip loops.
         juce::Graphics::ScopedSaveState state(g);
         g.reduceClipRegion(ruler);
-        const auto lit = picked_ == RulerPart::Loop ? look::textBright : look::textOnBand;
+        const auto lit = picked_ == RulerPart::Loop ? look::band.contrasting() : look::textOnBand;
         g.setColour(clip->loopEnabled ? lit : lit.withAlpha(0.35f));
         g.fillRect(brace->getStart(), ruler.getY() + 1, std::max(1, brace->getLength()), 3);
         g.fillRect(brace->getStart(), ruler.getY() + 1, 2, 6);
@@ -4032,7 +4086,7 @@ void NoteEditor::paint(juce::Graphics &g) {
             const auto x = static_cast<float>(markerX(end));
             juce::Path flag;
             flag.addTriangle(x, foot - 8.f, x + (end ? -6.f : 6.f), foot - 4.f, x, foot);
-            g.setColour(picked_ == (end ? RulerPart::EndMarker : RulerPart::StartMarker) ? look::textBright : look::textOnBand);
+            g.setColour(picked_ == (end ? RulerPart::EndMarker : RulerPart::StartMarker) ? look::band.contrasting() : look::textOnBand);
             g.fillPath(flag);
         }
     }
@@ -4906,6 +4960,17 @@ void SampleEditor::mouseDrag(const juce::MouseEvent &e) {
     last_ = e.getPosition();
     repaint();
 }
+void SampleEditor::cancelDrags() {
+    if (drag_ == Drag::None) return;
+    const bool markerCancelled = cancelMarkerDrag();
+    const bool active = markerCancelled || drag_ != Drag::None;
+    drag_ = Drag::None;
+    pressMoved_ = false;
+    gestureClip_ = 0;
+    sourceRange_.reset();
+    if (active)
+        repaint();
+}
 void SampleEditor::mouseUp(const juce::MouseEvent &e) {
     // The release can carry the final movement, even before the first preview.
     if (drag_ == Drag::SourceRange || e.getPosition() != last_)
@@ -5179,8 +5244,10 @@ bool SampleEditor::keyPressed(const juce::KeyPress &key) {
         return true;
     if (panel.root.playComputerMidiKey(key))
         return true;
-    const auto k = panel.root.computerMidiShortcut(key);
-    const auto mapped = panel.root.commands().manager.getKeyMappings()->findCommandForKeyPress(k);
+    const auto shortcut = panel.root.computerMidiShortcut(key);
+    const auto *mappings = panel.root.commands().manager.getKeyMappings();
+    const auto k = mappings->findCommandForKeyPress(shortcut) ? shortcut : nonLatinShortcutFallback(shortcut);
+    const auto mapped = mappings->findCommandForKeyPress(k);
     if ((mapped == AppCommands::DeleteTrack || k == juce::KeyPress::deleteKey || k == juce::KeyPress::backspaceKey) &&
         deleteWarpMarker())
         return true;
@@ -5300,7 +5367,7 @@ void SampleEditor::paint(juce::Graphics &g) {
             if (const auto onsets = waveforms->transients(audio)) {
                 juce::Graphics::ScopedSaveState marks(g);
                 g.reduceClipRegion(band);
-                g.setColour(look::text.withAlpha(.55f));
+                g.setColour(look::textOnBand.withAlpha(.55f));
                 const auto first = static_cast<std::uint64_t>(audio.sourceStartFrames);
                 const auto frames = static_cast<std::uint64_t>(audio.sourceLengthFrames);
                 for (auto onset = std::ranges::lower_bound(*onsets, first); onset != onsets->end() && *onset - first < frames; ++onset) {
@@ -5323,7 +5390,7 @@ void SampleEditor::paint(juce::Graphics &g) {
             const auto x = static_cast<float>(time.x(at));
             if (x < -4.f || x > static_cast<float>(getWidth()) + 4.f)
                 continue;
-            g.setColour(selected || inWarpSelection(marker) ? look::textBright : look::accent);
+            g.setColour(selected || inWarpSelection(marker) ? look::band.contrasting() : look::accent);
             g.fillRect(x - 2.f, static_cast<float>(band.getY() + 1), 5.f, static_cast<float>(band.getHeight() - 2));
         }
     }
@@ -5591,6 +5658,13 @@ const engine::ClipDetails* ClipViewPanel::details() const noexcept {
 }
 bool ClipViewPanel::hasToolPreview() const noexcept {
     return midiTools_ && midiTools_->image();
+}
+void ClipViewPanel::cancelDrags() {
+    cancelFieldDrag();
+    notes.cancelDrags();
+    sample.cancelDrags();
+    envelopes.cancelGesture();
+    audioEnvelopes.cancelDrag();
 }
 void ClipViewPanel::cancelTool() {
     if (midiTools_) midiTools_->cancel();
@@ -6036,7 +6110,7 @@ class QuantizeDialogContent final : public juce::Component {
         amount_.applyInputSettings(settings);
         amount_.valueFromTextFunction = [this](const juce::String &entered) {
             const auto text = entered.trim().trimCharactersAtEnd("%").trimEnd().toStdString();
-            return decimal::parse(text).value_or(amount_.getValue());
+            return decimal::parseEntry(text).value_or(amount_.getValue());
         };
         amount_.valueEntryBounds = [this] {
             return amount_.getLocalBounds().removeFromRight(54).withSizeKeepingCentre(54, 22);
@@ -7849,14 +7923,14 @@ bool ClipViewPanel::typeField(Field field, const juce::String &typed) {
     if (field == Field::Name)
         return rename(typed);
     if (const auto control = warpControl(field)) {
-        const auto number = decimal::parse(typed.trim().toStdString());
+        const auto number = decimal::parseEntry(typed.trim().toStdString());
         if (!number || !(*number >= control->low && *number <= control->high) ||
             (control->wholeSteps && std::round(*number) != *number))
             return false;
         return *number == control->value || commitWarpValue(control->key, *number);
     }
     if (field == Field::SourceTempo) {
-        const auto bpm = decimal::parse(typed.trim().toStdString());
+        const auto bpm = decimal::parseEntry(typed.trim().toStdString());
         if (!bpm || !(*bpm > 0 && *bpm < 1000)) {
             root.say("Type a source BPM greater than 0 and below 1000.");
             return false;
@@ -7871,7 +7945,7 @@ bool ClipViewPanel::typeField(Field field, const juce::String &typed) {
         std::string_view number(value);
         if (number.starts_with('+') && !number.starts_with("+-"))
             number.remove_prefix(1);
-        const auto db = decimal::parse(number);
+        const auto db = decimal::parseEntry(number);
         if (!db) {
             root.say("Type a gain in dB, for example -6.5.");
             return false;
@@ -8987,7 +9061,7 @@ void ClipViewPanel::paint(juce::Graphics &g) {
         if (toolsTab_ == 0) {
             const auto range = rangeBox();
             look::box(g, range.toFloat(), look::display);
-            text(r.range, range.reduced(4, 0), juce::Justification::centred, look::textBright, look::fontLabel);
+            text(r.range, range.reduced(4, 0), juce::Justification::centred, look::display.contrasting(), look::fontLabel);
             const auto semitones = fieldBox(Field::Transpose);
             controls::valueBox(g, semitones.toFloat(), r.transpose, std::nullopt, look::fontLabel);
             labels_.push_back(semitones);

@@ -230,6 +230,7 @@ class TrackHeaderList final : public juce::Component,
     Drop returnDropAt(int y) const;
     // The drop shown while tracks are dragged; empty otherwise.
     std::optional<Drop> drop() const { return moving_ ? std::optional<Drop>(drop_) : std::nullopt; }
+    void cancelDrags();
 
     // Where a row's colour and name begin, past its groups' bands; and its fold switch.
     int nameLeft(std::uint32_t depth) const noexcept;
@@ -475,6 +476,7 @@ class ArrangementCanvas final : public juce::Component,
     std::optional<FadeHandle> selectedFade() const noexcept { return selectedFade_; }
     // F held: every audio clip's handles show (manual 6.8, §42.25's momentary keys).
     bool showFades = false;
+    int showFadesKey_ = 'f';
     bool keyStateChanged(bool isKeyDown) override;
     void focusLost(FocusChangeType) override;
     void mouseExit(const juce::MouseEvent &) override;
@@ -490,6 +492,7 @@ class ArrangementCanvas final : public juce::Component,
     void pulseAutomationUndo(const engine::Snapshot &before);
     void stepAutomationPulse() noexcept;
     void cancelAutomationAddDrag();
+    void cancelDrags();
     bool dropPreviewShown() const noexcept { return !dropPreview_.bounds.isEmpty(); }
     juce::String dropStatusText() const;
     bool multiFilePreview() const noexcept { return dropPreviewShown() && dropPreview_.files > 1; }
@@ -1440,6 +1443,7 @@ class ArrangementView final : public juce::Component {
     // is AppCommands::AutoZoom (Shift+Z), which turns Auto-zoom on and off.
     void selectAutomationLane(std::int64_t track, const AutomationTarget &target);
     void clearLaneZoom();
+    void cancelDrags();
     std::optional<std::pair<std::int64_t, AutomationTarget>> zoomedLane() const { return zoomLane_; }
     // An automation lane's height as drawn: the zoom size while Auto-zoom enlarges it, else its own.
     int laneHeight(std::int64_t track, const AutomationTarget &target, int height) const;

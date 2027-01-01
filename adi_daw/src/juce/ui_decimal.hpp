@@ -47,6 +47,17 @@ inline std::optional<double> parse(std::string_view text) {
     return value;
 }
 
+// Only interactive fields accept a comma. File values keep their original grammar.
+inline std::optional<double> parseEntry(std::string_view text) {
+    const auto comma = text.find(',');
+    if (comma == std::string_view::npos) return parse(text);
+    if (text.find('.') != std::string_view::npos || text.find(',', comma + 1) != std::string_view::npos)
+        return std::nullopt;
+    std::string normalized(text);
+    normalized[comma] = '.';
+    return parse(normalized);
+}
+
 inline std::string format(double value) {
 #ifdef ADI_UI_FLOAT_CHARCONV
     std::array<char, 64> buffer{};

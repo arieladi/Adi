@@ -856,6 +856,81 @@ void testTheLastTouchedParameter() {
           "SC-317 the replacement publishes its own fresh native touch");
 }
 
+void testConcurrentBeginRejectedWhileGestureOpen() {
+    section("concurrent Begin from another controller is rejected while a UI or native gesture is open");
+    Knobs k;
+    ParamOps ops;
+    check(ops.attach(30, k), "attach device for concurrent Begin test");
+    std::vector<OpRequest> out;
+    check(ops.uiEvent(30, "cutoff", ParamEventKind::Begin, 0.5, 100, out) &&
+              ops.uiEvent(30, "cutoff", ParamEventKind::Value, 0.4, 110, out),
+          "start primary UI drag on cutoff");
+    check(!ops.uiEvent(30, "cutoff", ParamEventKind::Begin, 0.4, 120, out),
+          "second Begin while explicit UI drag is open is rejected instead of hijacking the gesture");
+    check(ops.uiEvent(30, "cutoff", ParamEventKind::Value, 0.8, 400, out) &&
+              ops.uiEvent(30, "cutoff", ParamEventKind::End, 0.8, 410, out),
+          "primary UI drag finishes cleanly");
+    check(out.size() == 2 && near(out.front().payload.at("norm").get<double>(), 0.5) &&
+              near(out.back().payload.at("norm").get<double>(), 0.8),
+          "primary UI drag emits one seeded opener (0.5) and one final value (0.8) as a single Undo gesture");
+    out.clear();
+    k.begin(0);
+    k.value(0, 0.5);
+    ops.drain(500, out);
+    check(!ops.uiEvent(30, "cutoff", ParamEventKind::Begin, 0.5, 510, out),
+          "legacy-path UI Begin is rejected while a native plug-in gesture is open");
+    k.end(0);
+    ops.drain(520, out);
+
+    // Coordinated session path: reject concurrent Begin while either a mouse drag or a native plug-in drag is open.
+    const adi::test::TempDirectory scratch("param_ops", "concurrent-begin");
+    StoreError err = StoreError::Ok;
+    auto store = Store::createEmpty(scratch.path() / "p.adi", err);
+    check(store != nullptr, "create project for coordinated concurrent Begin test");
+    if (!store) return;
+    store->db().exec("INSERT INTO tracks(id,kind,name) VALUES(2,'midi','Keys'),(9,'master','Master');"
+                     "INSERT INTO plugin_refs(id,format,uid,name) VALUES(1,'clap','test.knobs','Knobs');"
+                     "INSERT INTO device_chains(id,track_id,ord,name) VALUES(1,2,0,'Devices');"
+                     "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(50,1,0,1,'Knobs');");
+    Knobs* live = nullptr;
+    auto sessionOwner = std::make_unique<Session>();
+    auto &session = *sessionOwner;
+    const auto loader = [&](const DeviceRequest&, std::string&) -> std::unique_ptr<device::DeviceInstance> {
+        auto dev = std::make_unique<Knobs>();
+        live = dev.get();
+        return dev;
+    };
+    ParamOps coordinated;
+    const bool attached = session.load(*store, loader, SessionSpec{}) && coordinated.attachSession(session) == 1 && live;
+    check(attached, "attach coordinated session device");
+    if (!attached) return;
+    out.clear();
+    check(coordinated.uiEvent(50, "cutoff", ParamEventKind::Begin, 0.5, 1000, out) &&
+              coordinated.uiEvent(50, "cutoff", ParamEventKind::Value, 0.7, 1010, out),
+          "start coordinated mouse drag on cutoff");
+    check(!coordinated.uiEvent(50, "cutoff", ParamEventKind::Begin, 0.7, 1020, out),
+          "coordinated Begin from a second surface/MIDI mapping is rejected while mouse drag is open");
+    check(coordinated.uiEvent(50, "cutoff", ParamEventKind::Value, 0.9, 1400, out) &&
+              coordinated.uiEvent(50, "cutoff", ParamEventKind::End, 0.9, 1410, out),
+          "coordinated mouse drag ends as one continuous gesture");
+    OpJournal coordinatedJournal(*store);
+    check(!out.empty() && near(out.back().payload.at("norm").get<double>(), 0.9) &&
+              coordinatedJournal.commit(out).ok &&
+              coordinated.retryApplied(1420).state == AppliedDeliveryState::Idle,
+          "coordinated mouse drag produces and commits its final value without premature split");
+    out.clear();
+    live->begin(0);
+    live->value(0, 0.6);
+    coordinated.drain(1500, out);
+    check(!coordinated.uiEvent(50, "cutoff", ParamEventKind::Begin, 0.6, 1510, out),
+          "coordinated Begin is rejected while a native plug-in window gesture is open");
+    live->end(0);
+    coordinated.drain(1600, out);
+    check(!out.empty() && near(out.back().payload.at("norm").get<double>(), 0.6) &&
+              coordinatedJournal.commit(out).ok,
+          "coordinated native plug-in gesture finishes cleanly after rejecting conflicting UI Begin");
+}
+
 void testNativeTouchHistory() {
     section("SC-317 -- a drain keeps each native parameter touch in chronological order");
     Knobs k;
@@ -1321,6 +1396,7 @@ int main() {
     testTheStateLoopThroughTheJournal();
     testTheLastTouchedParameter();
     testNativeTouchHistory();
+    testConcurrentBeginRejectedWhileGestureOpen();
     std::printf("\n%s -- %d checks, %d failure(s)\n",
                 g_failures ? "FAILED" : "PASS", g_checks, g_failures);
     return g_failures ? 1 : 0;

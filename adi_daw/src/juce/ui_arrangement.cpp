@@ -26,6 +26,7 @@
 #include "adi/ui/recording_edits.hpp"
 #include "adi/warp_commands.hpp"
 #include "ui_browser.hpp"
+#include "ui_computer_midi_keys.hpp"
 #include "ui_controls.hpp"
 #include "ui_decimal.hpp"
 #include "ui_shell.hpp"
@@ -112,7 +113,7 @@ class ColourChooser final : public juce::PopupMenu::CustomComponent {
             g.setColour(look::paletteColour(i));
             g.fillRect(r);
             if (i == current_ || i == hover_) {
-                g.setColour(i == current_ ? look::textBright : look::textBright.withAlpha(.6f));
+                g.setColour(i == current_ ? look::menuBack.contrasting() : look::menuBack.contrasting().withAlpha(.6f));
                 g.drawRect(r.toFloat().expanded(1.5f), 1.5f);
             }
         }
@@ -395,8 +396,11 @@ juce::Rectangle<float> ScrubArea::markerBox(const textproj::Meter &m) const {
     return {x, kBraceHeight, w, 15.f}; // under the loop brace
 }
 juce::Rectangle<float> ScrubArea::locatorBox(const Locator &l) const {
+    constexpr float kMaxLocatorWidth = 220.f;
     const float x = static_cast<float>(view.geometry.x(l.pos));
-    const float w = 18.f + juce::GlyphArrangement::getStringWidth(look::font(look::fontBody), juce::String::fromUTF8(l.name.c_str()));
+    const float w = std::min(kMaxLocatorWidth,
+                             18.f + juce::GlyphArrangement::getStringWidth(look::font(look::fontBody),
+                                                                           juce::String::fromUTF8(l.name.c_str())));
     return {x, kBraceHeight, w, 15.f};
 }
 std::int64_t ScrubArea::locatorAt(float x) const {
@@ -558,8 +562,8 @@ void ScrubArea::paint(juce::Graphics &g) {
             g.setColour(look::separator);
             g.strokePath(mark, juce::PathStrokeType(1.f));
             g.setColour(look::text);
-            g.drawText(juce::String::fromUTF8(l.name.c_str()), box.withTrimmedLeft(13.f), juce::Justification::centredLeft,
-                       false);
+            g.drawText(juce::String::fromUTF8(l.name.c_str()), box.withTrimmedLeft(13.f).withTrimmedRight(3.f),
+                       juce::Justification::centredLeft, true);
         }
 }
 void ScrubArea::mouseEnter(const juce::MouseEvent &e) { mouseMove(e); }
@@ -1620,6 +1624,11 @@ void ArrangementView::leaveOut() {
     }
     std::sort(geometry.foldedAway.begin(), geometry.foldedAway.end());
 }
+void ArrangementView::cancelDrags() {
+    scrub.cancelDrag();
+    headers.cancelDrags();
+    canvas.cancelDrags();
+}
 void ArrangementView::firstShownIfHidden() {
     if (geometry.shown(geometry.selection.track))
         return;
@@ -2609,10 +2618,13 @@ void AutoFadesPanel::commitLength(juce::TextEditor &field, double AutoFadeSettin
     // The field still showing the value kept (Return, then the focus leaving it): nothing to commit.
     if (field.getText() == autoFadeLengthText(settings_.*length))
         return;
-    const auto typed = field.getText().retainCharacters("0123456789.").getDoubleValue();
+    auto raw = field.getText().trim();
+    if (raw.endsWithIgnoreCase("ms"))
+        raw = raw.dropLastCharacters(2).trimEnd();
+    const auto typed = valueNumber(raw);
     auto next = settings_;
-    if (typed > 0. && std::isfinite(typed))
-        next.*length = std::min(typed, 10000.);
+    if (typed && *typed > 0. && std::isfinite(*typed))
+        next.*length = std::min(*typed, 10000.);
     commit(next);
 }
 void AutoFadesPanel::paint(juce::Graphics &g) {
@@ -3328,9 +3340,16 @@ void FadeEditorPanel::commitLength(bool evenUnchanged) {
     // Focus leaving the box calls this too: the length shown, untouched, is no length typed.
     if (!evenUnchanged && lengthBox.getText().trim() == lengthShown_.trim())
         return;
-    const auto typed = lengthBox.getText().retainCharacters("0123456789.").getDoubleValue();
+    auto raw = lengthBox.getText().trim();
+    for (const char *unit : {"beats", "beat", "ms"})
+        if (raw.endsWithIgnoreCase(unit)) {
+            raw = raw.dropLastCharacters(static_cast<int>(std::string_view(unit).size())).trimEnd();
+            break;
+        }
+    const auto parsed = valueNumber(raw);
+    const double typed = parsed ? *parsed : 0.;
     // A minus sign is not a length (it is not dropped to make one).
-    if (lengthBox.getText().containsChar('-') || !(typed > 0.) || !std::isfinite(typed) || typed > 1e7) {
+    if (lengthBox.getText().containsChar('-') || !parsed || !(typed > 0.) || !std::isfinite(typed) || typed > 1e7) {
         showLength(); // not a length: the box says the one there is
         return;
     }
@@ -4089,7 +4108,7 @@ void FadeEditorPanel::paint(juce::Graphics &g) {
             const bool end = i == 0 || i + 1 == curve.size();
             const float radius = end ? 5.f : 6.5f;
             const auto dot = juce::Rectangle<float>(radius * 2.f, radius * 2.f).withCentre(at(curve[i]));
-            g.setColour(end ? look::textBright : colour);
+            g.setColour(end ? look::display.contrasting() : colour);
             g.fillEllipse(dot);
             g.setColour(look::ink);
             g.drawEllipse(dot, 1.5f);
@@ -5616,17 +5635,20 @@ void TrackHeaderList::paint(juce::Graphics &g) {
     // White, edged in black, to read on every title's colour and on the rule between rows.
     if (moving_) {
         const int x = nameLeft(drop_.depth);
+        // Keep the theme's bright line unless its text has the same polarity as the edge.
+        const auto dropColour = std::abs(look::textBright.getPerceivedBrightness() - look::ink.getPerceivedBrightness()) >= .5f
+                                    ? look::textBright : look::ink.contrasting();
         if (drop_.into != 0) {
             const juce::Rectangle<int> box(x, view.geometry.rowTop(view.reader(), drop_.into), getWidth() - x,
                                            view.geometry.heightFor(drop_.into) - 2);
             g.setColour(look::ink);
             g.drawRect(box, 4);
-            g.setColour(look::textBright);
+            g.setColour(dropColour);
             g.drawRect(box.reduced(1), 2);
         } else {
             g.setColour(look::ink);
             g.fillRect(x, drop_.y - 2, getWidth() - x, 4);
-            g.setColour(look::textBright);
+            g.setColour(dropColour);
             g.fillRect(x, drop_.y - 1, getWidth() - x, 2);
         }
     }
@@ -6339,6 +6361,18 @@ void TrackHeaderList::mouseDrag(const juce::MouseEvent &e) {
         drop_ = movingReturn_ ? returnDropAt(e.y) : dropAt(e.y);
         repaint();
     }
+}
+void TrackHeaderList::cancelDrags() {
+    const bool active = resizeId != 0 || resizeLane_ || moveId_ != 0 || moving_ ||
+                        selectOnUp_ != 0 || foldPressed_ || laneButtonPressed_;
+    resizeId = moveId_ = selectOnUp_ = 0;
+    resizeDelta_ = 0;
+    resizeFromTop_ = resizeLane_ = moving_ = movingReturn_ = pressMoved_ = false;
+    foldPressed_ = laneButtonPressed_ = false;
+    drop_ = {};
+    dropY_ = 0;
+    if (active)
+        repaint();
 }
 void TrackHeaderList::mouseUp(const juce::MouseEvent &e) {
     if (std::exchange(foldPressed_, false))
@@ -7068,7 +7102,7 @@ std::optional<double> parseAutomationValue(juce::String text,const AutomationTar
     const auto bytes=text.toStdString();
     std::string_view input(bytes);
     if(!input.empty() && input.front()=='+')input.remove_prefix(1);
-    return decimal::parse(input);
+    return decimal::parseEntry(input);
 }
 } // namespace
 std::optional<ArrangementCanvas::AutomationPick> ArrangementCanvas::automationPointAt(juce::Point<float> at) const {
@@ -8869,6 +8903,75 @@ bool ArrangementCanvas::automationAddDragIsCurrent() const {
            automationAddDrag_->generation == view.root.committedGeneration() &&
            view.root.automationTargetShown(automationAddDrag_->track, automationAddDrag_->target);
 }
+void ArrangementCanvas::cancelDrags() {
+    bool changed = false;
+    if (curveDrag_) {
+        curveDrag_->cancelled = true;
+        changed = true;
+    }
+    if (curveBoxDrag_) {
+        curveBoxDrag_.reset();
+        changed = true;
+    }
+    if (curveShapeDrag_) {
+        curveShapeDrag_->cancelled = true;
+        changed = true;
+    }
+    if (fadeDrag_) {
+        fadeDragCancelled_ = true;
+        fadeDragTargets_.clear();
+        clearFadeDragCount();
+        changed = true;
+    }
+    if (rangeDrag_) {
+        rangeDrag_->cancelled = true;
+        changed = true;
+    }
+    if (takeGesture_) {
+        takeGesture_.reset();
+        changed = true;
+    }
+    if (automationAddDrag_) {
+        cancelAutomationAddDrag();
+        changed = true;
+    }
+    if (automationTransformDrag_) {
+        automationTransformDrag_->cancelled = true;
+        changed = true;
+    }
+    if (automationCurveDrag_) {
+        automationCurveDrag_->cancelled = true;
+        changed = true;
+    }
+    if (pointDrag_) {
+        pointDrag_.reset();
+        chosenPoint_.reset();
+        contextMenuPress_ = true;
+        clearAutomationValueReadout();
+        changed = true;
+    }
+    if (automationDrag_) {
+        automationDrag_->cancelled = true;
+        changed = true;
+    }
+    if (automationStroke_) {
+        automationStroke_->cancelled = true;
+        changed = true;
+    }
+    if (moving_ != 0 || resizing_ != 0 || panning || lanePress_) {
+        moving_ = resizing_ = 0;
+        keyResize_ = false;
+        panning = false;
+        lanePress_ = false;
+        movingAcross_.clear();
+        movingToNewTrack_ = copying_ = selectOnUp_ = clipMoveStarted_ = false;
+        toggleOnUp_ = 0;
+        contextMenuPress_ = true;
+        changed = true;
+    }
+    if (changed)
+        repaint();
+}
 void ArrangementCanvas::cancelAutomationAddDrag() {
     if (!automationAddDrag_ || automationAddDrag_->cancelled)
         return;
@@ -9211,7 +9314,7 @@ void ArrangementCanvas::paintFadeDragChooser(juce::Graphics &g) const {
     };
     frameBox(shown->tag);
     g.setFont(look::font(look::fontSmall));
-    g.setColour(look::text);
+    g.setColour(look::display.contrasting(.85f));
     g.drawText(shown->text, shown->tag.withTrimmedLeft(8.f), juce::Justification::centredLeft, false);
     if (shown->list.isEmpty())
         return;
@@ -9223,14 +9326,14 @@ void ArrangementCanvas::paintFadeDragChooser(juce::Graphics &g) const {
         const bool inUse = kFadeSharing[i].first == shown->relation;
         // A ring for each, filled in the accent for the one in use, as the sheet's relations are marked.
         const auto ring = juce::Rectangle<float>(8.f, 8.f).withCentre({rowArea.getX() + 12.f, rowArea.getCentreY()});
-        g.setColour(inUse ? look::accent : look::textDim);
+        g.setColour(inUse ? look::accent : look::display.contrasting(.6f));
         g.drawEllipse(ring, 1.4f);
         if (inUse)
             g.fillEllipse(ring.reduced(2.f));
-        g.setColour(inUse ? look::textBright : look::text);
+        g.setColour(inUse ? look::display.contrasting() : look::display.contrasting(.85f));
         g.drawText(kFadeSharing[i].second, rowArea.withTrimmedLeft(22.f).withTrimmedRight(44.f), juce::Justification::centredLeft, true);
         // Its key, and Shift beside the one Shift gives.
-        g.setColour(look::textDim);
+        g.setColour(look::display.contrasting(.6f));
         auto keyText = juce::String(static_cast<int>(i) + 1);
         if (kFadeSharing[i].first == shiftGives)
             keyText = "Shift  " + keyText;
@@ -9544,7 +9647,7 @@ void ArrangementCanvas::focusLost(FocusChangeType) {
     clearReleasedFadeHandles();
 }
 void ArrangementCanvas::clearReleasedFadeHandles() {
-    if (showFades && !view.root.input.down('f')) {
+    if (showFades && !shortcutKeyDown(view.root.input, showFadesKey_)) {
         showFades = false;
         repaint();
     }
@@ -9757,9 +9860,10 @@ bool ArrangementCanvas::beginCurveGesture(const juce::MouseEvent &e) {
                 lastCurveAdd_->txn == undoHeadTxn()) {
                 // The second click of a double-click on the line, on the point its first click added:
                 // the double-click leaves the line as it was, and no step of Undo.
+                const auto addedTxn = lastCurveAdd_->txn;
                 lastCurveAdd_.reset();
-                view.root.command(AppCommands::Undo);
-                return true;
+                if (view.root.settleHeldEdits() && view.root.takeBackOwnStep(addedTxn))
+                    return true;
             }
             if (e.getNumberOfClicks() >= 2) {
                 drag.points.erase(drag.points.begin() + static_cast<std::ptrdiff_t>(*hit));
@@ -12721,13 +12825,17 @@ bool ArrangementCanvas::automationShortcut(const juce::KeyPress &key) {
     return true;
 }
 bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
-    if (automationShortcut(pressed))
+    const auto normalizedTake = nonLatinShortcutFallback(pressed);
+    if (automationShortcut(normalizedTake))
         return true;
-    const auto command = view.root.commands().manager.getKeyMappings()->findCommandForKeyPress(pressed);
+    const auto *mappings = view.root.commands().manager.getKeyMappings();
+    auto command = mappings->findCommandForKeyPress(pressed);
+    if (command == 0 && normalizedTake != pressed)
+        command = mappings->findCommandForKeyPress(normalizedTake);
     if (command == AppCommands::ShowTakeLanes || command == AppCommands::InsertTakeLane)
         return view.root.keyPressed(pressed);
-    const auto takeKey = pressed.getKeyCode();
-    const auto takeMods = pressed.getModifiers();
+    const auto takeKey = normalizedTake.getKeyCode();
+    const auto takeMods = normalizedTake.getModifiers();
     if (curveDrag_ && takeKey == juce::KeyPress::escapeKey) {
         curveDrag_->cancelled = true; // the release then changes nothing
         repaint();
@@ -12749,10 +12857,13 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
     if (takeKey == juce::KeyPress::escapeKey && view.scrub.cancelDrag())
         return true;
     // The chooser beside the pointer (sheet fades-1, 2): with the button held, its number key picks a relation.
+    const auto fadeKey = isShiftedDigitKey(normalizedTake) ? stripShiftForDigit(normalizedTake) : normalizedTake;
+    const auto fadeCode = fadeKey.getKeyCode();
+    const auto fadeMods = fadeKey.getModifiers();
     if (fadeDrag_ && !fadeDragCancelled_ && !fadeDrag_->curve && fadeDragAudioClips_ >= 2 &&
-        !takeMods.isCommandDown() && !takeMods.isAltDown() && !takeMods.isCtrlDown() && takeKey >= '1' &&
-        takeKey < '1' + static_cast<int>(kFadeSharing.size())) {
-        fadeDragPicked_ = kFadeSharing[static_cast<std::size_t>(takeKey - '1')].first;
+        !fadeMods.withoutMouseButtons().isAnyModifierKeyDown() && fadeCode >= '1' &&
+        fadeCode < '1' + static_cast<int>(kFadeSharing.size())) {
+        fadeDragPicked_ = kFadeSharing[static_cast<std::size_t>(fadeCode - '1')].first;
         planHeldFadeDrag();
         return true;
     }
@@ -12768,7 +12879,7 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
     }
     if (view.root.playComputerMidiKey(pressed))
         return true;
-    const auto k = view.root.computerMidiShortcut(pressed);
+    const auto k = nonLatinShortcutFallback(view.root.computerMidiShortcut(pressed));
     const auto code = k.getKeyCode();
     const auto mods = k.getModifiers();
     if (rangeDrag_ && code == juce::KeyPress::escapeKey) {
@@ -12811,7 +12922,9 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
     }
     if (automationKeyPressed(k))
         return true;
-    const auto mapped = view.root.commands().manager.getKeyMappings()->findCommandForKeyPress(k);
+    auto mapped = mappings->findCommandForKeyPress(k);
+    if (mapped == 0 && isShiftedDigitKey(k))
+        mapped = mappings->findCommandForKeyPress(stripShiftForDigit(k));
     const bool isDelete = mapped == AppCommands::DeleteTrack;
     const bool isDeactivate = mapped == AppCommands::DeactivateSelected;
     if (isDelete && deleteSelectedHandle())
@@ -12819,6 +12932,7 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
     auto &sel = view.geometry.selection;
     // F held shows every audio clip's fade handles (manual 6.8).
     if ((code == 'f' || code == 'F') && !mods.isAnyModifierKeyDown()) {
+        showFadesKey_ = pressed.getKeyCode();
         if (!showFades) {
             showFades = true;
             repaint();
@@ -12962,7 +13076,7 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
     if (code == juce::KeyPress::leftKey || code == juce::KeyPress::rightKey) {
         if (arrow(code == juce::KeyPress::rightKey, mods))
             return true;
-        return view.root.keyPressed(k);
+        return view.root.keyPressed(pressed);
     }
     // Enter at either edge starts a keyboard resize. At a shared boundary use the earlier clip.
     if (code == juce::KeyPress::returnKey && !mods.isAnyModifierKeyDown() && sel.start == sel.end && sel.marked)

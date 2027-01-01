@@ -894,6 +894,7 @@ class AdiRootComponent final : public juce::Component,
     std::function<bool(std::int64_t)> setSelectionArmedTrack;
     std::function<bool(std::int64_t, std::int64_t)> setTakeLaneAudition;
     void refreshSelectionArming();
+    void reconcileSelection(bool persist) noexcept;
     void setRecordStates(RecordStates states) {
         if (states != recordStates_)
             recordStates_ = std::move(states);
@@ -1364,6 +1365,10 @@ class AdiRootComponent final : public juce::Component,
     // tempo follows the taps. A run is one undo step ("Tap Tempo"): each tap replaces the run's step
     // while it is still the latest.
     bool tapTempo(std::int64_t nowMs);
+    // Undo of the window's own latest transient step (momentary latch release, Tap Tempo
+    // coalescing, clip-volume double-click): takes back only `expectedTxn` without undoing
+    // newer settled plug-in edits, spawning fork branches, or moving Follow/selection.
+    bool takeBackOwnStep(std::int64_t expectedTxn);
     // Live's Arrangement Position fields (manual 6.1): "Adjusting the Arrangement Position fields
     // automatically moves the insert marker". A position typed, bar.beat.sixteenth in the project's
     // meters, puts the insert marker and the playhead there; up and down step a bar from the play
@@ -1619,10 +1624,7 @@ class AdiRootComponent final : public juce::Component,
     MomentaryLatch latch_;
     bool drawBeforeLatch_ = false, trimBeforeDrawLatch_ = false;
     bool automationBeforeLatch_ = false;
-    // Undo of the window's own latest step, by a tap or a latching key let go. It keeps Follow as it is,
-    // and an Info Text draft stays open: written here, the draft would be the step taken back.
-    bool takeBackOwnStep();
-    bool takingBackOwnStep_ = false;
+
     TapTempo tap_;
     std::optional<int> tapKey_;
     std::uint16_t tapsToPlay_ = 0;

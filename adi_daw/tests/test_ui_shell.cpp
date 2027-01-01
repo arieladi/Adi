@@ -14,6 +14,9 @@
 #include "../src/juce/ui_export.hpp"
 #include "../src/juce/ui_export_advanced.hpp"
 #include "../src/juce/ui_controls.hpp"
+#include "../src/juce/ui_decimal.hpp"
+#include "../src/juce/ui_value_entry.hpp"
+#include "../src/juce/ui_computer_midi_keys.hpp"
 #include "../src/juce/ui_builtin_cards.hpp"
 #include "../src/juce/builtin_cards/vocoder.hpp"
 #include "../src/juce/builtin_cards/eq.hpp"
@@ -923,6 +926,40 @@ void sharedValueSlider(const std::filesystem::path &dir) {
         field->focusLost(juce::Component::focusChangedDirectly);
     }
     check(at(33.25) && messages.empty() && !editor(), "leaving entry without Enter keeps the old value");
+    {
+        // Shift-produced numeric starters ('+' on US QWERTY, '0'-'9' and '.' on AZERTY/Czech/Slovak)
+        // must open ValueSlider entry, while US Shift+1 ('!') must not.
+        ValueSlider shifted;
+        shifted.setRange(-24., 24., 0.1);
+        shifted.setValue(0., juce::dontSendNotification);
+        shifted.enableValueEdits(0., 1.);
+        juce::juce_wchar openedWith = 0;
+        shifted.onValueEntry = [&](juce::juce_wchar ch) { openedWith = ch; };
+        check(shifted.keyPressed(juce::KeyPress('+', juce::ModifierKeys::shiftModifier, '+')) && openedWith == '+',
+              "US QWERTY Shift+= ('+') starts typed entry on a focused ValueSlider");
+        openedWith = 0;
+        check(shifted.keyPressed(juce::KeyPress('5', juce::ModifierKeys::shiftModifier, '5')) && openedWith == '5',
+              "AZERTY Shift-digit ('5') starts typed entry on a focused ValueSlider");
+        openedWith = 0;
+        check(shifted.keyPressed(juce::KeyPress('.', juce::ModifierKeys::shiftModifier, '.')) && openedWith == '.',
+              "AZERTY Shift-dot ('.') starts typed entry on a focused ValueSlider");
+        openedWith = 0;
+        check(!shifted.keyPressed(juce::KeyPress('1', juce::ModifierKeys::shiftModifier, '!')) && openedWith == 0,
+              "US QWERTY Shift+1 ('!') does not start numeric entry");
+
+        // Windows suppresses WM_CHAR under Ctrl/Alt, leaving textCharacter == 0; the active-layout
+        // flag distinguishes AZERTY/Czech/Slovak Ctrl+Shift+4 from US QWERTY Ctrl+Shift+4.
+        const auto cmd = juce::ModifierKeys::commandModifier;
+        const auto cmdShift = cmd | juce::ModifierKeys::shiftModifier;
+        const auto winCtrlShift4 = juce::KeyPress('4', cmdShift, 0);
+        check(isShiftedDigitKey(winCtrlShift4, true) &&
+                  stripShiftForDigit(winCtrlShift4, true) == juce::KeyPress('4', cmd, 0),
+              "Windows AZERTY Ctrl+Shift+4 with WM_CHAR == 0 maps to Ctrl+4");
+        check(!isShiftedDigitKey(winCtrlShift4, false) && stripShiftForDigit(winCtrlShift4, false) == winCtrlShift4,
+              "Windows US QWERTY Ctrl+Shift+4 with WM_CHAR == 0 is left untouched");
+        check(!isShiftedDigitKey(juce::KeyPress('4', juce::ModifierKeys::shiftModifier, 0), true),
+              "plain Shift+4 without textCharacter does not trigger the Ctrl/Alt fallback");
+    }
 
     const int clickInterval = juce::MouseEvent::getDoubleClickTimeout();
     juce::MouseEvent::setDoubleClickTimeout(20);
@@ -3361,9 +3398,15 @@ void groupTracks(AppCommands &commands, const std::filesystem::path &dir) {
     root.frame();
     check(std::abs(root.bpm() - 100) < 1e-9 && submitter.nextUndo()->label == "Tap Tempo", "a second 0.6 s on: 100 BPM");
     const auto runStep = submitter.nextUndo()->txnId;
+    const int branchesBeforeTap = store->db().execAndGet("SELECT COUNT(*) FROM op_branches WHERE is_current=0").getInt();
+    const int keptBeforeTap = store->db().execAndGet("SELECT COUNT(*) FROM adi_meta WHERE key GLOB 'history.kept_redo.*'").getInt();
     root.tapTempo(2200);
     root.tapTempo(2700);
     root.frame();
+    const int branchesAfterTap = store->db().execAndGet("SELECT COUNT(*) FROM op_branches WHERE is_current=0").getInt();
+    const int keptAfterTap = store->db().execAndGet("SELECT COUNT(*) FROM adi_meta WHERE key GLOB 'history.kept_redo.*'").getInt();
+    check(branchesAfterTap == branchesBeforeTap && keptAfterTap == keptBeforeTap,
+          "Tap Tempo coalescing leaves no permanent forked branches or kept_redo checkpoints");
     render("adi-tap-tempo.png");
     check(std::abs(root.bpm() - 105.88) < 1e-9 && submitter.nextUndo()->label == "Tap Tempo",
           "two more: 1.7 s over three beats, 105.88, the run's step replaced");
@@ -5717,8 +5760,66 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
     check(root.latchKey(0, 's', false, static_cast<std::int64_t>(juce::Time::getMillisecondCounter()) + 600),
           "S let go after 600 ms");
     root.frame();
-    check(soloed().empty() && lastStep() == beforeLatch && !root.latch().held(),
-          "1 MIDI is unsoloed, the step gone");
+    check(soloed().empty() && lastStep() == beforeLatch && !root.latch().held() &&
+              (!submitter.nextRedo() || submitter.nextRedo()->label != "Solo Track"),
+          "1 MIDI is unsoloed, the step gone without leaving Solo Track on Redo");
+    {
+        auto &db = submitter.store().db();
+        check(root.submitEdit("project.setName", {{"name", "Fresh Tip"}}, "Fresh Tip"),
+              "establish a childless tip before testing momentary latch branch hygiene");
+        root.frame();
+        const int branchesBefore = db.execAndGet("SELECT COUNT(*) FROM op_branches WHERE is_current=0").getInt();
+        const int keptBefore = db.execAndGet("SELECT COUNT(*) FROM adi_meta WHERE key GLOB 'history.kept_redo.*'").getInt();
+        check(root.latchKey(AppCommands::SoloSelected, 's', true, 49000) &&
+                  root.latchKey(0, 's', false, 49600),
+              "momentary latch down and release on a fresh tip");
+        root.frame();
+        check(soloed().empty() && !submitter.canRedo(),
+              "momentary latch release leaves no phantom Redo on a fresh tip");
+        check(root.submitEdit("project.setName", {{"name", "After Latch"}}, "After Latch"),
+              "commit a follow-up edit after momentary latch release");
+        root.frame();
+        const int branchesAfter = db.execAndGet("SELECT COUNT(*) FROM op_branches WHERE is_current=0").getInt();
+        const int keptAfter = db.execAndGet("SELECT COUNT(*) FROM adi_meta WHERE key GLOB 'history.kept_redo.*'").getInt();
+        check(branchesAfter == branchesBefore && keptAfter == keptBefore,
+              "follow-up edit after momentary latch release spawns no forked branch or kept_redo");
+        // Settling an intervening plug-in edit during Undo must never let latch release undo that plug-in edit.
+        bool injectPluginEdit = false;
+        submitter.prepareProjectUndo([&](std::string &) {
+            if (!injectPluginEdit) return true;
+            injectPluginEdit = false;
+            OpRequest pluginEdit;
+            pluginEdit.opType = "project.setName";
+            pluginEdit.payload = {{"name", "Settled Plugin Edit"}};
+            pluginEdit.label = "Plugin Edit";
+            return submitter.submit(std::move(pluginEdit)).ok;
+        });
+        check(root.latchKey(AppCommands::SoloSelected, 's', true, 50000), "S down before intervening plug-in edit");
+        root.frame();
+        injectPluginEdit = true;
+        check(!root.latchKey(0, 's', false, 50600),
+              "latch release refuses to undo when a plug-in edit settles on top of it");
+        root.frame();
+        check(submitter.nextUndo() && submitter.nextUndo()->label == "Plugin Edit" &&
+                  soloed() == std::vector<std::int64_t>{1},
+              "the settled plug-in edit is preserved instead of being undone by latch release");
+        submitter.prepareProjectUndo({});
+        root.command(AppCommands::Undo);
+        root.command(AppCommands::Undo);
+        root.frame();
+        // Momentary latch release still succeeds while recording holds user Undo.
+        auto prevRecording = std::move(root.recording);
+        root.recording = [] { return true; };
+        check(root.latchKey(AppCommands::SoloSelected, 's', true, 60000) &&
+                  root.latchKey(0, 's', false, 60600),
+              "momentary latch takes back its own step cleanly during recording");
+        root.recording = std::move(prevRecording);
+        root.command(AppCommands::Undo);
+        root.command(AppCommands::Undo);
+        root.frame();
+        check(soloed().empty() && lastStep() == beforeLatch,
+              "recording momentary latch leaves track unsoloed and restores pre-check head");
+    }
     render("adi-latch-released.png");
     check(root.latchKey(AppCommands::SoloSelected, 's', true, 10000) &&
               root.latchKey(AppCommands::SoloSelected, 's', true, 10040) &&
@@ -20808,6 +20909,19 @@ void midiMapMode(AppCommands &, const std::filesystem::path &dir) {
               "SC-59: the mapping endpoint is editable and reversible");
         root.frame();
         root.refreshMidiControls();
+        list->getListBoxModel()->listBoxItemDoubleClicked(
+            0, pressAt(*list, {static_cast<float>(line.getRight() - 16), static_cast<float>(line.getCentreY())}));
+        entry->setText("12,5,1%");
+        entry->onReturnKey();
+        check(History(store).head() == prior && entry->isVisible(),
+              "MIDI Map range field rejects multiple decimal commas");
+        entry->setText("12,5%");
+        entry->onReturnKey();
+        check(std::abs(store.db().execAndGet("SELECT range_max FROM controller_maps").getDouble() - .125) < 1e-9 &&
+                  document->ops().undo().ok && History(store).head() == prior,
+              "MIDI Map range field accepts a decimal comma (12,5% -> 0.125)");
+        root.frame();
+        root.refreshMidiControls();
     }
     check(root.armMidiMap(volumeTarget(40)) && root.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)),
           "SC-59: Escape cancels the armed control");
@@ -27083,6 +27197,35 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
               "Esc drops what was typed and keeps the selection");
         check(ed.keyPressed(key('0')) && !note(1).active && ed.velocityReadout() == "127" && ed.keyPressed(key('0')) && note(1).active,
               "a 0 typed first is still the deactivate key");
+        // AZERTY/Czech/Slovak Shift-produced top-row digits type velocity, deactivate notes, and toggle grid snap.
+        check(ed.keyPressed(juce::KeyPress('8', juce::ModifierKeys::shiftModifier, '8')) &&
+                  ed.keyPressed(juce::KeyPress('0', juce::ModifierKeys::shiftModifier, '0')) &&
+                  ed.velocityReadout() == "80" && ed.keyPressed(key(juce::KeyPress::returnKey)) &&
+                  note(1).velocity == 80 && note(2).velocity == 80,
+              "AZERTY Shift-digits type note velocity");
+        check(ed.keyPressed(juce::KeyPress('0', juce::ModifierKeys::shiftModifier, '0')) && !note(1).active &&
+                  ed.keyPressed(juce::KeyPress('0', juce::ModifierKeys::shiftModifier, '0')) && note(1).active,
+              "AZERTY Shift-0 deactivates and reactivates selected notes");
+        check(ed.keyPressed(key('1')) && ed.keyPressed(key('2')) && ed.keyPressed(key('7')) &&
+                  ed.keyPressed(key(juce::KeyPress::returnKey)) && note(1).velocity == 127 && note(2).velocity == 127,
+              "restore 127 velocity after AZERTY check");
+        {
+            const auto cmdShift = juce::ModifierKeys::commandModifier | juce::ModifierKeys::shiftModifier;
+            const bool edSnapBefore = ed.time.grid.snap;
+            check(!ed.keyPressed(juce::KeyPress('4', cmdShift, '$')) && ed.time.grid.snap == edSnapBefore,
+                  "US QWERTY Ctrl+Shift+4 ('$') does not toggle Note Editor grid snap");
+            check(ed.keyPressed(juce::KeyPress('4', cmdShift, '4')) && ed.time.grid.snap != edSnapBefore,
+                  "AZERTY Ctrl+Shift+4 ('4') toggles Note Editor grid snap");
+            ed.keyPressed(juce::KeyPress('4', cmdShift, '4'));
+            const bool arrSnapBefore = root.arrangement.geometry.grid.snap;
+            check(!root.keyPressed(juce::KeyPress('4', cmdShift, '$')) &&
+                      root.arrangement.geometry.grid.snap == arrSnapBefore,
+                  "US QWERTY Ctrl+Shift+4 ('$') does not trigger Arrangement Snap to Grid");
+            check(root.keyPressed(juce::KeyPress('4', cmdShift, '4')) &&
+                      root.arrangement.geometry.grid.snap != arrSnapBefore,
+                  "AZERTY Ctrl+Shift+4 ('4') triggers Arrangement Snap to Grid");
+            root.keyPressed(juce::KeyPress('4', cmdShift, '4'));
+        }
         // Ctrl/Cmd and up or down.
         check(ed.keyPressed(key(down, command)) && note(1).velocity == 117 && note(2).velocity == 117 && undoIs("Change Velocity", 1),
               "Ctrl and Down take 10 off the selected notes' velocity");
@@ -27100,6 +27243,53 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
         }
         check(note(2).velocity == 122 && note(2).startTicks == beat && note(2).key == 64 && undoIs("Change Velocity", 1) && ed.selected() == Ids({2}),
               "released: the velocity is set and the note has not moved");
+
+        {
+            // Touchpad smooth scroll must accumulate deltaY instead of firing a full step and Undo commit per tick.
+            const double bpmBefore = root.bpm();
+            const auto txnBefore = submitter.nextUndo()->txnId;
+            juce::MouseWheelDetails smoothTick{};
+            smoothTick.deltaY = 0.02f;
+            smoothTick.isSmooth = true;
+            for (int i = 0; i < 10; ++i)
+                check(root.transport.tempo.wheelAt(4.f, smoothTick), "smooth tempo tick is consumed");
+            root.frame();
+            check(std::abs(root.bpm() - bpmBefore) < 1e-9 && submitter.nextUndo()->txnId == txnBefore,
+                  "sub-threshold smooth touchpad ticks on Tempo do not spam steps or Undo commits");
+            for (int i = 0; i < 3; ++i)
+                root.transport.tempo.wheelAt(4.f, smoothTick);
+            root.frame();
+            check(std::abs(root.bpm() - (bpmBefore + 1.)) < 1e-9 && submitter.nextUndo()->txnId != txnBefore,
+                  "crossing the smooth threshold steps Tempo once in one Undo commit");
+            check(root.command(AppCommands::Undo), "Undo the smooth Tempo step");
+            root.frame();
+            check(std::abs(root.bpm() - bpmBefore) < 1e-9 && submitter.nextUndo()->txnId == txnBefore,
+                  "one Undo reverses the single smooth Tempo step");
+
+            const int heightBefore = ed.keys.keyHeight;
+            const auto centre = ed.notesArea().getCentre().toFloat();
+            juce::MouseWheelDetails tinySmooth{};
+            tinySmooth.deltaY = 0.01f;
+            tinySmooth.isSmooth = true;
+            for (int i = 0; i < 10; ++i)
+                ed.mouseWheelMove(pressAt(ed, centre, juce::ModifierKeys::altModifier), tinySmooth);
+            check(ed.keys.keyHeight == heightBefore,
+                  "sub-threshold smooth Alt+wheel ticks do not slam Note Editor key height");
+            for (int i = 0; i < 6; ++i)
+                ed.mouseWheelMove(pressAt(ed, centre, juce::ModifierKeys::altModifier), tinySmooth);
+            check(ed.keys.keyHeight == heightBefore + 2,
+                  "crossing the smooth Alt+wheel threshold steps Note Editor key height once");
+            juce::MouseWheelDetails discreteDown{};
+            discreteDown.deltaY = -1.f;
+            ed.mouseWheelMove(pressAt(ed, centre, juce::ModifierKeys::altModifier), discreteDown);
+            check(ed.keys.keyHeight == heightBefore,
+                  "discrete Alt+wheel zooms Note Editor key height back immediately");
+
+            check(!ValueSlider::allowsUnboundedMouseDrag(false, true, true) &&
+                      !ValueSlider::allowsUnboundedMouseDrag(true, false, true) &&
+                      ValueSlider::allowsUnboundedMouseDrag(false, false, true),
+                  "absolute pen input never enables unbounded cursor wrapping even with Pen Tablet Mode off");
+        }
 
         // Draw Mode in the lane (manual 10.5.12.1).
         ed.select({});
@@ -32307,6 +32497,10 @@ void arrangementTakeLanes(AppCommands &commands, const std::filesystem::path &di
     check(root.keyPressed(show) && geo.rowTop(root.reader(), 2) ==
               rowWithoutTakes + takeRowsHeight(2),
           "SC-253: the global Show Take Lanes shortcut exposes both passes before the next track");
+    const juce::KeyPress hebrewShow(0x05d5, show.getModifiers(), 0);
+    check(canvas.keyPressed(hebrewShow) && geo.rowTop(root.reader(), 2) == rowWithoutTakes &&
+              canvas.keyPressed(hebrewShow) && geo.rowTop(root.reader(), 2) == rowWithoutTakes + takeRowsHeight(2),
+          "SC-1384: the Arrangement canvas hides and shows both lanes with physical U in Hebrew");
     const auto firstLaneY = geo.rowTop(root.reader(), 1) + geo.heightFor(1) + 5;
     const auto secondLaneY = firstLaneY + ArrangementGeometry::takeLaneHeight;
     const auto click = [](auto &component, int x, int y,
@@ -32488,6 +32682,15 @@ void arrangementTakeLanes(AppCommands &commands, const std::filesystem::path &di
     root.frame();
     check(root.reader().findTrack(1)->takeLanes.size() == 3,
           "SC-253: Undo preserves the lanes that preceded the shortcut insertion");
+    const juce::KeyPress cyrillicInsert(0x0415, insertShortcut.getModifiers(), 0);
+    const bool insertedFromCanvas = canvas.keyPressed(cyrillicInsert);
+    root.frame();
+    check(insertedFromCanvas && root.reader().findTrack(1)->takeLanes.size() == 4,
+          "SC-1384: physical Shift+Alt+T inserts a lane from the Arrangement canvas in Russian");
+    if (insertedFromCanvas) {
+        check(root.command(AppCommands::Undo), "SC-1384: Undo removes the lane added from the canvas");
+        root.frame();
+    }
     check(headers.keyPressed(show) && geo.rowTop(root.reader(), 2) == rowWithoutTakes,
           "SC-253: Hide Take Lanes restores the normal track layout");
     {
@@ -35553,6 +35756,17 @@ void locators(AppCommands &commands, const std::filesystem::path &dir) {
         root.frame();
         check(!located()[0].colour, "and no colour before it");
         arrangement.selectedLocator = 0;
+
+        // A very long locator name must stay bounded so it cannot span the Scrub Area and steal hits.
+        const float startX = static_cast<float>(lanes.x(2 * bar));
+        check(root.renameLocator(id, std::string(120, 'W')), "rename locator to a very long label");
+        root.frame();
+        check(scrub.locatorAt(startX + 4.f) == id && scrub.locatorAt(startX + 219.f) == id &&
+                  scrub.locatorAt(startX + 221.f) == 0,
+              "long locator hit box is capped at 220 px");
+        check(root.command(AppCommands::Undo), "undo the long locator rename");
+        root.frame();
+        check(located()[0].name == "1", "Undo restores the locator's original name");
     }
     {
         const auto savedStep = step();
@@ -40285,6 +40499,15 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
             song->refresh();
             check(readAutoFades(store).project.inMilliseconds == 12. && song->in.getText() == "12 ms",
                   "one Undo takes the typed length back");
+            // Decimal comma must parse as 4.5 ms, never strip the comma into 45 ms.
+            song->in.setText("4,5", false);
+            song->in.onReturnKey();
+            root.frame();
+            check(std::abs(readAutoFades(store).project.inMilliseconds - 4.5) < 1e-9 && song->in.getText() == "4.5 ms",
+                  "decimal comma in Auto Fades length commits 4.5 ms instead of 45 ms");
+            check(root.command(AppCommands::Undo), "Undo the decimal-comma Auto Fades length");
+            root.frame();
+            song->refresh();
         }
         song->law.setSelectedId(2, juce::sendNotificationSync);
         root.frame();
@@ -41649,6 +41872,27 @@ void clipVolumeCurveManyClips(AppCommands &commands, const std::filesystem::path
         root.frame();
     };
     const auto half = q / 2;
+    {
+        const auto before = head();
+        const bool dragged = dragOut({}, std::nullopt, [&] {
+            canvas.keyPressed(juce::KeyPress('1', juce::ModifierKeys::shiftModifier, '!'));
+            const auto unpicked = canvas.fadeDragChooser();
+            check(unpicked && !unpicked->picked,
+                  "SC-1385: Shift+1 producing punctuation leaves the chooser alone");
+            constexpr std::array<int, 5> symbols{'&', 0x00e9, '"', '\'', '('};
+            constexpr std::array relations{FadeRelation::SameLength, FadeRelation::Graded, FadeRelation::SameShare,
+                                           FadeRelation::ToPointer, FadeRelation::ToNextClip};
+            for (std::size_t i = 0; i < symbols.size(); ++i) {
+                const auto text = static_cast<juce::juce_wchar>('1' + static_cast<int>(i));
+                const bool handled = canvas.keyPressed(juce::KeyPress(symbols[i], juce::ModifierKeys::shiftModifier, text));
+                const auto picked = canvas.fadeDragChooser();
+                check(handled && picked && picked->picked && picked->relation == relations[i],
+                      "SC-1385: a shifted digit selects the corresponding held fade relation");
+            }
+            canvas.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+        });
+        check(dragged && head() == before && noFades(), "SC-1385: cancelling the chooser leaves no fade edit");
+    }
     shared("a plain drag", {}, std::nullopt, FadeRelation::SameLength, 3, [&](const auto &out) {
         return closeTicks(out[0], half) && out[1] == out[0] && out[2] == out[0];
     });
@@ -45836,6 +46080,12 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
     const auto afterEditorKey = document->ops().nextUndo();
     check(editorConsumedUndo && undoStep && afterEditorKey && undoStep->txnId == afterEditorKey->txnId,
           "ADR-0269 d8: the hosted editor's unhandled Ctrl/Cmd+Z never undoes the project's edit");
+    const juce::KeyPress hebrewUndo(0x05d6, juce::ModifierKeys::commandModifier, 0);
+    const bool editorConsumedHebrewUndo = editorKeys != nullptr && editorKeys->keyPressed(hebrewUndo, editorWindow);
+    const auto afterHebrewEditorKey = document->ops().nextUndo();
+    check(editorConsumedHebrewUndo && undoStep && afterHebrewEditorKey &&
+              undoStep->txnId == afterHebrewEditorKey->txnId,
+          "SC-1384: Ctrl/Cmd + Hebrew Zayin on a floating plug-in frame stays local and never undoes the project");
     if (editorConsumedUndo && undoStep && afterEditorKey && undoStep->txnId == afterEditorKey->txnId) {
         auto *mappings = commands.manager.getKeyMappings();
         const juce::KeyPress remapped(juce::KeyPress::F12Key, juce::ModifierKeys::shiftModifier, 0);
@@ -45845,6 +46095,18 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
         const auto afterRemappedKey = document->ops().nextUndo();
         check(editorConsumedRemapping && afterRemappedKey && undoStep->txnId == afterRemappedKey->txnId,
               "ADR-0269 d8: remapping project Undo still keeps its shortcut out of the hosted editor");
+        const juce::KeyPress digitUndo('5', juce::ModifierKeys::commandModifier, 0);
+        const juce::KeyPress shiftedDigitUndo('5', juce::ModifierKeys::commandModifier | juce::ModifierKeys::shiftModifier, '5');
+        mappings->addKeyPress(AppCommands::Undo, digitUndo);
+        const bool editorConsumedShiftedDigit = editorKeys->keyPressed(shiftedDigitUndo, editorWindow);
+        mappings->removeKeyPress(digitUndo);
+        const auto afterShiftedDigitKey = document->ops().nextUndo();
+        const bool shiftedDigitKeptLocal =
+            editorConsumedShiftedDigit && afterShiftedDigitKey && undoStep->txnId == afterShiftedDigitKey->txnId;
+        check(shiftedDigitKeptLocal,
+              "SC-2042: shifted-digit Undo stays local to the hosted plug-in window");
+        if (!shiftedDigitKeptLocal)
+            root.command(AppCommands::Redo);
         check(root.keyPressed(undo), "ADR-0269 d8: Ctrl/Cmd+Z in the project still invokes Undo");
         const auto afterProjectKey = document->ops().nextRedo();
         check(afterProjectKey && undoStep->txnId == afterProjectKey->txnId,
@@ -51041,6 +51303,214 @@ void computerMidiKeyboard(AppCommands &commands, const std::filesystem::path &di
               OpJournal(document->store()).headSeq() == head,
           "turning the Control Bar switch off releases the held note without an Undo item");
     up('k');
+
+    // Non-Latin keyboard layouts (Hebrew, Russian, Arabic, Greek) must trigger standard
+    // DAW shortcuts when Computer MIDI Keyboard is off, play notes when on, and never remap Latin layouts.
+    const bool autoBefore = root.automationMode();
+    check(root.keyPressed(juce::KeyPress(0x05e9, 0, 0x05e9)) && root.automationMode() != autoBefore,
+          "Hebrew Shin (physical A) toggles Automation Mode");
+    check(root.keyPressed(juce::KeyPress(0x0444, 0, 0x0444)) && root.automationMode() == autoBefore,
+          "Russian Ef (physical A) toggles Automation Mode back");
+    check(root.keyPressed(juce::KeyPress(0x0634, 0, 0x0634)) && root.automationMode() != autoBefore,
+          "Arabic Sheen (physical A) toggles Automation Mode");
+    check(root.keyPressed(juce::KeyPress(0x03b1, 0, 0x03b1)) && root.automationMode() == autoBefore,
+          "Greek Alpha (physical A) toggles Automation Mode back");
+    const bool drawBefore = root.drawMode();
+    check(root.keyPressed(juce::KeyPress(0x05e0, 0, 0x05e0)) && root.drawMode() != drawBefore,
+          "Hebrew Nun (physical B) toggles Draw Mode");
+    root.letGoUnseen();
+    check(root.keyPressed(juce::KeyPress(0x05e0, 0, 0x05e0)) && root.drawMode() == drawBefore,
+          "Hebrew Nun (physical B) toggles Draw Mode back");
+    root.letGoUnseen();
+    root.frame();
+    const auto *midiTrack = root.reader().findTrack(2);
+    check(midiTrack != nullptr, "starter MIDI track 2 exists to test non-Latin Undo");
+    if (midiTrack != nullptr) {
+        const auto trackId = midiTrack->id;
+        const auto origName = midiTrack->name;
+        check(root.submitEdit("track.rename", {{"id", trackId}, {"name", "HebrewUndoCheck"}}, "Rename Track"),
+              "author a real undoable track rename before testing non-Latin Undo");
+        document->synchronise();
+        root.frame();
+        check(root.reader().findTrack(trackId) && root.reader().findTrack(trackId)->name == "HebrewUndoCheck",
+              "track rename applied before non-Latin Undo");
+        check(root.keyPressed(juce::KeyPress(0x05d6, juce::ModifierKeys::commandModifier, 0)),
+              "Ctrl/Cmd + Hebrew Zayin (physical Z) invokes Undo");
+        document->synchronise();
+        root.frame();
+        check(root.reader().findTrack(trackId) && root.reader().findTrack(trackId)->name == origName,
+              "Undo from Hebrew layout restores the renamed track");
+    }
+    root.transport.keyboard.onClick();
+    check(root.computerMidiEnabled(), "re-enable Computer MIDI Keyboard for non-Latin note checks");
+    const auto notesBefore = events.size();
+    held['a' - 'a'] = true;
+    check(root.keyPressed(juce::KeyPress(0x05e9, 0, 0x05e9)) && events.size() == notesBefore + 1 &&
+              events.back().type == engine::EventType::NoteOn,
+          "Computer MIDI Keyboard plays notes under Hebrew layout");
+    up('a');
+    held['a' - 'a'] = true;
+    check(root.keyPressed(juce::KeyPress(0x0444, 0, 0x0444)) && events.size() == notesBefore + 3 &&
+              events.back().type == engine::EventType::NoteOn,
+          "Computer MIDI Keyboard plays notes under Russian Cyrillic layout");
+    up('a');
+    // SC-2044: with Computer MIDI Keyboard on, non-Latin B stays suppressed and Shift+Z invokes Auto-Zoom.
+    const bool drawWithMidi = root.drawMode();
+    check(!root.keyPressed(juce::KeyPress(0x05e0, 0, 0x05e0)) && root.drawMode() == drawWithMidi,
+          "SC-2044: Hebrew Nun (physical B) does not toggle Draw Mode while Computer MIDI Keyboard is on");
+    if (root.drawMode() != drawWithMidi) {
+        root.letGoUnseen();
+        root.command(AppCommands::DrawMode);
+    }
+    const bool autoZoomBefore = root.state().autoZoom;
+    check(root.keyPressed(juce::KeyPress(0x05d6, juce::ModifierKeys::shiftModifier, 0x05d6)) &&
+              root.state().autoZoom != autoZoomBefore,
+          "SC-2044: Shift + Hebrew Zayin (physical Z) toggles Auto-Zoom while Computer MIDI Keyboard is on");
+    const bool autoZoomAfterHebrew = root.state().autoZoom;
+    check(root.keyPressed(juce::KeyPress(0x042f, juce::ModifierKeys::shiftModifier, 0x042f)) &&
+              root.state().autoZoom != autoZoomAfterHebrew,
+          "SC-2044: Shift + Russian Ya (physical Z) toggles Auto-Zoom back while Computer MIDI Keyboard is on");
+    if (root.state().autoZoom != autoZoomBefore)
+        root.command(AppCommands::AutoZoom);
+    root.transport.keyboard.onClick();
+    // SC-2043: held non-Latin keys stay tracked across keyStateChanged, repeats, and case changes.
+    {
+        std::int64_t nowMs = 1000;
+        int heldNonLatin = 0;
+        auto prevNow = std::move(root.input.now);
+        auto prevDown = std::move(root.input.keyDown);
+        root.input.now = [&] { return nowMs; };
+        root.input.keyDown = [&](int code) { return heldNonLatin != 0 && code == heldNonLatin; };
+        root.arrangement.geometry.selection.track = 2;
+        root.arrangement.geometry.selection.toTrack = 0;
+        root.arrangement.geometry.selection.picked.clear();
+        heldNonLatin = 0x05d3; // Hebrew Dalet (physical S = SoloSelected)
+        check(canvas.keyPressed(juce::KeyPress(0x05d3, 0, 0x05d3)) && root.latch().held(),
+              "SC-2043: Hebrew Dalet in the Arrangement starts a Solo momentary latch");
+        document->synchronise();
+        root.frame();
+        root.keyStateChanged(true);
+        check(root.latch().held() && canvas.keyPressed(juce::KeyPress(0x05d3, 0, 0x05d3)) &&
+                  root.reader().findTrack(2) && root.reader().findTrack(2)->soloed,
+              "SC-2043: holding Hebrew Dalet stays latched across keyStateChanged and repeats");
+        nowMs += 600;
+        heldNonLatin = 0;
+        root.keyStateChanged(false);
+        document->synchronise();
+        root.frame();
+        check(!root.latch().held() && root.reader().findTrack(2) && !root.reader().findTrack(2)->soloed,
+              "SC-2043: releasing held Hebrew Dalet ends the momentary latch and restores solo");
+        if (root.reader().findTrack(2) && root.reader().findTrack(2)->soloed) {
+            root.letGoUnseen();
+            root.command(AppCommands::SoloSelected);
+            document->synchronise();
+            root.frame();
+        }
+        heldNonLatin = 0x044b; // Russian lowercase Yeru (physical S = SoloSelected)
+        check(root.keyPressed(juce::KeyPress(0x044b, 0, 0x044b)) && root.latch().held(),
+              "SC-2043: Russian Yeru starts a Solo momentary latch");
+        document->synchronise();
+        root.frame();
+        heldNonLatin = 0x042b; // Shift pressed while holding -> uppercase Yeru
+        root.keyStateChanged(true);
+        check(root.latch().held() && root.reader().findTrack(2) && root.reader().findTrack(2)->soloed,
+              "SC-2043: Cyrillic case change while held keeps the momentary latch active");
+        nowMs += 600;
+        heldNonLatin = 0;
+        root.keyStateChanged(false);
+        document->synchronise();
+        root.frame();
+        check(!root.latch().held() && root.reader().findTrack(2) && !root.reader().findTrack(2)->soloed,
+              "SC-2043: releasing held Russian Yeru ends the momentary latch and restores solo");
+        if (root.reader().findTrack(2) && root.reader().findTrack(2)->soloed) {
+            root.letGoUnseen();
+            root.command(AppCommands::SoloSelected);
+            document->synchronise();
+            root.frame();
+        }
+        heldNonLatin = 0x05db; // Hebrew Kaf (physical F = showFades)
+        check(canvas.keyPressed(juce::KeyPress(0x05db, 0, 0x05db)) && canvas.showFades,
+              "SC-2043: Hebrew Kaf turns on Arrangement fade handles");
+        canvas.keyStateChanged(true);
+        check(canvas.showFades, "SC-2043: held Hebrew Kaf keeps fade handles visible across keyStateChanged");
+        heldNonLatin = 0;
+        canvas.keyStateChanged(false);
+        check(!canvas.showFades, "SC-2043: releasing Hebrew Kaf hides fade handles");
+        auto *mappings = commands.manager.getKeyMappings();
+        const juce::KeyPress tapBinding('t');
+        mappings->addKeyPress(AppCommands::TapTempo, tapBinding);
+        const double bpmBeforeTap = root.bpm();
+        nowMs = 10000;
+        heldNonLatin = 0x05d0; // Hebrew Alef (physical T = TapTempo)
+        check(root.keyPressed(juce::KeyPress(0x05d0, 0, 0x05d0)), "SC-2043: Hebrew Alef triggers first Tap Tempo");
+        root.keyStateChanged(true);
+        nowMs = 10600;
+        root.keyPressed(juce::KeyPress(0x05d0, 0, 0x05d0));
+        document->synchronise();
+        root.frame();
+        check(std::abs(root.bpm() - bpmBeforeTap) < 1e-9,
+              "SC-2043: holding Hebrew Alef does not repeat-tap tempo across keyStateChanged");
+        heldNonLatin = 0;
+        root.keyStateChanged(false);
+        mappings->removeKeyPress(tapBinding);
+        if (root.submitEdit("clip.create", {{"id", 90}, {"track", 2}, {"kind", "midi"},
+                                            {"pos", 0}, {"length", textproj::kWhole}}, "Add MIDI Clip")) {
+            document->synchronise();
+            root.arrangement.geometry.selection.track = 2;
+            root.arrangement.geometry.selection.clip = 90;
+            if (!root.state().clipView)
+                root.command(AppCommands::ToggleClipView);
+            root.frame();
+            if (root.clipView.details() != nullptr) {
+                const bool drawBeforeNote = root.drawMode();
+                heldNonLatin = 0x05e0; // Hebrew Nun (physical B = DrawMode)
+                check(root.clipView.notes.keyPressed(juce::KeyPress(0x05e0, 0, 0x05e0)) &&
+                          root.latch().held() && root.drawMode() != drawBeforeNote,
+                      "SC-2043: Hebrew Nun in the Note Editor starts a Draw Mode momentary latch");
+                root.keyStateChanged(true);
+                check(root.latch().held() && root.drawMode() != drawBeforeNote,
+                      "SC-2043: holding Hebrew Nun in the Note Editor stays latched across keyStateChanged");
+                nowMs += 600;
+                heldNonLatin = 0;
+                root.keyStateChanged(false);
+                check(!root.latch().held() && root.drawMode() == drawBeforeNote,
+                      "SC-2043: releasing held Hebrew Nun in the Note Editor restores Draw Mode");
+                if (root.drawMode() != drawBeforeNote) {
+                    root.letGoUnseen();
+                    root.command(AppCommands::DrawMode);
+                }
+            }
+        }
+        heldNonLatin = 0x05e6; // Hebrew Tsadi (physical M = ComputerMidiKeyboard)
+        check(root.keyPressed(juce::KeyPress(0x05e6, 0, 0x05e6)) && root.computerMidiEnabled(),
+              "SC-2043: Hebrew Tsadi turns on Computer MIDI Keyboard");
+        root.keyStateChanged(true);
+        check(root.keyPressed(juce::KeyPress(0x05e6, 0, 0x05e6)) && root.computerMidiEnabled(),
+              "SC-2043: holding Hebrew Tsadi does not flicker Computer MIDI Keyboard off on repeat");
+        heldNonLatin = 0;
+        root.keyStateChanged(false);
+        if (!root.computerMidiEnabled())
+            root.transport.keyboard.onClick();
+        const auto beforeHebrewNote = events.size();
+        heldNonLatin = 0x05e9; // Hebrew Shin (physical A = C3)
+        check(root.keyPressed(juce::KeyPress(0x05e9, 0, 0x05e9)) && events.size() == beforeHebrewNote + 1 &&
+                  events.back().type == engine::EventType::NoteOn,
+              "SC-2043: Hebrew Shin sounds a Computer MIDI note when InputClock tracks the Hebrew code");
+        root.keyStateChanged(true);
+        check(events.size() == beforeHebrewNote + 1,
+              "SC-2043: holding Hebrew Shin keeps its Computer MIDI note sounding across keyStateChanged");
+        heldNonLatin = 0;
+        root.keyStateChanged(false);
+        check(events.size() == beforeHebrewNote + 2 && events.back().type == engine::EventType::NoteOff,
+              "SC-2043: releasing Hebrew Shin sends NoteOff for the held Computer MIDI note");
+        if (root.computerMidiEnabled())
+            root.transport.keyboard.onClick();
+        root.input.now = std::move(prevNow);
+        root.input.keyDown = std::move(prevDown);
+    }
+    const juce::KeyPress latinA('a', 0, 'a'), latinQ('q', 0, 'q');
+    check(nonLatinShortcutFallback(latinA) == latinA && nonLatinShortcutFallback(latinQ) == latinQ,
+          "Latin ASCII keys (QWERTY/AZERTY/QWERTZ) are never remapped by the non-Latin fallback");
 }
 // EX-11, the Export page (Live 12 manual 5.2.1): the choices in Live's order, what the renderer cannot do
 // yet refused with its reason, the range from the selection, the loop or the song, and the job the choices
@@ -51437,6 +51907,17 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
               "the ceiling shows one decimal");
         check(ceiling.choices().normalization.truePeakCeilingDb == -1.25 && ceiling.exportButton.isEnabled(),
               "and keeps -1.25 dBTP exact until it is typed");
+        ceiling.truePeak.setText("-0,5 dBTP", false);
+        ceiling.truePeak.onTextChange();
+        check(std::abs(ceiling.choices().normalization.truePeakCeilingDb - (-0.5)) < 1e-9 && ceiling.exportButton.isEnabled(),
+              "decimal comma in true-peak ceiling sets -0.5 dBTP instead of truncating to 0.0");
+        check(valueNumber("-6,5") && std::abs(*valueNumber("-6,5") - (-6.5)) < 1e-9 && !valueNumber("1,2,3").has_value() &&
+                  decimal::parseEntry("-6,5") && std::abs(*decimal::parseEntry("-6,5") - (-6.5)) < 1e-9 &&
+                  !decimal::parseEntry("1,2.3").has_value() && !decimal::parse("-6,5").has_value() &&
+                  device::parameterNumber("1,5 kHz", "kHz") &&
+                  std::abs(*device::parameterNumber("1,5 kHz", "kHz") - 1.5) < 1e-9 &&
+                  valueEntryStart(juce::KeyPress(',', 0, ',')) == ',',
+              "shared numeric parsers and entry starters accept a single decimal comma and reject mixed separators");
     }
     check(page.dither.getItemText(3) == "Shaped 1" && page.dither.getItemText(4) == "Shaped 2" &&
               page.dither.getItemText(5) == "Shaped 3",
@@ -51853,6 +52334,49 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
             check(window_place::reachable(toPlace(progressWindow.getBounds()), monitors),
                   "unplugging a monitor brings an off-screen export window back onto a reachable display");
         }
+
+        // On 125%–300% scaled displays, AudioExportWindow must clamp to usable bounds and scroll so
+        // Export, Cancel, and the Advanced Files column stay reachable. Use a fresh State::SetUp page
+        // because progressPage is in State::Exporting where setAdvanced() intentionally returns early.
+        auto scaledPage = std::make_unique<ExportPage>(page.choices(), std::vector<ExportTrack>{{0, "Main"}},
+                                                       root.reader().meters());
+        auto &fitPage = *scaledPage;
+        auto fitDialog = std::make_unique<AudioExportWindow>(std::move(scaledPage), &root, false);
+        auto &fitWindow = *fitDialog;
+        fitPage.setAdvanced(false);
+        const juce::Rectangle<int> scaled300(0, 0, 640, 320);
+        fitWindow.fitToArea(scaled300);
+        check(fitWindow.getWidth() <= scaled300.getWidth() && fitWindow.getHeight() <= scaled300.getHeight() &&
+                  scaled300.contains(fitWindow.getBounds()) && fitWindow.isResizable(),
+              "Simple Export clamps inside a 300%-scaled 1080p screen");
+        fitWindow.viewport().setViewPosition(0, std::max(0, fitPage.getHeight() - fitWindow.viewport().getViewHeight()));
+        const auto visibleSimple = fitWindow.viewport().getViewArea();
+        check(visibleSimple.contains(fitPage.exportButton.getBounds()) &&
+                  visibleSimple.contains(fitPage.cancelButton.getBounds()),
+              "scrolling Simple Export brings Export and Cancel into view on a 300% screen");
+
+        fitPage.setAdvanced(true);
+        check(fitPage.getWidth() == ExportPage::kAdvancedWidth && fitPage.getHeight() == ExportPage::kAdvancedHeight,
+              "idle ExportPage switches to 1872x690 Advanced layout before screen-fit checks");
+        const juce::Rectangle<int> scaled125(0, 0, 1536, 824);
+        fitWindow.fitToArea(scaled125);
+        check(fitWindow.getWidth() <= scaled125.getWidth() && fitWindow.getHeight() <= scaled125.getHeight() &&
+                  scaled125.contains(fitWindow.getBounds()) && fitWindow.isResizable(),
+              "Advanced Export (1872 px wide) clamps inside a 125%-scaled 1080p screen");
+        fitWindow.viewport().setViewPosition(std::max(0, fitPage.getWidth() - fitWindow.viewport().getViewWidth()), 0);
+        const auto visibleAdvanced = fitWindow.viewport().getViewArea();
+        check(visibleAdvanced.contains(fitPage.exportButton.getBounds()) &&
+                  visibleAdvanced.contains(fitPage.cancelButton.getBounds()),
+              "scrolling Advanced Export horizontally exposes Export and Cancel on a 125% screen");
+
+        fitPage.setAdvanced(false);
+        check(fitPage.getWidth() == ExportPage::kWidth && fitPage.getHeight() == ExportPage::kHeight,
+              "switching back restores Simple Export dimensions");
+        const juce::Rectangle<int> largeScreen(0, 0, 1920, 1040);
+        fitWindow.fitToArea(largeScreen);
+        check(fitWindow.viewport().getWidth() == ExportPage::kWidth &&
+                  fitWindow.viewport().getHeight() == ExportPage::kHeight && !fitWindow.isResizable(),
+              "Simple Export keeps its exact designed size on a large 100% display");
     }
     document->release();
 }
@@ -52145,6 +52669,12 @@ void exportAdvanced(const std::filesystem::path &dir) {
     side.cardType.setChoice(1, juce::sendNotificationSync);
     side.cardDepth.setChoice(0, juce::sendNotificationSync);
     side.cardLoudness.setSelectedId(3, juce::sendNotificationSync);
+    side.cardPeak.setText("-0,5 dBTP", false);
+    side.cardPeak.onTextChange();
+    check(std::abs(b.formats[1].normalization.truePeakCeilingDb - (-0.5)) < 1e-9,
+          "decimal comma in advanced export card ceiling sets -0.5 dBTP instead of 0.0");
+    side.cardPeak.setText("-1.0 dBTP", false);
+    side.cardPeak.onTextChange();
     side.cardDone.onClick();
     const auto &aiff = b.formats[1];
     check(side.editing() == -1 && aiff.name == "AIFF to send" && aiff.container == "AIFF" && aiff.bitDepth == 16 &&
@@ -60580,6 +61110,21 @@ void independentAnalysers(AppCommands &commands, const std::filesystem::path &di
         check(detachMixView(host, root, true) && host.shown("Mix View") && host.count() == 2 &&
                   host.content("Mix View") == &root.mixViewPanel && host.content(key) != &root.mixViewPanel.analysis,
               "SC-466: the detached mixer and analysers can coexist");
+        if (auto *mixWindow = host.window("Mix View")) {
+            auto *mixKeys = dynamic_cast<juce::KeyListener *>(mixWindow);
+            (void)root.state().panels.setCollapsed(Panel::Browser, true, 1440);
+            root.resized();
+            check(root.chooseMixViewTab(static_cast<int>(MixViewPanel::Tab::Analysis)),
+                  "SC-2042: switch detached Mix View off Stack before Alt+Shift+5");
+            const juce::KeyPress shiftedAlt5('5', juce::ModifierKeys::altModifier | juce::ModifierKeys::shiftModifier, '5');
+            check(mixKeys != nullptr && mixKeys->keyPressed(shiftedAlt5, mixWindow) &&
+                      root.mixViewPanel.tab() == MixViewPanel::Tab::Stack &&
+                      root.state().panels.find(Panel::Browser)->collapsed,
+                  "SC-2042: Alt+Shift+5 in detached Mix View focuses channel search instead of opening main Browser");
+            (void)root.state().panels.setCollapsed(Panel::Browser, false, 1440);
+            root.resized();
+            root.chooseMixViewTab(static_cast<int>(originalTab));
+        }
         panels->setPage(Page::Phase);
         host.requestClose(key);
         open();
@@ -60594,6 +61139,48 @@ void independentAnalysers(AppCommands &commands, const std::filesystem::path &di
         host.close("Mix View");
         root.setMixView(false, false);
         root.frame();
+        {
+            // Detaching a never-placed window whose requested content rect lies near or above the top
+            // edge must clamp its title bar onto a reachable monitor area.
+            juce::Component detachedDummy;
+            detachedDummy.setSize(400, 300);
+            const auto places = desktopMonitors();
+            if (!places.empty()) {
+                int offScreenY = places.front().area.y;
+                for (const auto &place : places) offScreenY = std::min(offScreenY, place.area.y);
+                const bool attached = host.detach("OffTopDetach", 0, detachedDummy, root, {},
+                                                  {0, offScreenY - 50, 400, 300});
+                check(attached && host.window("OffTopDetach") != nullptr &&
+                          window_place::reachable(toPlace(host.window("OffTopDetach")->getBounds()), places),
+                      "first-time detach clamps title bar into a reachable monitor area");
+                host.close("OffTopDetach");
+                root.removeChildComponent(&detachedDummy);
+            }
+            // Very small / 300%-scaled windows must keep a visible Arrangement strip and never overlap Browser and Mixer.
+            const auto savedSize = root.getBounds();
+            const auto savedPanels = root.state().panels;
+            const bool hadClip = root.state().clipView, hadDock = root.state().docked;
+            (void)root.state().panels.setCollapsed(Panel::Browser, false, 1440);
+            (void)root.state().panels.setCollapsed(Panel::Mixer, false, 1440);
+            root.state().clipView = true;
+            root.state().docked = true;
+            root.setSize(640, 300);
+            check(root.arrangement.getHeight() >= 64,
+                  "300%-scaled short window keeps a visible Arrangement strip with Clip View and Device View open");
+            root.setSize(220, 300);
+            check(!root.browserArea().isEmpty() && !root.mixerArea().isEmpty() &&
+                      !root.browserArea().intersects(root.mixerArea()),
+                  "very narrow window scales uncollapsed side panels so Browser and Mixer never overlap");
+            check(!root.state().panels.swapSides(1440).refused, "swap Browser and Mixer to test swapped narrow layout");
+            root.resized();
+            check(!root.browserArea().isEmpty() && !root.browserArea().intersects(root.mixerArea()),
+                  "very narrow swapped window never overlaps Mixer and Browser");
+            root.state().panels = savedPanels;
+            root.state().clipView = hadClip;
+            root.state().docked = hadDock;
+            root.setBounds(savedSize);
+            root.frame();
+        }
         using Mode = SharedSpectrumView::Mode;
         for (const auto mode : {Mode::Spectrum, Mode::FilledSpectrum, Mode::ClassicScope}) {
             preview.setMode(mode);
@@ -61203,6 +61790,11 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
                 return toggleMixViewWindow(host, root);
             return false;
         };
+        // Start below the desktop menu bar, with room above the dock for a title.
+        // independentAnalysers covers a first detach with an unreachable title.
+        const auto mixScreens = desktopMonitors();
+        if (!mixScreens.empty())
+            root.setTopLeftPosition(mixScreens.front().usable.x, mixScreens.front().usable.y + 64);
         check(root.command(AppCommands::ToggleMixView) && panel.isVisible() && panel.getParentComponent() == &root,
               "F4: docked first");
         panel.floating.onClick();
@@ -61214,6 +61806,7 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
         const auto dock = root.localAreaToGlobal(root.mixViewDock());
         const auto *window = host.window("Mix View");
         check(window != nullptr && !dock.isEmpty() &&
+                  (mixScreens.empty() || window_place::reachable(toPlace(window->getBounds()), mixScreens)) &&
                   panel.getBounds().translated(window->getX(), window->getY()) == dock && window->getY() < dock.getY(),
               "its first window opens over the place it stood docked, at its size, its title bar above");
         host.frame("Mix View");
@@ -62545,6 +63138,14 @@ void highContrastAppearance(settings::AppSettings &settings, AppCommands &comman
                   ratio(look::textFaint, look::inputBack) >= 4.5 && ratio(look::textOnBand, look::band) >= 7 &&
                   ratio(look::text, look::selection) >= 7 && ratio(look::text, look::laneSelected) >= 7,
               "SC-370: labels, fields, hints, rulers and selected rows remain legible");
+        check(ratio(look::textBright, look::panel) >= 7 && ratio(look::textBright, look::lane) >= 7 &&
+                  ratio(look::textBright, look::noteWhiteRow) >= 7 && ratio(look::textBright, look::inputBack) >= 7 &&
+                  ratio(look::band.contrasting(), look::band) >= 7 &&
+                  ratio(look::display.contrasting(), look::display) >= 7 &&
+                  ratio(look::display.contrasting(.85f), look::display) >= 7 &&
+                  ratio(look::menuBack.contrasting(), look::menuBack) >= 7 &&
+                  ratio(look::ink.contrasting(), look::ink) >= 7,
+              "SC-370: bright highlights remain legible on panels, lanes, note rows, inputs, bands, displays, menus and ink frames");
         check(ratio(look::ink, look::accent) >= 7 && ratio(look::menuText, look::menuRowHover) >= 7 &&
                   ratio(look::menuTextCurrent, look::menuRowCurrent) >= 7 &&
                   ratio(look::focus, look::panel) >= 3 && ratio(look::buttonEdge, look::buttonRest) >= 3 &&
@@ -63900,6 +64501,292 @@ void userShortcuts(AppCommands &commands, settings::AppSettings &settings) {
     check(!undo.defaultKeypresses.isEmpty() && keysOf(AppCommands::Undo).size() == static_cast<std::size_t>(undo.defaultKeypresses.size()),
           "with no overrides Undo has the key map's keys again");
 }
+void midDragUndoCancelsDrag(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "mid-drag-undo.adi", true, {}, error);
+    check(document != nullptr, "mid-drag Undo: open project");
+    if (!document) return;
+    test::applyGrooves(document->store().db());
+    auto windowRoot = std::make_unique<AdiRootComponent>(document->view(), document->ops(), document->mailbox(),
+                                                          commands, document->views(), document->sessionState(), "mid-drag-undo");
+    auto &root = *windowRoot;
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1440, 900);
+    root.frame();
+    constexpr auto bar = textproj::kWhole;
+    check(root.submitEdit("clip.create", {{"id", 50}, {"track", 2}, {"kind", "midi"},
+                                          {"pos", 0}, {"length", bar}}, "Add MIDI Clip") &&
+              root.submitEdit("track.rename", {{"id", 2}, {"name", "Renamed"}}, "Rename Track"),
+          "mid-drag Undo: create clip and second edit to undo");
+    root.frame();
+    auto &canvas = root.arrangement.canvas;
+    const auto &geo = root.arrangement.geometry;
+    const juce::Point<float> from{static_cast<float>(geo.x(bar / 2)), static_cast<float>(laneTop(root, 2) + 8)};
+    const juce::Point<float> to{static_cast<float>(geo.x(2 * bar)), from.y};
+    const auto left = juce::ModifierKeys::leftButtonModifier;
+    canvas.mouseDown(pressAt(canvas, from, left));
+    canvas.mouseDrag(dragAt(canvas, from, to, left));
+    check(canvas.movingClip() == 50, "mid-drag Undo: clip move drag is active");
+    check(root.command(AppCommands::Undo), "mid-drag Undo: Undo runs during active drag");
+    root.frame();
+    canvas.mouseUp(dragAt(canvas, from, to));
+    root.frame();
+    const auto *track = root.reader().findTrack(2);
+    check(track && track->clips.size() == 1 && track->clips.front()->posTicks == 0 &&
+              document->ops().canRedo(),
+          "mid-drag Undo cancels the active clip drag so mouseUp does not commit or wipe Redo");
+    // TrackHeaderList reorder drag must also cancel on Redo/restoreHistory so mouseUp does not move tracks.
+    auto &headers = root.arrangement.headers;
+    const auto order = [&] {
+        std::vector<std::int64_t> ids;
+        for (const auto &t : root.reader().tracks())
+            if (t && t->kind != "master") ids.push_back(t->id);
+        return ids;
+    };
+    const auto beforeHeaderDrag = order();
+    const juce::Point<float> hFrom{static_cast<float>(headers.nameLeft(0) + 30), static_cast<float>(laneTop(root, 2) + 12)};
+    const juce::Point<float> hTo{hFrom.x, static_cast<float>(laneTop(root, 5) + 12)};
+    headers.mouseDown(pressAt(headers, hFrom, left));
+    headers.mouseDrag(dragAt(headers, hFrom, hTo, left));
+    check(headers.drop().has_value(), "mid-drag Undo: track header reorder drag is active");
+    check(root.command(AppCommands::Redo), "mid-drag Undo: Redo runs during active header drag");
+    root.frame();
+    check(!headers.drop().has_value(), "mid-drag Undo: Redo cancels active track header drag");
+    headers.mouseUp(dragAt(headers, hFrom, hTo));
+    root.frame();
+    check(order() == beforeHeaderDrag, "mid-drag Undo: mouseUp after cancelled header drag does not reorder tracks");
+    // SC-2039: Control Bar BarValue drag must cancel on Undo so mouseUp does not commit tempo or wipe Redo.
+    {
+        auto &tempo = root.transport.tempo;
+        const double bpmBefore = root.bpm();
+        const juce::Point<float> tFrom = tempo.getLocalBounds().toFloat().getCentre();
+        const juce::Point<float> tTo{tFrom.x, tFrom.y - 36.f};
+        tempo.mouseDown(pressAt(tempo, tFrom, left));
+        tempo.mouseDrag(dragAt(tempo, tFrom, tTo, left));
+        check(tempo.isValueDragging(), "SC-2039: transport tempo drag is active");
+        check(root.command(AppCommands::Undo), "SC-2039: Undo runs during active tempo drag");
+        root.frame();
+        check(!tempo.isValueDragging(), "SC-2039: Undo cancels active tempo drag");
+        tempo.mouseUp(dragAt(tempo, tFrom, tTo));
+        root.frame();
+        check(std::abs(root.bpm() - bpmBefore) < 1e-9 && document->ops().canRedo(),
+              "SC-2039: mouseUp after cancelled tempo drag does not change tempo or wipe Redo");
+    }
+    // SC-2039: Groove Pool Global Amount and pattern percentage cell drags must cancel on Undo.
+    {
+        root.command(AppCommands::ToggleGroovePool);
+        root.frame();
+        auto pat = groove::swings().at(-1);
+        pat.quantize = 35.;
+        check(root.grooves.write(1, pat) &&
+                  root.submitEdit("track.rename", {{"id", 2}, {"name", "GrooveAmountStep"}}, "Rename Track"),
+              "SC-2039: seed groove pattern and undoable step before Groove Pool drag");
+        root.frame();
+        auto &amount = root.grooves.amount;
+        const double amountBefore = root.grooves.pool().amount;
+        const juce::Point<float> aFrom = amount.getLocalBounds().toFloat().getCentre();
+        const juce::Point<float> aTo{aFrom.x - 24.f, aFrom.y};
+        amount.mouseDown(pressAt(amount, aFrom, left));
+        amount.mouseDrag(dragAt(amount, aFrom, aTo, left));
+        check(amount.isValueDragging(), "SC-2039: Groove Pool Global Amount drag is active");
+        check(root.command(AppCommands::Undo), "SC-2039: Undo runs during active Groove Pool amount drag");
+        root.frame();
+        check(!amount.isValueDragging(), "SC-2039: Undo cancels active Groove Pool amount drag");
+        amount.mouseUp(dragAt(amount, aFrom, aTo));
+        root.frame();
+        check(std::abs(root.grooves.pool().amount - amountBefore) < 1e-9 && document->ops().canRedo(),
+              "SC-2039: mouseUp after cancelled Groove Pool amount drag does not change amount or wipe Redo");
+        juce::Component *table = nullptr;
+        for (auto *child : root.grooves.getChildren())
+            if (auto *viewport = dynamic_cast<juce::Viewport *>(child))
+                table = viewport->getViewedComponent();
+        check(table != nullptr && root.grooves.pool().patterns.contains(1),
+              "SC-2039: locate Groove Pool table and pattern");
+        if (table != nullptr && root.grooves.pool().patterns.contains(1)) {
+            check(root.submitEdit("track.rename", {{"id", 2}, {"name", "GrooveTableStep"}}, "Rename Track"),
+                  "SC-2039: add undoable step before Groove Pool table drag");
+            root.frame();
+            const double quantBefore = root.grooves.pool().patterns.at(1).quantize;
+            const juce::Point<float> qFrom{132.f + 1.5f * 62.f, 31.f};
+            const juce::Point<float> qTo{qFrom.x, qFrom.y - 16.f};
+            table->mouseDown(pressAt(*table, qFrom, left));
+            table->mouseDrag(dragAt(*table, qFrom, qTo, left));
+            check(root.command(AppCommands::Undo), "SC-2039: Undo runs during active Groove Pool table cell drag");
+            root.frame();
+            table->mouseUp(dragAt(*table, qFrom, qTo));
+            root.frame();
+            check(root.grooves.pool().patterns.contains(1) &&
+                      std::abs(root.grooves.pool().patterns.at(1).quantize - quantBefore) < 1e-9 &&
+                      document->ops().canRedo(),
+                  "SC-2039: mouseUp after cancelled Groove Pool table drag does not overwrite quantize or wipe Redo");
+        }
+        root.command(AppCommands::ToggleGroovePool);
+        root.frame();
+    }
+    // SC-2040: MixerStrip fader drag (live and non-live) must cancel on Redo/Undo.
+    {
+        check(root.submitEdit("track.rename", {{"id", 2}, {"name", "MixerRedoStep"}}, "Rename Track") &&
+                  root.command(AppCommands::Undo),
+              "SC-2040: prepare a Redo step before live mixer fader drag");
+        root.frame();
+        root.beginMixerDrag = [&](const gesture::RelativeScalarSelection &selection, std::optional<double> value,
+                                  const std::string &label) {
+            return document->beginMixerDrag(selection, value, label);
+        };
+        root.mixerDrag = [&](double value) { return document->mixerDrag(value); };
+        root.endMixerDrag = [&] { return document->endMixerDrag(); };
+        root.cancelMixerDrag = [&] { document->cancelMixerDrag(); };
+        MixerStrip *audioStrip = nullptr;
+        for (const auto &strip : root.mixer.strips())
+            if (strip->track() == 4)
+                audioStrip = strip.get();
+        check(audioStrip != nullptr, "SC-2040: locate audio track mixer strip");
+        if (audioStrip != nullptr) {
+            const double dbBefore = root.reader().findTrack(4)->volumeDb;
+            const juce::Point<float> vFrom = audioStrip->volume.getLocalBounds().toFloat().getCentre();
+            const juce::Point<float> vTo{vFrom.x, vFrom.y - 30.f};
+            audioStrip->volume.mouseDown(pressAt(audioStrip->volume, vFrom, left));
+            audioStrip->volume.mouseDrag(dragAt(audioStrip->volume, vFrom, vTo, left));
+            check(audioStrip->volume.isValueDragging(), "SC-2040: live mixer volume drag is active");
+            check(root.command(AppCommands::Redo), "SC-2040: Redo cancels live mixer drag instead of refusing");
+            root.frame();
+            check(!audioStrip->volume.isValueDragging(), "SC-2040: Redo cancels active live mixer volume drag");
+            audioStrip->volume.mouseUp(dragAt(audioStrip->volume, vFrom, vTo));
+            root.frame();
+            check(std::abs(root.reader().findTrack(4)->volumeDb - dbBefore) < 1e-6,
+                  "SC-2040: mouseUp after cancelled live mixer volume drag does not commit a volume edit");
+            root.beginMixerDrag = {};
+            root.mixerDrag = {};
+            root.endMixerDrag = {};
+            root.cancelMixerDrag = {};
+            check(root.submitEdit("track.rename", {{"id", 2}, {"name", "MixerUndoStep"}}, "Rename Track"),
+                  "SC-2040: add undoable step before non-live mixer drag");
+            root.frame();
+            const double dbNonLiveBefore = root.reader().findTrack(4)->volumeDb;
+            audioStrip->volume.mouseDown(pressAt(audioStrip->volume, vFrom, left));
+            audioStrip->volume.mouseDrag(dragAt(audioStrip->volume, vFrom, vTo, left));
+            check(audioStrip->volume.isValueDragging(), "SC-2040: non-live mixer volume drag is active");
+            check(root.command(AppCommands::Undo), "SC-2040: Undo runs during active non-live mixer drag");
+            root.frame();
+            audioStrip->volume.mouseUp(dragAt(audioStrip->volume, vFrom, vTo));
+            root.frame();
+            check(std::abs(root.reader().findTrack(4)->volumeDb - dbNonLiveBefore) < 1e-6 &&
+                      document->ops().canRedo(),
+                  "SC-2040: mouseUp after cancelled non-live mixer drag does not overwrite volume or wipe Redo");
+        }
+    }
+    commands.detach(root);
+    document->release();
+    // SC-2041: DevicePanelView non-function parameter slider drag and Configure parameter reorder must cancel on Undo.
+    {
+        auto devDoc = ProjectDocument::open(dir / "mid-drag-device.adi", true, test::knobsLoader(), error);
+        check(devDoc != nullptr, "SC-2041: open project with test plug-in loader");
+        if (devDoc) {
+            devDoc->store().db().exec(std::string("INSERT INTO plugin_refs(id,format,uid,name) VALUES(3,'clap','") +
+                                      test::kKnobsUid + "','UI knobs')");
+            std::vector<OpRequest> make(2);
+            make[0].opType = "chain.create";
+            make[0].payload = {{"id", 3}, {"track", 2}, {"ord", 0}, {"name", "Devices"}};
+            make[1].opType = "device.insert";
+            make[1].payload = {{"id", 3}, {"chain", 3}, {"ord", 0}, {"ref", 3}, {"name", "UI knobs"}, {"latency", 0}};
+            check(devDoc->ops().submit(std::move(make)).ok && devDoc->synchronise(),
+                  "SC-2041: insert non-function plug-in device on track 2");
+            AdiRootComponent devRoot(devDoc->view(), devDoc->ops(), devDoc->mailbox(), commands, devDoc->views(),
+                                     devDoc->sessionState(), "mid-drag-device");
+            UiPeerRoot devSurface;
+            devSurface.setSize(1440, 900);
+            devSurface.addAndMakeVisible(devRoot);
+            devRoot.setBounds(devSurface.getLocalBounds());
+            devSurface.setVisible(true);
+            devSurface.addToDesktop(0);
+            devRoot.afterEdit = [&] { devDoc->synchronise(); };
+            devRoot.devices.publication = [&] { return devDoc->parameterFeed().current(); };
+            devRoot.devices.parameterDemand = [&](const void *owner, const std::vector<std::int64_t> &ids) {
+                devDoc->setParameterDemand(owner, ids);
+            };
+            devRoot.devices.gesture = [&](std::int64_t id, const std::string &param, engine::ParamEventKind kind,
+                                          double value) {
+                return devDoc->parameterGesture(id, param, kind, value);
+            };
+            devRoot.devices.submit = [&](const std::string &op, Payload payload) {
+                return devDoc->deviceAction(op, std::move(payload));
+            };
+            std::int64_t tickNow = 0;
+            const auto devFrame = [&] {
+                devDoc->tick(tickNow++);
+                devRoot.frame();
+            };
+            devRoot.arrangement.geometry.selection.track = 2;
+            devFrame();
+            devFrame();
+            const bool devReady = devRoot.devices.panels.size() == 1 &&
+                                  devRoot.devices.panels[0]->controls.size() >= 2 &&
+                                  devRoot.devices.panels[0]->controls[0]->slider.isVisible();
+            check(devReady, "SC-2041: DeviceChainStrip shows the non-function plug-in controls");
+            if (devReady) {
+                auto &panel = *devRoot.devices.panels[0];
+                auto &firstControl = *panel.controls[0];
+                auto &slider = firstControl.slider;
+                const auto firstParam = firstControl.parameter;
+                auto *knobs = dynamic_cast<test::Knobs *>(devDoc->session().instanceFor(3));
+                check(knobs != nullptr, "SC-2041: locate runtime plug-in instance");
+                if (knobs != nullptr) {
+                    check(devRoot.submitEdit("track.rename", {{"id", 2}, {"name", "DeviceSliderStep"}}, "Rename Track"),
+                          "SC-2041: add undoable step before device parameter slider drag");
+                    devFrame();
+                    const double paramBefore = knobs->getParam(firstParam).normalized;
+                    const juce::Point<float> pFrom = slider.getLocalBounds().toFloat().getCentre();
+                    const juce::Point<float> pTo{pFrom.x, pFrom.y - 30.f};
+                    slider.mouseDown(pressAt(slider, pFrom, left));
+                    slider.mouseDrag(dragAt(slider, pFrom, pTo, left));
+                    check(slider.isValueDragging(), "SC-2041: device parameter slider drag is active");
+                    check(devRoot.command(AppCommands::Undo),
+                          "SC-2041: Undo cancels active device parameter slider drag instead of refusing");
+                    devFrame();
+                    check(!slider.isValueDragging(), "SC-2041: Undo cancels active device parameter slider drag");
+                    slider.mouseUp(dragAt(slider, pFrom, pTo));
+                    devFrame();
+                    check(std::abs(knobs->getParam(firstParam).normalized - paramBefore) < 1e-6 &&
+                              devDoc->ops().canRedo(),
+                          "SC-2041: mouseUp after cancelled device slider drag leaves parameter unchanged and keeps Redo");
+                    check(devRoot.submitEdit("track.rename", {{"id", 2}, {"name", "DeviceReorderStep"}}, "Rename Track"),
+                          "SC-2041: add undoable step before Configure parameter reorder drag");
+                    devFrame();
+                    panel.configureButton.onClick();
+                    devFrame();
+                    check(panel.configuring && panel.controls.size() >= 2,
+                          "SC-2041: enter Configure mode on the plug-in panel");
+                    if (panel.configuring && panel.controls.size() >= 2) {
+                        auto &c0 = *panel.controls[0];
+                        auto &c1 = *panel.controls[1];
+                        const auto orderBefore0 = c0.parameter;
+                        const auto orderBefore1 = c1.parameter;
+                        const juce::Point<float> rFrom{static_cast<float>(c0.getWidth()) * .5f, 5.f};
+                        const juce::Point<float> rTo =
+                            c0.getLocalPoint(&c1, juce::Point<int>{c1.getWidth() / 2, c1.getHeight() - 4}).toFloat();
+                        c0.mouseDown(pressAt(c0, rFrom, left));
+                        c0.mouseDrag(dragAt(c0, rFrom, rTo, left));
+                        check(devRoot.command(AppCommands::Undo),
+                              "SC-2041: Undo runs during active Configure parameter reorder drag");
+                        devFrame();
+                        check(panel.configuring,
+                              "SC-2041: Undo during Configure parameter reorder keeps Configure mode open");
+                        c0.mouseUp(dragAt(c0, rFrom, rTo));
+                        devFrame();
+                        check(panel.controls.size() >= 2 && panel.controls[0]->parameter == orderBefore0 &&
+                                  panel.controls[1]->parameter == orderBefore1 && devDoc->ops().canRedo(),
+                              "SC-2041: mouseUp after cancelled Configure reorder leaves parameter order unchanged and keeps Redo");
+                        if (panel.configuring)
+                            panel.configureButton.onClick();
+                    }
+                }
+            }
+            commands.detach(devRoot);
+            devDoc->release();
+        }
+    }
+}
+
 void redoShortcut(const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "redo-shortcut.adi", true, {}, error);
@@ -63966,6 +64853,85 @@ void redoShortcut(const std::filesystem::path &dir) {
               trackName() == "Redo fixture",
           "SC-449: the shifted-Z command reapplies the edit with this platform's modifiers");
     window.menu()->removeListener(&observer);
+}
+void selectionReconciledAfterRedoAndUndo(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "selection-reconcile.adi", true, {}, error);
+    check(document != nullptr, "selection reconcile: open project");
+    if (!document) return;
+    auto windowRoot = std::make_unique<AdiRootComponent>(document->view(), document->ops(), document->mailbox(),
+                                                          commands, document->views(), document->sessionState(), "selection-reconcile");
+    auto &root = *windowRoot;
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1440, 900);
+    root.frame();
+    constexpr auto bar = textproj::kWhole;
+    // 1. Deleted clip: Delete -> Undo -> Redo must clear stale selection.clip.
+    check(root.submitEdit("clip.create", {{"id", 50}, {"track", 2}, {"kind", "midi"},
+                                          {"pos", 0}, {"length", bar}}, "Add MIDI Clip"),
+          "selection reconcile: create clip 50");
+    root.frame();
+    root.arrangement.selectClip(2, 50);
+    root.frame();
+    check(root.command(AppCommands::DeleteTrack) && root.command(AppCommands::Undo),
+          "selection reconcile: delete clip 50 then Undo");
+    root.frame();
+    check(root.arrangement.geometry.selection.clip == 50, "selection reconcile: Undo restores clip selection");
+    check(root.command(AppCommands::Redo), "selection reconcile: Redo deletes clip 50 again");
+    root.frame();
+    check(root.arrangement.geometry.selection.clip == 0 && document->sessionState().selection().clip == 0,
+          "selection reconcile: Redo clears stale deleted clip from selection");
+    // 2. Deleted track with active time range: Redo clears stale track AND stale start/end range.
+    check(root.submitEdit("track.create", {{"id", 70}, {"kind", "audio"}, {"name", "Temp"}}, "Create Track"),
+          "selection reconcile: create track 70");
+    root.frame();
+    root.arrangement.geometry.selection = {};
+    root.arrangement.geometry.selection.track = 70;
+    root.publishSelection();
+    root.frame();
+    check(root.command(AppCommands::DeleteTrack) && root.command(AppCommands::Undo),
+          "selection reconcile: delete track 70 then Undo");
+    root.frame();
+    check(root.arrangement.geometry.selection.track == 70, "selection reconcile: Undo restores track 70 selection");
+    root.arrangement.geometry.selection.start = 0;
+    root.arrangement.geometry.selection.end = bar;
+    root.publishSelection();
+    root.frame();
+    check(root.command(AppCommands::Redo), "selection reconcile: Redo deletes track 70 again");
+    root.frame();
+    check(root.arrangement.geometry.selection.track != 70 &&
+              root.arrangement.geometry.selection.start == root.arrangement.geometry.selection.end &&
+              document->view().current()->findTrack(root.arrangement.geometry.selection.track) != nullptr,
+          "selection reconcile: Redo replaces deleted track 70 and clears its stale time range");
+    // 3. Undone time signature marker and stale takeSelection are cleared.
+    check(root.insertMeter(2 * bar, "3/4"), "selection reconcile: insert 3/4 meter at bar 3");
+    root.frame();
+    check(root.arrangement.selectedMeter == 2 * bar, "selection reconcile: inserted meter is selected");
+    root.arrangement.takeSelection = ArrangementView::TakeSelection{2, 99999, 0, bar};
+    check(root.command(AppCommands::Undo), "selection reconcile: Undo removes inserted meter");
+    root.frame();
+    check(root.arrangement.selectedMeter < 0 && !root.arrangement.takeSelection.has_value(),
+          "selection reconcile: Undo clears stale arrangement.selectedMeter and missing takeSelection");
+    // 4. Reconciling inside frame() (e.g. after an external track deletion) must NOT write SQLite.
+    check(root.submitEdit("track.create", {{"id", 71}, {"kind", "audio"}, {"name", "Temp2"}}, "Create Track 2"),
+          "selection reconcile: create track 71");
+    root.frame();
+    root.arrangement.geometry.selection = {};
+    root.arrangement.geometry.selection.track = 71;
+    root.publishSelection();
+    root.frame();
+    OpRequest del71;
+    del71.opType = "track.delete";
+    del71.payload = {{"id", 71}};
+    check(document->ops().submit(del71).ok && document->synchronise(),
+          "selection reconcile: delete track 71 outside window command");
+    const auto changesBeforeFrame = sqlite3_total_changes64(document->store().db().getHandle());
+    root.frame();
+    const auto changesAfterFrame = sqlite3_total_changes64(document->store().db().getHandle());
+    check(root.arrangement.geometry.selection.track != 71 && changesAfterFrame == changesBeforeFrame,
+          "selection reconcile: frame() reconciles stale selection in memory without writing SQLite");
+    commands.detach(root);
+    document->release();
 }
 void undoRedoControlBar(const std::filesystem::path &dir) {
     std::string error;
@@ -64083,6 +65049,50 @@ void undoRedoControlBar(const std::filesystem::path &dir) {
                   bar.position.isVisible() && (width == 520 || bar.cpu.isVisible()),
               "SC-450: compact history buttons preserve the transport fields");
     }
+}
+void recordingBlocksHistoryPanelMutations(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "recording-history-panel.adi", true, {}, error);
+    check(document != nullptr, "recording history panel: open project");
+    if (!document) return;
+    auto windowRoot = std::make_unique<AdiRootComponent>(document->view(), document->ops(), document->mailbox(),
+                                                          commands, document->views(), document->sessionState(), "recording-history-panel");
+    auto &root = *windowRoot;
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1280, 720);
+    root.frame();
+    check(root.submitEdit("project.setName", {{"name", "Branch A"}}, "Branch A") &&
+              root.command(AppCommands::Undo) &&
+              root.submitEdit("project.setName", {{"name", "Branch B"}}, "Branch B"),
+          "recording history panel: create a non-current branch");
+    const auto snap = History(document->store()).takeSnapshot("Keep Me", 1000, 0);
+    const auto branches = History(document->store()).branches();
+    const auto other = std::find_if(branches.begin(), branches.end(), [](const auto &b) { return !b.isCurrent; });
+    check(snap.ok && other != branches.end(), "recording history panel: verify snapshot and non-current branch exist");
+    if (!snap.ok || other == branches.end()) {
+        commands.detach(root);
+        document->release();
+        return;
+    }
+    root.recording = [] { return true; };
+    check(!root.undoHistory.dropBranch(other->id) &&
+              !root.undoHistory.renameSnapshot(snap.id, "Blocked") &&
+              !root.undoHistory.removeSnapshot(snap.id),
+          "recording history panel: dropBranch, renameSnapshot, and removeSnapshot are refused during recording");
+    const auto afterBlocked = History(document->store()).readTimeline();
+    const bool branchKept = std::any_of(afterBlocked.branches.begin(), afterBlocked.branches.end(),
+                                        [&](const auto &b) { return b.id == other->id; });
+    const bool snapKept = std::any_of(afterBlocked.snapshots.begin(), afterBlocked.snapshots.end(),
+                                      [&](const auto &s) { return s.id == snap.id && s.name == "Keep Me"; });
+    check(branchKept && snapKept,
+          "recording history panel: refused panel actions leave branch and snapshot untouched");
+    root.recording = {};
+    check(root.undoHistory.renameSnapshot(snap.id, "Allowed") &&
+              root.undoHistory.removeSnapshot(snap.id) &&
+              root.undoHistory.dropBranch(other->id),
+          "recording history panel: panel mutations succeed once recording stops");
+    commands.detach(root);
+    document->release();
 }
 void keymapGolden(AppCommands &commands, settings::AppSettings &settings, const std::filesystem::path &dir, bool write) {
 #if JUCE_MAC
@@ -66660,6 +67670,7 @@ int main(int argc, char **argv) {
         runFixture("settings", "restoreReopenedProject", [&] { restoreReopenedProject(commands, temp.path()); });
         runFixture("settings", "snapshotVersions", [&] { snapshotVersions(commands, temp.path()); });
         runFixture("settings", "undoHistoryReopenedProject", [&] { undoHistoryReopenedProject(commands, temp.path()); });
+        runFixture("settings", "selectionReconciledAfterRedoAndUndo", [&] { selectionReconciledAfterRedoAndUndo(commands, temp.path()); });
         runFixture("settings", "panelFocusAndOverflow", [&] { panelFocusAndOverflow(commands, temp.path()); });
         runFixture("settings", "panelFocusMarkKeyboardOnly", [&] { panelFocusMarkKeyboardOnly(commands, temp.path()); });
         runFixture("settings", "foldedBuiltinCardLook", [&] { foldedBuiltinCardLook(commands, temp.path()); });
@@ -66690,6 +67701,7 @@ int main(int argc, char **argv) {
         runFixture("arrangement", "objectInfoText", [&] { objectInfoText(commands, temp.path()); });
         runFixture("arrangement", "locators", [&] { locators(commands, temp.path()); });
         runFixture("arrangement", "windowPlaces", [&] { windowPlaces(temp.path()); });
+        runFixture("arrangement", "midDragUndoCancelsDrag", [&] { midDragUndoCancelsDrag(commands, temp.path()); });
         runFixture("arrangement", "redoShortcut", [&] { redoShortcut(temp.path()); });
         runFixture("arrangement", "undoRedoControlBar", [&] { undoRedoControlBar(temp.path()); });
         runFixture("arrangement", "keymapGolden", [&] { keymapGolden(commands, settings, temp.path(), write); });
@@ -66702,6 +67714,7 @@ int main(int argc, char **argv) {
         runFixture("arrangement", "windowTeardownRunsTimers", [&] { windowTeardownRunsTimers(); });
         runFixture("arrangement", "popupLifetimeOnClose", [&] { popupLifetimeOnClose(commands, temp.path()); });
         runFixture("arrangement", "paintHygiene", [&] { paintHygiene(commands, temp.path()); });
+        runFixture("arrangement", "recordingBlocksHistoryPanelMutations", [&] { recordingBlocksHistoryPanelMutations(commands, temp.path()); });
         if (!testGroups.complete()) return 2;
 #if JUCE_WINDOWS
         // This suite runs no message loop. Dismissed menus and callouts still own native peers
@@ -68356,6 +69369,11 @@ int main(int argc, char **argv) {
                   menuForKey(*bar, juce::KeyPress('n', alt, 0)) == names.indexOf("Navigate") &&
                   menuForKey(*bar, juce::KeyPress('h', alt, 0)) == names.indexOf("Help"),
               "Alt and a menu's first letter names that menu, Help's H among them (WIN-09)");
+        check(menuForKey(*bar, juce::KeyPress(0x05db, alt, 0)) == names.indexOf("File") &&
+                  menuForKey(*bar, juce::KeyPress(0x0430, alt, 0)) == names.indexOf("File") &&
+                  menuForKey(*bar, juce::KeyPress(0x0628, alt, 0)) == names.indexOf("File") &&
+                  menuForKey(*bar, juce::KeyPress(0x03c6, alt, 0)) == names.indexOf("File"),
+              "Alt + non-Latin letter (Hebrew/Russian/Arabic/Greek physical F) opens the File menu");
         check(menuForKey(*bar, juce::KeyPress('f', 0, 0)) < 0 &&
                   menuForKey(*bar, juce::KeyPress('f', cmd | alt, 0)) < 0 &&
                   menuForKey(*bar, juce::KeyPress('q', alt, 0)) < 0 &&
