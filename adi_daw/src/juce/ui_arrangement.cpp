@@ -12869,6 +12869,12 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
     if (code == juce::KeyPress::upKey || code == juce::KeyPress::downKey) {
         clearAutomationSelection();
         view.releaseTakeSelection();
+        if (view.loopSelected || view.selectedLocator != 0 || view.selectedMeter >= 0) {
+            view.loopSelected = false;
+            view.selectedLocator = 0;
+            view.selectedMeter = -1;
+            view.repaint();
+        }
         // Between the tracks shown, in the lanes' order: those the project view leaves out or a
         // folded group holds are passed over. At either end the selection stays; with none, it
         // goes to the first track shown. With Shift, the selection's far track moves instead, so the
@@ -12972,6 +12978,12 @@ bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
     if (other)
         return false;
     view.releaseTakeSelection();
+    if (view.loopSelected || view.selectedLocator != 0 || view.selectedMeter >= 0) {
+        view.loopSelected = false;
+        view.selectedLocator = 0;
+        view.selectedMeter = -1;
+        view.repaint();
+    }
     auto &geo = view.geometry;
     auto &sel = geo.selection;
     const auto current = view.root.current();
