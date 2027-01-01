@@ -170,12 +170,17 @@ inline std::vector<LibraryFile> readUnindexedPlace(LibraryPlace &place, std::sto
         const auto entry = *parent;
         std::error_code ec;
         parent.increment(ec);
-        if (stack.size() == 1 && library::detail::isScanAccessDenied(ec))
-            throw fs::filesystem_error("read directory", place.root, ec);
-        (void)skipEntry(ec, "read directory", entry.path().parent_path());
+        if (stack.size() == 1) {
+            if (ec)
+                throw fs::filesystem_error("read directory", place.root, ec);
+        } else {
+            (void)skipEntry(ec, "read directory", entry.path().parent_path());
+        }
         const auto status = entry.symlink_status(ec);
         if (skipEntry(ec, "file status", entry.path()))
             continue;
+        auto name = library::detail::scanName(entry.path().filename());
+        if (!name) continue;
         if (fs::is_directory(status)) {
             fs::directory_iterator child(entry.path(), ec);
             if (!skipEntry(ec, "open directory", entry.path())) {
@@ -185,10 +190,17 @@ inline std::vector<LibraryFile> readUnindexedPlace(LibraryPlace &place, std::sto
             }
         } else if (fs::is_regular_file(status)) {
             if (const auto kind = libraryFileKind(entry.path())) {
-                files.push_back({media::pathUtf8(entry.path().filename()), entry.path(), place.volumeId, *kind});
+                files.push_back({std::move(*name), entry.path(), place.volumeId, *kind});
                 readLibraryFileFacts(files.back(), entry);
             }
         }
+    }
+    if (!stop.stop_requested()) {
+        std::error_code rootEc;
+        const auto rootStatus = fs::status(place.root, rootEc);
+        if (rootEc || !fs::is_directory(rootStatus))
+            throw fs::filesystem_error("read directory", place.root,
+                                       rootEc ? rootEc : std::make_error_code(std::errc::no_such_file_or_directory));
     }
     place.directories = std::move(directories);
     return files;

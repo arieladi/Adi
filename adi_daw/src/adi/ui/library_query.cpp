@@ -222,11 +222,15 @@ BrowserLibrarySnapshot::BrowserLibrarySnapshot(LibraryListing listing) : listing
             if (const auto found = folders.find(path); found != folders.end())
                 return found->second;
             const auto parent = self(self, path.parent_path());
+            auto name = library::detail::scanName(path.filename());
+            if (!name) {
+                folders.emplace(path, parent);
+                return parent;
+            }
             const auto index = scope.folders.size();
-            auto name = media::pathUtf8(path.filename());
             folders.emplace(path, index);
-            folderSortKeys.push_back(folded(name));
-            scope.folders.push_back({path, std::move(name), {}, {}});
+            folderSortKeys.push_back(folded(*name));
+            scope.folders.push_back({path, std::move(*name), {}, {}});
             scope.folders[parent].children.push_back(index);
             return index;
         };

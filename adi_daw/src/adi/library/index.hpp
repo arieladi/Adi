@@ -6,12 +6,15 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stop_token>
 #include <system_error>
 #include <vector>
 namespace adi::library {
 namespace detail {
+// Directory entries can contain unconvertible names or untranslated byte sequences.
+std::optional<std::string> scanName(const std::filesystem::path& filename);
 // POSIX EACCES (permission_denied) and macOS TCC / FUSE EPERM (operation_not_permitted)
 // both report an unreadable child directory during Place traversal.
 inline bool isScanAccessDenied(const std::error_code& ec) noexcept {

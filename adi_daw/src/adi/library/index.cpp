@@ -24,6 +24,23 @@
 namespace adi::library {
 namespace fs = std::filesystem;
 using Json = nlohmann::json;
+std::optional<std::string> detail::scanName(const fs::path& filename) {
+    std::string text;
+    try {
+        text = media::pathUtf8(filename);
+    } catch (const std::system_error&) {
+        return std::nullopt;
+    }
+    // On byte-based filesystems generic_u8string may copy malformed bytes verbatim.
+    const auto* data = reinterpret_cast<const utf8proc_uint8_t*>(text.data());
+    for (std::size_t i = 0; i < text.size();) {
+        utf8proc_int32_t cp = 0;
+        const auto bytes = utf8proc_iterate(data + i, static_cast<utf8proc_ssize_t>(text.size() - i), &cp);
+        if (bytes <= 0) return std::nullopt;
+        i += static_cast<std::size_t>(bytes);
+    }
+    return text;
+}
 namespace {
 using Key = std::pair<std::string, std::string>;
 struct ScanCancelled {};
@@ -58,14 +75,47 @@ Json libraryJson(const std::string& text) {
     return Json::parse(text);
 }
 
-std::string normalized(const std::string& s, bool sensitive) {
+std::optional<std::string> tryNormalized(const std::string& s, bool sensitive) {
+    if (s.empty())
+        return std::string{};
+    if (s.size() > static_cast<std::size_t>(std::numeric_limits<utf8proc_ssize_t>::max()))
+        return std::nullopt;
     utf8proc_uint8_t* data = nullptr;
-    const auto flags = static_cast<utf8proc_option_t>(UTF8PROC_STABLE | UTF8PROC_COMPOSE | (sensitive ? 0 : UTF8PROC_CASEFOLD));
-    if (s.size() > static_cast<std::size_t>(std::numeric_limits<utf8proc_ssize_t>::max())) throw std::runtime_error("name too long");
-    const auto n = utf8proc_map(reinterpret_cast<const utf8proc_uint8_t*>(s.data()), static_cast<utf8proc_ssize_t>(s.size()), &data, flags);
+    constexpr auto flags = static_cast<utf8proc_option_t>(UTF8PROC_STABLE | UTF8PROC_COMPOSE);
+    const auto n = utf8proc_map(reinterpret_cast<const utf8proc_uint8_t*>(s.data()),
+                                static_cast<utf8proc_ssize_t>(s.size()), &data, flags);
     std::unique_ptr<utf8proc_uint8_t, decltype(&std::free)> owned(data, &std::free);
-    if (n < 0) throw std::runtime_error("invalid UTF-8 name");
-    return {reinterpret_cast<const char*>(data), static_cast<std::size_t>(n)};
+    if (n == UTF8PROC_ERROR_INVALIDUTF8) return std::nullopt;
+    if (n < 0) throw std::runtime_error(utf8proc_errmsg(n));
+    if (sensitive)
+        return std::string(reinterpret_cast<const char*>(data), static_cast<std::size_t>(n));
+    // Case-insensitive keys must not expand a single letter into a second
+    // filename (for example, German eszett into "ss").
+    std::string folded;
+    folded.reserve(static_cast<std::size_t>(n));
+    utf8proc_ssize_t pos = 0;
+    while (pos < n) {
+        utf8proc_int32_t cp = -1;
+        const auto step = utf8proc_iterate(data + pos, n - pos, &cp);
+        if (step <= 0 || cp < 0)
+            return std::nullopt;
+        pos += step;
+        const auto lower = (cp == 0x0130) ? cp : utf8proc_tolower(cp);
+        utf8proc_uint8_t encoded[4]{};
+        const auto written = utf8proc_encode_char(lower, encoded);
+        if (written <= 0)
+            return std::nullopt;
+        folded.append(reinterpret_cast<const char*>(encoded), static_cast<std::size_t>(written));
+    }
+    return folded;
+}
+std::string normalized(const std::string& s, bool sensitive) {
+    if (s.size() > static_cast<std::size_t>(std::numeric_limits<utf8proc_ssize_t>::max()))
+        throw std::runtime_error("name too long");
+    auto mapped = tryNormalized(s, sensitive);
+    if (!mapped)
+        throw std::runtime_error("invalid UTF-8 name");
+    return *mapped;
 }
 bool validHash(const std::string& hash) {
     return hash.size() == 64 && hash.find_first_not_of("0123456789abcdef") == std::string::npos;
@@ -421,6 +471,7 @@ ScanResult Index::scan(const Volume &volume, const fs::path &relativeFolder, std
             componentPath /= part;
             if (fs::is_symlink(fs::symlink_status(componentPath))) throw std::runtime_error("content folder traverses symlink");
         }
+        const auto canonicalStart = fs::canonical(start);
         struct Item { std::string path,key; Metadata meta; };
         std::vector<Item> items; std::set<std::string> keys;
         std::vector<fs::path> foundDirectories;
@@ -438,10 +489,12 @@ ScanResult Index::scan(const Volume &volume, const fs::path &relativeFolder, std
             const auto file = *parent;
             std::error_code ec;
             parent.increment(ec);
-            if (directories.size() == 1)
-                (void)vanished(ec, "read directory", start);
-            else
+            if (directories.size() == 1) {
+                if (ec)
+                    throw fs::filesystem_error("read directory", start, ec);
+            } else {
                 (void)skippable(ec, "read directory", file.path().parent_path());
+            }
             ++progress.visited;
             const auto status = file.symlink_status(ec);
             if (skippable(ec, "file status", file.path())) {
@@ -450,6 +503,7 @@ ScanResult Index::scan(const Volume &volume, const fs::path &relativeFolder, std
             }
             if (fs::is_directory(status)) {
                 report();
+                if (!detail::scanName(file.path().filename())) continue;
                 // Recheck after the observer. A removed or unreadable child must not close
                 // its surviving parent iterator or follow a replacement symlink.
                 const auto current = fs::symlink_status(file.path(), ec);
@@ -467,31 +521,54 @@ ScanResult Index::scan(const Volume &volume, const fs::path &relativeFolder, std
                 report();
                 continue;
             }
-            const auto path = file.path(); const auto rel = media::pathUtf8(path.lexically_relative(root));
+            const auto path = file.path();
+            std::string rel, full;
+            try {
+                rel = media::pathUtf8(path.lexically_relative(root));
+                full = media::pathUtf8(path);
+            } catch (const std::system_error&) {
+                report();
+                continue;
+            }
             if (rel == ".adi-volume-id" || rel.starts_with(".adi-volume-probe-")) {
                 report();
                 continue;
             }
-            const auto full = media::pathUtf8(path);
             const auto database = media::pathUtf8(impl_->path);
             if (full == database || full == database + "-wal" || full == database + "-shm") {
                 report();
                 continue;
             }
-            const auto key = normalized(rel,volume.caseSensitive);
+            const auto key = tryNormalized(rel, volume.caseSensitive);
+            if (!key) {
+                report();
+                continue;
+            }
             // A file gone or unreadable since enumeration stays out of keys: publication marks it missing.
             const auto meta = presentMetadata(path, true);
             if (!meta) {
                 report();
                 continue;
             }
-            if (!keys.insert(key).second) throw std::runtime_error("ambiguous normalized filenames: " + rel);
-            items.push_back({rel,key,*meta});
+            if (!keys.insert(*key).second) throw std::runtime_error("ambiguous normalized filenames: " + rel);
+            items.push_back({rel, *key, *meta});
             ++progress.files;
             report();
         }
+        const auto verifyScanRoot = [&] {
+            std::error_code rootEc;
+            const auto rootStatus = fs::symlink_status(start, rootEc);
+            if (rootEc || !fs::is_directory(rootStatus))
+                throw fs::filesystem_error("read directory", start,
+                                           rootEc ? rootEc : std::make_error_code(std::errc::no_such_file_or_directory));
+            const auto currentCanonical = fs::canonical(start, rootEc);
+            if (rootEc || currentCanonical != canonicalStart)
+                throw fs::filesystem_error("read directory", start,
+                                           rootEc ? rootEc : std::make_error_code(std::errc::no_such_file_or_directory));
+        };
         progress.phase = ScanProgress::Phase::Publishing;
         report();
+        verifyScanRoot();
         std::unique_lock lock(impl_->mutex, std::defer_lock);
         if (stop.stop_possible()) {
             while (!lock.try_lock()) {
@@ -517,7 +594,12 @@ ScanResult Index::scan(const Volume &volume, const fs::path &relativeFolder, std
             checkpoint();
             ++result.files; old.reset(); old.clearBindings(); old.bind(1,volume.id); old.bind(2,item.key);
             const bool found = old.executeStep();
-            const bool unchanged = found && !old.getColumn(2).isNull() && old.getColumn(0).getInt64()==item.meta.size && sameTime(old.getColumn(1).getInt64(),item.meta.time);
+            // A previous index may have expanded a character in its key. Do
+            // not reuse that file's hash for a distinct, equally sized sibling.
+            const bool unchanged = found && !old.getColumn(2).isNull() &&
+                old.getColumn(0).getInt64() == item.meta.size && sameTime(old.getColumn(1).getInt64(),item.meta.time) &&
+                (old.getColumn(3).getString() == item.path ||
+                 normalized(old.getColumn(3).getString(),volume.caseSensitive) == item.key);
             if (unchanged) {
                 ++result.unchanged;
                 if (old.getColumn(3).getString()!=item.path || old.getColumn(4).getInt()==0) {
@@ -552,6 +634,7 @@ ScanResult Index::scan(const Volume &volume, const fs::path &relativeFolder, std
                 impl_->enqueue(key);
             }
             checkpoint();
+            verifyScanRoot();
             tx.commit();
         } catch (...) {
             while (impl_->queue.size() > beforeQueue) {
