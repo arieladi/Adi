@@ -1317,6 +1317,12 @@ void followLate() {
             live.probe.changes[1].numerator == 7 &&
             std::abs(live.position - (256. / 24000. + 64. / 16000.)) < 1.e-6,
             "SC-2058: exactly one late clock applied on the next block, preserving the beat");
+    live.render();
+    require(live.count == 3 && live.edges[2].scene == 10 && live.edges[2].ordinal == live.edges[1].ordinal &&
+            live.edges[2].fromFollow && live.edges[2].sample == 256 && live.edges[2].offset == 0 &&
+            live.edges[2].tick == 256 * quarter / 24000 && live.edges[2].tempoBpm == 180. &&
+            live.edges[2].signatureNumerator == 7 && live.edges[2].signatureDenominator == 8,
+            "SC-2058: capture one late clock receipt at the applied boundary with the same launch ordinal");
 }
 } // namespace
 
