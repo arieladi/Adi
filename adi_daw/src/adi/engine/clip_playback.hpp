@@ -201,6 +201,7 @@ public:
     void stallForTest(bool stall) noexcept;
     // Owner-thread test seam. Stop a replacement before it can fill its first page.
     inline static thread_local bool stallNewReadersForTest = false;
+    inline static thread_local bool treatFolderAsNetworkForTest = false;
     struct RequestSnapshotProbeForTest {
         void* context = nullptr;
         void (*afterSnapshot)(void*,std::int64_t firstPage) noexcept = nullptr;

@@ -5673,6 +5673,114 @@ class AdiApplication final : public juce::JUCEApplication,
                     }
                 }
             }
+            // reloadStoredHistory() must refuse while a track render is active before calling
+            // requirePluginState() (which would commit device.loadState and abort the render).
+            {
+                class DirtyStateProbeDevice final : public device::DeviceInstance {
+                  public:
+                    std::uint8_t patch = 1;
+                    DirtyStateProbeDevice() {
+                        identity_ = {"clap", "test.reload-render-guard", "Reload Guard", "ADI", "1.0"};
+                    }
+                    const device::DeviceIdentity &identity() const noexcept override { return identity_; }
+                    bool loaded() const noexcept override { return true; }
+                    std::vector<std::string> stateRoles() const override { return {"chunk"}; }
+                    std::vector<std::uint8_t> saveState(const std::string &role) const override {
+                        return role == "chunk" ? std::vector<std::uint8_t>{patch} : std::vector<std::uint8_t>{};
+                    }
+                    bool loadState(const std::string &role, const std::vector<std::uint8_t> &bytes) override {
+                        if (role != "chunk" || bytes.size() != 1) return false;
+                        patch = bytes[0];
+                        return true;
+                    }
+                    std::int32_t paramCount() const noexcept override { return 0; }
+                    const device::ParamDescriptor *paramAt(std::int32_t) const noexcept override { return nullptr; }
+                    device::ParamValue getParam(const std::string &) const noexcept override { return {}; }
+                    bool setParam(const std::string &, const device::ParamValue &) override { return false; }
+                    void process(const engine::NodeIo &io) noexcept override { device::passThrough(io); }
+                  private:
+                    device::DeviceIdentity identity_;
+                };
+                const auto renderLoader = [](const engine::DeviceRequest &request, std::string &)
+                    -> std::unique_ptr<device::DeviceInstance> {
+                    return request.ref && request.ref->uid == "test.reload-render-guard"
+                               ? std::make_unique<DirtyStateProbeDevice>()
+                               : nullptr;
+                };
+                const auto guardFile = exportDoorsProbe_.getSiblingFile("HistoryRenderGuard.adi");
+                std::string guardErr;
+                auto guardSong = ProjectDocument::open(
+                    pathFromUtf8(guardFile.getFullPathName().toStdString()), true, renderLoader, guardErr);
+                const bool openedGuard = guardSong && install(guardFile, false, std::move(guardSong), projectPlugins_);
+                check(openedGuard, "open song for reloadStoredHistory track-render guard");
+                if (openedGuard) {
+                    const auto guardWav = pathFromUtf8(
+                        exportDoorsProbe_.getSiblingFile("HistoryRenderGuard.wav").getFullPathName().toStdString());
+                    {
+                        std::vector<float> dc(24000, 0.25f);
+                        audio::WavWriter writer(guardWav, 48000, 1, audio::WavFormat::Float32);
+                        writer.write(dc.data(), static_cast<std::uint32_t>(dc.size()));
+                        writer.close();
+                    }
+                    AudioImport clipImport;
+                    const bool imported = document_->prepareImport(
+                        media::pathUtf8(guardWav), 1'700'000'000'000'000, clipImport);
+                    auto drop = imported ? dropAudio(*document_->view().current(), 4, 0, "Tone", clipImport)
+                                         : AudioDropEdit{};
+                    rows::PluginRef devRef;
+                    devRef.format = "clap";
+                    devRef.uid = "test.reload-render-guard";
+                    devRef.name = "Reload Guard";
+                    devRef.subtype = "effect";
+                    const bool placed = imported && drop.refusal.empty() &&
+                                        document_->ops().submit(std::move(drop.ops)).ok &&
+                                        document_->synchronise() && document_->insertPlugin(devRef, 4);
+                    const auto setName = [this](const char *name) {
+                        OpRequest change;
+                        change.opType = "project.setName";
+                        change.payload = {{"name", name}};
+                        return document_->ops().submit(change).ok && document_->synchronise();
+                    };
+                    const bool madeBranch = placed && setName("BranchA") && document_->ops().undo().ok &&
+                                            document_->synchronise() && setName("BranchB");
+                    const auto branches = History(document_->store()).branches();
+                    const auto branch = std::ranges::find_if(
+                        branches, [](const auto &b) { return b.keptRedoStateHash.has_value(); });
+                    const auto feed = document_->parameterFeed().current();
+                    const auto devEntry = std::find_if(feed->begin(), feed->end(), [&](const auto &d) {
+                        return d.track == 4 && d.name == devRef.name;
+                    });
+                    auto *dirty = devEntry != feed->end()
+                                      ? dynamic_cast<DirtyStateProbeDevice *>(document_->session().instanceFor(devEntry->id))
+                                      : nullptr;
+                    check(madeBranch && branch != branches.end() && dirty != nullptr,
+                          "prepare branch and live device for reloadStoredHistory track-render guard");
+                    if (madeBranch && branch != branches.end() && dirty != nullptr) {
+                        document_->configureTrackRenderDispatch([](std::function<void()>) {});
+                        const bool startedBounce = document_->bounceTrackToNewTrack(4);
+                        const auto beforeConnection = appliedSource(document_->store());
+                        const auto headBefore = OpJournal(document_->store()).headSeq();
+                        dirty->patch = 9;
+                        pendingHistoryReload_ = {installGeneration_, HistoryKeptRedoTarget{branch->id}};
+                        reloadStoredHistory();
+                        check(startedBounce && document_ && document_->trackRenderRunning() &&
+                                  beforeConnection.sameConnection(appliedSource(document_->store())) &&
+                                  OpJournal(document_->store()).headSeq() == headBefore &&
+                                  root_->error().find("track render") != std::string::npos,
+                              "reloadStoredHistory refuses during active track render before requirePluginState");
+                        if (document_ && document_->trackRenderRunning()) {
+                            document_->cancelTrackRender();
+                            std::int64_t now = 1;
+                            const auto renderCancelDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+                            while (document_->trackRenderRunning() && std::chrono::steady_clock::now() < renderCancelDeadline) {
+                                document_->tick(++now);
+                                std::this_thread::yield();
+                            }
+                            (void)document_->takeTrackRenderStatus();
+                        }
+                    }
+                }
+            }
         }
         setApplicationReturnValue(failed == 0 ? 0 : 1);
         stopTimer();

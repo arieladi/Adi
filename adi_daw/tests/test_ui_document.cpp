@@ -13511,6 +13511,83 @@ class PatchGainKnobs final : public SilentStateKnobs {
     }
 };
 
+static void hotSwapPresetClearsStaleParams(const std::filesystem::path &dir) {
+    const auto loader = [](const engine::DeviceRequest &request, std::string &)
+        -> std::unique_ptr<device::DeviceInstance> {
+        return request.ref && request.ref->uid == "test.render-gain"
+                   ? std::make_unique<AutomatableGainKnobs>()
+                   : nullptr;
+    };
+    const auto project = dir / "hotswap-stale-params.adi";
+    std::string error;
+    auto doc = ui::ProjectDocument::open(project, true, loader, error);
+    check(doc != nullptr, "hotSwapPreset stale params: create project");
+    if (!doc)
+        return;
+    rows::PluginRef ref;
+    ref.format = "clap";
+    ref.uid = "test.render-gain";
+    ref.name = "Auto Gain";
+    ref.subtype = "effect";
+    check(doc->insertPlugin(ref, 4), "hotSwapPreset stale params: insert device");
+    const auto feed = doc->parameterFeed().current();
+    const auto target = std::find_if(feed->begin(), feed->end(), [&](const auto &d) {
+        return d.track == 4 && d.name == ref.name;
+    });
+    check(target != feed->end(), "hotSwapPreset stale params: locate device");
+    if (target == feed->end())
+        return;
+    const auto deviceId = target->id;
+    const auto panel = *target;
+    using Event = engine::ParamEventKind;
+    check(doc->parameterGesture(deviceId, "00000001", Event::Begin, 1.0) &&
+              doc->parameterGesture(deviceId, "00000001", Event::Value, 0.9) &&
+              doc->parameterGesture(deviceId, "00000001", Event::End, 0.9),
+          "hotSwapPreset stale params: tweak parameter into plugin_params");
+    check(doc->store().db().execAndGet("SELECT count(*) FROM plugin_params WHERE device_id=" +
+                                       std::to_string(deviceId) + " AND param_id='00000001'").getInt() == 1,
+          "hotSwapPreset stale params: parameter row recorded before Hot-Swap");
+
+    AutomatableGainKnobs templateInstance;
+    templateInstance.patch = 7;
+    check(templateInstance.setParam("00000001", device::ParamValue::fromNormalized(0.2)),
+          "hotSwapPreset stale params: prepare state-only preset");
+    const auto rawBytes = templateInstance.saveState("chunk");
+    preset::Preset presetValue;
+    presetValue.device = {ref.format, ref.uid, {}};
+    presetValue.name = "Quiet State";
+    for (auto byte : rawBytes)
+        presetValue.state["chunk"].push_back(static_cast<std::byte>(byte));
+
+    check(doc->hotSwapPreset(panel, std::move(presetValue)) == deviceId,
+          ("hotSwapPreset stale params: apply in-place preset: " + doc->error()).c_str());
+    doc->tick(1);
+    const auto *live = doc->session().instanceFor(deviceId);
+    check(live != nullptr && std::abs(live->getParam("00000001").normalized - 0.2) < 1e-6,
+          "hotSwapPreset stale params: live device plays preset gain");
+    check(doc->store().db().execAndGet("SELECT count(*) FROM plugin_params WHERE device_id=" +
+                                       std::to_string(deviceId) + " AND param_id='00000001'").getInt() == 0,
+          "hotSwapPreset stale params: stale plugin_params row cleared on in-place state Hot-Swap");
+
+    {
+        auto reopened = ui::ProjectDocument::open(project, false, loader, error);
+        check(reopened != nullptr, "hotSwapPreset stale params: reopen project");
+        const auto *reopenedInst = reopened ? reopened->session().instanceFor(deviceId) : nullptr;
+        check(reopenedInst != nullptr && std::abs(reopenedInst->getParam("00000001").normalized - 0.2) < 1e-6,
+              "hotSwapPreset stale params: reopened session plays preset gain instead of stale parameter");
+        (void)ui::ProjectDocument::close(std::move(reopened));
+    }
+
+    check(doc->ops().undo().ok && doc->synchronise(), "hotSwapPreset stale params: undo Hot-Swap");
+    doc->tick(2);
+    live = doc->session().instanceFor(deviceId);
+    check(live != nullptr && std::abs(live->getParam("00000001").normalized - 0.9) < 1e-6 &&
+              doc->store().db().execAndGet("SELECT count(*) FROM plugin_params WHERE device_id=" +
+                                           std::to_string(deviceId) + " AND param_id='00000001'").getInt() == 1,
+          "hotSwapPreset stale params: Undo restores pre-Hot-Swap parameter row and value");
+    (void)ui::ProjectDocument::close(std::move(doc));
+}
+
 void unannouncedPatchReachesExportAndFreeze(const std::filesystem::path &dir) {
     const auto loader = [](const engine::DeviceRequest &request, std::string &)
         -> std::unique_ptr<device::DeviceInstance> {
@@ -13696,6 +13773,119 @@ void unannouncedPatchReachesExportAndFreeze(const std::filesystem::path &dir) {
 // Offline no live notes arrive and the clips play, so Export, Bounce to New Track and Freeze go on, also
 // after the Arm button is clicked off (which changes only the session's arm, not the stored one).
 // On Monitor In the clips are silent in playback, so the render still refuses there.
+static void stopRecordingSettlesHeldSurfaceGesture(const std::filesystem::path &dir) {
+    using Event = engine::ParamEventKind;
+    const auto loader = [](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
+        return request.ref && request.ref->uid == test::kKnobsUid
+                   ? std::make_unique<test::Knobs>("7", "vst3", "8")
+                   : nullptr;
+    };
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "stop-held-knob.adi", true, loader, error);
+    check(doc != nullptr, "stop held knob: open project");
+    if (!doc)
+        return;
+    doc->prepare(48000, 64);
+    rows::PluginRef plugin;
+    plugin.format = "vst3";
+    plugin.uid = test::kKnobsUid;
+    plugin.name = "UI knobs";
+    plugin.subtype = "effect";
+    check(doc->insertPlugin(plugin, 4) && doc->insertPlugin(plugin, 5), "stop held knob: insert two devices");
+    const auto feed = doc->parameterFeed().current();
+    const ui::DevicePanelData *firstPanel = nullptr;
+    const ui::DevicePanelData *secondPanel = nullptr;
+    for (const auto &entry : *feed) {
+        if (entry.uid != test::kKnobsUid || !entry.available) continue;
+        if (entry.track == 4) firstPanel = &entry;
+        if (entry.track == 5) secondPanel = &entry;
+    }
+    check(firstPanel != nullptr && secondPanel != nullptr, "stop held knob: locate both panels");
+    if (!firstPanel || !secondPanel) {
+        doc->release();
+        return;
+    }
+    const auto first = *firstPanel;
+    const auto second = *secondPanel;
+    std::vector<OpRequest> lanes;
+    for (int i = 0; i < 2; ++i) {
+        automation::LaneSpec lane;
+        lane.id = i + 1;
+        lane.ownerKind = "device";
+        lane.ownerId = i == 0 ? first.id : second.id;
+        lane.paramRef = "7";
+        lane.paramName = "Cutoff";
+        lane.defaultValue = 0.5;
+        lanes.push_back(automation::createLane(lane));
+    }
+    check(doc->ops().submit(std::move(lanes)).ok && doc->synchronise(), "stop held knob: create lanes");
+    doc->tick(0);
+    auto *knobs1 = dynamic_cast<test::Knobs *>(doc->session().instanceFor(first.id));
+    auto *knobs2 = dynamic_cast<test::Knobs *>(doc->session().instanceFor(second.id));
+    check(knobs1 != nullptr && knobs2 != nullptr, "stop held knob: resolve instances");
+    if (!knobs1 || !knobs2) {
+        doc->release();
+        return;
+    }
+
+    std::array<float, 64> left{}, right{};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io{outputs, nullptr, 2, 0, 64};
+
+    // 1. Continuing to move a still-held knob after Stop must open a fresh explicit gesture
+    // owned by the same surface so Escape restores the post-Stop value without committing.
+    doc->setAutomationArmed(true);
+    check(doc->startRecording(0, 0, false), "stop held knob: start automation recording");
+    doc->process(io);
+    check(doc->parameterGestureExpected(first.id, "7", Event::Begin, 0.5, first.runtime, first.instance) &&
+              doc->parameterGestureExpected(first.id, "7", Event::Value, 0.8, first.runtime, first.instance),
+          "stop held knob: hold and move knob during recording");
+    io.streamTimeSamples += io.frames;
+    doc->process(io);
+    doc->stopRecording();
+    check(doc->store().getAutomationData(1, {}).has_value(), "stop held knob: Stop commits recorded automation");
+    const double postStopValue = knobs1->getParam("7").normalized;
+    const auto headAfterStop = OpJournal(doc->store()).headSeq();
+    check(doc->parameterGestureExpected(first.id, "7", Event::Value, 0.25, first.runtime, first.instance) &&
+              std::abs(knobs1->getParam("7").normalized - 0.25) < 1e-6,
+          "stop held knob: moving a still-held knob after Stop updates the live preview");
+    const bool cancelledResumed =
+        doc->parameterGestureExpected(first.id, "7", Event::Cancel, 0.25, first.runtime, first.instance);
+    check(doc->settleParameters(), "stop held knob: settle parameters after Escape");
+    check(!doc->session().overriddenLanes().contains(1),
+          "stop held knob: Escape re-enables automation on a resumed gesture");
+    check(cancelledResumed && std::abs(knobs1->getParam("7").normalized - postStopValue) < 1e-6 &&
+              OpJournal(doc->store()).headSeq() == headAfterStop && doc->error().empty(),
+          "stop held knob: moving a still-held knob after Stop resumes an explicit gesture that Escape restores without committing");
+
+    // 2. A busy first parameter must not stop closeAutomationWrites from committing other parameters.
+    check(doc->mailbox().post(ui::TransportMailbox::Command::Stop), "stop held knob: stop transport");
+    io.streamTimeSamples += io.frames;
+    doc->process(io);
+    check(doc->startRecording(0, 0, false), "stop held knob: start second automation recording");
+    io.streamTimeSamples += io.frames;
+    doc->process(io);
+    check(doc->parameterGestureExpected(first.id, "7", Event::Begin, 0.5, first.runtime, first.instance) &&
+              doc->parameterGestureExpected(first.id, "7", Event::Value, 0.65, first.runtime, first.instance) &&
+              doc->parameterGestureExpected(second.id, "7", Event::Begin, 0.5, second.runtime, second.instance) &&
+              doc->parameterGestureExpected(second.id, "7", Event::Value, 0.85, second.runtime, second.instance),
+          "stop held knob: hold both knobs during recording");
+    io.streamTimeSamples += io.frames;
+    doc->process(io);
+    knobs1->refuse = true;
+    doc->stopRecording();
+    check(doc->store().getAutomationData(2, {}).has_value() &&
+              !doc->session().writingAutomationLanes().contains(2),
+          "stop held knob: busy first device does not strand second device's automation write");
+    knobs1->refuse = false;
+    check(doc->requirePluginState(), "stop held knob: settle deferred cancel once device recovers");
+    check(doc->parameterGestureExpected(second.id, "7", Event::End, 0.85, second.runtime, second.instance) &&
+              doc->error().empty(),
+          "stop held knob: trailing End on second knob succeeds cleanly");
+    doc->release();
+    (void)ui::ProjectDocument::close(std::move(doc));
+}
+
 void browserInstrumentRenders(const std::filesystem::path &dir) {
 #if ADI_WITH_PD
     std::string error;
@@ -13778,6 +13968,144 @@ void browserInstrumentRenders(const std::filesystem::path &dir) {
 // SC-689: a Drum Rack in a song without the drum storage, and a MIDI Effect Rack, cannot play yet.
 // Playback skips each with its chains and says so; the export leaves it out the same way, and the
 // Export page names it first (ui_main.cpp beforeItStarts asks unplayableForExport).
+static void autoGainStageGuardsAndLiveState(const std::filesystem::path &dir) {
+    const auto loader = [](const engine::DeviceRequest &request, std::string &)
+        -> std::unique_ptr<device::DeviceInstance> {
+        return request.ref && request.ref->uid == "test.render-gain"
+                   ? std::make_unique<AutomatableGainKnobs>()
+                   : nullptr;
+    };
+    const auto project = dir / "auto-gain-guards.adi";
+    std::string error;
+    auto doc = ui::ProjectDocument::open(project, true, loader, error);
+    check(doc != nullptr, "autoGainStage guards: open project");
+    if (!doc)
+        return;
+    const auto wav = dir / "tone.wav";
+    {
+        std::vector<float> dc(24000, 0.25f);
+        audio::WavWriter writer(wav, 48000, 1, audio::WavFormat::Float32);
+        writer.write(dc.data(), static_cast<std::uint32_t>(dc.size()));
+        writer.close();
+    }
+    ui::AudioImport import;
+    check(doc->prepareImport(media::pathUtf8(wav), 1'700'000'000'000'000, import),
+          "autoGainStage guards: prepare WAV import");
+    auto drop = ui::dropAudio(*doc->view().current(), 4, 0, "Tone", import);
+    check(drop.refusal.empty() && doc->ops().submit(std::move(drop.ops)).ok && doc->synchronise(),
+          "autoGainStage guards: place audio clip on track 4");
+    rows::PluginRef ref;
+    ref.format = "clap";
+    ref.uid = "test.render-gain";
+    ref.name = "Auto Gain";
+    ref.subtype = "effect";
+    check(doc->insertPlugin(ref, 4), "autoGainStage guards: insert plug-in");
+    const auto feed = doc->parameterFeed().current();
+    const auto found = std::find_if(feed->begin(), feed->end(), [&](const auto &d) {
+        return d.track == 4 && d.name == ref.name;
+    });
+    check(found != feed->end(), "autoGainStage guards: locate plug-in");
+    if (found == feed->end())
+        return;
+    const auto deviceId = found->id;
+    // 1. Refused while recording without mutating history.
+    doc->prepare(48000, 64);
+    check(doc->startRecording(0, 0, false), "autoGainStage guards: start automation recording");
+    const auto headDuringRec = OpJournal(doc->store()).headSeq();
+    check(!doc->autoGainStage(true) && doc->error().find("recording") != std::string::npos &&
+              OpJournal(doc->store()).headSeq() == headDuringRec,
+          "autoGainStage guards: refused cleanly while recording");
+    doc->stopRecording();
+    doc->release();
+    doc->stopDetachedTransport();
+    doc->prepare(48000, 64);
+
+    // 2. Captures silent/unannounced live plug-in state before running offline measurement.
+    auto *knobs = dynamic_cast<AutomatableGainKnobs *>(doc->session().instanceFor(deviceId));
+    check(knobs != nullptr, "autoGainStage guards: resolve live plug-in");
+    if (!knobs)
+        return;
+    knobs->patch = 77;
+    const bool measured = doc->autoGainStage(true);
+    check(measured, ("autoGainStage guards: succeeds when idle: " + doc->error()).c_str());
+    int storedPatch = -1;
+    {
+        SQLite::Statement stateQuery(doc->store().db(),
+                                     "SELECT b.data FROM plugin_state p JOIN state_blobs b ON "
+                                     "p.state_hash=b.hash_blake3 WHERE p.device_id=? AND p.stream_role='chunk'");
+        stateQuery.bind(1, deviceId);
+        if (stateQuery.executeStep()) {
+            const auto blob = stateQuery.getColumn(0);
+            if (blob.getBytes() > 0)
+                storedPatch = static_cast<const std::uint8_t *>(blob.getBlob())[blob.getBytes() - 1];
+        }
+    }
+    check(storedPatch == 77, "autoGainStage guards: captures unannounced plug-in state before offline render");
+
+    // 3. Refused while a track render is active.
+    std::int64_t now = 1;
+    check(doc->bounceTrackToNewTrack(4), ("autoGainStage guards: start background bounce: " + doc->error()).c_str());
+    const auto headDuringRender = OpJournal(doc->store()).headSeq();
+    check(doc->trackRenderRunning() && !doc->autoGainStage(true) &&
+              doc->error().find("track render") != std::string::npos &&
+              OpJournal(doc->store()).headSeq() == headDuringRender,
+          "autoGainStage guards: refused while a track render is active");
+    doc->cancelTrackRender();
+    (void)test::waitWhileAdvancing(
+        [&] { return doc->trackRenderRunning(); }, [&] { doc->tick(++now); },
+        std::chrono::seconds(30), std::chrono::seconds(300));
+    (void)doc->takeTrackRenderStatus();
+
+    // 4. Refused while an async Save job is active.
+    using SavePhase = ui::ProjectDocument::SaveProgress::Phase;
+    const bool saveStarted = doc->startSave(dir / "auto-gain-copy.adi", ui::ProjectDocument::SaveKind::copy);
+    const auto progress = doc->saveProgress();
+    const bool saveActive = saveStarted && progress &&
+                            progress->phase != SavePhase::succeeded &&
+                            progress->phase != SavePhase::cancelled &&
+                            progress->phase != SavePhase::failed;
+    check(saveActive, ("autoGainStage guards: prepare active Save job: " + doc->error()).c_str());
+    if (saveActive) {
+        const auto headDuringSave = OpJournal(doc->store()).headSeq();
+        check(!doc->autoGainStage(true) && doc->error().find("project save") != std::string::npos &&
+                  OpJournal(doc->store()).headSeq() == headDuringSave,
+              "autoGainStage guards: refused while a Save job is active");
+        doc->cancelSave();
+        check(test::waitForEvent("autoGainStage cancel save", [&] {
+            doc->tick(++now);
+            const auto p = doc->saveProgress();
+            return !p || p->phase == SavePhase::succeeded ||
+                   p->phase == SavePhase::cancelled || p->phase == SavePhase::failed;
+        }), "autoGainStage guards: active Save settles after cancel");
+        doc->clearSave();
+    }
+    doc->release();
+    (void)ui::ProjectDocument::close(std::move(doc));
+
+    // 5. Refused immediately on a read-only project without offline rendering.
+    {
+        namespace fs = std::filesystem;
+        struct Unprotect {
+            fs::path path;
+            ~Unprotect() {
+                std::error_code ignored;
+                fs::permissions(path, fs::perms::owner_write, fs::perm_options::add, ignored);
+            }
+        } unprotect{project};
+        fs::permissions(project, fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write,
+                        fs::perm_options::remove);
+        if (!std::ofstream(project, std::ios::binary | std::ios::app).is_open()) {
+            auto roDoc = ui::ProjectDocument::open(project, false, loader, error);
+            check(roDoc != nullptr && roDoc->store().readOnly(), "autoGainStage guards: open read-only copy");
+            if (roDoc) {
+                check(!roDoc->autoGainStage(true) && roDoc->error() == "The project is read-only.",
+                      "autoGainStage guards: refused immediately on a read-only project");
+                (void)ui::ProjectDocument::close(std::move(roDoc));
+            }
+        }
+    }
+}
+
 void unplayableRackExport(const std::filesystem::path &dir) {
     std::string error;
     auto doc = ui::ProjectDocument::open(dir / "unplayable-rack.adi", true, {}, error);
@@ -14412,6 +14740,127 @@ void selectionArmRenders(const std::filesystem::path &dir) {
     doc->release();
 }
 
+
+static void trackRenderUnfreezeFlattenHistoryGuards(const std::filesystem::path &dir) {
+    const auto loader = [](const engine::DeviceRequest &request, std::string &)
+        -> std::unique_ptr<device::DeviceInstance> {
+        return request.ref && request.ref->uid == "test.render-gain"
+                   ? std::make_unique<AutomatableGainKnobs>()
+                   : nullptr;
+    };
+    const auto project = dir / "freeze-guards.adi";
+    std::string error;
+    auto doc = ui::ProjectDocument::open(project, true, loader, error);
+    check(doc != nullptr, "freeze/render guards: open project");
+    if (!doc)
+        return;
+    const auto wav = dir / "clip.wav";
+    {
+        std::vector<float> dc(24000, 0.4f);
+        audio::WavWriter writer(wav, 48000, 1, audio::WavFormat::Float32);
+        writer.write(dc.data(), static_cast<std::uint32_t>(dc.size()));
+        writer.close();
+    }
+    ui::AudioImport import;
+    check(doc->prepareImport(media::pathUtf8(wav), 1'700'000'000'000'000, import),
+          "freeze/render guards: prepare clip import");
+    auto drop = ui::dropAudio(*doc->view().current(), 4, 0, "Clip", import);
+    check(drop.refusal.empty() && doc->ops().submit(std::move(drop.ops)).ok && doc->synchronise(),
+          "freeze/render guards: place audio clip on track 4");
+    import.media = {}; // The first clip already registered this media.
+    auto drop5 = ui::dropAudio(*doc->view().current(), 5, 0, "Clip5", import);
+    check(drop5.refusal.empty() && doc->ops().submit(std::move(drop5.ops)).ok && doc->synchronise(),
+          "freeze/render guards: place audio clip on track 5");
+
+    std::int64_t now = 1;
+    check(doc->freezeTrack(4), ("freeze/render guards: freeze track 4: " + doc->error()).c_str());
+    const auto frozenWait = test::waitWhileAdvancing(
+        [&] { return doc->trackRenderRunning(); }, [&] { doc->tick(++now); },
+        std::chrono::seconds(30), std::chrono::seconds(300));
+    check(frozenWait.finished && doc->store().db().execAndGet("SELECT frozen FROM tracks WHERE id=4").getInt() == 1,
+          "freeze/render guards: track 4 is frozen");
+
+    // 1. flattenTrack() must refuse while playback holds the frozen track (SC-684).
+    doc->prepare(48000, 64);
+    std::array<float, 64> outL{}, outR{};
+    float *outputs[]{outL.data(), outR.data()};
+    engine::AudioIo io{outputs, nullptr, 2, 0, 64};
+    check(doc->mailbox().post(ui::TransportMailbox::Command::Play), "freeze/render guards: play");
+    doc->process(io);
+    const auto headPlaying = OpJournal(doc->store()).headSeq();
+    check(!doc->flattenTrack(4) && doc->error() == "Stop playback first." &&
+              OpJournal(doc->store()).headSeq() == headPlaying &&
+              doc->store().db().execAndGet("SELECT frozen FROM tracks WHERE id=4").getInt() == 1,
+          "freeze/render guards: flattenTrack refuses during playback");
+    check(doc->mailbox().post(ui::TransportMailbox::Command::Stop), "freeze/render guards: stop");
+    doc->process(io);
+    doc->release();
+
+    // 2. unfreezeTrack() must refuse while recording even when audio device is stopped.
+    doc->prepare(48000, 64);
+    check(doc->startRecording(0, 0, true), "freeze/render guards: start recording without playback");
+    doc->release();
+    check(!doc->unfreezeTrack(4) && doc->error().find("Stop recording") != std::string::npos &&
+              doc->store().db().execAndGet("SELECT frozen FROM tracks WHERE id=4").getInt() == 1,
+          "freeze/render guards: unfreezeTrack refuses while recording");
+    doc->stopRecording();
+
+    // 3. unfreezeTrack, flattenTrack, and reopenAtStoredHistory must refuse while trackRender_ is running.
+    doc->stopDetachedTransport();
+    doc->prepare(48000, 64);
+    const bool startedBounce = doc->bounceTrackToNewTrack(5);
+    check(startedBounce, ("freeze/render guards: start background bounce: " + doc->error()).c_str());
+    doc->release();
+    check(doc->trackRenderRunning(), "freeze/render guards: background bounce is active");
+    const auto headRendering = OpJournal(doc->store()).headSeq();
+    check(!doc->unfreezeTrack(4) && doc->error().find("track render") != std::string::npos &&
+              OpJournal(doc->store()).headSeq() == headRendering,
+          "freeze/render guards: unfreezeTrack refuses during active track render");
+    check(!doc->flattenTrack(4) && doc->error().find("track render") != std::string::npos &&
+              OpJournal(doc->store()).headSeq() == headRendering,
+          "freeze/render guards: flattenTrack refuses during active track render");
+    const auto reload = doc->reopenAtStoredHistory(ui::HistoryHeadTarget{-1}, 1);
+    check(!reload.document && !reload.replayBaseChanged &&
+              reload.error.find("track render") != std::string::npos &&
+              OpJournal(doc->store()).headSeq() == headRendering,
+          "freeze/render guards: reopenAtStoredHistory refuses during active track render");
+    doc->cancelTrackRender();
+    (void)test::waitWhileAdvancing(
+        [&] { return doc->trackRenderRunning(); }, [&] { doc->tick(++now); },
+        std::chrono::seconds(30), std::chrono::seconds(300));
+    (void)doc->takeTrackRenderStatus();
+
+    // 4. startTrackRender, unfreezeTrack, flattenTrack, and reopenAtStoredHistory refuse while Save is active.
+    using SavePhase = ui::ProjectDocument::SaveProgress::Phase;
+    const bool saveStarted = doc->startSave(dir / "guard-copy.adi", ui::ProjectDocument::SaveKind::copy);
+    const auto progress = doc->saveProgress();
+    const bool saveActive = saveStarted && progress &&
+                            progress->phase != SavePhase::succeeded &&
+                            progress->phase != SavePhase::cancelled &&
+                            progress->phase != SavePhase::failed;
+    check(saveActive, ("freeze/render guards: prepare active Save job: " + doc->error()).c_str());
+    if (saveActive) {
+        check(!doc->bounceTrackToNewTrack(5) && doc->error().find("project save") != std::string::npos,
+              "freeze/render guards: startTrackRender refuses while Save is active");
+        check(!doc->unfreezeTrack(4) && doc->error().find("project save") != std::string::npos,
+              "freeze/render guards: unfreezeTrack refuses while Save is active");
+        check(!doc->flattenTrack(4) && doc->error().find("project save") != std::string::npos,
+              "freeze/render guards: flattenTrack refuses while Save is active");
+        const auto reloadSave = doc->reopenAtStoredHistory(ui::HistoryHeadTarget{-1}, 1);
+        check(!reloadSave.document && !reloadSave.replayBaseChanged &&
+                  reloadSave.error.find("project save") != std::string::npos,
+              "freeze/render guards: reopenAtStoredHistory refuses while Save is active");
+        doc->cancelSave();
+        check(test::waitForEvent("freeze/render cancel save", [&] {
+            doc->tick(++now);
+            const auto p = doc->saveProgress();
+            return !p || p->phase == SavePhase::succeeded ||
+                   p->phase == SavePhase::cancelled || p->phase == SavePhase::failed;
+        }), "freeze/render guards: active Save settles after cancel");
+        doc->clearSave();
+    }
+    (void)ui::ProjectDocument::close(std::move(doc));
+}
 
 void trackRenderLifecycle(const std::filesystem::path &dir) {
     const auto project = dir / "freeze-document.adi";
@@ -15302,6 +15751,243 @@ void waveformLoopRepeats(const std::filesystem::path &dir) {
 
 // PD06-SAVEAS-GUARD: Save As during Record, or while a take's placement is pending, lands the take in
 // the file it was recorded in first, as one undo step, and then switches; the saved file holds it.
+static void collectAndRelinkRespectActiveJobsAndExport(const std::filesystem::path &dir) {
+    const auto loader = [](const engine::DeviceRequest &request, std::string &)
+        -> std::unique_ptr<device::DeviceInstance> {
+        return request.ref && request.ref->uid == "test.render-gain"
+                   ? std::make_unique<AutomatableGainKnobs>()
+                   : nullptr;
+    };
+    const auto project = dir / "collect-relink-guards.adi";
+    std::string error;
+    auto doc = ui::ProjectDocument::open(project, true, loader, error);
+    check(doc != nullptr, "collect/relink guards: open project");
+    if (!doc)
+        return;
+    const auto externalDir = dir / "external";
+    std::filesystem::create_directories(externalDir);
+    const auto wav = externalDir / "sample.wav";
+    {
+        std::vector<float> dc(24000, 0.3f);
+        audio::WavWriter writer(wav, 48000, 1, audio::WavFormat::Float32);
+        writer.write(dc.data(), static_cast<std::uint32_t>(dc.size()));
+        writer.close();
+    }
+    ui::AudioImport import;
+    check(doc->prepareImport(media::pathUtf8(wav), 1'700'000'000'000'000, import),
+          "collect/relink guards: prepare external WAV");
+    auto drop = ui::dropAudio(*doc->view().current(), 4, 0, "Sample", import);
+    check(drop.refusal.empty() && doc->ops().submit(std::move(drop.ops)).ok && doc->synchronise(),
+          "collect/relink guards: place external clip");
+    const auto mediaId = import.mediaId;
+
+    // 1. relinkMediaFile must refuse during an active Export.
+    check(doc->beginExport() && doc->exportReady(), "collect/relink guards: enter export");
+    const auto headBeforeRelink = OpJournal(doc->store()).headSeq();
+    check(!doc->relinkMediaFile(mediaId, wav) && doc->error() == kExportEditRefusal &&
+              OpJournal(doc->store()).headSeq() == headBeforeRelink,
+          "collect/relink guards: relinkMediaFile refused during Export");
+    doc->endExport();
+
+    // 2. collectAllAndSave, prepareCollectAndExport, and relinkMediaFile must refuse during recording.
+    doc->prepare(48000, 64);
+    check(doc->startRecording(0, 0, false), "collect/relink guards: start recording");
+    ui::ProjectDocument::ExportJob archiveJob;
+    check(!doc->collectAllAndSave() && doc->error().find("recording") != std::string::npos,
+          "collect/relink guards: collectAllAndSave refused during recording");
+    check(!doc->prepareCollectAndExport(dir / "during-rec.zip", archiveJob) &&
+              doc->error().find("recording") != std::string::npos,
+          "collect/relink guards: prepareCollectAndExport refused during recording");
+    check(!doc->relinkMediaFile(mediaId, wav) && doc->error().find("recording") != std::string::npos,
+          "collect/relink guards: relinkMediaFile refused during recording");
+    doc->stopRecording();
+    doc->release();
+
+    // 3. collectAllAndSave, prepareCollectAndExport, and relinkMediaFile must refuse during an active Track Render.
+    rows::PluginRef ref;
+    ref.format = "clap";
+    ref.uid = "test.render-gain";
+    ref.name = "Auto Gain";
+    ref.subtype = "effect";
+    check(doc->insertPlugin(ref, 4), "collect/relink guards: insert device");
+    std::int64_t now = 1;
+    check(doc->bounceTrackToNewTrack(4), "collect/relink guards: start background render");
+    check(doc->trackRenderRunning() && !doc->collectAllAndSave() &&
+              doc->error().find("track render") != std::string::npos,
+          "collect/relink guards: collectAllAndSave refused during active track render");
+    check(!doc->prepareCollectAndExport(dir / "during-render.zip", archiveJob) &&
+              doc->error().find("track render") != std::string::npos,
+          "collect/relink guards: prepareCollectAndExport refused during active track render");
+    check(!doc->relinkMediaFile(mediaId, wav) && doc->error().find("track render") != std::string::npos,
+          "collect/relink guards: relinkMediaFile refused during active track render");
+    doc->cancelTrackRender();
+    (void)test::waitWhileAdvancing(
+        [&] { return doc->trackRenderRunning(); }, [&] { doc->tick(++now); },
+        std::chrono::seconds(30), std::chrono::seconds(300));
+    (void)doc->takeTrackRenderStatus();
+
+    // 4. collectAllAndSave, prepareCollectAndExport, and relinkMediaFile must refuse while Save is active.
+    using SavePhase = ui::ProjectDocument::SaveProgress::Phase;
+    const bool saveStarted = doc->startSave(dir / "collect-copy.adi", ui::ProjectDocument::SaveKind::copy);
+    const auto progress = doc->saveProgress();
+    const bool saveActive = saveStarted && progress &&
+                            progress->phase != SavePhase::succeeded &&
+                            progress->phase != SavePhase::cancelled &&
+                            progress->phase != SavePhase::failed;
+    check(saveActive, ("collect/relink guards: prepare active Save job: " + doc->error()).c_str());
+    if (saveActive) {
+        check(!doc->collectAllAndSave() && doc->error().find("project save") != std::string::npos,
+              "collect/relink guards: collectAllAndSave refused while Save is active");
+        check(!doc->prepareCollectAndExport(dir / "during-save.zip", archiveJob) &&
+                  doc->error().find("project save") != std::string::npos,
+              "collect/relink guards: prepareCollectAndExport refused while Save is active");
+        check(!doc->relinkMediaFile(mediaId, wav) && doc->error().find("project save") != std::string::npos,
+              "collect/relink guards: relinkMediaFile refused while Save is active");
+        doc->cancelSave();
+        check(test::waitForEvent("collect/relink cancel save", [&] {
+            doc->tick(++now);
+            const auto p = doc->saveProgress();
+            return !p || p->phase == SavePhase::succeeded ||
+                   p->phase == SavePhase::cancelled || p->phase == SavePhase::failed;
+        }), "collect/relink guards: active Save settles after cancel");
+        doc->clearSave();
+    }
+    (void)ui::ProjectDocument::close(std::move(doc));
+}
+
+static void documentSnapshotSaveRecordAndCaptureMidiGuards(const std::filesystem::path &dir) {
+    const auto loader = [](const engine::DeviceRequest &request, std::string &)
+        -> std::unique_ptr<device::DeviceInstance> {
+        return request.ref && request.ref->uid == "test.render-gain"
+                   ? std::make_unique<AutomatableGainKnobs>()
+                   : nullptr;
+    };
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "doc-active-guards.adi", true, loader, error);
+    check(doc != nullptr, "doc job guards: open project");
+    if (!doc)
+        return;
+    const auto wav = dir / "clip.wav";
+    {
+        std::vector<float> dc(24000, 0.25f);
+        audio::WavWriter writer(wav, 48000, 1, audio::WavFormat::Float32);
+        writer.write(dc.data(), static_cast<std::uint32_t>(dc.size()));
+        writer.close();
+    }
+    ui::AudioImport import;
+    check(doc->prepareImport(media::pathUtf8(wav), 1'700'000'000'000'000, import),
+          "doc job guards: prepare clip import");
+    auto drop = ui::dropAudio(*doc->view().current(), 4, 0, "Clip", import);
+    check(drop.refusal.empty() && doc->ops().submit(std::move(drop.ops)).ok && doc->synchronise(),
+          "doc job guards: place audio clip");
+    OpRequest arm;
+    arm.opType = "track.setArm";
+    arm.payload = {{"id", 2}, {"armed", true}};
+    check(doc->ops().submit(std::move(arm)).ok && doc->synchronise(), "doc job guards: arm MIDI track");
+    doc->prepare(48000, 64);
+    std::array<float, 64> outL{}, outR{};
+    float *outputs[]{outL.data(), outR.data()};
+    engine::AudioIo io{outputs, nullptr, 2, 0, 64};
+    check(doc->session().enqueueMidiInput(10, {0, engine::EventType::NoteOff, 1, 64, 9, 0, 0.5}, 10),
+          "doc job guards: feed non-startable MIDI release");
+    doc->process(io);
+    std::vector<engine::MidiMemorySnapshot> historiesBeforeExport;
+    check(doc->session().readMidiHistories(historiesBeforeExport, error) && !historiesBeforeExport.empty(),
+          "doc job guards: unread MIDI history is present before Export");
+
+    // 1A. captureRecentMidi must refuse during Export without consuming unread non-startable MIDI history.
+    check(doc->beginExport() && doc->exportReady(), "doc job guards: enter export");
+    const auto exportCapture = doc->captureRecentMidi(0, false);
+    check(!exportCapture.ok && exportCapture.message == kExportEditRefusal,
+          "doc job guards: captureRecentMidi refuses during Export");
+    std::vector<engine::MidiMemorySnapshot> historiesAfterExport;
+    check(doc->session().readMidiHistories(historiesAfterExport, error) && !historiesAfterExport.empty(),
+          "doc job guards: refused captureRecentMidi during Export preserves unread MIDI history");
+    doc->endExport();
+
+    // 1B. Feed a capturable MIDI note and verify canCaptureMidi is false during Export.
+    io.streamTimeSamples += 64;
+    check(doc->session().enqueueMidiInput(80, {0, engine::EventType::NoteOn, 1, 60, 11, 0, 0.9}, 80) &&
+              doc->session().enqueueMidiInput(100, {0, engine::EventType::NoteOff, 1, 60, 11, 0, 0.5}, 100),
+          "doc job guards: feed capturable MIDI note");
+    doc->process(io);
+    check(doc->canCaptureMidi(), "doc job guards: canCaptureMidi true when idle");
+    check(doc->beginExport() && doc->exportReady(), "doc job guards: enter export with capturable note");
+    check(!doc->canCaptureMidi(), "doc job guards: canCaptureMidi is false during Export");
+    doc->endExport();
+    check(doc->canCaptureMidi(), "doc job guards: canCaptureMidi restores after Export");
+
+    // 2. saveCopy refuses during recording.
+    check(doc->startRecording(0, 0, false), "doc job guards: start recording");
+    check(!doc->saveCopy(dir / "copy-during-rec.adi") && doc->error().find("recording") != std::string::npos,
+          "doc job guards: saveCopy refuses during recording");
+    doc->stopRecording();
+    doc->release();
+
+    // 3. takeSnapshot, saveCopy, canCaptureMidi, and captureRecentMidi refuse during active track render.
+    std::int64_t now = 1;
+    check(test::waitForEvent("finish take before bounce", [&] {
+        doc->tick(++now);
+        return !doc->landingTake();
+    }), "doc job guards: recording has landed");
+    doc->stopDetachedTransport();
+    doc->prepare(48000, 64);
+    const bool startedBounce = doc->bounceTrackToNewTrack(4);
+    check(startedBounce, ("doc job guards: start background bounce: " + doc->error()).c_str());
+    check(doc->trackRenderRunning(), "doc job guards: bounce active");
+    check(!doc->takeSnapshot("During render", 100, 0).ok,
+          "doc job guards: takeSnapshot refuses during active track render");
+    check(!doc->saveCopy(dir / "copy-during-render.adi") &&
+              doc->error().find("track render") != std::string::npos,
+          "doc job guards: saveCopy refuses during active track render");
+    const auto renderCapture = doc->captureRecentMidi(0, false);
+    check(!doc->canCaptureMidi() && !renderCapture.ok && renderCapture.message.find("track render") != std::string::npos,
+          "doc job guards: captureRecentMidi refuses during active track render");
+    doc->cancelTrackRender();
+    (void)test::waitWhileAdvancing(
+        [&] { return doc->trackRenderRunning(); }, [&] { doc->tick(++now); },
+        std::chrono::seconds(30), std::chrono::seconds(300));
+    (void)doc->takeTrackRenderStatus();
+
+    // 4. takeSnapshot, saveCopy, saveAs, startRecording, canCaptureMidi, and captureRecentMidi refuse during active Save.
+    using SavePhase = ui::ProjectDocument::SaveProgress::Phase;
+    const bool saveStarted = doc->startSave(dir / "active-save.adi", ui::ProjectDocument::SaveKind::copy);
+    const auto progress = doc->saveProgress();
+    const bool saveActive = saveStarted && progress &&
+                            progress->phase != SavePhase::succeeded &&
+                            progress->phase != SavePhase::cancelled &&
+                            progress->phase != SavePhase::failed;
+    check(saveActive, ("doc job guards: prepare active Save job: " + doc->error()).c_str());
+    if (saveActive) {
+        check(!doc->takeSnapshot("During save", 200, 0).ok,
+              "doc job guards: takeSnapshot refuses while Save is active");
+        check(!doc->saveCopy(dir / "copy-during-save.adi") &&
+                  doc->error().find("project save") != std::string::npos,
+              "doc job guards: saveCopy refuses while Save is active");
+        check(!doc->saveAs(dir / "saveas-during-save.adi") &&
+                  doc->error().find("project save") != std::string::npos,
+              "doc job guards: saveAs refuses while Save is active");
+        doc->prepare(48000, 64);
+        check(!doc->startRecording(0, 0, false) && doc->error().find("project save") != std::string::npos,
+              "doc job guards: startRecording refuses while Save is active");
+        if (doc->recording())
+            doc->stopRecording();
+        doc->release();
+        const auto saveCapture = doc->captureRecentMidi(0, false);
+        check(!doc->canCaptureMidi() && !saveCapture.ok && saveCapture.message.find("project save") != std::string::npos,
+              "doc job guards: captureRecentMidi refuses while Save is active");
+        doc->cancelSave();
+        check(test::waitForEvent("doc job guards cancel save", [&] {
+            doc->tick(++now);
+            const auto p = doc->saveProgress();
+            return !p || p->phase == SavePhase::succeeded ||
+                   p->phase == SavePhase::cancelled || p->phase == SavePhase::failed;
+        }), "doc job guards: active Save settles after cancel");
+        doc->clearSave();
+    }
+    (void)ui::ProjectDocument::close(std::move(doc));
+}
+
 void saveAsKeepsTheTake(const std::filesystem::path &dir) {
     std::string error;
     auto doc = ui::ProjectDocument::open(dir / "guard.adi", true, {}, error);
@@ -16334,6 +17020,119 @@ void cancelledRepeatOfAFirstSave(const std::filesystem::path &dir) {
 // program (a tag edit is enough). Live 12 saves the set. ADI refused the first save, Save As, Save a
 // Copy and every timed backup with "media hash mismatch during rebase", naming no file. A changed
 // sample inside the song folder stopped the timed backups too. They save now; a save names the file.
+static void refusedDeviceCutAndHotSwapKeepHistoryClean(const std::filesystem::path &dir, int attempt) {
+    const auto loader = [](const engine::DeviceRequest &request, std::string &)
+        -> std::unique_ptr<device::DeviceInstance> {
+        return request.ref && request.ref->uid == "test.render-gain"
+                   ? std::make_unique<AutomatableGainKnobs>()
+                   : nullptr;
+    };
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / ("refused-cut-hotswap-" + std::to_string(attempt) + ".adi"), true, loader, error);
+    check(doc != nullptr, "refused cut/hotswap: open project");
+    if (!doc)
+        return;
+    rows::PluginRef ref;
+    ref.format = "clap";
+    ref.uid = "test.render-gain";
+    ref.name = "Auto Gain";
+    ref.subtype = "effect";
+    check(doc->insertPlugin(ref, 4) && doc->insertPlugin(ref, 5), "refused cut/hotswap: insert two plug-ins");
+    const auto deviceOn4 = doc->store().db().execAndGet(
+        "SELECT d.id FROM devices d JOIN device_chains c ON c.id=d.chain_id WHERE c.track_id=4").getInt64();
+    const auto chainOn4 = doc->store().db().execAndGet(
+        "SELECT chain_id FROM devices WHERE id=" + std::to_string(deviceOn4)).getInt64();
+    const auto deviceOn5 = doc->store().db().execAndGet(
+        "SELECT d.id FROM devices d JOIN device_chains c ON c.id=d.chain_id WHERE c.track_id=5").getInt64();
+
+    const auto submit = [&](const char *type, Payload payload) {
+        OpRequest op;
+        op.opType = type;
+        op.payload = std::move(payload);
+        return doc->ops().submit(std::move(op)).ok && doc->synchronise();
+    };
+    check(submit("device.insert", {{"id", 950}, {"chain", chainOn4}, {"name", "Rack"},
+                                   {"rack", true}, {"rackKind", "audio_effect"}}) &&
+              submit("chain.create", {{"id", 960}, {"device", 950}, {"name", "Branch"}}) &&
+              submit("device.move", {{"id", deviceOn4}, {"chain", 960}, {"ord", 0}}),
+          "refused cut/hotswap: place plug-in inside a rack chain");
+    check(submit("track.rename", {{"id", 4}, {"name", "RedoMarker"}}) &&
+              doc->ops().undo().ok && doc->synchronise(),
+          "refused cut/hotswap: establish Redo branch");
+    doc->tick(0);
+
+    const auto redoBefore = History(doc->store()).nextRedo();
+    const auto headBefore = OpJournal(doc->store()).headSeq();
+    check(redoBefore.has_value(), "refused cut/hotswap: Redo step present");
+
+    auto *nestedPlugin = dynamic_cast<AutomatableGainKnobs *>(doc->session().instanceFor(deviceOn4));
+    auto *track5Plugin = dynamic_cast<AutomatableGainKnobs *>(doc->session().instanceFor(deviceOn5));
+    check(nestedPlugin != nullptr && track5Plugin != nullptr, "refused cut/hotswap: live plug-ins");
+    if (!nestedPlugin || !track5Plugin || !redoBefore)
+        return;
+
+    const auto feed = doc->parameterFeed().current();
+    const auto rackPanel = std::find_if(feed->begin(), feed->end(), [](const auto &d) { return d.id == 950; });
+    const auto dev5Panel = std::find_if(feed->begin(), feed->end(), [&](const auto &d) { return d.id == deviceOn5; });
+    check(rackPanel != feed->end() && dev5Panel != feed->end(), "refused cut/hotswap: locate panels");
+    if (rackPanel == feed->end() || dev5Panel == feed->end())
+        return;
+
+    const auto historyClean = [&] {
+        const auto redoNow = History(doc->store()).nextRedo();
+        return OpJournal(doc->store()).headSeq() == headBefore && redoNow &&
+               redoNow->txnId == redoBefore->txnId;
+    };
+
+    track5Plugin->patch = 88;
+    if (attempt == 1) {
+        nestedPlugin->patch = 44;
+        std::vector<DeviceCopy> clipboard;
+        const ui::DevicePanelData rackTarget = *rackPanel;
+        check(!doc->copyDevices(std::span<const ui::DevicePanelData>(&rackTarget, 1), clipboard, true),
+              "refused cut/hotswap: cutting a rack with nested chains is refused");
+        check(historyClean(), "refused cut/hotswap: refused Cut leaves journal head and Redo untouched");
+    } else if (attempt == 2) {
+        preset::Preset missing;
+        missing.device = {"clap", "test.unavailable-plugin", {}};
+        missing.name = "Missing Plugin Preset";
+        check(doc->hotSwapPreset(*dev5Panel, std::move(missing), std::nullopt) == 0 &&
+                  doc->error().find("unavailable") != std::string::npos,
+              "refused cut/hotswap: Hot-Swap of unavailable plug-in preset is refused");
+        check(historyClean(), "refused cut/hotswap: refused Hot-Swap leaves journal head and Redo untouched");
+    } else if (attempt == 3) {
+        check(doc->hotSwapBuiltin(*dev5Panel, "org.adidaw.builtin.nonexistent") == 0,
+              "refused cut/hotswap: unknown built-in Hot-Swap is refused");
+        check(historyClean(), "refused cut/hotswap: refused built-in Hot-Swap leaves journal head and Redo untouched");
+    } else if (attempt == 4) {
+        rows::PluginRef wrongRole;
+        wrongRole.format = "clap";
+        wrongRole.uid = "test.synth";
+        wrongRole.name = "Wrong Role Synth";
+        wrongRole.subtype = "instrument";
+        check(doc->hotSwapPlugin(*dev5Panel, wrongRole) == 0,
+              "refused cut/hotswap: wrong-role plug-in Hot-Swap is refused");
+        check(historyClean(), "refused cut/hotswap: refused wrong-role plug-in Hot-Swap leaves journal head and Redo untouched");
+    } else if (attempt == 5) {
+        preset::Preset invalidParam;
+        invalidParam.device = {ref.format, ref.uid, {}};
+        invalidParam.name = "Bad Param Preset";
+        invalidParam.parameters["nonexistent"] = 0.5;
+        check(doc->hotSwapPreset(*dev5Panel, std::move(invalidParam), std::nullopt) == 0,
+              "refused cut/hotswap: in-place preset with unknown parameter is refused");
+        check(historyClean(), "refused cut/hotswap: refused invalid in-place preset leaves journal head and Redo untouched");
+    } else {
+        preset::Preset invalidSample;
+        invalidSample.device = {"internal", "org.adidaw.builtin.color-cab", {}};
+        invalidSample.name = "Broken Sample Preset";
+        invalidSample.state["sample:1"] = {std::byte{0xff}};
+        check(doc->hotSwapPreset(*dev5Panel, std::move(invalidSample), std::nullopt) == 0,
+              "refused cut/hotswap: invalid sample data is refused before replacing a plug-in");
+        check(historyClean(), "refused cut/hotswap: corrupt sample leaves journal head and Redo untouched");
+    }
+    (void)ui::ProjectDocument::close(std::move(doc));
+}
+
 void changedSampleStillSaves(const std::filesystem::path &dir) {
     namespace fs = std::filesystem;
     using SaveKind = ui::ProjectDocument::SaveKind;
@@ -18668,6 +19467,8 @@ int main(int argc, char **argv) {
         mixerDragAfterSessionLaunchKeepsOverride(dragLaunchDir.path());
         test::TempDirectory captureAutomationDir("ui_document", "capture-automation");
         captureDuringAutomation(captureAutomationDir.path());
+        test::TempDirectory stopHeldDir("ui_document", "stop-held-knob");
+        stopRecordingSettlesHeldSurfaceGesture(stopHeldDir.path());
     }
     if (groups.begin("record", "record-midi-audio")) {
         test::TempDirectory recordDir("ui_document", "record");
@@ -18837,10 +19638,16 @@ int main(int argc, char **argv) {
     if (groups.begin("render", "render")) {
         test::TempDirectory renderDir("ui_document", "track-render");
         trackRenderLifecycle(renderDir.path());
+        test::TempDirectory freezeGuardsDir("ui_document", "freeze-guards");
+        trackRenderUnfreezeFlattenHistoryGuards(freezeGuardsDir.path());
         test::TempDirectory armDir("ui_document", "manual-arm-history");
         manualArmHistory(armDir.path() / "manual-arm.adi");
         test::TempDirectory exportDir("ui_document", "export-gate");
         exportDocumentGate(exportDir.path());
+        test::TempDirectory collectGuardDir("ui_document", "collect-relink-guards");
+        collectAndRelinkRespectActiveJobsAndExport(collectGuardDir.path());
+        test::TempDirectory docGuardsDir("ui_document", "doc-active-guards");
+        documentSnapshotSaveRecordAndCaptureMidiGuards(docGuardsDir.path());
         test::TempDirectory exportBlocksDir("ui_document", "export-blocks");
         browserInstrumentRenders(exportBlocksDir.path());
         unplayableRackExport(exportBlocksDir.path());
@@ -18873,6 +19680,12 @@ int main(int argc, char **argv) {
     groups.run("devices", "deviceRangeEdits", [&] {
         deviceRangeEdits(temp.path() / "device-range.adi");
     });
+    groups.run("devices", "refusedDeviceCutAndHotSwapKeepHistoryClean", [&] {
+        test::TempDirectory refusedEditDir("ui_document", "refused-cut-hotswap");
+        // Each refusal gets its own dirty editor and Redo chain.
+        for (int attempt = 1; attempt <= 6; ++attempt)
+            refusedDeviceCutAndHotSwapKeepHistoryClean(refusedEditDir.path(), attempt);
+    });
     groups.run("devices", "extractRackChain", [&] { extractRackChain(temp.path()); });
     groups.run("devices", "extractDrumChain", [&] { extractDrumChain(temp.path()); });
     groups.run("devices", "dropDeviceOnNewTrack", [&] { dropDeviceOnNewTrack(temp.path()); });
@@ -18885,6 +19698,10 @@ int main(int argc, char **argv) {
     groups.run("devices", "hotSwapLiveState", [&] {
         test::TempDirectory hotSwapStateDir("ui_document", "hot-swap-state");
         hotSwapLiveState(hotSwapStateDir.path());
+    });
+    groups.run("devices", "hotSwapPresetClearsStaleParams", [&] {
+        test::TempDirectory hotSwapParamDir("ui_document", "hot-swap-stale-params");
+        hotSwapPresetClearsStaleParams(hotSwapParamDir.path());
     });
     groups.run("devices", "hangingNotes", [&] {
         test::TempDirectory hangingNotesDir("ui_document", "hanging-notes");
@@ -18915,6 +19732,10 @@ int main(int argc, char **argv) {
     groups.run("large", "capturedPluginState", [&] { capturedPluginState(temp.path()); });
     groups.run("large", "unannouncedPatchReachesExportAndFreeze", [&] {
         unannouncedPatchReachesExportAndFreeze(temp.path());
+    });
+    groups.run("large", "autoGainStageGuardsAndLiveState", [&] {
+        test::TempDirectory gainDir("ui_document", "auto-gain-guards");
+        autoGainStageGuardsAndLiveState(gainDir.path());
     });
     groups.run("large", "overriddenAutomationInOfflineRenders", [&] {
         overriddenAutomationInOfflineRenders(temp.path());

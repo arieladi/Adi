@@ -229,6 +229,24 @@ void nativeModesAndOnsets() {
     }
     plan.grainSeconds=0;check(audio::prepareWarp(plan).error==audio::WarpError::InvalidPlan,"invalid native grain size refuses");
     plan.mode=audio::WarpMode::Beats;plan.transients={4801};check(audio::prepareWarp(plan).error==audio::WarpError::InvalidPlan,"invalid onset cannot be discarded during sample-rate conversion");
+    {
+        test::TempDirectory fastTmp{"warp","beats_end_onset"};
+        const auto fastFile=fastTmp.path()/"fast.wav";
+        constexpr std::uint32_t fastFrames=48000;
+        const std::vector<float> fastPcm(fastFrames,0.25f);
+        {audio::WavWriter writer(fastFile,48000,1,audio::WavFormat::Float32);writer.write(fastPcm.data(),fastFrames);writer.close();}
+        audio::WarpRenderPlan fast;
+        fast.source=fastFile;fast.workFolder=fastTmp.path()/"work";fast.sourceFrames=fastFrames;
+        fast.mode=audio::WarpMode::Beats;fast.anchors={{0,0},{fastFrames,24000}};fast.transients={0,24000,fastFrames-1};
+        const auto twoX=audio::prepareWarp(fast);
+        check(static_cast<bool>(twoX) && twoX.prepared->frames==24000,
+              "sped-up Beats skips a trailing onset that rounds to outputFrames instead of failing");
+        if(twoX){const auto out=read(*twoX.prepared);check(std::abs(out[12000]-0.25f)<1e-6f,"sped-up Beats with trailing onset renders audible PCM");}
+        fast.anchors={{0,0},{fastFrames,12000}};fast.transients={0,fastFrames-2};
+        const auto fourX=audio::prepareWarp(fast);
+        check(static_cast<bool>(fourX) && fourX.prepared->frames==12000,
+              "4x Beats skips a near-end onset rounding to outputFrames");
+    }
 }
 
 double bandPower(const std::vector<float>& samples,double low) {
@@ -489,13 +507,67 @@ void decodeCancellation() {
     check(warpResult.error == audio::WarpError::Cancelled && warpCheckpoints == 1 && !cached(),
           "prepareWarp interrupts non-native decoding mid-decode and maps Cancelled cleanly");
 }
+void beatsPingPongTurnaround() {
+    test::TempDirectory temporary{"warp", "pingpong_turnaround"};
+    {
+        const auto file = temporary.path() / "transposed.wav";
+        constexpr std::uint32_t frames = 4800;
+        std::vector<float> pcm(frames, 0.0f);
+        for (std::uint32_t i = 0; i < 2400; ++i) pcm[i] = static_cast<float>(i) * 0.0001f;
+        for (std::uint32_t i = 2400; i < 2416; ++i) pcm[i] = 1.0f;
+        {audio::WavWriter writer(file, 48000, 1, audio::WavFormat::Float32); writer.write(pcm.data(), frames); writer.close();}
+        audio::WarpRenderPlan plan;
+        plan.source = file;
+        plan.workFolder = temporary.path() / "work";
+        plan.sourceFrames = frames;
+        plan.mode = audio::WarpMode::Beats;
+        plan.transientLoop = audio::TransientLoop::PingPong;
+        plan.transposeSemis = -12.0;
+        plan.anchors = {{0, 0}, {2400, 14400}, {frames, 19200}};
+        plan.transients = {0, 2400};
+        const auto result = audio::prepareWarp(plan);
+        check(static_cast<bool>(result), "prepare transposed Beats PingPong turnaround fixture");
+        if (result) {
+            const auto out = read(*result.prepared);
+            const float atTurnaround = out[12475];
+            const float stepClick = std::abs(out[12476] - out[12475]);
+            check(atTurnaround < 0.25f && stepClick < 0.001f,
+                  "Beats PingPong reflects cleanly at body-1 without leaking the next transient or clicking");
+        }
+    }
+    {
+        const auto file = temporary.path() / "body2.wav";
+        constexpr std::uint32_t frames = 4800;
+        std::vector<float> pcm(frames, 0.0f);
+        pcm[480] = 0.1f;
+        pcm[481] = 0.3f;
+        pcm[482] = 0.9f;
+        {audio::WavWriter writer(file, 48000, 1, audio::WavFormat::Float32); writer.write(pcm.data(), frames); writer.close();}
+        audio::WarpRenderPlan plan;
+        plan.source = file;
+        plan.workFolder = temporary.path() / "work2";
+        plan.sourceFrames = frames;
+        plan.mode = audio::WarpMode::Beats;
+        plan.transientLoop = audio::TransientLoop::PingPong;
+        plan.transposeSemis = -12.0;
+        plan.anchors = {{0, 0}, {482, 2000}, {frames, 6000}};
+        plan.transients = {0, 482};
+        const auto result = audio::prepareWarp(plan);
+        check(static_cast<bool>(result), "prepare body==2 Beats PingPong fixture");
+        if (result) {
+            const auto out = read(*result.prepared);
+            check(std::abs(out[967] - 0.2f) < 1e-5f,
+                  "Beats PingPong with body==2 folds backward instead of wrapping as a sawtooth into the next slice");
+        }
+    }
+}
 }
 int main() {
     test::TempDirectory home{"warp", "home"};
     test::useDecodeTestHome(home.path());
     try {
         markerCodec();renderModes();rePitch();nativeModesAndOnsets();renderTempoPitchMatrix();formants();
-        guardsAndLifetime();restoredMtimeKeepsDistinctWarpResults();decodeCancellation();
+        guardsAndLifetime();restoredMtimeKeepsDistinctWarpResults();decodeCancellation();beatsPingPongTurnaround();
     } catch(const std::exception& error) {
         check(false,error.what());
     }

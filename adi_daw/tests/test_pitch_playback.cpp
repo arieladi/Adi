@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "replace_operator_new.hpp"
 #include "temp_directory.hpp"
+#include "clip_modulation_fixture.hpp"
+#include "adi/clip_modulation.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/audio/pitch_compare.hpp"
 #include "adi/audio/pitch_segments.hpp"
@@ -20,6 +22,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <fstream>
 #include <iterator>
@@ -319,6 +322,105 @@ void run() {
     load(newSource, *store);
     check(newSource.clips()->problems().empty() && std::abs(frequency(render(newSource, 6000)) - 300) < 0.01,
           "a malformed dormant edit cannot silence a replacement source");
+
+    {
+        test::TempDirectory modTemp{"pitch_playback", "modulated_warp"};
+        const auto modFile = modTemp.path() / "tone.wav";
+        writeTone(modFile, 220);
+        StoreError modError{};
+        auto modStore = Store::create(modTemp.path() / "song.adi", modError);
+        if (!modStore) throw std::runtime_error(toString(modError));
+        std::ifstream modSchema(ADI_PITCH_STAGED_SCHEMA);
+        if (!modSchema) throw std::runtime_error("read reserved pitch DDL for modulated comparison");
+        modStore->db().exec(std::string(std::istreambuf_iterator<char>(modSchema), std::istreambuf_iterator<char>()));
+        auto& modDb = modStore->db();
+        test::applyClipModulation(modDb);
+        modDb.exec("INSERT INTO tracks(id,kind,name) VALUES(1,'audio','Tone'),(9,'master','Main');"
+                   "INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns) VALUES(7,1,'audio',1,0,500000000);");
+        const auto modImported = media::importMedia(*modStore, modFile, 1, 0);
+        if (!modImported.ok) throw std::runtime_error(modImported.error);
+        modDb.exec("INSERT INTO audio_clips(clip_id,media_id,src_len_frames) VALUES(7,1,24000)");
+        const auto modAnalysis = media::buildClipPitchAnalysis(*modStore, 7);
+        if (!modAnalysis || modAnalysis.data->analysis.notes.size() != 1)
+            throw std::runtime_error("analyze single note for modulated comparison");
+        audio::PitchEditState modState;
+        const std::array modCommands{audio::PitchEditCommand{0, audio::PitchSetShift{100}}};
+        if (audio::applyPitchEdits(modAnalysis.data->analysis, modState, modCommands) != audio::PitchEditError::None)
+            throw std::runtime_error("prepare pitch edit for modulated comparison");
+        const auto modEdit = clip_edit::prepareClipPitchEdits(*modAnalysis.data, modState);
+        if (!modEdit.request || !OpJournal(*modStore).commit(*modEdit.request).ok)
+            throw std::runtime_error("commit pitch edit for modulated comparison");
+        const auto modMarkers = audio::writeWarpMap(
+            std::vector<WarpMarker>{{0, 0}, {sourceFrames, textproj::kPPQ}}, sourceFrames);
+        if (!modMarkers) throw std::runtime_error("build modulated Warp map");
+        {
+            SQLite::Statement place(modDb,
+                "UPDATE clips SET time_base=0,pos_ticks=?,length_ticks=?,pos_ns=NULL,length_ns=NULL WHERE id=7");
+            place.bind(1, static_cast<std::int64_t>(8 * textproj::kPPQ));
+            place.bind(2, static_cast<std::int64_t>(textproj::kPPQ));
+            place.exec();
+        }
+        {
+            SQLite::Statement warpRow(modDb,
+                "UPDATE audio_clips SET warp_enabled=1,warp_mode='complex',warp_markers=? WHERE clip_id=7");
+            warpRow.bind(1, modMarkers.bytes.data(), static_cast<int>(modMarkers.bytes.size()));
+            warpRow.exec();
+        }
+        clip_mod::Envelope transpose;
+        transpose.end = transpose.length = textproj::kPPQ;
+        transpose.points = {{0, 12, 0, 1, 0, 0, 1}, {textproj::kPPQ, 12, 0, 1, 0, 0, 2}};
+        OpRequest modRequest;
+        modRequest.opType = "audioClip.setEnvelope";
+        modRequest.payload = clip_mod::edit(7, clip_mod::Transpose, transpose);
+        if (!OpJournal(*modStore).commit(modRequest).ok)
+            throw std::runtime_error("commit transpose modulation for comparison");
+
+        const auto renderDelayed = [](engine::Session& target, std::int64_t start) {
+            target.transport().locate(start);
+            target.transport().play();
+            const auto* graph = target.graph().currentGraph();
+            const auto delay = graph ? std::max<std::int64_t>(0, graph->latencySamples()) : std::int64_t{0};
+            const auto want = static_cast<std::size_t>(14 * blockFrames);
+            const auto preroll = static_cast<std::size_t>(delay);
+            std::vector<float> raw;
+            raw.reserve(want + preroll + static_cast<std::size_t>(blockFrames));
+            while (raw.size() < want + preroll) {
+                const auto left = renderBlock(target);
+                raw.insert(raw.end(), left.begin(), left.end());
+            }
+            return std::vector<float>(raw.begin() + static_cast<std::ptrdiff_t>(preroll),
+                                      raw.begin() + static_cast<std::ptrdiff_t>(preroll + want));
+        };
+        const auto startFrame = 8 * static_cast<std::int64_t>(sourceFrames);
+        for (const int reversed : {0, 1}) {
+            modDb.exec("UPDATE audio_clips SET reverse=" + std::to_string(reversed) + " WHERE clip_id=7");
+            engine::Session modulated;
+            load(modulated, *modStore);
+            if (!modulated.clips()->waitForWarp()) throw std::runtime_error("prepare modulated pitch clip");
+            std::string modCompareError;
+            if (!modulated.clips()->preparePitchComparison(7, audio::PitchCompareSide::Original, modCompareError))
+                throw std::runtime_error(modCompareError);
+            const auto dry = renderDelayed(modulated, startFrame);
+            check(modulated.clips()->selectPitchComparison(7, audio::PitchCompareSide::Corrected),
+                  "select corrected side on a pitch-modulated warped clip");
+            const auto wet = renderDelayed(modulated, startFrame);
+            // Check the opening for sound, then measure the steady part away from the
+            // stretcher's edge and the crossfade when switching comparison sides.
+            const auto audible = [](const std::vector<float> &pcm) {
+                return std::any_of(pcm.begin(), pcm.begin() + 8 * blockFrames,
+                                   [](float value) { return std::abs(value) > 0.05f; });
+            };
+            const auto dryHz = frequency(std::span<const float>(dry).subspan(6 * blockFrames));
+            const auto wetHz = frequency(std::span<const float>(wet).subspan(6 * blockFrames));
+            std::printf("Pitch comparison reverse %d, opening %.3f / %.3f Hz, steady %.3f / %.3f Hz\n",
+                        reversed, frequency(std::span<const float>(dry).first(8 * blockFrames)),
+                        frequency(std::span<const float>(wet).first(8 * blockFrames)), dryHz, wetHz);
+            const auto wetCents = dryHz > 0 && wetHz > 0 ? 1200.0 * std::log2(wetHz / dryHz) : 0.0;
+            check(audible(dry) && audible(wet) && std::abs(dryHz - 220.0) < 2.0 && std::abs(wetCents - 100.0) < 5.0,
+                  reversed ? "reversed pitch-modulated warped clip stays audible during A/B comparison"
+                           : "later pitch-modulated warped clip stays audible during A/B comparison");
+        }
+    }
 }
 } // namespace
 

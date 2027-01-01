@@ -22,6 +22,7 @@
 #include "adi/store.hpp"
 #include "adi/store_rows.hpp"
 #include "adi/clip_commands.hpp"
+#include "adi/material_commands.hpp"
 #include "adi/digest.hpp"
 #include "adi/history.hpp"
 #include "adi/media/blake3.hpp"
@@ -220,6 +221,64 @@ void audioClipModulation() {
     const auto raw=render(nullptr,nullptr,0,0,true,false);
     check(render("gain","ratio",0,0,true,false)==raw && render("transpose","semitones",12,12,true,false)==raw,
           "SC-217: Warp off bypasses saved Gain and Transposition");
+    {
+        const auto preparedFormantRatio = [](double formantsPercent) {
+            Fixture f;
+            constexpr std::uint32_t vowelFrames = 24000;
+            std::vector<float> vowel(static_cast<std::size_t>(vowelFrames) * 2);
+            for (std::uint32_t frame = 0; frame < vowelFrames; ++frame) {
+                double sample = 0;
+                for (int harmonic = 1; harmonic <= 30; ++harmonic) {
+                    const double hz = harmonic * 100.0;
+                    const double band = (hz - 1000.0) / 320.0;
+                    sample += 0.07 * std::exp(-band * band) *
+                        std::sin(2 * std::numbers::pi * hz * frame / 48000.0);
+                }
+                vowel[static_cast<std::size_t>(frame) * 2] = static_cast<float>(sample);
+                vowel[static_cast<std::size_t>(frame) * 2 + 1] = static_cast<float>(sample);
+            }
+            {
+                audio::WavWriter writer(f.temporary.path() / "source.wav", 48000, 2, audio::WavFormat::Float32);
+                writer.write(vowel.data(), vowelFrames);
+                writer.close();
+            }
+            auto& db = f.store->db();
+            test::applyClipModulation(db);
+            const auto map = audio::writeWarpMap(std::vector<WarpMarker>{{0, 0}, {vowelFrames, q}}, vowelFrames);
+            SQLite::Statement clip(db, "UPDATE audio_clips SET src_len_frames=?,warp_mode='complexPro',reverse=1,warp_markers=? WHERE clip_id=7");
+            clip.bind(1, static_cast<std::int64_t>(vowelFrames));
+            clip.bind(2, map.bytes.data(), static_cast<int>(map.bytes.size()));
+            clip.exec();
+            db.exec("UPDATE clip_playback_details SET source_end_ns=500000000,loop_end_ns=500000000 WHERE clip_id=7");
+            SQLite::Statement settings(db, "INSERT INTO clip_warp_settings(clip_id,formants) VALUES(7,?)");
+            settings.bind(1, formantsPercent);
+            settings.exec();
+            const std::array<AutomationPoint, 2> pts{{{0, 12.0, 0.f, 0, 0, 0, 1}, {q, 12.0, 0.f, 0, 0, 0, 2}}};
+            const auto blob = writeStream<AutomationPoint>(FourCC::Automation, pts);
+            SQLite::Statement mod(db, "INSERT INTO clip_modulation(id,clip_id,lane,domain,data,linked,loop_enabled,end_ticks,loop_len_ticks) "
+                                      "VALUES(1,7,'transpose','semitones',?,1,0,5765760,5765760)");
+            mod.bind(1, blob.data(), static_cast<int>(blob.size()));
+            mod.exec();
+            f.load(Precision::Float64);
+            const auto pcm = f.render(vowelFrames, Precision::Float64);
+            const auto bandPower = [&](double low) {
+                double total = 0;
+                for (int harmonic = 0; harmonic < 3; ++harmonic) {
+                    const double step = 2 * std::numbers::pi * (low + harmonic * 200.0) / 48000.0;
+                    double re = 0, im = 0;
+                    for (std::size_t i = 4000; i + 4000 < vowelFrames; ++i) {
+                        re += pcm[i * 2] * std::cos(step * static_cast<double>(i));
+                        im += pcm[i * 2] * std::sin(step * static_cast<double>(i));
+                    }
+                    total += re * re + im * im;
+                }
+                return total;
+            };
+            return bandPower(800.0) / bandPower(1800.0);
+        };
+        check(preparedFormantRatio(100.0) > preparedFormantRatio(0.0) * 5.0,
+              "SC-217: prepared Complex Pro post-stretcher honors clip Formants during Transpose modulation");
+    }
 }
 void beatsPreserveBarFadeRender() {
     Fixture f;
@@ -248,6 +307,128 @@ void beatsPreserveBarFadeRender() {
     const auto three = render(3);
     check(!three.empty() && three != render(4) && inherited == three,
           "SC-211: writing fades uses the song's 3/4 bar when the clip has no meter");
+}
+void renderClipFadesKeepsModulationAndGroove() {
+    {
+        Fixture f;
+        auto& db = f.store->db();
+        test::applyClipModulation(db);
+        db.exec("UPDATE audio_clips SET warp_mode='beats'");
+        const auto src = f.temporary.path() / "source.wav";
+        auto model = rows::readModel(*f.store);
+        model.media.front().channels = 2;
+        model.media.front().hashBlake3 = media::blake3File(src).hex;
+        const auto render = [&](const char* name) {
+            const auto out = f.temporary.path() / name;
+            renderClipFadesIntoAudio(*f.store, model, model.clips.front(), model.audioClips.front(), src, out, 48000);
+            audio::WavReader reader(out);
+            const auto frames = static_cast<std::uint32_t>(reader.frames());
+            std::vector<float> pcm(static_cast<std::size_t>(frames) * 2);
+            if (reader.read(pcm.data(), frames) != frames) throw std::runtime_error("read modulated fade render");
+            return pcm;
+        };
+        const auto plain = render("fade-plain.wav");
+        clip_mod::Envelope gain;
+        gain.end = gain.length = q;
+        gain.points = {{0, 0.5, 0, 1, 0, 0, 1}, {q, 0.5, 0, 1, 0, 0, 2}};
+        OpRequest edit;
+        edit.opType = "audioClip.setEnvelope";
+        edit.payload = clip_mod::edit(7, clip_mod::Gain, gain);
+        if (!OpJournal(*f.store).commit(edit).ok) throw std::runtime_error("commit clip gain modulation");
+        const auto modulated = render("fade-modulated.wav");
+        double maxError = 0.0;
+        for (std::size_t i = 0; i < plain.size() && i < modulated.size(); ++i)
+            maxError = std::max(maxError, std::abs(static_cast<double>(modulated[i]) - static_cast<double>(plain[i]) * 0.5));
+        check(!plain.empty() && modulated.size() == plain.size() && modulated != plain && maxError < 1e-5,
+              "writing fades into audio preserves clip modulation envelopes");
+    }
+    {
+        Fixture f;
+        auto& db = f.store->db();
+        test::applyGrooves(db);
+        db.exec("UPDATE audio_clips SET warp_mode='re-pitch';"
+                "UPDATE clips SET loop_enabled=1,loop_start_ticks=0,loop_len_ticks=5765760,length_ticks=11531520");
+        OpRequest add;
+        add.opType = "groove.set";
+        add.payload = groove::edit(1, groove::swings().at(-5));
+        if (!OpJournal(*f.store).commit(add).ok) throw std::runtime_error("add audio groove for fade render");
+        db.exec("INSERT INTO clip_grooves VALUES(7,1);"
+                "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,value_domain,unit,min_value,max_value) "
+                "VALUES(1,'track',9,'grooveAmount','real','%',0,130)");
+        const std::array<AutomationPoint, 2> amounts{{{q / 4, 100., 0, 1, 0, 0, 1}, {3 * q / 4, 0., 0, 1, 0, 0, 2}}};
+        const auto lane = writeStream<AutomationPoint>(FourCC::Automation, amounts, 1, StreamFlags::SortedByTime);
+        if (!f.store->putAutomationData(1, std::nullopt, lane)) throw std::runtime_error("store groove amount lane");
+        const auto src = f.temporary.path() / "source.wav";
+        auto model = rows::readModel(*f.store);
+        model.media.front().channels = 2;
+        model.media.front().hashBlake3 = media::blake3File(src).hex;
+        const auto render = [&](const char* name) {
+            const auto out = f.temporary.path() / name;
+            renderClipFadesIntoAudio(*f.store, model, model.clips.front(), model.audioClips.front(), src, out, 48000);
+            audio::WavReader reader(out);
+            const auto frames = static_cast<std::uint32_t>(reader.frames());
+            std::vector<float> pcm(static_cast<std::size_t>(frames) * 2);
+            if (reader.read(pcm.data(), frames) != frames) throw std::runtime_error("read grooved fade render");
+            return pcm;
+        };
+        const auto grooved = render("fade-grooved.wav");
+        f.load(Precision::Float32);
+        const auto live = f.render(48000, Precision::Float32);
+        db.exec("DELETE FROM clip_grooves");
+        const auto straight = render("fade-straight.wav");
+        double maxError = 0.0;
+        for (std::size_t i = 0; i < grooved.size() && i < live.size(); ++i)
+            maxError = std::max(maxError, std::abs(static_cast<double>(grooved[i]) - live[i]));
+        check(grooved.size() == live.size() && grooved != straight && maxError < 1e-5,
+              "writing fades into audio preserves assigned grooves and Main groove automation");
+    }
+    {
+        Fixture f;
+        auto& db = f.store->db();
+        test::applyClipModulation(db);
+        test::applyGrooves(db);
+        const auto src = f.temporary.path() / "source.wav";
+        const auto digest = media::blake3File(src);
+        {
+            SQLite::Statement mediaUpdate(db,
+                "UPDATE media_files SET hash_blake3=?,orig_name='source.wav',sample_rate=48000,channels=2,frames=12000 WHERE id=1");
+            mediaUpdate.bind(1, digest.hex);
+            mediaUpdate.exec();
+        }
+        db.exec("UPDATE audio_clips SET warp_mode='beats';"
+                "UPDATE clips SET fade_in_ticks=1441440 WHERE id=7");
+        OpRequest addGroove;
+        addGroove.opType = "groove.set";
+        addGroove.payload = groove::edit(1, groove::swings().at(-5));
+        if (!OpJournal(*f.store).commit(addGroove).ok) throw std::runtime_error("add groove for flatten cleanup");
+        db.exec("INSERT INTO clip_grooves VALUES(7,1)");
+        clip_mod::Envelope gain;
+        gain.end = gain.length = q;
+        gain.points = {{0, 0.5, 0, 1, 0, 0, 1}, {q, 0.5, 0, 1, 0, 0, 2}};
+        OpRequest addMod;
+        addMod.opType = "audioClip.setEnvelope";
+        addMod.payload = clip_mod::edit(7, clip_mod::Gain, gain);
+        if (!OpJournal(*f.store).commit(addMod).ok) throw std::runtime_error("add clip modulation for flatten cleanup");
+        clip_edit::WriteFadesOptions flatten;
+        flatten.clipId = 7;
+        flatten.mediaId = 2;
+        flatten.importedUtc = 1'700'000'000'000'000;
+        flatten.flattenAtSampleRate = 48000;
+        auto prepared = clip_edit::prepareWriteFadesIntoAudio(*f.store, flatten);
+        check(prepared.edit.ok, ("prepare flattened fades: " + prepared.edit.error).c_str());
+        if (prepared.edit.ok) {
+            const auto committed = clip_edit::commitMaterial(*f.store, prepared);
+            check(committed.ok, ("commit flattened fades: " + committed.error).c_str());
+            check(db.execAndGet("SELECT count(*) FROM clip_modulation WHERE clip_id=7").getInt() == 0 &&
+                      db.execAndGet("SELECT count(*) FROM clip_grooves WHERE clip_id=7").getInt() == 0,
+                  "flattening fades clears baked clip modulation and groove rows");
+            History history(*f.store);
+            check(history.undo().ok &&
+                      db.execAndGet("SELECT count(*) FROM clip_modulation WHERE clip_id=7").getInt() == 1 &&
+                      db.execAndGet("SELECT count(*) FROM clip_grooves WHERE clip_id=7").getInt() == 1,
+                  "undoing flattened fades restores clip modulation and groove rows");
+        }
+    }
 }
 // Step test c of 1.30 for the ear: settings made with the Clip View's op in
 // a new song play the same after the song is closed and opened again, and
@@ -308,6 +489,7 @@ void warpSettingsPlayAfterReopen() {
 }
 void clipWarpSettings() {
     beatsPreserveBarFadeRender();
+    renderClipFadesKeepsModulationAndGroove();
     warpSettingsPlayAfterReopen();
     const auto hear=[](const char* mode, const char* fields, int pitch=7) {
         Fixture f;
@@ -1058,6 +1240,36 @@ void warpedEditsKeepHeardFades() {
         check(history.undo().ok && digestProject(*f.store).text==beforeHandle,"handle undo restores all retained domains and future bytes exactly");
     }
 }
+void preparedLapRetainedFades() {
+    Fixture f;
+    auto& db = f.store->db();
+    test::applyGrooves(db);
+    db.exec("UPDATE clips SET loop_enabled=1,loop_start_ticks=0,loop_len_ticks=5765760,"
+            "length_ticks=11531520,fade_in_ticks=8648640,fade_out_ticks=8648640,fade_in_curve=2,fade_out_curve=4;"
+            "UPDATE audio_clips SET warp_mode='complex',reverse=1 WHERE clip_id=7");
+    OpRequest add;
+    add.opType = "groove.set";
+    add.payload = groove::edit(1, groove::swings().at(-5));
+    if (!OpJournal(*f.store).commit(add).ok) throw std::runtime_error("add prepared-lap groove");
+    db.exec("INSERT INTO clip_grooves VALUES(7,1);"
+            "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,value_domain,unit,min_value,max_value) "
+            "VALUES(1,'track',9,'grooveAmount','real','%',0,130)");
+    const std::array<AutomationPoint, 2> amounts{{{7 * q / 8, 100., 0, 1, 0, 0, 1}, {9 * q / 8, 0., 0, 1, 0, 0, 2}}};
+    const auto lane = writeStream<AutomationPoint>(FourCC::Automation, amounts, 1, StreamFlags::SortedByTime);
+    if (!f.store->putAutomationData(1, std::nullopt, lane)) throw std::runtime_error("store prepared-lap groove lane");
+    f.load(Precision::Float64);
+    const auto original = f.render(48000, Precision::Float64);
+    if (!applyEdit(f, clip_edit::prepareSplit(*f.store, 7, 17, {0, q / 2}, 48000),
+                   "split a grooved reversed loop inside overlapping fades"))
+        return;
+    check(f.session.refresh(*f.store), "refresh after grooved prepared-lap split");
+    f.session.transport().locate(0);
+    const auto afterSplit = f.render(48000, Precision::Float64);
+    const bool audibleRightHalf = std::any_of(afterSplit.begin() + 24000, afterSplit.begin() + 26000,
+                                              [](double sample) { return std::abs(sample) > 0.01; });
+    check(f.session.problems().empty() && audibleRightHalf && afterSplit == original,
+          "splitting a grooved prepared-lap clip keeps its retained fade clock offset");
+}
 void warpFadeProjectionAndSharing() {
     Fixture f;auto& db=f.store->db();
     db.exec("INSERT INTO clip_warp_fade_domains VALUES(7,0,100,200,300)");
@@ -1096,6 +1308,118 @@ void warpFadesAcrossTempoAndLinearSplit() {
               "range deletion captures both edge domains and undoes without losing the original fade");
     }
 }
+void beatsTransposeModulationAcrossTempo() {
+    constexpr std::uint32_t rate = 48000;
+    constexpr std::uint32_t sourceFrames = 48000;
+    std::vector<float> rampPcm(sourceFrames);
+    for (std::uint32_t i = 0; i < sourceFrames; ++i)
+        rampPcm[i] = static_cast<float>(i + 1) / static_cast<float>(sourceFrames);
+
+    for (const bool ramp : {false, true}) {
+        const std::vector<rows::TempoEvent> events = ramp
+            ? std::vector<rows::TempoEvent>{{0, 60.0, 1}, {q, 240.0, 0}}
+            : std::vector<rows::TempoEvent>{{0, 90.0, 0}, {q / 2, 200.0, 0}};
+        const WarpArrangementClock tempo(events, static_cast<double>(rate));
+        clip_mod::Lanes lanes{};
+        lanes[clip_mod::Transpose].end = q;
+        lanes[clip_mod::Transpose].points = {{0, 12.0, 0.f, 0, 0, 0, 1}, {q / 2, -12.0, 0.f, 0, 0, 0, 2}};
+        const ClipModulation modulation(tempo, lanes, 0.0, 0.0, 0.0, 0.0, 0.0);
+        audio::WarpRenderPlan plan;
+        plan.mode = audio::WarpMode::Beats;
+        plan.sourceFrames = sourceFrames;
+        plan.outputRate = rate;
+        plan.transientLoop = audio::TransientLoop::Off;
+        plan.transients = {0};
+        WarpClipPlayer player(tempo, plan, {{0, 0}, {static_cast<std::int64_t>(sourceFrames), q}},
+                              rate, 1, 0.0, static_cast<double>(q), 0.0, 0.0, false, &modulation);
+        check(player.ready(), "Beats player with explicit origin prepares synchronously");
+        const auto mid = static_cast<std::int64_t>(std::llround(tempo.frameAtTick(static_cast<double>(q / 2))));
+        std::vector<audio::WarpSourceRange> ranges;
+        player.sourceRanges(mid, mid + 511, [&](audio::WarpSourceRange range) {
+            if (range.first < range.last) ranges.push_back(range);
+        });
+        check(!ranges.empty(),
+              ramp ? "Beats sourceRanges stays non-empty across a tempo ramp and downward Transpose step"
+                   : "Beats sourceRanges stays non-empty across a tempo step and downward Transpose step");
+        struct Reader {
+            const std::vector<float>& pcm;
+            const std::vector<audio::WarpSourceRange>& allowed;
+            bool missed = false;
+            static float sample(void* context, std::int64_t frame, std::uint16_t) noexcept {
+                auto& self = *static_cast<Reader*>(context);
+                const bool covered = std::any_of(self.allowed.begin(), self.allowed.end(),
+                    [frame](audio::WarpSourceRange r) { return frame >= r.first && frame < r.last; });
+                if (!covered) self.missed = true;
+                return frame >= 0 && static_cast<std::size_t>(frame) < self.pcm.size()
+                    ? self.pcm[static_cast<std::size_t>(frame)] : 0.0f;
+            }
+        } reader{rampPcm, ranges, false};
+        float firstSample = 0.0f, previous = -1.0f, lastSample = 0.0f;
+        bool monotone = true;
+        for (auto frame = mid; frame <= mid + 511; ++frame) {
+            std::array<float, 1> out{};
+            check(player.renderFrame(frame, {&reader, Reader::sample}, out),
+                  "Beats renderFrame succeeds across tempo change with Transpose modulation");
+            if (frame == mid) firstSample = out[0];
+            else if (out[0] < previous) monotone = false;
+            previous = lastSample = out[0];
+        }
+        check(monotone && lastSample > firstSample && !reader.missed,
+              ramp ? "Beats with Transpose modulation advances forward and stays inside planned pages on a tempo ramp"
+                   : "Beats with Transpose modulation advances forward and stays inside planned pages on a tempo step");
+    }
+
+    test::TempDirectory temporary{"warp_playback", "beats_mod_tempo"};
+    StoreError error{};
+    auto store = Store::createEmpty(temporary.path() / "song.adi", error);
+    if (!store) throw std::runtime_error(toString(error));
+    std::vector<float> stereo(static_cast<std::size_t>(sourceFrames) * 2);
+    for (std::uint32_t i = 0; i < sourceFrames; ++i)
+        stereo[static_cast<std::size_t>(i) * 2] = stereo[static_cast<std::size_t>(i) * 2 + 1] = rampPcm[i];
+    {
+        audio::WavWriter writer(temporary.path() / "ramp.wav", rate, 2, audio::WavFormat::Float32);
+        writer.write(stereo.data(), sourceFrames);
+        writer.close();
+    }
+    auto& db = store->db();
+    test::applyClipModulation(db);
+    db.exec("DELETE FROM tempo_map;"
+            "INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,90,0),(2882880,200,0);"
+            "INSERT INTO tracks(id,kind,name) VALUES(1,'audio','Beats'),(9,'master','Main');"
+            "INSERT INTO media_files(id,hash_blake3,rel_path,format) VALUES(1,'beats-mod-tempo','ramp.wav','wav');"
+            "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(7,1,'audio',0,5765760);");
+    const auto markers = audio::writeWarpMap(std::vector<WarpMarker>{{0, 0}, {static_cast<std::int64_t>(sourceFrames), q}}, sourceFrames);
+    {
+        SQLite::Statement clipRow(db, "INSERT INTO audio_clips(clip_id,media_id,src_len_frames,warp_enabled,warp_mode,warp_markers) "
+                                      "VALUES(7,1,?,1,'beats',?)");
+        clipRow.bind(1, static_cast<std::int64_t>(sourceFrames));
+        clipRow.bind(2, markers.bytes.data(), static_cast<int>(markers.bytes.size()));
+        clipRow.exec();
+    }
+    db.exec("INSERT INTO clip_warp_settings(clip_id,preserve,loop_mode,transient_envelope) VALUES(7,1,0,100)");
+    const std::array<AutomationPoint, 2> points{{{0, 12.0, 0.f, 0, 0, 0, 1}, {q / 2, -12.0, 0.f, 0, 0, 0, 2}}};
+    const auto blob = writeStream<AutomationPoint>(FourCC::Automation, points);
+    {
+        SQLite::Statement modRow(db, "INSERT INTO clip_modulation(id,clip_id,lane,domain,data,linked,loop_enabled,end_ticks,loop_len_ticks) "
+                                     "VALUES(1,7,'transpose','semitones',?,1,0,5765760,5765760)");
+        modRow.bind(1, blob.data(), static_cast<int>(blob.size()));
+        modRow.exec();
+    }
+    Session session;
+    SessionSpec spec{2, static_cast<double>(rate), 1024};
+    spec.precision = Precision::Float32;
+    spec.synchronousClipReads = true;
+    session.graph().setFadeFrames(0);
+    if (!session.load(*store, {}, spec)) throw std::runtime_error(session.error());
+    session.transport().locate(0);
+    session.transport().play();
+    const auto rendered = Fixture::renderSession(session, 18432, Precision::Float32);
+    double postStepPeak = 0.0;
+    for (std::size_t frame = 16384; frame < 17408; ++frame)
+        postStepPeak = std::max(postStepPeak, std::abs(rendered[frame * 2]));
+    check(session.clips()->underrunSamples() == 0 && session.clips()->readErrors() == 0 && postStepPeak > 0.2,
+          "synchronous Beats export plays audibly without underruns across a tempo step and Transpose modulation");
+}
 }
 int main(int argc,char** argv) {
     try {
@@ -1120,6 +1444,7 @@ int main(int argc,char** argv) {
             groups.run("modes", "sharedBeatsOnsets", sharedBeatsOnsets);
             groups.run("modes", "sourceRatesAndTempoBoundary", sourceRatesAndTempoBoundary);
             groups.run("modes", "rampProjection", rampProjection);
+            groups.run("modes", "beatsTransposeModulationAcrossTempo", beatsTransposeModulationAcrossTempo);
             groups.run("clips", "modelAndRefusals", modelAndRefusals);
             groups.run("clips", "workerFailure", workerFailure);
             groups.run("clips", "replacementSourceInvalidatesWarp", replacementSourceInvalidatesWarp);
@@ -1129,6 +1454,7 @@ int main(int argc,char** argv) {
             groups.run("edits", "trimAtWarpMarker", trimAtWarpMarker);
             groups.run("edits", "extendWarpWithStalePhysicalPin", extendWarpWithStalePhysicalPin);
             groups.run("edits", "warpedEditsKeepHeardFades", warpedEditsKeepHeardFades);
+            groups.run("edits", "preparedLapRetainedFades", preparedLapRetainedFades);
             groups.run("edits", "warpFadeProjectionAndSharing", warpFadeProjectionAndSharing);
             groups.run("edits", "warpFadesAcrossTempoAndLinearSplit", warpFadesAcrossTempoAndLinearSplit);
             if (!groups.complete()) return 2;

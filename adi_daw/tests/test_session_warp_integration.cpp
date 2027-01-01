@@ -251,6 +251,55 @@ void beatsPreserveBarPaged() {
             "SC-211: a paged Beats slot inherits the song's 3/4 bar");
 }
 
+void beatsPreserveBarResidentAndInvalidation() {
+    const auto render = [](int local) {
+        test::TempDirectory temporary{"session_warp_integration","preserve_bar_ram"};
+        auto store = sceneProject(temporary.path());
+        addClip(*store,temporary.path(),101,10,4,false,3000);
+        auto& db = store->db();
+        db.exec("UPDATE audio_clips SET warp_mode='beats';"
+                "INSERT INTO clip_warp_settings(clip_id,preserve,loop_mode,transient_envelope) VALUES(101,1,0,10);"
+                "INSERT INTO time_signature_map(pos_ticks,numerator,denominator) VALUES(0,3,4)");
+        if (local) db.exec("INSERT INTO clip_properties(clip_id,signature_numerator,signature_denominator) VALUES(101,"+
+                           std::to_string(local)+",4)");
+        Session session;
+        session.graph().setFadeFrames(0);
+        if (!session.load(*store,{},{2,rate,blockFrames})) throw std::runtime_error(session.error());
+        require(session.problems().empty(),"prepare the resident Beats slot");
+        std::vector<float> pcm(80000);
+        Playback playback{session,pcm};
+        scene(*store,session,10);
+        playback.through(80000);
+        return pcm[75000];
+    };
+    const auto inherited = render(0);
+    const auto three = render(3);
+    const auto four = render(4);
+    require(three > four && inherited == three,
+            "SC-211: a resident Beats slot inherits the song's 3/4 bar");
+
+    test::TempDirectory temporary{"session_warp_integration","preserve_bar_invalidate"};
+    auto store = sceneProject(temporary.path());
+    addClip(*store,temporary.path(),101,10,4,false,3000);
+    auto& db = store->db();
+    db.exec("UPDATE audio_clips SET warp_mode='beats';"
+            "INSERT INTO clip_warp_settings(clip_id,preserve,loop_mode,transient_envelope) VALUES(101,1,0,10);"
+            "INSERT INTO time_signature_map(pos_ticks,numerator,denominator) VALUES(0,3,4)");
+    const auto threeFour = readClipProject(*store, rows::readModel(*store), true);
+    db.exec("INSERT INTO time_signature_map(pos_ticks,numerator,denominator) VALUES(23063040,5,4)");
+    const auto laterChange = readClipProject(*store, rows::readModel(*store), true);
+    require(sameLaunchSource(*threeFour, *laterChange) &&
+            sameStoredLaunchSources(*threeFour, *laterChange) &&
+            sameStoredWarpSource(*threeFour, *laterChange, 101),
+            "a later Arrangement meter change preserves Session Beats bar sources");
+    db.exec("UPDATE time_signature_map SET numerator=4 WHERE pos_ticks=0");
+    const auto fourFour = readClipProject(*store, rows::readModel(*store), true);
+    require(!sameLaunchSource(*threeFour, *fourFour) &&
+            !sameStoredLaunchSources(*threeFour, *fourFour) &&
+            !sameStoredWarpSource(*threeFour, *fourFour, 101),
+            "changing the song's initial meter invalidates inherited Session Beats Preserve=1 Bar sources");
+}
+
 std::vector<float> exercise(bool paged = false, double storedTranspose = 0) {
     test::TempDirectory temporary{"session_warp_integration", "project"};
     auto store = sceneProject(temporary.path());
@@ -3070,6 +3119,37 @@ void streamingLaunchClipPathSafety() {
     }
 }
 
+void pagedLaunchSlotsVerifyNetworkMedia(bool nativeWarp) {
+    struct NetworkFolderScope {
+        NetworkFolderScope() { ClipPlayback::treatFolderAsNetworkForTest = true; }
+        ~NetworkFolderScope() { ClipPlayback::treatFolderAsNetworkForTest = false; }
+    } networkScope;
+    if (!nativeWarp) {
+        test::TempDirectory temporary{"session_warp_integration", "network_paged"};
+        auto store = sceneProject(temporary.path());
+        store->db().exec("INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120)");
+        addClip(*store, temporary.path(), 101, 10, 2, false);
+        store->db().exec("UPDATE clip_launch SET ram_mode=0 WHERE clip_id=101;"
+                         "UPDATE audio_clips SET warp_mode='beats' WHERE clip_id=101;"
+                         "UPDATE media_files SET hash_blake3='0000000000000000000000000000000000000000000000000000000000000000' WHERE id=101");
+        Session s;
+        require(s.load(*store, {}, {2, rate, blockFrames}) && !s.problems().empty(),
+                "RAM-Off prepared Session slot verifies BLAKE3 on network project folders");
+    } else {
+        test::TempDirectory temporary{"session_warp_integration", "network_warp_paged"};
+        auto store = sceneProject(temporary.path());
+        SQLite::Statement tempo(store->db(), "INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,120,1),(?,140,0)");
+        tempo.bind(1, 4 * quarter);
+        tempo.exec();
+        addClip(*store, temporary.path(), 102, 10, 2, false);
+        store->db().exec("UPDATE clip_launch SET ram_mode=0 WHERE clip_id=102;"
+                         "UPDATE media_files SET hash_blake3='0000000000000000000000000000000000000000000000000000000000000000' WHERE id=102");
+        Session s;
+        require(s.load(*store, {}, {2, rate, blockFrames}) && !s.problems().empty(),
+                "RAM-Off native-Warp Session slot verifies BLAKE3 on network project folders");
+    }
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -3080,6 +3160,11 @@ int main(int argc, char** argv) {
         }
         if (argc > 1 && std::string_view(argv[1]) == "path-safety") {
             streamingLaunchClipPathSafety();
+            return 0;
+        }
+        if (argc > 1 && (std::string_view(argv[1]) == "network-paged" ||
+                         std::string_view(argv[1]) == "network-warp")) {
+            pagedLaunchSlotsVerifyNetworkMedia(std::string_view(argv[1]) == "network-warp");
             return 0;
         }
         if (argc > 1 && std::string_view(argv[1]) == "groove-complex") { sessionGroove(true,false,true); return 0; }
@@ -3099,10 +3184,13 @@ int main(int argc, char** argv) {
         }
         if (groups.begin("launch", "preserve-bar")) {
             beatsPreserveBarPaged();
+            beatsPreserveBarResidentAndInvalidation();
             if (argc > 1 && std::string_view(argv[1]) == "preserve-bar") return 0;
         }
         if (groups.begin("launch", "paths-and-volume")) {
             streamingLaunchClipPathSafety();
+            pagedLaunchSlotsVerifyNetworkMedia(false);
+            pagedLaunchSlotsVerifyNetworkMedia(true);
             sessionClipVolumeEnvelope();
         }
         if (groups.begin("launch", "pitch")) {

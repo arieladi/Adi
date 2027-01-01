@@ -32547,6 +32547,40 @@ void trackRenderMenu(AppCommands &commands, const std::filesystem::path &dir) {
         return std::array{sample(headers, headers.getWidth() - 12, rowTop + 8),
                           sample(row, row.getWidth() - 2, 6), sample(strip, strip.getWidth() - 14, 8)};
     };
+    {
+        const auto clipWav = dir / "render-unfreeze-busy.wav";
+        {
+            std::vector<float> tone(24000, 0.25f);
+            audio::WavWriter writer(clipWav, 48000, 1, audio::WavFormat::Float32);
+            writer.write(tone.data(), static_cast<std::uint32_t>(tone.size()));
+            writer.close();
+        }
+        ui::AudioImport import;
+        check(document->prepareImport(media::pathUtf8(clipWav), 1'700'000'000'000'000, import),
+              "Unfreeze menu busy check: prepare clip import");
+        auto drop5 = ui::dropAudio(*document->view().current(), 5, 0, "BusyBounce", import);
+        check(drop5.refusal.empty() && document->ops().submit(std::move(drop5.ops)).ok && document->synchronise(),
+              "Unfreeze menu busy check: place audio clip on track 5");
+        document->configureTrackRenderDispatch([](std::function<void()>) {});
+        check(document->bounceTrackToNewTrack(5) && document->trackRenderRunning(),
+              "Unfreeze menu busy check: start background track render");
+        store.db().exec("UPDATE tracks SET frozen=1 WHERE id=4");
+        document->view().refresh(store);
+        root.frame();
+        check(document->trackRenderRunning() && enabled(menuFor(4), "Unfreeze Track") == false,
+              "Unfreeze Track is disabled in the track menu while a track render is running");
+        store.db().exec("UPDATE tracks SET frozen=0 WHERE id=4");
+        document->view().refresh(store);
+        std::int64_t now = 1;
+        document->cancelTrackRender();
+        (void)test::waitWhileAdvancing(
+            [&] { return document->trackRenderRunning(); }, [&] { document->tick(++now); },
+            std::chrono::seconds(30), std::chrono::seconds(300));
+        (void)document->takeTrackRenderStatus();
+        check(document->ops().undo().ok && document->synchronise(),
+              "Unfreeze menu busy check: undo temporary clip before continuing menu checks");
+        root.frame();
+    }
     const auto thawedMarks = frozenMarks();
     store.db().exec("UPDATE tracks SET frozen=1 WHERE id=4"); // Legacy frozen flag with no verified audio.
     document->view().refresh(store);

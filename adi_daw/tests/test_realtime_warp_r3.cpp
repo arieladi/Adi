@@ -2,6 +2,7 @@
 #include "adi/audio/io_audit.hpp"
 #include "adi/audio/realtime_warp_r3.hpp"
 #include "adi/audio/wav_file.hpp"
+#include "adi/engine/clip_modulation.hpp"
 #include "adi/engine/warp_arrangement_clock.hpp"
 #include "adi/engine/warp_r3_pages.hpp"
 #include "adi/store_rows.hpp"
@@ -15,6 +16,7 @@
 #include <iostream>
 #include <numbers>
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -61,6 +63,107 @@ double measurePitch(std::span<const float> pcm) {
         if (crossings++ == 0) first = last;
     }
     return crossings > 1 ? static_cast<double>(crossings - 1) * sampleRate / (last - first) : 0;
+}
+
+void testComplexProModulatedFormants() {
+    using namespace adi::audio;
+    constexpr std::size_t frames = sampleRate / 2;
+    std::vector<float> vowel(frames);
+    for (std::size_t frame = 0; frame < frames; ++frame) {
+        double sample = 0;
+        for (int harmonic = 1; harmonic <= 30; ++harmonic) {
+            const double hz = harmonic * 100.0;
+            const double band = (hz - 1000.0) / 320.0;
+            sample += 0.07 * std::exp(-band * band) *
+                std::sin(2 * std::numbers::pi * hz * static_cast<double>(frame) / sampleRate);
+        }
+        vowel[frame] = static_cast<float>(sample);
+    }
+    const auto bandRatio = [](std::span<const float> pcm) {
+        const auto power = [&](double low) {
+            double total = 0;
+            for (int harmonic = 0; harmonic < 3; ++harmonic) {
+                const double step = 2 * std::numbers::pi * (low + harmonic * 200.0) / sampleRate;
+                double re = 0, im = 0;
+                for (std::size_t i = 4000; i + 4000 < pcm.size(); ++i) {
+                    re += pcm[i] * std::cos(step * static_cast<double>(i));
+                    im += pcm[i] * std::sin(step * static_cast<double>(i));
+                }
+                total += re * re + im * im;
+            }
+            return total;
+        };
+        return power(800.0) / power(1800.0);
+    };
+    const auto runVoice = [&](double transposeSemis, double preservation, double modFactor, bool useMod) {
+        WarpRenderPlan plan;
+        plan.mode = WarpMode::ComplexPro;
+        plan.outputRate = sampleRate;
+        plan.transposeSemis = transposeSemis;
+        plan.formantPreservation = preservation;
+        RealtimeWarpR3 voice(plan, sampleRate, 1, 1.0);
+        struct State { const std::vector<float>& pcm; double factor; } state{vowel, modFactor};
+        R3WarpInput source{&state,
+            [](void* context, std::int64_t frame, std::span<float> out) {
+                const auto& s = *static_cast<const State*>(context);
+                out[0] = frame >= 0 && static_cast<std::size_t>(frame) < s.pcm.size()
+                    ? s.pcm[static_cast<std::size_t>(frame)] : 0.0f;
+                return true;
+            },
+            [](void*, std::int64_t) noexcept { return 1.0; }};
+        if (useMod) source.pitchFactor = [](void* context) noexcept {
+            return static_cast<const State*>(context)->factor;
+        };
+        std::vector<float> out(frames);
+        std::array<float, 1> sample{};
+        for (auto& value : out) {
+            check(voice.pull(sample, source), "Complex Pro formant voice delivers output");
+            value = sample[0];
+        }
+        return bandRatio(out);
+    };
+    const double preservedStatic = runVoice(12.0, 1.0, 1.0, false);
+    const double unpreservedFlatMod = runVoice(12.0, 0.0, 1.0, true);
+    check(preservedStatic > unpreservedFlatMod * 5.0,
+          "Complex Pro Formants 0% keeps shifted formants when a flat 0 st Transpose envelope is attached");
+    const double preservedDyn = runVoice(0.0, 1.0, 2.0, true);
+    const double unpreservedDyn = runVoice(0.0, 0.0, 2.0, true);
+    check(preservedDyn > unpreservedDyn * 5.0,
+          "Complex Pro Formants 0% shifts formants with a +12 st Transpose modulation envelope");
+    {
+        WarpRenderPlan plan;
+        plan.mode = WarpMode::ComplexPro;
+        plan.outputRate = sampleRate;
+        plan.formantPreservation = 0.0;
+        RealtimeWarpR3 voice(plan, sampleRate, 1, 1.0);
+        std::vector<float> sine(frames);
+        for (std::size_t i = 0; i < frames; ++i)
+            sine[i] = static_cast<float>(0.4 * std::sin(2 * std::numbers::pi * frequency * static_cast<double>(i) / sampleRate));
+        struct State { const std::vector<float>& pcm; double factor; } state{sine, 2.0};
+        R3WarpInput modulated{&state,
+            [](void* context, std::int64_t frame, std::span<float> out) {
+                const auto& s = *static_cast<const State*>(context);
+                out[0] = frame >= 0 && static_cast<std::size_t>(frame) < s.pcm.size()
+                    ? s.pcm[static_cast<std::size_t>(frame)] : 0.0f;
+                return true;
+            },
+            [](void*, std::int64_t) noexcept { return 1.0; },
+            [](void* context) noexcept { return static_cast<const State*>(context)->factor; }};
+        std::array<float, 1> sample{};
+        for (std::size_t i = 0; i < 4096; ++i)
+            check(voice.pull(sample, modulated), "modulated Complex Pro voice pulls before restart");
+        check(voice.restart(0, 1.0), "modulated Complex Pro voice restarts cleanly");
+        R3WarpInput unmodulated = modulated;
+        unmodulated.pitchFactor = nullptr;
+        std::vector<float> afterRestart(frames);
+        for (auto& value : afterRestart) {
+            check(voice.pull(sample, unmodulated), "restarted Complex Pro voice pulls unmodulated output");
+            value = sample[0];
+        }
+        const double hz = measurePitch(std::span<const float>(afterRestart).subspan(4000));
+        check(std::abs(1200.0 * std::log2(hz / frequency)) < 25.0,
+              "RealtimeWarpR3::restart restores initial pitch and formant scale after modulation");
+    }
 }
 
 void testVoice() {
@@ -112,6 +215,7 @@ void testVoice() {
           "R3 accepts mapping roundoff at the exact supported bounds");
     std::cout << "R3 latency " << voice.latencySamples() << " frames at " << sampleRate
               << " Hz, ramp pitch error " << cents << " cents, stereo peak error " << stereoError << '\n';
+    testComplexProModulatedFormants();
 }
 
 void testRepeatedRampPages() {
@@ -256,6 +360,44 @@ void testDynamicStereoPlacementEnd() {
               << ", terminal peak " << terminalPeak << " FS\n";
 }
 
+void testPreparedLoopTempoSlowdown() {
+    using namespace adi;
+    using namespace adi::engine;
+    constexpr std::uint32_t pageFrames = 8192;
+    constexpr std::int64_t beatTicks = textproj::kPPQ;
+    constexpr std::uint32_t sourceFrames = 2 * sampleRate;
+    const std::array<rows::TempoEvent, 2> events{{{0, 120, 0}, {4 * beatTicks, 60, 0}}};
+    const WarpArrangementClock tempo(events, sampleRate);
+    const auto end = static_cast<std::int64_t>(std::llround(tempo.frameAtTick(static_cast<double>(16 * beatTicks))));
+    audio::WarpRenderPlan plan;
+    plan.mode = audio::WarpMode::Complex;
+    plan.sourceFrames = sourceFrames;
+    plan.outputRate = sampleRate;
+    clip_mod::Lanes lanes{};
+    lanes[clip_mod::Transpose].end = 4 * beatTicks;
+    lanes[clip_mod::Transpose].points = {{0, 0.0, 0.f, 0, 0, 0, 1}, {4 * beatTicks, 0.0, 0.f, 0, 0, 0, 2}};
+    const ClipModulation modulation(tempo, lanes, 0.0, 0.0, 0.0, static_cast<double>(4 * beatTicks), 0.0);
+
+    std::vector<float> sine(sourceFrames);
+    for (std::size_t i = 0; i < sine.size(); ++i)
+        sine[i] = static_cast<float>(0.3 * std::sin(2 * std::numbers::pi * frequency *
+                                                   static_cast<double>(i) / sampleRate));
+    const WarpR3Source source{&sine, [](void* context, std::uint64_t first, float* target, std::uint32_t count) {
+        const auto& wave = *static_cast<const std::vector<float>*>(context);
+        check(first + count <= wave.size(), "prepared loop fixture stays inside source PCM");
+        std::copy_n(wave.data() + first, count, target);
+    }};
+    WarpR3Pages pages(plan, sampleRate, 1, {}, tempo, 0, static_cast<double>(4 * beatTicks), 0,
+                      static_cast<double>(4 * beatTicks), end, &modulation, WarpR3Pages::InputClock::Prepared);
+    std::array<float, pageFrames> tail{};
+    check(pages.render(500000, pageFrames, tail.data(), source),
+          "prepared looped R3 renders past lap-0-clocked duration after tempo slowdown");
+    float tailPeak = 0;
+    for (const float sample : tail) tailPeak = std::max(tailPeak, std::abs(sample));
+    check(tailPeak > 0.15f,
+          "prepared looped R3 keeps tail audible instead of clamping terminalInputFrame_ to lap-0 frames");
+}
+
 void testDynamicPageHistory() {
     using namespace adi;
     using namespace adi::engine;
@@ -307,6 +449,7 @@ void testDynamicPageHistory() {
               << " FS, rolling " << rollingBoundaryStep << " FS\n";
     check(exact && maximumBoundaryStep <= 0.025f,
           "a cold dynamic page reproduces rolling PCM and joins existing pages without a click");
+    testPreparedLoopTempoSlowdown();
 }
 
 void testSteadyPages() {
@@ -422,12 +565,78 @@ void testSteadyPages() {
     }
 }
 
+void testSteadyLoopNoDrift() {
+    using namespace adi;
+    using namespace adi::engine;
+    constexpr std::int64_t beatTicks = textproj::kPPQ;
+    {
+        constexpr std::uint32_t rate44k = 44100;
+        constexpr std::uint32_t sourceFrames = 22050;
+        constexpr std::int64_t loopTicks = beatTicks / 4;
+        const std::array<rows::TempoEvent, 1> events{{{0, 120.0, 0}}};
+        const WarpArrangementClock tempo(events, rate44k);
+        const std::array<WarpMarker, 2> markers{{{0, 0}, {static_cast<std::int64_t>(sourceFrames), beatTicks}}};
+        audio::WarpRenderPlan plan;
+        plan.mode = audio::WarpMode::Complex;
+        plan.outputRate = rate44k;
+        plan.sourceFrames = sourceFrames;
+        WarpR3Pages pages(plan, rate44k, 1, markers, tempo, 0, static_cast<double>(beatTicks), 0,
+                          static_cast<double>(loopTicks));
+        const auto lap256 = static_cast<std::int64_t>(std::llround(tempo.frameAtTick(static_cast<double>(256 * loopTicks))));
+        check(std::abs(pages.sourceFrameAt(lap256)) < 1.0,
+              "steady R3 1/16 loop at 120 BPM / 44.1 kHz has zero cumulative phase drift after 256 laps");
+        std::vector<float> pcm(sourceFrames, 0.0f);
+        constexpr int pulseHalf = 64;
+        constexpr int pulseCenter = 2756;
+        for (int offset = -pulseHalf; offset <= pulseHalf; ++offset)
+            pcm[static_cast<std::size_t>(pulseCenter + offset)] = static_cast<float>(
+                0.4 * (1.0 + std::cos(std::numbers::pi * offset / pulseHalf)));
+        const WarpR3Source source{&pcm, [](void* context, std::uint64_t first, float* out, std::uint32_t count) {
+            const auto& in = *static_cast<const std::vector<float>*>(context);
+            std::copy_n(in.data() + first, count, out);
+        }};
+        const auto expected = lap256 + pulseCenter;
+        constexpr std::int64_t lead = 1024;
+        std::array<float, 2048> window{};
+        check(pages.render(expected - lead, 2048, window.data(), source),
+              "render 256th steady R3 1/16 loop pulse at 44.1 kHz");
+        const auto peak = std::max_element(window.begin(), window.end());
+        const auto error = std::abs((peak - window.begin()) - lead);
+        check(*peak > 0.15f && error <= 24,
+              "steady R3 1/16 loop pulse stays on the musical grid after 16 bars without integer-modulo drift");
+    }
+    {
+        constexpr std::uint32_t sourceFrames = 24000;
+        const std::array<rows::TempoEvent, 1> events{{{0, 140.0, 0}}};
+        const WarpArrangementClock tempo(events, sampleRate);
+        const std::array<WarpMarker, 2> markers{{{0, 0}, {static_cast<std::int64_t>(sourceFrames), beatTicks}}};
+        audio::WarpRenderPlan plan;
+        plan.mode = audio::WarpMode::Complex;
+        plan.outputRate = sampleRate;
+        plan.sourceFrames = sourceFrames;
+        WarpR3Pages pages(plan, sampleRate, 1, markers, tempo, 0, static_cast<double>(beatTicks), 0,
+                          static_cast<double>(beatTicks));
+        const auto beat256 = static_cast<std::int64_t>(std::llround(tempo.frameAtTick(static_cast<double>(256 * beatTicks))));
+        check(std::abs(pages.sourceFrameAt(beat256)) < 1.0,
+              "steady R3 1-beat loop at 140 BPM / 48 kHz has zero cumulative drift after 64 bars");
+    }
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string_view(argv[1]) == "prepared-loop") {
+        testPreparedLoopTempoSlowdown();
+        return 0;
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "steady-loop") {
+        testSteadyLoopNoDrift();
+        return 0;
+    }
     testVoice();
     testRepeatedRampPages();
     testDynamicStereoPlacementEnd();
     testDynamicPageHistory();
     testSteadyPages();
+    testSteadyLoopNoDrift();
 }

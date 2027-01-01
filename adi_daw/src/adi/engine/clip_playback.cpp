@@ -194,7 +194,7 @@ std::shared_ptr<const ClipProject> readClipProject(const Store& store, const row
     SQLite::Statement location(store.db(), "PRAGMA database_list");
     while(location.executeStep()) if(location.getColumn(1).getString()=="main")
         p->folder=utf8Path(location.getColumn(2).getString()).parent_path();
-    p->folderIsNetwork = media::isProjectNetworkLocation(p->folder);
+    p->folderIsNetwork = ClipPlayback::treatFolderAsNetworkForTest || media::isProjectNetworkLocation(p->folder);
     SQLite::Statement q(store.db(), "SELECT id,abs_path_hint FROM media_files WHERE abs_path_hint IS NOT NULL");
     while (q.executeStep()) p->hints.emplace(q.getColumn(0).getInt64(), utf8Path(q.getColumn(1).getString()));
     p->noteExpressions=readNoteExpressions(store);
