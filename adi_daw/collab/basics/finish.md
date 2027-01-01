@@ -4523,3 +4523,9 @@ CLAIMED SC-1826, core-3, 1 January 2027
 CLAIMED SC-1827, core-3, 1 January 2027
 CLAIMED SC-1828, core-3, 1 January 2027
 CLAIMED SC-1829, core-3, 1 January 2027
+
+## Rack defaults and Collect and Export · Codex Pro recorder · 1 January 2027
+SC-744 · adi_collect_export_tests (exportRackSwitches) · planned +65 / -5, final +51 / -5. The ZIP snapshot includes current Auto Select switches in both states on staged 1.50 without writing the live song.
+SC-750 · adi_ui_document_tests_presets (trackRackDefaults, rackChainPresets) · planned +350 / -20, final +177 / -2. Restore Rack mixer and selector state, Drum Rack pads and sends. Match return tracks by ordinal or refuse an unrepresentable restore. Individual Drum chain Save Preset stays off per ADR-0314.
+Tests first on 940800499 showed both defects on Mac. Final d002bbb1b over b9c064597 passed 4/4 focused groups on Windows and Mac, all 27 GUI targets in 44/44 Mac entries, GCC 13.4 and 15.2 on all six changed C++ files, Linux whole 446 passed and optional FFmpeg skipped. Windows 5 whole passed 6 validators, 18 window, 4 export and 4 plug-in entries. Of 444 core entries, optional FFmpeg skipped and two failed. adi_app_control_tests missed the reply for request 5 and adi_progressive_decode_tests failed on concurrent publication. Each passed three times in isolation on the same commit with timeout 1200 (6/6).
+For win: codex/rack-defaults-and-export at d002bbb1bfc9e72d8cbd3f1261c66d5814833f11 is ready.
