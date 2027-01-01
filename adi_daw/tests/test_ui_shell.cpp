@@ -39984,6 +39984,7 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
             canvas.mouseDown(pressAt(canvas, revStart, ctrl));
             for (int step = 1; step <= 8; ++step)
                 canvas.mouseDrag(dragAt(canvas, revStart, {revStart.x + static_cast<float>(step) * 14.f, lowY}, ctrl));
+            canvas.mouseDrag(dragAt(canvas, revStart, {revStart.x + 112.f, highY}, ctrl));
             for (int step = 7; step >= 0; --step)
                 canvas.mouseDrag(dragAt(canvas, revStart, {revStart.x + static_cast<float>(step) * 14.f + 7.f, highY}, ctrl));
             canvas.mouseDrag(dragAt(canvas, revStart, {revStart.x, highY}, ctrl));

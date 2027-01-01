@@ -1364,3 +1364,4 @@ Faults and small gaps found by checking ADI against the Live 12 public manual (c
 | SC-1772 | Typing in a text field in either window leaves the song untouched. | A | **Done on branch** | `src/juce/ui_shell.cpp` | window | 1 | `test_ui_shell.cpp` |
 | SC-1773 | Edit commands follow the focused device or Stack and ignore hidden Arrangement targets. | B | **Done on branch** | `src/juce/ui_shell.cpp` | window | 1 | `test_ui_shell.cpp` |
 | SC-1774 | With Lock Envelopes on, Paste Time inserts the clips without pasting their automation. | B | **Done on branch** | `src/adi/clip_commands.cpp`, `src/adi/clip_commands.hpp`, `src/juce/ui_shell.cpp` | automation | 1 | `test_ui_shell.cpp` and `test_time_edit.cpp` |
+| SC-1775 | Reversing a freehand volume stroke replaces crossed samples. Vertical movements keep earlier samples. | B | **Done on branch** | `src/juce/ui_arrangement.cpp` | clips | 1 | `test_ui_shell.cpp` |

@@ -9995,11 +9995,19 @@ void ArrangementCanvas::dragCurve(const juce::MouseEvent &e) {
         const auto frame = shown->frameAt(x);
         if (!frame)
             return;
-        if (d.drawn.empty() || std::abs(x - d.drawnX) >= 4.f) {
+        if (!d.drawn.empty() && d.drawn.back().first != *frame) {
+            const double prevFrame = d.drawn.back().first;
+            const double sweepLo = std::min(prevFrame, *frame);
+            const double sweepHi = std::max(prevFrame, *frame);
+            std::erase_if(d.drawn, [&](const auto &sample) {
+                return (sample.first > sweepLo && sample.first < sweepHi) || sample.first == *frame;
+            });
+        }
+        if (d.drawn.empty() || (d.drawn.back().first != *frame && std::abs(x - d.drawnX) >= 4.f)) {
             d.drawn.emplace_back(*frame, db);
             d.drawnX = x;
         } else {
-            d.drawn.back().second = db;
+            d.drawn.back() = {*frame, db};
         }
         // The stroke replaces the points under it, a point every few pixels.
         auto [low, high] = std::ranges::minmax(d.drawn | std::views::keys);
