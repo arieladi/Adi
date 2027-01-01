@@ -860,6 +860,7 @@ public:
         std::int32_t write_ = 0;
         std::int32_t inWrite_ = 0;
         std::int32_t primeRemaining_ = 0;
+        std::int32_t offset_ = 0, blockFrames_ = 0;
     };
     [[nodiscard]] Edge beginEdge() const noexcept;
     /// `process` for one channel of the edge `e` began.
@@ -921,13 +922,17 @@ public:
     /// AUDIO THREAD: this edge's segment went by without its ring being
     /// written, and the source may have been playing -- `Graph::accumulate`'s
     /// zero-delay fast path, and a sleeping source's edge at zero -- so the
-    /// ring no longer holds the edge's history. Two stores, so zero
-    /// compensation stays free. What it buys: a glide away from zero waits,
+    /// ring no longer holds the edge's history. A glide away from zero waits,
     /// held, until the ring holds what its tap reads, instead of reading what
     /// the ring held the last time the edge had a delay (ADR-0079 d2: both
     /// taps read the SAME history). And a handover carries nothing that is
     /// not this edge's.
-    void forget() noexcept { filled_ = 0; quiet_ = 0; }
+    void forget() noexcept {
+        filled_ = 0;
+        quiet_ = 0;
+        segmentGrow_ = Grow::Idle;
+        segmentGlide_ = false;
+    }
 
     /// AUDIO THREAD: the consumer falls asleep, so the ring goes unwritten
     /// through a silence. Every input of a sleeping node is silent, so the
@@ -975,13 +980,20 @@ private:
         if (r < 0) r += ring;
         return hist[r];
     }
+    // The render thread chooses taps once per block. Only ring cursors
+    // and the remaining prime count advance at segment boundaries.
+    Grow segmentGrow_ = Grow::Idle;
+    bool segmentGlide_ = false;
+    std::int32_t segmentTarget_ = 0;
+    [[nodiscard]] Edge beginSegment(std::int32_t offset, std::int32_t blockFrames) noexcept;
+    void readCursors(Edge&) const noexcept;
     // One body for both widths, over the storage of that width.
     template <typename T>
     void run(const Edge& e, std::vector<T>& buf, std::vector<T>& incoming,
              std::int32_t channel, const T* src, T* dst, std::int32_t frames) noexcept;
     template <typename T>
     void processGrowing(std::vector<T>& buf, std::vector<T>& incoming, std::int32_t channel,
-                        const T* src, T* dst, std::int32_t frames, Grow state) noexcept;
+                        const T* src, T* dst, std::int32_t frames, const Edge& e) noexcept;
     /// AUDIO THREAD, once `delay_` holds what a glide or a swap reached: the
     /// glide flag comes down unless a newer delay was asked for meanwhile.
     void settle() noexcept;
@@ -1378,6 +1390,7 @@ private:
     // Private scratch per executing participant; immutable inputs/splits and
     // independently written Slot outputs are the only data shared by jobs.
     struct RenderState {
+        std::int32_t blockFrames = 0;
         // Per-input state, and 64-bit accumulators for each main/side mix.
         std::vector<InputState> inputStates_;
         std::vector<float> mixBuf_;         ///< summed main inputs for the node in hand

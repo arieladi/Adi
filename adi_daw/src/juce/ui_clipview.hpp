@@ -7,6 +7,7 @@
 // the selection or the project's generation moves; it keeps that value until the next move and
 // nothing else. Every change it makes is an op through the root's submitter.
 #pragma once
+#include "adi/audio/warp.hpp"
 #include "adi/audio/warp_map.hpp"
 #include "adi/engine/clip_details.hpp"
 #include "adi/ui/arrangement_geometry.hpp"
@@ -266,7 +267,6 @@ class NoteEditor final : public juce::Component {
     RulerPart rulerSelection() const noexcept { return picked_; }
     bool hasRulerDrag() const noexcept;
     bool cancelRulerDrag();
-    void cancelDrags();
     // Where a marker stands in the ruler, as shown: the Start marker, or the End marker.
     int markerX(bool end) const noexcept;
     // The time selection (manual 10.5.2): from the insert marker to where a drag across empty space,
@@ -341,6 +341,7 @@ class NoteEditor final : public juce::Component {
     std::optional<NoteBox> boxOf(const engine::ClipNote &) const noexcept;
     // Opens on a clip: its whole length across the editor, its notes in view (manual 10.2).
     void showClip();
+    void cancelDrags();
     // Where this component draws text, for a picture that masks it (each platform's fonts differ).
     std::vector<juce::Rectangle<int>> textAreas() const;
 
@@ -491,6 +492,7 @@ class NoteEditor final : public juce::Component {
     int clampedRowDelta(int rowDelta) const noexcept;
     int steppedKey(int key, int rowDelta) const noexcept;
     std::uint64_t anchor_ = 0;
+    double smoothKeyHeightWheel_ = 0.;
 };
 
 // Live's Sample Editor (manual 8.1.3): the clip's audio on the time ruler.
@@ -509,6 +511,7 @@ class SampleEditor final : public juce::Component {
     bool hasMarkerDrag() const noexcept;
     bool cancelMarkerDrag();
     bool deleteWarpMarker();
+    void cancelDrags();
     juce::PopupMenu warpContextMenu();
     bool chooseWarpContextItem(int);
     std::function<void(juce::Point<int>)> onWarpContextMenu;
@@ -535,7 +538,10 @@ class SampleEditor final : public juce::Component {
     friend class ClipViewPanel;
     enum class Drag { None, Ruler, Start, End, LoopStart, LoopEnd, Loop, WarpMarker, SourceRange };
     ClipViewPanel &panel;
-    bool fitPending_ = false;
+    bool fitPending_ = false, fitWaveHeight_ = false, warpDeleteActive_ = false;
+    bool warpMarkerKey(bool right, bool select);
+    bool inWarpSelection(const WarpMarker &) const noexcept;
+    void syncWarpDeleteCommand();
     std::int64_t sourceEnd_ = 0, downTick_ = 0, original_ = 0, preview_ = 0;
     std::uint64_t waveformsSeen_ = 0;
     std::int64_t gestureClip_ = 0;
@@ -551,6 +557,7 @@ class SampleEditor final : public juce::Component {
     bool markerRegionSelected_ = false, priorRegionSelected_ = false;
     bool markerPressed() const noexcept;
     juce::Rectangle<int> warpMarkerArea() const noexcept;
+    std::int64_t reflectWarpTick(std::int64_t tick) const noexcept;
     const WarpMarker *warpMarkerAt(int x) const noexcept;
     std::shared_ptr<const std::vector<std::uint64_t>> transients();
     double setTempo() const noexcept;
@@ -613,7 +620,7 @@ class ClipViewPanel final : public juce::Component,
     static constexpr int kEdgePull = 24;
     Panels arrangement() const noexcept { return arrangement_; }
     void arrange(Panels);
-    int programHeight() const noexcept { return details_ && details_->midiProgram ? 37 : 0; }
+    int programHeight() const noexcept { return midi() && details_->midiProgram ? 37 : 0; }
     bool panelsVertical() const noexcept {
         return midi() && !panelsFolded_ &&
                (arrangement_ == Panels::Vertical || (arrangement_ == Panels::Automatic && getHeight() >= kStackedHeight + programHeight()));
@@ -670,6 +677,7 @@ class ClipViewPanel final : public juce::Component,
         return cancelledNotes || cancelledSample;
     }
     void cancelTool();
+    void cancelDrags();
     bool finishTool();
     // Add Interval: the size, in semitones, or in the scale's degrees while the clip's Scale Mode is on.
     int intervalSize = 7;
@@ -865,8 +873,8 @@ class ClipViewPanel final : public juce::Component,
     const engine::ClipDetails *details() const noexcept;
     // Why the clip, or its notes, cannot be shown; empty when they can.
     const std::string &problem() const noexcept { return problem_; }
-    bool midi() const noexcept { return details_ && details_->kind == "midi"; }
-    bool audio() const noexcept { return details_ && details_->kind == "audio"; }
+    bool midi() const noexcept { return details_ && !mixed_ && details_->kind == "midi"; }
+    bool audio() const noexcept { return details_ && !mixed_ && details_->kind == "audio"; }
     // Multi-clip editing (manual 10.8): the other selected MIDI clips, up to eight in all, drawn in
     // the same editor, each in its own colour. Editing applies to the clip being edited; `activate`
     // makes another of them that clip. Focus (N, and the header's switch) greys the others.
@@ -968,8 +976,10 @@ class ClipViewPanel final : public juce::Component,
     void editSample();
     bool setGain(double db, bool relative = false);
     int pitchPart(Field, bool preview = false) const noexcept;
-    bool setPitch(Field, int, bool relative);
-    bool setWarp(bool enabled, std::optional<double> sourceBpm = {});
+    bool setPitch(Field, int, bool relative, bool absoluteCents = false);
+    void previewFieldDrag(double amount);
+    bool setWarp(bool enabled, std::optional<double> sourceBpm = {},
+                 std::optional<audio::WarpMode> requestedMode = {});
     double draggedGain() const noexcept;
     std::int64_t fieldTicks(Field) const noexcept;
     std::int64_t adjustedTicks(Field, int part, int steps) const noexcept;
@@ -1008,6 +1018,8 @@ class ClipViewPanel final : public juce::Component,
     // scale apply to all the selected clips): `build` makes it for one clip; one batch, one undo
     // step. The edited clip's refusal refuses it; another clip that cannot take it is passed over.
     bool commitForAll(const std::function<TrackEdit(const engine::ClipDetails &)> &build);
+    bool editTimeField(Field, std::optional<std::int64_t> value);
+    const engine::ClipNode *nodeForEdit(const engine::ClipDetails &) const;
     bool filtersShown_ = false;
     NoteFilter filter_ = NoteFilter::Pitch;
     // How many number fields the chosen filter has, and their names.
@@ -1024,6 +1036,7 @@ class ClipViewPanel final : public juce::Component,
     std::optional<ArrangementRange> fittedRange_;
     std::vector<std::int64_t> shown_;
     std::vector<ClipLayer> others_;
+    bool mixed_ = false;
     bool focus_ = false;
     std::uint64_t generation_ = 0, statusStamp_ = 0;
     bool read_ = false;
@@ -1044,6 +1057,7 @@ class ClipViewPanel final : public juce::Component,
     bool dragged_ = false;
     int pressPart_ = 0, dragSteps_ = 0, editPart_ = 0;
     double dragAmount_ = 0.;
+    std::optional<double> sharedDragValue_; // dB or cents after touching a limit
     std::size_t chord_ = 0, quantizeValue_ = 0, duration_ = 1; // Grid
     int toolsTab_ = 0;
     std::unique_ptr<MidiToolPanel> midiTools_;

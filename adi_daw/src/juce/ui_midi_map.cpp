@@ -270,17 +270,18 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
         // Replace the initial provisional Absolute Learn step so one Undo removes the Learn.
         // If recording holds Undo history, commit the refined mode directly rather than dropping it.
         const auto step = root.submitter_.nextUndo();
-        bool replacedProvisional = false;
-        if (step && bindTxn && step->txnId == bindTxn && !root.editHeld() && !root.recordingHoldsHistory() &&
-            root.takeBackOwnStep()) {
+        // A retired Learn step has no Redo entry. Keep the exact assignment
+        // for recovery if committing its replacement fails at the same head.
+        auto provisional = *op;
+        provisional.payload["binding"] = stored->binding;
+        const bool replacedProvisional = step && bindTxn && step->txnId == bindTxn && !root.editHeld() &&
+            !root.recordingHoldsHistory() && root.takeBackOwnStep(bindTxn);
+        if (replacedProvisional) {
             loaded.reset();
             refresh();
-            const auto provisional = root.submitter_.nextRedo();
-            if (!provisional || provisional->txnId != bindTxn)
-                return;
-            replacedProvisional = true;
         }
-        if (commit(std::move(*op), head)) {
+        const auto expected = head;
+        if (commit(std::move(*op), expected)) {
             moves.erase(id);
             triggerHigh.erase(id);
             if (keep) {
@@ -293,9 +294,7 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
                 learning = std::move(keep);
             }
         } else if (replacedProvisional) {
-            if (const auto redo = root.submitter_.nextRedo(); redo && redo->txnId == bindTxn)
-                // Keep the original assignment if the replacement could not be saved.
-                (void)root.command(AppCommands::Redo);
+            (void)commit(std::move(provisional), expected);
         }
         repaint();
     }
@@ -741,8 +740,8 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
         rect.setX(right - (maximum ? 1 : 2) * widthOfNumber);
         field.setBounds(rect.withWidth(widthOfNumber) + rows.getPosition());
         field.onReturnKey = [this, key, item, expected = head] {
-            auto text = field.getText().trim().trimCharactersAtEnd("%").trim().toStdString();
-            const auto number = decimal::parse(text);
+            const auto text = field.getText().trim().trimCharactersAtEnd("%").trim().toStdString();
+            const auto number = decimal::parseEntry(text);
             if (!number || *number < 0. || *number > 100.) {
                 root.say("Enter a percentage from 0 to 100.");
                 return;

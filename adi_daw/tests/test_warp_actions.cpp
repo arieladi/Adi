@@ -397,12 +397,16 @@ void correctWarpedSourceTempo() {
 }
 void disableWarpOnLoop() {
     Fixture f;
-    auto on = f.options();
-    if (!apply(f, clip_edit::prepareSetWarp(*f.store, 7, on, 48000), "warp audio before enabling its loop"))
-        return;
     OpRequest loop;
     loop.opType = "clip.setLoop";
     loop.payload = {{"id", 7}, {"on", true}, {"start", q}, {"length", 2 * q}};
+    const auto unwarped = digestProject(*f.store).text;
+    const auto refused = OpJournal(*f.store).commit(loop);
+    check(!refused.ok && refused.error.find("Warp") != std::string::npos && digestProject(*f.store).text == unwarped,
+          "SC-776: a direct Loop command on unwarped audio is refused without changing the project");
+    auto on = f.options();
+    if (!apply(f, clip_edit::prepareSetWarp(*f.store, 7, on, 48000), "warp audio before enabling its loop"))
+        return;
     if (!OpJournal(*f.store).commit(loop).ok) {
         check(false, "loop the middle two beats of the warped source");
         return;
@@ -457,6 +461,56 @@ void changePlacedWarpMode() {
     History history(*f.store);
     check(history.undo().ok && digestProject(*f.store).text==project && history.redo().ok &&
           clip_edit::captureImage(context,11)==expected,"Undo and Redo restore the two algorithms without reanalysis");
+}
+void reversedWarpCommands() {
+    Fixture f(false);
+    auto warp = f.options();
+    warp.analysis.sourceBpm = 120;
+    if (!apply(f, clip_edit::prepareSetWarp(*f.store, 7, warp, 48000), "seed a reversed Warp source")) return;
+    if (!apply(f, clip_edit::prepareWarpMarkerEdit(*f.store, 7, clip_edit::WarpMarkerChange::Add,
+                                                   WarpMarker{22050, 5 * q / 4}, 48000),
+               "add an asymmetric interior anchor before reversing")) return;
+    const std::array<std::int64_t, 1> clipId{7};
+    if (!apply(f, clip_edit::prepareReverse(*f.store, clipId, std::nullopt, 48000), "reverse the warped clip")) return;
+    OpContext context{*f.store, f.store->db()};
+    const auto map = [&] {
+        const auto image = clip_edit::captureImage(context, 7);
+        const auto &bytes = image.at("children").at("audio_clips").front().at("warp_markers").get_binary();
+        return audio::readWarpMap(std::span(reinterpret_cast<const std::byte *>(bytes.data()), bytes.size()), 44100).markers;
+    };
+    History history(*f.store);
+    const std::array<std::uint64_t, 1> onsets{11025};
+    if (apply(f, clip_edit::prepareWarpMarkersAtTransients(*f.store, 7, onsets, 48000),
+              "promote a forward transient on a reversed clip")) {
+        const auto promoted = map();
+        check(promoted.size() == 4 && promoted[1] == WarpMarker{11025, 5 * q / 8} && promoted[2] == WarpMarker{22050, 5 * q / 4},
+              "SC-1722: Add Warp Markers at Transients keeps the forward file frame instead of mirroring it");
+        check(history.undo().ok, "undo reversed transient promotion");
+    }
+    if (apply(f, clip_edit::prepareBeatOrigin(*f.store, 7, q / 8, 48000), "set displayed 1.1.1 on a reversed clip")) {
+        if (apply(f, clip_edit::prepareQuantizeWarpMarkers(*f.store, 7, q / 2, 48000, {}),
+                  "quantize a reversed clip to its displayed beat grid")) {
+            const auto quantized = map();
+            check(quantized == std::vector<WarpMarker>{{0, 0}, {22050, 11 * q / 8}, {44100, 2 * q}},
+                  "SC-1722: Quantize Audio snaps the displayed reversed marker onto the displayed beat grid");
+            check(history.undo().ok, "undo reversed quantize");
+        }
+        check(history.undo().ok, "undo reversed beat origin");
+    }
+    audio::AutoWarpOptions set120;
+    set120.sourceBpm = 120;
+    if (apply(f, clip_edit::prepareWarpFromHere(*f.store, 7, 3 * q / 4, {}, set120, 48000),
+              "Warp 120 BPM From Here at the displayed reversed marker")) {
+        check(map() == std::vector<WarpMarker>{{0, 0}, {22050, q}, {44100, 7 * q / 4}},
+              "SC-1722: Warp From Here preserves the reversed prefix and re-warps the reversed suffix");
+        check(history.undo().ok, "undo reversed Warp From Here");
+    }
+    if (apply(f, clip_edit::prepareWarpAsLoop(*f.store, 7, clip_edit::WarpLoopSelection{0, 3 * q / 4}, q, 48000),
+              "Warp Selection as Loop on the displayed reversed prefix")) {
+        check(map() == std::vector<WarpMarker>{{0, 0}, {22050, 5 * q / 4}, {44100, 9 * q / 4}},
+              "SC-1722: Warp Selection as Loop rescales the reversed selection instead of the mirrored segment");
+        check(history.undo().ok, "undo reversed Warp Selection as Loop");
+    }
 }
 void turnTransientsIntoMarkers() {
     Fixture f(false);
@@ -993,6 +1047,7 @@ int main() {
         correctWarpedSourceTempo();
         disableWarpOnLoop();
         changePlacedWarpMode();
+        reversedWarpCommands();
         turnTransientsIntoMarkers();
         warpFromHere();
         warpWholeSampleAsLoop();
