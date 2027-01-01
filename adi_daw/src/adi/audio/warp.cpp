@@ -481,7 +481,12 @@ public:
         if (recent.stamp == stamp) {
             if (const auto task = recent.task.lock()) {
                 const auto result = task->result();
-                if ((!settings || !task->timingLookupStarted_) && (!result || *result)) return task;
+                if (!settings || !task->timingLookupStarted_) {
+                    if (!result) return task;
+                    std::error_code error;
+                    if (*result && fs::is_regular_file(fs::symlink_status(result->prepared->file, error)))
+                        return task;
+                }
             }
         }
         std::erase_if(queue_, [](const Queued& entry) { return entry.task.use_count() == 1; });

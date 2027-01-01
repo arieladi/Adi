@@ -90,7 +90,7 @@ double Resonators::Biquad::tick(double x) noexcept {
     return y;
 }
 void Resonators::prepare(double sampleRate) {
-    sr_ = std::isfinite(sampleRate) ? std::clamp(sampleRate, 8000., 384000.) : 48000.;
+    sr_ = std::isfinite(sampleRate) ? std::clamp(sampleRate, 8000., 768000.) : 48000.;
     const auto size = static_cast<std::size_t>(std::ceil(sr_ / 2)) + 8;
     for (auto &v : voices_)
         for (auto &l : v.lanes) {

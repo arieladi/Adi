@@ -18,7 +18,7 @@ LiveCompressor::LiveCompressor() noexcept {
 }
 
 void LiveCompressor::prepare(double sampleRate) noexcept {
-    rate_ = std::isfinite(sampleRate) ? std::clamp(sampleRate, 8000.0, 384000.0) : 48000.0;
+    rate_ = std::isfinite(sampleRate) ? std::clamp(sampleRate, 8000.0, 768000.0) : 48000.0;
     for (auto& line : line_) line.fill(0);
     write_ = 0;
     power_ = level_ = reductionDb_ = 0;

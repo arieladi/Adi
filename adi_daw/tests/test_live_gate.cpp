@@ -151,12 +151,19 @@ void flipAndLink() {
     near(closed.back(), fromDb(-50), 1e-7, "Flip, Floor -20 dB: closed, the signal passes at unity");
     const auto opened = run(f, constant(48000, fromDb(-30)));
     near(opened.back(), fromDb(-30) * fromDb(-20), 1e-7, "and open, it is held at Floor, 20 dB down");
+}
+
+// Keep each test's fixed lookahead buffers within a small thread stack.
+void linkedChannels() {
     // Linked: the louder channel opens the gate for both.
     auto l = made(-40);
     std::vector<float> left(4800, static_cast<float>(fromDb(-30))), right(4800, static_cast<float>(fromDb(-60)));
     std::vector<float> ol(4800), orr(4800);
     l.process(left.data(), right.data(), ol.data(), orr.data(), 4800);
     near(orr.back(), fromDb(-60), 1e-8, "linked: a loud left opens the gate for a quiet right too");
+}
+
+void movingFloor() {
     // A moved Floor keeps the gain between Floor and unity, and Flip's passing
     // signal at unity, whatever the ballistics (a found defect: Flip mixed the
     // smoothed gain with the new Floor, +6 dB or silence for a Release).
@@ -189,11 +196,14 @@ void flipAndLink() {
 }
 
 void lookahead() {
-    for (double rate : {44100.0, 48000.0, 96000.0}) {
+    for (double rate : {44100.0, 48000.0, 96000.0, 384000.0, 705600.0, 768000.0}) {
         auto g = made(-40);
         g.set(G::Lookahead, 2);
         g.prepare(rate);
         const int want = static_cast<int>(std::lround(rate / 100));
+        const auto delayed = run(g, constant(static_cast<std::size_t>(want) + 1, 0.25));
+        check(delayed.back() > 0.24f && std::count(delayed.begin(), delayed.end(), 0.f) == want,
+              "10 ms delays the open gate exactly at " + std::to_string(static_cast<int>(rate)));
         check(g.latency() == want, "Lookahead 10 ms at " + std::to_string(static_cast<int>(rate)) + " Hz: " +
                                        std::to_string(g.latency()) + " samples (" + std::to_string(want) + ")");
     }
@@ -227,6 +237,9 @@ void robustness() {
         withZero[i] = 0.f;
     }
     check(run(a, withNaN) == run(b, withZero), "a NaN block reads as silence, exactly");
+}
+
+void callbackAllocations() {
     auto g = made(-40);
     g.set(G::Lookahead, 2);
     std::vector<float> l(512, 0.5f), r(512, -0.5f), ol(512), orr(512);
@@ -236,7 +249,9 @@ void robustness() {
     }
     counting = false;
     check(allocations == 0, "process allocates nothing");
-    // In place.
+}
+
+void inPlace() {
     auto p = made(-40);
     auto q = made(-40);
     std::vector<float> x(4800, 0.25f), y(4800, 0.25f), oy(4800), oz(4800);
@@ -253,8 +268,12 @@ int main() {
     hysteresisAndHold();
     ballistics();
     flipAndLink();
+    linkedChannels();
+    movingFloor();
     lookahead();
     robustness();
+    callbackAllocations();
+    inPlace();
     std::printf("%s -- %d checks, %d failure(s)\n", failures ? "FAILED" : "PASS", checks, failures);
     return failures ? 1 : 0;
 }

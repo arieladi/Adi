@@ -57,6 +57,9 @@ struct ControlContext {
     const AgentWriteGate* agentWrites = nullptr;
     std::function<agent::Limits()> readLimits = {};
     std::function<std::shared_ptr<const BrowserCatalogue>()> browserCatalogue = {};
+    /// 0: unbounded; otherwise cap the full wire response (including MCP's
+    /// JSON-escaped doubled envelope) before consent or queueing.
+    std::size_t maxResponseBytes = 0;
 };
 
 /// Registers the control methods. `context` must outlive `service`.

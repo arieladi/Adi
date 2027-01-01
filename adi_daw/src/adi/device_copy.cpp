@@ -223,6 +223,9 @@ PreparedDevicePaste preparePaste(Store &store, std::span<const DeviceCopy> copie
             }
         }
         capture("device_chains", chain);
+        if (!createChain)
+            for (const auto role : roles)
+                detail::requireDeviceChainRole(db, chain, role);
         const Payload devices = {{"chain_id", chain}};
         auto destination = detail::captureGuardRows(store, "devices", devices);
         for (const auto &row : destination)

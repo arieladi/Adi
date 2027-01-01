@@ -13,7 +13,8 @@
 // - Time. A port stamps an event with the high-resolution clock in ms. At each block the feed anchors
 //   that clock to the block's first stream sample and plays what arrived during the last block's span
 //   one block later at the same offset within the block, so the gaps between notes are kept. An event
-//   older than that lands on the block's first sample; none is ever put before an earlier one.
+//   older than that plays on the block's first sample. For monitored recording we also report how
+//   far playback moved forward, so a late batch can retain its original spacing.
 // - The device restarting its sample clock (a new device, rate or buffer) invalidates the anchor and the
 //   parsers' held notes (`restart`); the application then resets the session's input, as the session's
 //   contract asks of a producer whose clock restarts.
@@ -116,7 +117,8 @@ class MidiInputFeed {
 
     // Audio thread, once per device callback, before the document processes the block that starts at
     // stream sample `blockStart` and lasts `frames` at `sampleRate`; `nowMs` is the ports' clock now.
-    // `enqueue(streamSample, event, inputSample, portKey)` returns whether the session took it. Returns how many it took.
+    // enqueue(streamSample, event, inputSample, portKey, lateFrames) returns whether the session took it.
+    // Sinks that only need playback can omit lateFrames. Returns how many events the session took.
     template <class Enqueue>
     std::size_t pump(std::int64_t blockStart, std::int32_t frames, double sampleRate, double nowMs, Enqueue &&enqueue) noexcept {
         return pump(blockStart, frames, sampleRate, nowMs, std::forward<Enqueue>(enqueue), []() noexcept {});
@@ -135,7 +137,6 @@ class MidiInputFeed {
         if (restarted) {
             for (auto &p : *parsers_)
                 p.reset();
-            seen_.fill(0);
             last_ = -1;
         }
         // Announce the list, then confirm it is still the one in force; until a load after the store
@@ -165,14 +166,20 @@ class MidiInputFeed {
         // The block's budget is shared in turn: the port served first rotates, and each takes at most an
         // equal share of what is left, so one busy port cannot starve the others.
         const std::size_t n = list.count;
+        bool portOverflowed = false;
         for (std::size_t j = 0; j < n; ++j) {
             const auto &s = list.items[(start_ + j) % n];
             auto &parser = (*parsers_)[s.port];
             // A slot that now holds another input starts with a clean parser; a change of its MPE
             // switch changes the zone only, so the keys held keep their releases.
-            if (seen_[s.port] != s.serial) {
+            const bool newPort = seen_[s.port] != s.serial;
+            if (newPort || restarted) {
                 parser.reset();
                 seen_[s.port] = s.serial;
+                // A new ring may have overflowed before its first callback. A clock
+                // restart on the same ring keeps the count of losses already handled.
+                if (newPort)
+                    dropped_[s.port] = 0;
                 mpe_[s.port] = !s.mpe;
                 mpeZone_[s.port] = {};
             }
@@ -183,6 +190,17 @@ class MidiInputFeed {
                 parser.setAcceptMcm(s.mpe);
                 mpe_[s.port] = s.mpe;
                 mpeZone_[s.port] = s.mpeZone;
+            }
+            // A dropped message on a Track port may be a NoteOff or sustain release:
+            // discard the truncated prefix, reset this port's parser, and flush live voices.
+            if (const auto dropped = s.ring->dropped(); dropped != dropped_[s.port]) {
+                dropped_[s.port] = dropped;
+                if (s.track) {
+                    s.ring->discardPending();
+                    parser.reset();
+                    portOverflowed = true;
+                    continue;
+                }
             }
             const std::size_t share = (kMaxPerBlock - pending_) / (n - j);
             MidiPortEvent e;
@@ -197,6 +215,8 @@ class MidiInputFeed {
             }
         }
         start_ = n > 0 ? (start_ + 1) % n : 0;
+        if (portOverflowed && !restarted && !overflowed)
+            resetComputerMidi();
         // Time order across the ports; a port's own order where the times are equal. In place and stable:
         // `std::stable_sort` may allocate, which the audio thread must not, and a block holds a few events.
         for (std::size_t i = 1; i < pending_; ++i) {
@@ -226,8 +246,10 @@ class MidiInputFeed {
                     std::llround(std::remainder(e.timeMs - nowMs, 4294967296.0) * sampleRate / 1000.0));
                 sample = inputSample + frames;
             }
+            const auto intended = sample;
             sample = std::clamp(sample, std::max(first, last_), lastSample);
             inputSample = std::clamp(inputSample, std::int64_t{0}, sample);
+            const auto lateFrames = sample - std::clamp(intended, inputSample, sample);
             Out out{};
             if (computerEvent) {
                 out.events[0] = *computerEvent;
@@ -250,7 +272,10 @@ class MidiInputFeed {
                         ev.noteId = (static_cast<std::uint64_t>(e.port + 1) << 40) | (ev.noteId & ((std::uint64_t{1} << 40) - 1));
                 }
                 const bool accepted = [&] {
-                    if constexpr (std::is_invocable_v<Enqueue &, std::int64_t, const engine::Event &, std::int64_t, std::uint64_t>)
+                    if constexpr (std::is_invocable_v<Enqueue &, std::int64_t, const engine::Event &, std::int64_t,
+                                                      std::uint64_t, std::int64_t>)
+                        return enqueue(sample, ev, inputSample, input.portKey, lateFrames);
+                    else if constexpr (std::is_invocable_v<Enqueue &, std::int64_t, const engine::Event &, std::int64_t, std::uint64_t>)
                         return enqueue(sample, ev, inputSample, buffer_[i].portKey);
                     else
                         return enqueue(sample, ev, inputSample);
@@ -312,6 +337,7 @@ class MidiInputFeed {
         std::make_unique<std::array<engine::MpeParser, kMaxSources>>();
     std::size_t start_ = 0;
     std::array<std::uint64_t, kMaxSources> seen_{};
+    std::array<std::uint64_t, kMaxSources> dropped_{};
     std::array<bool, kMaxSources> mpe_{};
     std::array<engine::MpeZone, kMaxSources> mpeZone_{};
     std::array<PendingInput, kMaxPerBlock> buffer_{};

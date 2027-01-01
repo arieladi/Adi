@@ -11,6 +11,7 @@
 
 #include "adi/audio/decode.hpp"
 #include "adi/media/analysis_cache.hpp"
+#include "adi/media/publish_file.hpp"
 #include "adi/media/zip_writer.hpp"
 #include "adi/settings/bundle.hpp"
 #include "adi/settings/catalogue.hpp"
@@ -32,11 +33,21 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <memory>
 #include <sstream>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 #ifndef ADI_DOCS_DIR
 #error "ADI_DOCS_DIR must name adi_daw/docs"
@@ -1614,6 +1625,147 @@ void testDefaultTimeSignatureValidation() {
     }
 }
 
+void testConcurrentInstancesMergeAndRetry() {
+    section("two ADI instances merge map-valued settings and retry save conflicts");
+    adi::test::TempDirectory temp("settings", "multi-instance");
+    const auto file = temp.path() / "settings.json";
+    std::string why;
+    {
+        AppSettings seed(appdata::App::Daw, file);
+        Value overrides = {{"edit.copy", Value::array({"Cmd+Alt+C"})}};
+        Value ports = {{"in:initial", {{"track", true}, {"name", "Init"}}}};
+        check(seed.set("shortcuts.overrides", overrides, kUser, why) &&
+                  seed.set("midi.ports", ports, kUser, why) && seed.save(why),
+              "seed shared settings file");
+    }
+    AppSettings copyA(appdata::App::Daw, file);
+    AppSettings copyB(appdata::App::Daw, file);
+    auto aKeys = copyA.get("shortcuts.overrides");
+    aKeys["edit.undo"] = Value::array({"Cmd+Alt+Z"});
+    auto aPorts = copyA.get("midi.ports");
+    aPorts["in:port-a"] = {{"track", true}, {"remote", true}, {"name", "Keys A"}};
+    check(copyA.set("shortcuts.overrides", aKeys, kUser, why) &&
+              copyA.set("midi.ports", aPorts, kUser, why) && copyA.save(why),
+          "first instance saves its shortcut and MIDI port edits");
+    auto bKeys = copyB.get("shortcuts.overrides");
+    bKeys.erase("edit.copy");
+    bKeys["view.browser"] = Value::array({"F5"});
+    auto bPorts = copyB.get("midi.ports");
+    bPorts["in:port-b"] = {{"track", true}, {"name", "Pads B"}};
+    check(copyB.set("shortcuts.overrides", bKeys, kUser, why) &&
+              copyB.set("midi.ports", bPorts, kUser, why) && copyB.save(why),
+          "second instance saves sibling shortcut and MIDI port edits");
+    AppSettings reloaded(appdata::App::Daw, file);
+    const auto finalKeys = reloaded.get("shortcuts.overrides");
+    const auto finalPorts = reloaded.get("midi.ports");
+    check(!finalKeys.contains("edit.copy") &&
+              finalKeys.contains("edit.undo") && finalKeys.at("edit.undo") == Value::array({"Cmd+Alt+Z"}) &&
+              finalKeys.contains("view.browser") && finalKeys.at("view.browser") == Value::array({"F5"}),
+          "both instances' shortcut overrides survive while an explicit deletion still applies");
+    check(finalPorts.contains("in:port-a") && finalPorts.at("in:port-a").at("remote") == true &&
+              finalPorts.contains("in:port-b") && finalPorts.at("in:port-b").at("track") == true,
+          "both instances' MIDI port switches survive without clobbering each other");
+    const auto channels = toJson(defaultChannelConfig(2, 2));
+    check(copyA.set("audio.channelConfig", Value{{"First", channels}}, kUser, why) &&
+              copyB.set("audio.channelConfig", Value{{"Second", channels}}, kUser, why) &&
+              copyA.set("window.zoom", Value{{"main@a", 1.25}}, kUser, why) &&
+              copyB.set("window.zoom", Value{{"main@b", 1.5}}, kUser, why) &&
+              copyA.save(why) && copyB.save(why), "save channel and zoom edits from both instances");
+    AppSettings both(appdata::App::Daw, file);
+    check(both.get("audio.channelConfig") == Value{{"First", channels}, {"Second", channels}} &&
+              both.get("window.zoom") == Value{{"main@a", 1.25}, {"main@b", 1.5}},
+          "SC-1024: retain the channel records and zoom levels for both devices and displays");
+    auto zoom = both.get("window.zoom");
+    zoom["main@c"] = 1.1;
+    check(copyA.reset("window.zoom", kUser, why) && copyA.save(why) &&
+              both.set("window.zoom", zoom, kUser, why) && both.save(why) &&
+              both.get("window.zoom") == Value{{"main@c", 1.1}},
+          "SC-1024: adding one display after a concurrent reset does not resurrect stale zoom levels");
+    {
+        AppSettings winA(appdata::App::Daw, file);
+        AppSettings winB(appdata::App::Daw, file);
+        check(winA.set("window.places", Value{{"settings", {{"rect", Value::array({10, 20, 560, 680})}}}}, kUser, why) &&
+                  winA.set(kBrowserFavoriteMarksKey, Value{{"sample:alpha", 1}}, kUser, why) &&
+                  winA.set(kBrowserLabelsKey, Value{{"label:red", {{"name", "Drums"}, {"hidden", false}}}}, kUser, why) &&
+                  winA.save(why),
+              "SC-2001: first instance saves window placement, browser favorite mark and label");
+        check(winB.set("window.places", Value{{"mixView", {{"rect", Value::array({40, 50, 900, 600})}}}}, kUser, why) &&
+                  winB.set(kBrowserFavoriteMarksKey, Value{{"sample:beta", 2}}, kUser, why) &&
+                  winB.set(kBrowserLabelsKey, Value{{"label:blue", {{"name", "Synths"}, {"hidden", true}}}}, kUser, why) &&
+                  winB.save(why),
+              "SC-2001: second instance saves sibling window placement, browser favorite mark and label");
+        AppSettings mergedMaps(appdata::App::Daw, file);
+        check(mergedMaps.get("window.places").contains("settings") &&
+                  mergedMaps.get("window.places").contains("mixView") &&
+                  mergedMaps.get(kBrowserFavoriteMarksKey) == Value{{"sample:alpha", 1}, {"sample:beta", 2}} &&
+                  mergedMaps.get(kBrowserLabelsKey).contains("label:red") &&
+                  mergedMaps.get(kBrowserLabelsKey).contains("label:blue"),
+              "SC-2001: concurrent saves merge window.places, browser.favoriteMarks and browser.labels without clobbering");
+    }
+    // A one-shot concurrent write during backup/publish retries and merges both edits.
+    static fs::path raceTarget;
+    static int raceHits = 0;
+    raceTarget = file;
+    raceHits = 0;
+    const auto racyRename = [](const fs::path& src, const fs::path& dst) -> std::error_code {
+        if (dst.extension() == ".bak" && raceHits++ == 0) {
+            auto doc = Value::parse(readText(raceTarget));
+            doc["values"]["lookfeel.theme"] = "light";
+            writeText(raceTarget, doc.dump(2) + '\n');
+        }
+        return adi::media::renameReplacing(src, dst);
+    };
+    check(copyA.set("audio.bufferSize", 256, kUser, why) && copyA.save(why, racyRename) &&
+              raceHits >= 2,
+          "concurrent settings change during save retries and succeeds");
+    AppSettings afterRace(appdata::App::Daw, file);
+    check(afterRace.get("audio.bufferSize") == 256 && afterRace.get("lookfeel.theme") == "light",
+          "retried save keeps both the concurrent write and this instance's change");
+    // Real exclusive-lease contention from a second writer retries with backoff and succeeds.
+    static std::shared_ptr<adi::media::ProjectFileLease> heldLease;
+    static int leaseWaits = 0;
+    std::error_code leaseErr;
+    heldLease = adi::media::ProjectFileLease::openExclusive(file, leaseErr);
+    leaseWaits = 0;
+    check(heldLease != nullptr, "acquire exclusive lease on settings file to simulate concurrent writer");
+    const auto releaseOnBackoff = [](unsigned) {
+        ++leaseWaits;
+        heldLease.reset();
+    };
+    const bool savedAfterLease =
+        copyA.set("audio.bufferSize", 512, kUser, why) && copyA.save(why, nullptr, releaseOnBackoff);
+    heldLease.reset();
+    check(savedAfterLease && leaseWaits == 1,
+          "settings save retries deterministically past exclusive lease contention without sleeping");
+    AppSettings afterLease(appdata::App::Daw, file);
+    check(afterLease.get("audio.bufferSize") == 512,
+          "settings save writes its updated value once the concurrent lease releases");
+#if defined(_WIN32)
+    // A transient non-shared reader/writer (Windows ERROR_SHARING_VIOLATION) retries with backoff.
+    static int sharingWaits = 0;
+    static HANDLE heldSharing = INVALID_HANDLE_VALUE;
+    sharingWaits = 0;
+    heldSharing = CreateFileW(file.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const bool acquiredContention = heldSharing != INVALID_HANDLE_VALUE;
+    const auto releaseSharing = [](unsigned) {
+        ++sharingWaits;
+        if (heldSharing != INVALID_HANDLE_VALUE) {
+            CloseHandle(heldSharing);
+            heldSharing = INVALID_HANDLE_VALUE;
+        }
+    };
+    const bool savedAfterSharing = acquiredContention &&
+        copyA.set("audio.bufferSize", 1024, kUser, why) && copyA.save(why, nullptr, releaseSharing);
+    if (heldSharing != INVALID_HANDLE_VALUE) {
+        CloseHandle(heldSharing);
+        heldSharing = INVALID_HANDLE_VALUE;
+    }
+    AppSettings afterSharing(appdata::App::Daw, file);
+    check(savedAfterSharing && sharingWaits == 1 && afterSharing.get("audio.bufferSize") == 1024,
+          "SC-2002: settings save backs off and succeeds past transient Windows sharing contention");
+#endif
+}
+
 void exportLoudnessPreferences() {
     adi::test::TempDirectory dir("settings", "export-loudness");
     AppSettings settings(appdata::App::Daw, dir.path() / "export.json");
@@ -1675,6 +1827,7 @@ int runAll() {
     testBundleSchemas();
     testAnalysisCacheSettings();
     testDefaultTimeSignatureValidation();
+    testConcurrentInstancesMergeAndRetry();
     std::printf("\n%s -- %d checks, %d failure(s)\n", g_failures ? "FAILED" : "PASS", g_checks,
                 g_failures);
     return g_failures ? 1 : 0;

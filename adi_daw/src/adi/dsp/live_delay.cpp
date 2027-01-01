@@ -50,25 +50,22 @@ void LiveDelay::set(Param key, double v) noexcept {
     v = std::clamp(v, ranges[key].low, ranges[key].high);
     if (p_[static_cast<std::size_t>(key)] != v) left_ = length_;
     p_[static_cast<std::size_t>(key)] = v;
-    if (p_[Link] >= 0.5) {
-        if (key == LeftMs)
-            p_[RightMs] = v;
-        if (key == RightMs)
-            p_[LeftMs] = v;
-        if (key == LeftSync)
-            p_[RightSync] = v;
-        if (key == RightSync)
-            p_[LeftSync] = v;
-        if (key == LeftNotes)
-            p_[RightNotes] = v;
-        if (key == RightNotes)
-            p_[LeftNotes] = v;
-        if (key == Link) {
-            p_[RightMs] = p_[LeftMs];
-            p_[RightSync] = p_[LeftSync];
-            p_[RightNotes] = p_[LeftNotes];
-        }
-    }
+    // Keep both stored values for unlink. A live edit leads its pair until
+    // Link is sent again, last in a snapshot, restoring the left side as leader.
+    if (key == LeftMs)
+        msFromRight_ = false;
+    else if (key == RightMs && p_[Link] >= 0.5)
+        msFromRight_ = true;
+    else if (key == LeftSync)
+        syncFromRight_ = false;
+    else if (key == RightSync && p_[Link] >= 0.5)
+        syncFromRight_ = true;
+    else if (key == LeftNotes)
+        notesFromRight_ = false;
+    else if (key == RightNotes && p_[Link] >= 0.5)
+        notesFromRight_ = true;
+    else if (key == Link)
+        msFromRight_ = syncFromRight_ = notesFromRight_ = false;
 }
 void LiveDelay::tempo(double v) noexcept {
     if (std::isfinite(v))
@@ -144,9 +141,13 @@ void LiveDelay::process(const float *inL, const float *inR, float *outL, float *
         std::array<double, 2> wet{};
         for (std::size_t c = 0; c < 2; ++c) {
             auto &lane = lanes_[c];
-            const bool sync = p[c == 0 ? LeftSync : RightSync] >= 0.5;
-            const double seconds = sync ? std::round(p[c == 0 ? LeftNotes : RightNotes]) * 15 / bpm_
-                                        : p[c == 0 ? LeftMs : RightMs] / 1000;
+            const bool linked = p[Link] >= 0.5;
+            const bool rightSync = linked ? syncFromRight_ : (c == 1);
+            const bool rightNotes = linked ? notesFromRight_ : (c == 1);
+            const bool rightMs = linked ? msFromRight_ : (c == 1);
+            const bool sync = p[rightSync ? RightSync : LeftSync] >= 0.5;
+            const double seconds = sync ? std::round(p[rightNotes ? RightNotes : LeftNotes]) * 15 / bpm_
+                                        : p[rightMs ? RightMs : LeftMs] / 1000;
             const double offset = 1 + p[c == 0 ? LeftOffset : RightOffset] / 100;
             const double target =
                 std::clamp(seconds * offset * rate_ * (1 + 0.25 * p[LfoDelay] / 100 * lfo), 2.,

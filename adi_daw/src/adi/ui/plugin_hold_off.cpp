@@ -4,15 +4,132 @@
 #include "adi/appdata.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/media/media_ops.hpp"
+#include "adi/media/publish_file.hpp"
 
 #include <nlohmann/json.hpp>
 
+#include <cstdint>
+#include <exception>
 #include <fstream>
+#include <random>
+#include <string_view>
 #include <system_error>
 #include <utility>
 
 namespace adi::ui {
 namespace fs = std::filesystem;
+
+namespace {
+std::string newRunId() {
+    std::random_device random;
+    constexpr char hex[] = "0123456789abcdef";
+    std::string value = "run-";
+    value.reserve(36);
+    for (unsigned word = 0; word < 4; ++word) {
+        const auto bits = static_cast<std::uint32_t>(random());
+        for (unsigned nibble = 0; nibble < 8; ++nibble)
+            value.push_back(hex[(bits >> (4U * nibble)) & 15U]);
+    }
+    return value;
+}
+
+std::optional<LoadingMarker> readMarkerJson(const fs::path &file) {
+    if (file.empty() || audio::onAudioThread)
+        return std::nullopt;
+    std::ifstream in(file, std::ios::binary);
+    if (!in)
+        return std::nullopt;
+    const auto j = json_reader::parseOrDiscard(json_reader::readAll(in));
+    if (!j.is_object())
+        return std::nullopt;
+    LoadingMarker m;
+    const auto text = [&](const char *key) {
+        const auto it = j.find(key);
+        return it != j.end() && it->is_string() ? it->get<std::string>() : std::string();
+    };
+    m.project = text("project");
+    m.step = text("step");
+    m.detail = text("detail");
+    m.format = text("format");
+    m.uid = text("uid");
+    m.name = text("name");
+    if (m.project.empty() && (m.step.empty() || m.step == "plugin"))
+        return std::nullopt;
+    return m;
+}
+
+void writeMarkerJson(const fs::path &target, const nlohmann::json &j) {
+    std::error_code ec;
+    fs::create_directories(target.parent_path(), ec);
+    fs::path next = target;
+    next += ".next";
+    {
+        std::ofstream out(next, std::ios::binary | std::ios::trunc);
+        if (!out)
+            return;
+        out << j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+        if (!out.flush())
+            return;
+    }
+    fs::rename(next, target, ec);
+    if (ec)
+        fs::remove(next, ec);
+}
+
+enum class MarkerAction { read, startup, clear };
+
+std::optional<LoadingMarker> abandonedMarker(const fs::path &file, const fs::path &project, MarkerAction action) {
+    std::error_code ec;
+    const auto visit = [&](const fs::path &path, const fs::path &owner) -> std::optional<LoadingMarker> {
+        if (!fs::is_regular_file(fs::symlink_status(path, ec)))
+            return {};
+        std::shared_ptr<media::ProjectFileLease> lock;
+        if (!owner.empty()) {
+            if (!fs::is_regular_file(fs::symlink_status(owner, ec)))
+                return {};
+            lock = media::ProjectFileLease::openExclusive(owner, ec);
+            if (!lock)
+                return {}; // A sibling is still using this marker.
+        }
+        auto marker = readMarkerJson(path);
+        if (!marker || (!project.empty() && !LoadingGuard::names(*marker, project)))
+            return {};
+        if (action == MarkerAction::read)
+            return marker;
+        if (action == MarkerAction::startup) {
+            if (marker->notice().empty())
+                return {};
+            if (!marker->project.empty()) {
+                // Keep the hold-off until the corresponding song actually opens.
+                writeMarkerJson(path, {{"project", marker->project}, {"format", marker->format},
+                                       {"uid", marker->uid}, {"name", marker->name}});
+                return marker;
+            }
+        }
+        if (fs::remove(path, ec) && lock) {
+            lock.reset();
+            fs::remove(owner, ec);
+        }
+        return action == MarkerAction::startup ? marker : std::nullopt;
+    };
+
+    if (auto legacy = visit(file, {}))
+        return legacy;
+    const auto prefix = media::pathUtf8(file.filename()) + ".run-";
+    constexpr std::string_view suffix = ".lock.json";
+    for (fs::directory_iterator it(file.parent_path(), ec), end; !ec && it != end; it.increment(ec)) {
+        const auto name = media::pathUtf8(it->path().filename());
+        if (name.size() != prefix.size() + 32 + suffix.size() || !name.starts_with(prefix) ||
+            !name.ends_with(suffix) || name.find_first_not_of("0123456789abcdef", prefix.size()) != prefix.size() + 32)
+            continue;
+        auto owner = it->path();
+        owner.replace_extension();
+        if (auto marker = visit(it->path(), owner))
+            return marker;
+    }
+    return {};
+}
+} // namespace
 
 std::string LoadingMarker::notice() const {
     const auto quoted = [](std::string text) {
@@ -32,10 +149,51 @@ std::string LoadingMarker::notice() const {
     return {};
 }
 
+LoadingGuard::LoadingGuard(fs::path file, bool isolateInstances)
+    : file_(std::move(file)), isolateInstances_(isolateInstances) {
+    if (!isolateInstances_)
+        activeFile_ = file_;
+}
+
+LoadingGuard::~LoadingGuard() {
+    if (lease_ && !audio::onAudioThread) {
+        std::error_code ec;
+        if (!fs::exists(activeFile_, ec) && !ec) {
+            lease_.reset();
+            fs::remove(leaseFile_, ec);
+        }
+    }
+}
+
+void LoadingGuard::ensureInstanceFile() {
+    if (!isolateInstances_ || !activeFile_.empty() || file_.empty() || audio::onAudioThread)
+        return;
+    std::error_code ec;
+    fs::create_directories(file_.parent_path(), ec);
+    if (ec)
+        return;
+    try {
+        auto owner = file_;
+        owner += "." + newRunId() + ".lock";
+        auto marker = owner;
+        marker += ".json";
+        auto lease = media::ProjectFileLease::createShared(owner, ec);
+        if (lease) {
+            leaseFile_ = std::move(owner);
+            activeFile_ = std::move(marker);
+            lease_ = std::move(lease);
+        }
+    } catch (const std::exception &) {
+        // A missing entropy source must not prevent opening a song.
+    }
+}
+
 std::string LoadingGuard::beginStartup() {
     if (audio::onAudioThread) return {};
-    startup_ = read(file_).value_or(LoadingMarker{});
-    const auto notice = startup_.notice();
+    auto previous = isolateInstances_ && !file_.empty() ? abandonedMarker(file_, {}, MarkerAction::startup)
+                                                      : readMarkerJson(file_);
+    const auto notice = previous ? previous->notice() : std::string{};
+    startup_ = isolateInstances_ ? LoadingMarker{} : previous.value_or(LoadingMarker{});
     startup_.step = "settings";
     startup_.detail.clear();
     write();
@@ -110,57 +268,37 @@ void LoadingGuard::disarm() {
     write();
 }
 
-void LoadingGuard::write() const {
+void LoadingGuard::clear(const fs::path &file, const fs::path &project) {
+    if (file.empty() || project.empty() || audio::onAudioThread)
+        return;
+    (void)abandonedMarker(file, project, MarkerAction::clear);
+}
+
+void LoadingGuard::write() {
     if (file_.empty() || audio::onAudioThread)
         return;
     const bool plugin = !marker_.format.empty() || !marker_.uid.empty();
     const auto &saved = plugin || (armed_ && !starting()) ? marker_ : startup_;
     std::error_code ec;
     if (saved.project.empty() && !starting()) {
-        fs::remove(file_, ec);
+        if (!activeFile_.empty())
+            fs::remove(activeFile_, ec);
         return;
     }
+    ensureInstanceFile();
+    if (activeFile_.empty())
+        return;
     const nlohmann::json j = {{"project", saved.project}, {"format", saved.format},
                               {"uid", saved.uid}, {"name", saved.name},
                               {"step", plugin && starting() ? "plugin" : startup_.step}, {"detail", startup_.detail}};
-    fs::create_directories(file_.parent_path(), ec);
     // Written beside and renamed over: a crash during the write keeps the earlier marker whole.
-    fs::path next = file_;
-    next += ".next";
-    {
-        std::ofstream out(next, std::ios::binary | std::ios::trunc);
-        if (!out)
-            return;
-        out << j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
-        if (!out.flush())
-            return;
-    }
-    fs::rename(next, file_, ec);
+    writeMarkerJson(activeFile_, j);
 }
 
-std::optional<LoadingMarker> LoadingGuard::read(const fs::path &file) {
+std::optional<LoadingMarker> LoadingGuard::read(const fs::path &file, const fs::path &project) {
     if (file.empty() || audio::onAudioThread)
         return std::nullopt;
-    std::ifstream in(file, std::ios::binary);
-    if (!in)
-        return std::nullopt;
-    const auto j = json_reader::parseOrDiscard(json_reader::readAll(in));
-    if (!j.is_object())
-        return std::nullopt;
-    LoadingMarker m;
-    const auto text = [&](const char *key) {
-        const auto it = j.find(key);
-        return it != j.end() && it->is_string() ? it->get<std::string>() : std::string();
-    };
-    m.project = text("project");
-    m.step = text("step");
-    m.detail = text("detail");
-    m.format = text("format");
-    m.uid = text("uid");
-    m.name = text("name");
-    if (m.project.empty() && (m.step.empty() || m.step == "plugin"))
-        return std::nullopt;
-    return m;
+    return abandonedMarker(file, project, MarkerAction::read);
 }
 
 bool LoadingGuard::names(const LoadingMarker &marker, const fs::path &project) {

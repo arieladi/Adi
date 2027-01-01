@@ -48,6 +48,9 @@ Payload readCheckpointContent(SQLite::Database &, const std::string &);
 Payload checkpointState(Store &);
 Payload checkpointAt(Store &, std::optional<std::int64_t> seq);
 void installCheckpoint(Store &, const Payload &, bool preserveContentPools = false);
+// Convert a legacy recorded state inside the caller's transaction. A history
+// jump also needs a fresh baseline for subsequent edits on that line.
+bool upgradeBuiltinRangesForCheckpoint(Store &, bool navigating = false);
 void copyCheckpointPools(const Store &, Store &);
 } // namespace history_detail
 } // namespace adi

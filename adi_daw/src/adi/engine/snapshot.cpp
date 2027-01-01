@@ -14,6 +14,7 @@
 #include "adi/freeze_state.hpp"
 
 #include "adi/controller_lanes.hpp"
+#include "adi/pitch_edit_store.hpp"
 #include "adi/store.hpp"
 #include "adi/store_rows.hpp"
 #include "adi/media/media_ops.hpp"
@@ -382,6 +383,7 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
     std::map<std::int64_t,AudioClipSource> audioSources;
     std::map<std::int64_t, std::string> sampleNames;
     {
+        const auto pitchEdits = clip_edit::readProjectPitchEdits(store);
         SQLite::Statement query(db,"SELECT a.clip_id,a.media_id,a.src_start_frames,a.src_len_frames,a.warp_enabled,"
                                   "a.warp_mode,a.warp_markers,a.transpose_semis,a.formant_shift,a.reverse,a.channel_mode,"
                                   "m.id,m.hash_blake3,m.sample_rate,m.channels,m.frames,m.missing,m.orig_name,m.bit_depth,c.track_id,c.name "
@@ -389,6 +391,7 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
                                   "FROM audio_clips a LEFT JOIN media_files m ON m.id=a.media_id "
                                   "LEFT JOIN clips c ON c.id=a.clip_id AND c.kind='audio' AND c.lane_id IS NULL ORDER BY a.clip_id");
         while(query.executeStep()) {
+            const auto clipId = query.getColumn(0).getInt64();
             AudioClipSource source;
             if (!query.isColumnNull(21)) source.ramMode = query.getColumn(21).getInt() != 0;
             source.mediaId=query.getColumn(1).getInt64();source.sourceStartFrames=query.getColumn(2).getInt64();source.sourceLengthFrames=query.getColumn(3).getInt64();source.warpEnabled=query.getColumn(4).getInt()!=0;source.warpMode=query.getColumn(5).getString();
@@ -405,6 +408,14 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
                 media.missing=query.getColumn(16).getInt()!=0;
                 media.originalName=query.getColumn(17).getString();
                 if(!query.getColumn(18).isNull())media.bitDepth=query.getColumn(18).getInt64();
+                // SC-1742: changing the file leaves any pitch edits for the old source dormant.
+                if (pitchEdits.clips) {
+                    const auto found = pitchEdits.clips->find(clipId);
+                    if (found != pitchEdits.clips->end()) {
+                        const auto& authored = found->second.edits;
+                        source.hasPitchEdits = authored && authored->sourceHash == media.contentHash && !authored->rows.empty();
+                    }
+                }
                 source.mediaInfo=std::move(media);
             }
             if (!query.getColumn(19).isNull()) {
@@ -416,7 +427,7 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
                     if (!name.empty()) sampleNames.emplace(track, name);
                 }
             }
-            audioSources.emplace(query.getColumn(0).getInt64(),std::move(source));
+            audioSources.emplace(clipId,std::move(source));
         }
     }
 

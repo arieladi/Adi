@@ -131,7 +131,7 @@ struct RecordingEdit {
     void attachMidiRecovery(std::string recordingId, std::string projectUuid,
                             std::filesystem::path directory,
                             std::shared_ptr<media::ProjectFileLease> ownership,
-                            bool recovered = false);
+                            bool recovered = false, bool midiOnlyReceipt = false);
 private:
     struct Files;
     struct PreparedSource;

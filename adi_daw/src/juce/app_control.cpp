@@ -60,12 +60,13 @@ struct Client {
 
 class AppControl::Impl {
 public:
-    Impl(Executor owner, AppControlOptions config)
+    Impl(Executor owner, AppControlOptions config, ServiceOptions serviceOptions)
         : options(std::move(config)),
           currentTier(options.tier), currentMaxOps(options.limits.maxOps), currentMinute(options.maxOpsPerMinute),
+          currentAgentToolTimeoutMs(std::max<std::int64_t>(1, options.agentToolTimeout.count())),
           service([owner = std::move(owner), alive = std::weak_ptr<int>(lifetime)](Task task) {
               owner([alive, task = std::move(task)] { if (alive.lock()) task(); });
-          }, grants),
+          }, grants, std::move(serviceOptions)),
           queue(randomChangesetId, [this](const QueuedChangeset& entry, bool initial,
                                           std::string_view actor, std::string_view source) {
               const auto state = initial ? Review::AwaitingReview : entry.state;
@@ -81,6 +82,9 @@ public:
         context.appTier = [this] { return currentTier.load(); };
         context.readLimits = [this] { return adi::agent::Limits{currentMaxOps.load()}; };
         context.maxOpsPerMinute = [this] { return currentMinute.load(); };
+        // Match LoopbackListener::kFrameBytes so methods enforce the real wire
+        // frame budget (after MCP escaping and doubling) before consent/queueing.
+        context.maxResponseBytes = LoopbackListener::kFrameBytes;
         context.consentLedger = &ledger;
         context.jobs = &jobs;
         context.agentWrites = &agentWrites;
@@ -109,8 +113,11 @@ public:
     Outcome agentTool(const Principal& who, std::string_view method, const Json& args,
                       const RequestMeta& meta, std::stop_token stop) {
         if (stop.stop_requested()) return Outcome::fail(errc::AgentStopped, "the agent run stopped");
+        const auto timeout = std::chrono::milliseconds{currentAgentToolTimeoutMs.load()};
+        RequestMeta callMeta = meta;
+        if (!callMeta.deadlineMs) callMeta.deadlineMs = timeout.count();
         auto response = std::make_shared<AgentToolReply>();
-        auto pending = service.call(who, method, args, meta, [response](Outcome value) {
+        auto pending = service.call(who, method, args, callMeta, [response](Outcome value) {
             {
                 std::lock_guard lock(response->mutex);
                 response->outcome = std::move(value);
@@ -118,11 +125,18 @@ public:
             response->ready.notify_one();
         });
         std::unique_lock lock(response->mutex);
-        using namespace std::chrono_literals;
-        if (!response->ready.wait_for(lock, stop, 10s, [&] { return response->outcome.has_value(); })) {
-            pending->abandon();
-            return Outcome::fail(stop.stop_requested() ? errc::AgentStopped : errc::DeadlinePassed,
-                                 "the agent tool call ended while waiting for ADI");
+        const auto done = [&] { return response->outcome.has_value(); };
+        if (!response->ready.wait_for(lock, stop, timeout, done)) {
+            const bool abandoned = pending->abandon();
+            if (stop.stop_requested())
+                return Outcome::fail(errc::AgentStopped, "the agent run stopped");
+            if (abandoned)
+                return Outcome::fail(errc::DeadlinePassed,
+                                     "the agent tool call ended while waiting for ADI");
+            // The owner thread already took the call; a write may already have
+            // committed, so wait for its real outcome unless the run stops.
+            if (!response->ready.wait(lock, stop, done))
+                return Outcome::fail(errc::AgentStopped, "the agent run stopped");
         }
         return std::move(*response->outcome);
     }
@@ -136,7 +150,9 @@ public:
     bool start(std::string& error) {
         if (listener) return true;
         auto token = makeSessionToken();
-        if (token.empty()) {
+        // Identify the pairing independently of its bearer token.
+        const auto pairing = makeSessionToken();
+        if (token.empty() || pairing.empty()) {
             error = "could not generate the control session token";
             return false;
         }
@@ -146,7 +162,9 @@ public:
             [this](LoopbackRoute route, SessionId id, std::string_view frame, Reply reply) {
                 return dispatch(route, id, frame, std::move(reply));
             },
-            [this](LoopbackRoute route, SessionId id, bool connected) { connection(route, id, connected); });
+            [this, pairing](LoopbackRoute route, SessionId id, bool connected) {
+                connection(route, id, connected, pairing);
+            });
         if (!next->start(error)) return false;
         SessionDiscovery record{next->port(), std::move(token)};
         if (options.writeDiscoveryFile && !discovery.publish(record)) {
@@ -154,6 +172,7 @@ public:
             error = "could not publish the control session discovery file";
             return false;
         }
+        activePairing = pairing;
         activeSession = std::move(record);
         listener = std::move(next);
         return true;
@@ -164,6 +183,10 @@ public:
         if (listener) listener->stop();
         listener.reset();
         activeSession.reset();
+        activePairing.clear();
+        // Retire grants when the pairing can no longer reconnect.
+        for (const auto& request : pairingGrants) (void)ledger.revoke(request);
+        pairingGrants.clear();
         std::lock_guard lock(questionMutex);
         questions.clear();
     }
@@ -180,23 +203,26 @@ public:
         }
     }
 
-    void connection(LoopbackRoute route, SessionId id, bool connected) {
+    void connection(LoopbackRoute route, SessionId id, bool connected, const std::string& pairing) {
         if (connected) {
             auto client = std::make_shared<Client>();
             auto credential = makeSessionToken();
             if (credential.empty()) return;
             client->mcp.credential = std::move(credential);
+            const auto scope = (route == LoopbackRoute::Mcp ? "loopback:mcp:" : "loopback:rpc:") + pairing;
             client->mcp.readDestination = std::make_shared<ConsentDestination>(
-                ConsentDestination{client->mcp.credential, "external control client", true});
-            grants.grant(client->mcp.credential, std::min(options.tier, Tier::Propose));
-            service.audit().record({service.now(), "connect", "external control client", "", 0, "loopback"});
+                ConsentDestination{scope, "external control client", true, id});
             if (route == LoopbackRoute::Mcp) {
                 client->worker = std::jthread([this, entry = client.get()](std::stop_token stop) {
                     runMcp(*entry, stop);
                 });
             }
-            std::lock_guard lock(clientMutex);
-            clients.emplace(id, std::move(client));
+            {
+                std::lock_guard lock(clientMutex);
+                grants.grant(client->mcp.credential, std::min(currentTier.load(), Tier::Propose));
+                clients.emplace(id, std::move(client));
+            }
+            service.audit().record({service.now(), "connect", "external control client", "", 0, "loopback"});
             return;
         }
         std::shared_ptr<Client> client;
@@ -206,8 +232,8 @@ public:
             if (found == clients.end()) return;
             client = std::move(found->second);
             clients.erase(found);
+            grants.revoke(client->mcp.credential);
         }
-        grants.revoke(client->mcp.credential);
         client->worker.request_stop();
         service.audit().record({service.now(), "disconnect", "external control client", "", 0, "loopback"});
     }
@@ -283,6 +309,7 @@ public:
     AppControlOptions options;
     std::atomic<Tier> currentTier;
     std::atomic<std::size_t> currentMaxOps, currentMinute;
+    std::atomic<std::int64_t> currentAgentToolTimeoutMs;
     const std::string agentCredential = makeSessionToken();
     std::shared_ptr<int> lifetime = std::make_shared<int>(0);
     GrantTable grants;
@@ -304,6 +331,8 @@ public:
     McpEndpoint mcp;
     SessionDiscoveryFile discovery;
     std::optional<SessionDiscovery> activeSession;
+    std::string activePairing;
+    std::vector<ConsentRequest> pairingGrants;
     std::mutex clientMutex;
     std::unordered_map<SessionId, std::shared_ptr<Client>> clients;
     std::mutex questionMutex;
@@ -312,18 +341,37 @@ public:
     std::unique_ptr<LoopbackListener> listener;
 };
 
-AppControl::AppControl(Executor owner, AppControlOptions options)
-    : impl_(std::make_unique<Impl>(std::move(owner), std::move(options))) {}
+AppControl::AppControl(Executor owner, AppControlOptions options, ServiceOptions serviceOptions)
+    : impl_(std::make_unique<Impl>(std::move(owner), std::move(options), std::move(serviceOptions))) {}
 
 AppControl::~AppControl() = default;
 bool AppControl::start(std::string& error) { return impl_->start(error); }
 void AppControl::stop() { impl_->stop(); }
+std::string AppControl::syncListener(bool enabled) {
+    if (!enabled) {
+        stop();
+        return {};
+    }
+    std::string error;
+    if (!start(error)) return "Control API could not start. " + error;
+    return {};
+}
 void AppControl::configure(AppControlOptions options) {
-    impl_->stop();
+    const bool listenerChanged = impl_->options.port != options.port ||
+                                 impl_->options.allowedOrigins != options.allowedOrigins ||
+                                 impl_->options.writeDiscoveryFile != options.writeDiscoveryFile;
+    if (listenerChanged) impl_->stop();
     impl_->options = std::move(options);
     impl_->currentTier.store(impl_->options.tier);
     impl_->currentMaxOps.store(impl_->options.limits.maxOps);
     impl_->currentMinute.store(impl_->options.maxOpsPerMinute);
+    impl_->currentAgentToolTimeoutMs.store(std::max<std::int64_t>(1, impl_->options.agentToolTimeout.count()));
+    if (!listenerChanged) {
+        const auto liveTier = std::min(impl_->options.tier, Tier::Propose);
+        std::lock_guard lock(impl_->clientMutex);
+        for (const auto& item : impl_->clients)
+            impl_->grants.grant(item.second->mcp.credential, liveTier);
+    }
 }
 std::optional<SessionDiscovery> AppControl::session() const { return impl_->activeSession; }
 void AppControl::attach(ui::ProjectDocument* doc) { impl_->attach(doc); }
@@ -352,6 +400,21 @@ std::vector<ConsentRequest> AppControl::takeConsentQuestions() {
 }
 
 bool AppControl::answerConsent(const ConsentRequest& request, ConsentTerm term) {
+    const auto& destination = request.destination;
+    if (destination.externalMcp && destination.connectionInstance != 0) {
+        const auto& pairing = impl_->activePairing;
+        if (pairing.empty() || (destination.connection != "loopback:mcp:" + pairing &&
+                                destination.connection != "loopback:rpc:" + pairing))
+            return false;
+        auto& scopes = impl_->pairingGrants;
+        if (std::none_of(scopes.begin(), scopes.end(), [&](const ConsentRequest& other) {
+                return other.projectUuid == request.projectUuid &&
+                       other.destination.connection == destination.connection &&
+                       other.destination.connectionInstance == destination.connectionInstance &&
+                       other.capability == request.capability;
+            }))
+            scopes.push_back(request);
+    }
     return impl_->ledger.grant(request, term, nowMicros() / 1'000'000);
 }
 
@@ -435,7 +498,7 @@ agent::ApplyResult AppControl::review(std::string_view id, bool approve) {
     const auto project = entry->projectAccess.lock();
     if (!project || !impl_->projects.contains(project))
         return {false, agent::Refusal::ReadOnly, "the proposal's original project is no longer open"};
-    auto result = project->applyChangeset(entry->changeset, impl_->options.limits);
+    auto result = project->applyChangeset(entry->changeset, adi::agent::Limits{impl_->currentMaxOps.load()});
     if (result.ok) {
         impl_->queue.setState(id, entry->credential, Review::Applied, "user", "review");
     } else {

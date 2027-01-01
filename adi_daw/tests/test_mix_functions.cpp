@@ -91,6 +91,52 @@ void moves() {
     check(f.order() == std::to_string(limiter) + ",10," + std::to_string(eq) + "," + std::to_string(compressor),
           "adding another function does not pull a manually moved Limiter back to the tail");
 }
+void rackAndInstrumentOrdering() {
+    Fixture f;
+    auto &db = f.store->db();
+    db.exec("INSERT INTO tracks(id,kind,name) VALUES(4,'midi','Synth Track');"
+            "INSERT INTO device_chains(id,track_id,name) VALUES(40,4,'Devices');"
+            "INSERT INTO plugin_refs(id,format,uid,vendor,name,version,subtype) VALUES"
+            "(2,'clap','test.midi','Test','Pitch','1','midi_effect'),"
+            "(3,'clap','test.synth','Test','Synth','1','instrument'),"
+            "(4,'clap','test.delay','Test','Delay','1','effect');"
+            "INSERT INTO devices(id,chain_id,ord,name,enabled,is_rack,rack_kind) VALUES"
+            "(41,40,0,'MIDI Rack',1,1,'midi_effect'),"
+            "(42,40,1,'Inst Rack',1,1,'instrument');"
+            "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name,enabled,is_rack) VALUES(43,40,2,4,'Delay',1,0);"
+            "INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES(44,41,0,'Midi'),(45,42,0,'Keys');"
+            "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name,enabled,is_rack) VALUES"
+            "(46,44,0,2,'Pitch',1,0),(47,45,0,3,'Synth',1,0),(48,45,1,4,'Inner Delay',1,0);");
+    const auto eq = f.add(Function::Eq, 4);
+    check(f.order(40) == "41,42,43," + std::to_string(eq), "EQ starts after Instrument Rack and Delay");
+
+    const auto beforeRack = prepareFunctionMove(*f.store, eq, 4, 42);
+    check(beforeRack.ok && commitFunctionEdit(*f.store, beforeRack).ok &&
+              f.order(40) == "41,42," + std::to_string(eq) + ",43",
+          "dragging EQ before an Instrument Rack clamps it right after the Instrument Rack");
+    const auto noopBeforeRack = prepareFunctionMove(*f.store, eq, 4, 42);
+    check(noopBeforeRack.ok && noopBeforeRack.requests.empty(),
+          "dragging EQ before the Instrument Rack when already immediately after it is a no-op");
+
+    const auto intoInstChain = prepareFunctionMove(*f.store, eq, 4, 47);
+    check(intoInstChain.ok && commitFunctionEdit(*f.store, intoInstChain).ok &&
+              f.order(45) == "47," + std::to_string(eq) + ",48" && f.order(40) == "41,42,43",
+          "dragging EQ before an Instrument inside an Instrument Rack chain clamps it after the Instrument");
+    check(History(*f.store).undo().ok && f.order(45) == "47,48" &&
+              f.order(40) == "41,42," + std::to_string(eq) + ",43",
+          "one Undo restores EQ out of the Instrument Rack chain");
+
+    const auto intoMidiRack = prepareFunctionMove(*f.store, eq, 4, 46);
+    check(!intoMidiRack.ok && f.order(44) == "46",
+          "moving a native Mix View function into a MIDI Effect Rack chain is refused");
+
+    db.exec("INSERT INTO devices(id,chain_id,ord,name,enabled,is_rack,rack_kind) VALUES(60,44,1,'Nested Rack',1,1,NULL);"
+            "INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES(61,60,0,'Inner');"
+            "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name,enabled,is_rack) VALUES(62,61,0,4,'Nested Delay',1,0);");
+    const auto intoNestedMidiRack = prepareFunctionMove(*f.store, eq, 4, 62);
+    check(!intoNestedMidiRack.ok && f.order(61) == "62",
+          "moving a native Mix View function into a nested rack inside a MIDI Effect Rack is refused");
+}
 void refusalsAndState() {
     Fixture f;
     const auto ops = f.store->db().execAndGet("SELECT count(*) FROM ops").getInt();
@@ -119,7 +165,7 @@ void refusalsAndState() {
 }
 }
 int main() {
-    try { catalogue(); insertionAndUndo(); moves(); refusalsAndState(); }
+    try { catalogue(); insertionAndUndo(); moves(); rackAndInstrumentOrdering(); refusalsAndState(); }
     catch (const std::exception &e) { ++failures; std::printf("FAIL exception: %s\n", e.what()); }
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
