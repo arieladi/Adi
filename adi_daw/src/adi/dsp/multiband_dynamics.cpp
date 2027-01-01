@@ -308,6 +308,15 @@ float MultibandDynamics::HalfbandDown::step(float first, float second) noexcept 
 // (probe sets mbd_a..mbd_c, every split pair and both one-split modes): with the
 // arithmetic below, in this order, each band nulls to the last bit.
 float MultibandDynamics::Biquad::step(float v) noexcept {
+    if (wide) {
+        const double x = static_cast<double>(v);
+        const double y = db0 * x + db1 * dx1 + db2 * dx2 - da1 * dy1 - da2 * dy2;
+        dx2 = dx1;
+        dx1 = x;
+        dy2 = dy1;
+        dy1 = y;
+        return static_cast<float>(y);
+    }
     float y = b0 * v;
     y = y + b1 * x1;
     y = y + b2 * x2;
@@ -332,6 +341,41 @@ float MultibandDynamics::Biquad::step(float v) noexcept {
 // measured split. A float w taken from the ratio f/fs (2*pi in double) is exact at
 // 96 kHz too, but moves the 200 Hz section: mb_x200_5000_dyn -84.9 -> -72.4 dB.
 void MultibandDynamics::Biquad::design(float frequency, float rate, Kind kind) noexcept {
+    // Pick precision by rate alone. An automated frequency sweep must
+    // never switch to an inactive set of delay elements.
+    if (rate > 200000.0f) {
+        wide = true;
+        const double fs = static_cast<double>(rate);
+        const double f = static_cast<double>(frequency);
+        const double w = 2.0 * kPi * f / fs;
+        const double cs = std::cos(w);
+        const double sn = std::sin(w);
+        const double halfSin = std::sin(0.5 * w);
+        const double oneMinusCos = 2.0 * halfSin * halfSin;
+        const double alpha = sn / (2.0 * kQ);
+        const double inverse = 1.0 / (1.0 + alpha);
+        da1 = -2.0 * cs * inverse;
+        da2 = (1.0 - alpha) * inverse;
+        switch (kind) {
+        case Kind::LowPass:
+            db0 = oneMinusCos * 0.5 * inverse;
+            db1 = oneMinusCos * inverse;
+            db2 = db0;
+            break;
+        case Kind::HighPass:
+            db0 = (1.0 + cs) * 0.5 * inverse;
+            db1 = -(1.0 + cs) * inverse;
+            db2 = db0;
+            break;
+        case Kind::AllPass:
+            db0 = da2;
+            db1 = da1;
+            db2 = 1.0;
+            break;
+        }
+        return;
+    }
+    wide = false;
     const float q = static_cast<float>(kQ);
     const float w = 2.0f * static_cast<float>(kPi) * frequency * (1.0f / rate);
     const float cs = std::cos(w);
@@ -380,8 +424,10 @@ float MultibandDynamics::BandSplit::liveFrequency(double hz) noexcept {
 }
 
 void MultibandDynamics::BandSplit::design(double low, double high, double rate) noexcept {
-    const float fl = liveFrequency(low), fh = liveFrequency(high);
     const auto fs = static_cast<float>(rate);
+    // The same bounded frequencies also determine the mid-band gain.
+    const float fl = std::min(liveFrequency(low), fs * .45f);
+    const float fh = std::min(liveFrequency(high), fs * .45f);
     lowL.design(fl, fs, false);
     highL.design(fl, fs, true);
     allpassL.design(fl, fs, Biquad::Kind::AllPass);

@@ -30,7 +30,7 @@ class ControlFade : public Path {
         apply();
         Path::prepare(rate);
         old_.prepare(rate);
-        length_ = static_cast<std::size_t>(std::clamp(std::isfinite(rate) ? rate : 48000., 8000., 384000.) * .005);
+        length_ = static_cast<std::size_t>(std::clamp(std::isfinite(rate) ? rate : 48000., 8000., 768000.) * .005);
         left_ = 0;
         playing_ = false;
     }

@@ -293,10 +293,34 @@ void hostAndFailurePolicy() {
     }
     check(callback && f.error==sentinel && allocations==baseline+cost && audio::callbackFileIo==0 && host.plugins().size()==2,"scanner/protocol/host callback guards precede copying, filesystem, SQL and catalogue mutation");
 }
+void preEpochClockDoesNotQuarantinePlugins(const fs::path& self) {
+    Fixture f;
+    f.config.executable=self;
+    f.config.clock=[]() noexcept -> std::int64_t { return -7'200'000'000; };
+    auto scanner=f.scanner();
+    const auto good=f.candidate("good-reply.clap");
+    const auto first=scanner->probe("clap",good);
+    const auto afterSuccess=f.registry->scanBlocks(f.error);
+    check(first.state==State::Ready && first.plugins.size()==1 && !first.cacheHit &&
+          afterSuccess && afterSuccess->empty(),
+          "pre-epoch clock does not quarantine a healthy plug-in on cold scan");
+    const auto warm=scanner->probe("clap",good);
+    check(warm.state==State::Ready && warm.cacheHit && warm.plugins.size()==1,
+          "pre-epoch clock preserves warm scan cache hits");
+    const auto bad=f.candidate("bad-reply.clap");
+    const auto failed=scanner->probe("clap",bad);
+    const auto afterFailure=f.registry->scanBlocks(f.error);
+    check(failed.state==State::Failed && afterFailure && afterFailure->empty(),
+          "pre-epoch clock records a rejected scan without blocking the plug-in");
+    const auto rejected=scanner->probe("clap",bad);
+    check(rejected.state==State::Failed && rejected.failureCacheHit,
+          "pre-epoch clock preserves cached rejection without a block");
+    check(systemUtcMicros()>=0,"default scanner clock never returns negative timestamps");
+}
 int entry(const std::vector<std::string>& arguments) {
     if(arguments.size()==4 && arguments[1]=="--scan")return fakeHelper(arguments);
     if(arguments.size()!=1)return 64;
-    try {protocol();protocolProcess(fs::absolute(native(arguments[0])));realLibraries();reservedCandidateExits();helperStartFailures();hostAndFailurePolicy();}
+    try {protocol();protocolProcess(fs::absolute(native(arguments[0])));realLibraries();reservedCandidateExits();helperStartFailures();hostAndFailurePolicy();preEpochClockDoesNotQuarantinePlugins(fs::absolute(native(arguments[0])));}
     catch(const std::exception& error){++failures;std::printf("EXCEPTION: %s\n",error.what());}
     std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;
 }

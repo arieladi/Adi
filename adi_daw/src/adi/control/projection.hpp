@@ -35,6 +35,7 @@ struct ReadScope {
     std::vector<std::int64_t> clips;    ///< level 2: empty means the clips in scope
     std::optional<std::int64_t> fromBar;   ///< 1-based, inclusive
     std::optional<std::int64_t> toBar;     ///< 1-based, exclusive
+    std::size_t maxBytes = 0;           ///< 0: unbounded; otherwise cap doubled wire bytes of level 1/2 output
 };
 
 inline constexpr std::size_t kMaxNotesPerRead = 4000;

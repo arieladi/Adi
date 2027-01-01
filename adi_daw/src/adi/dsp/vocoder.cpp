@@ -59,7 +59,7 @@ VocoderPath::VocoderPath() noexcept
          0, 100,   0,   0,  0,    0, 0, 0, 0, 0,  0, 0, 0,  0,     0,   0, 0,   0, 0,   0, 0,   0} {
 }
 void VocoderPath::prepare(double sampleRate) noexcept {
-    sr_ = std::isfinite(sampleRate) ? std::clamp(sampleRate, 8000., 384000.) : 48000.;
+    sr_ = std::isfinite(sampleRate) ? std::clamp(sampleRate, 8000., 768000.) : 48000.;
     mod_ = {};
     carrier_ = {};
     envelopes_ = {};

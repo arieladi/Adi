@@ -69,7 +69,9 @@ Refusal screen(const Changeset& cs, const Limits& limits, std::string& error) {
             return Refusal::OpNotAllowed;
         }
         const auto* d = OpRegistry::instance().find(q.opType);
-        const auto issues = validateSubmission(*d, q.payload);
+        // Agent changesets use the same caller boundary as MCP/RPC so
+        // inverse-only '_' keys (such as clip.setFades._restore) are refused.
+        const auto issues = validateSubmission(*d, q.payload, Bounds::Remote);
         if (!issues.empty()) {
             error = q.opType + ": " + issues.front().key + " " + issues.front().problem;
             return Refusal::Invalid;
@@ -340,6 +342,26 @@ std::string range(std::size_t start, std::size_t count) {
                       : std::to_string(first) + "," + std::to_string(count);
 }
 
+bool deletesNonemptyMarkerPrompt(Store& store, const Changeset& cs) {
+    if (std::none_of(cs.ops.begin(), cs.ops.end(), [](const OpRequest& op) {
+            return op.opType == "marker.delete";
+        })) return false;
+    auto& db = store.db();
+    if (!db.tableExists("marker_details")) return false;
+    SQLite::Statement query(db, "SELECT 1 FROM marker_details WHERE marker_id = ? AND length(CAST(prompt AS BLOB)) > 0");
+    for (const auto& q : cs.ops) {
+        if (q.opType != "marker.delete") continue;
+        const auto id = q.payload.find("id");
+        if (id == q.payload.end()) continue;
+        const auto markerId = int64Of(*id);
+        if (!markerId) continue;
+        query.reset();
+        query.bind(1, *markerId);
+        if (query.executeStep()) return true;
+    }
+    return false;
+}
+
 void dropReadTransactionNote(rows::Model& m) {
     // readModel opens its own read transaction; inside the preview's
     // transaction that is refused and noted, and harmless -- it reads the
@@ -397,13 +419,17 @@ bool agentMayEmit(std::string_view opType) {
     // disk, and the agent has no business asserting what is on the disk.
     // Any media op added later is refused until it is named here.
     if (opType.rfind("media.", 0) == 0) return opType == "media.unlink" || opType == "media.relink";
+    // History, plug-in registration, freeze and capture belong to ADI.
     // The restore ops exist to replay an inverse another op captured, and
     // write what they are given past that op's own checks: raw stream bytes,
     // a lane row, a recording row. Named, not inferred from "has no inverse
     // and is some op's inverse", which would also catch controller.bind, a
     // forward op. arranger.splice, clip.split and clip.join are edits.
-    for (const std::string_view internal : {"automation.restoreLane", "automation.restoreData",
-                                            "cc.restoreStream", "note.restoreNotes", "track.restoreRecording"})
+    for (const std::string_view internal :
+         {"automation.restoreLane", "automation.restoreData", "cc.restoreStream", "note.restoreNotes",
+          "track.restoreRecording", "history.restoreState", "pluginRef.register", "pluginRef.unregister",
+          "track.setFreeze", "group.setFreezeScope", "lane.restore", "chain.restoreMix",
+          "capture.sessionPerformance", "capture.createMidi"})
         if (opType == internal) return false;
     return true;
 }
@@ -436,14 +462,22 @@ bool writesMarkerPrompt(std::string_view opType, const Payload& payload) {
     const auto changes = payload.find("changes");
     if (changes == payload.end() || !changes->is_array()) return false;
     for (const auto& change : *changes) {
+        if (!change.is_object()) continue;
         const auto table = change.find("table");
+        if (table == change.end() || *table != "marker_details") continue;
+        const auto before = change.find("before");
         const auto after = change.find("after");
-        if (table == change.end() || *table != "marker_details" ||
-            after == change.end() || !after->is_object())
+        if (after == change.end()) continue;
+        if (!after->is_object()) {
+            // Removing the row removes its prompt: only a row whose prompt is empty may go.
+            if (!after->is_null()) continue;  // invalid row fails op validation
+            if (before == change.end() || !before->is_object()) return true;
+            const auto beforePrompt = before->find("prompt");
+            if (beforePrompt == before->end() || *beforePrompt != "") return true;
             continue;
+        }
         const auto prompt = after->find("prompt");
         if (prompt == after->end()) continue;  // incomplete row fails op validation
-        const auto before = change.find("before");
         if (before == change.end() || !before->is_object()) {
             if (*prompt != "") return true;
         } else if (!before->contains("prompt") || before->at("prompt") != *prompt) {
@@ -476,7 +510,8 @@ Changeset begin(const Store& store, std::string request, std::string actorDetail
     return cs;
 }
 
-Preview preview(Store& store, const Changeset& cs, const Limits& limits) {
+Preview preview(Store& store, const Changeset& cs, const Limits& limits,
+                const CandidateValidator& validate) {
     Preview p;
     if ((p.refusal = screen(cs, limits, p.error)) != Refusal::None) return p;
     if (store.readOnly()) {
@@ -485,6 +520,11 @@ Preview preview(Store& store, const Changeset& cs, const Limits& limits) {
         return p;
     }
     if ((p.refusal = checkHead(store, cs, p.error)) != Refusal::None) return p;
+    if (deletesNonemptyMarkerPrompt(store, cs)) {
+        p.refusal = Refusal::OpNotAllowed;
+        p.error = "the agent may not delete a marker that holds a prompt";
+        return p;
+    }
 
     p.textBefore = textproj::projectStore(store).text;
 
@@ -524,6 +564,11 @@ Preview preview(Store& store, const Changeset& cs, const Limits& limits) {
         }
         rows::Model after = rows::readModel(store);
         dropReadTransactionNote(after);
+        if (validate && !validate(after, p.error)) {
+            p.refusal = Refusal::Invalid;
+            p.changes.clear();
+            return p;
+        }
         p.textAfter = textproj::project(textproj::buildTree(after)).text;
         if (limits.measureClipImpact) {
             const auto touched = db.execAndGet("SELECT COUNT(*) FROM temp.adi_agent_touched_clips").getInt64();
@@ -543,7 +588,8 @@ Preview preview(Store& store, const Changeset& cs, const Limits& limits) {
     return p;
 }
 
-ApplyResult apply(Store& store, const Changeset& cs, const Limits& limits) {
+ApplyResult apply(Store& store, const Changeset& cs, const Limits& limits,
+                  const CandidateValidator& validate) {
     ApplyResult r;
     if ((r.refusal = screen(cs, limits, r.error)) != Refusal::None) return r;
     if (store.readOnly()) {
@@ -560,6 +606,11 @@ ApplyResult apply(Store& store, const Changeset& cs, const Limits& limits) {
                       "writing to upgrade it";
             return r;
         }
+        if (deletesNonemptyMarkerPrompt(store, cs)) {
+            r.refusal = Refusal::OpNotAllowed;
+            r.error = "the agent may not delete a marker that holds a prompt";
+            return r;
+        }
 
         // ADR-0148, ADR-0153: the request row in the SAME transaction as the
         // ops (SPEC 8.7), and the stale check inside it too, both through the
@@ -573,7 +624,9 @@ ApplyResult apply(Store& store, const Changeset& cs, const Limits& limits) {
         }
         CommitOptions options;
         options.expectHead = cs.baseHead;
-        options.beforeCommit = [&cs](SQLite::Database& tx, std::int64_t txnId, std::string& err) {
+        options.beforeCommit = [&cs, &store, &validate](SQLite::Database& tx, std::int64_t txnId,
+                                                        std::string& err) {
+            if (validate && !validate(rows::readModel(store), err)) return false;
             try {
                 // No "unless a row exists" guard: a row already there for this
                 // txn id must fail the insert, and with it every op.

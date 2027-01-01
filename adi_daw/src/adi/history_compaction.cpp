@@ -3,6 +3,7 @@
 #include "adi/json_reader.hpp"
 #include "adi/clip_fade_shapes.hpp"
 #include "adi/clip_volume.hpp"
+#include "adi/cue_settings.hpp"
 #include "adi/digest.hpp"
 #include "adi/history_policy.hpp"
 #include "adi/history_roots.hpp"
@@ -287,6 +288,7 @@ void installCheckpoint(Store &target, const Payload &state, bool preserveContent
     // A checkpoint can replace a track with a different allocation of the
     // same ID. Only the captured authored arm bits belong to the restored rows.
     discardManualTrackArms(target.db());
+    reconcileCueTargets(target.db());
 }
 void copyCheckpointPools(const Store &source, Store &target) {
     auto &db = const_cast<SQLite::Database &>(source.db());

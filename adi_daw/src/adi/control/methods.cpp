@@ -34,6 +34,20 @@ constexpr std::size_t kMaxQuery = 128;          ///< characters
 constexpr std::size_t kMaxActorLabel = 120;     ///< bytes, cut on a UTF-8 boundary
 constexpr std::size_t kMaxChangesShown = 200;
 constexpr std::size_t kMaxDiffBytes = 256 * 1024;
+// Covers JSON-RPC envelope, a capped 256-byte escaped id, and MCP wrapper keys.
+constexpr std::size_t kWireEnvelopeHeadroom = 2048;
+
+// Worst-case wire size across RPC and MCP tools/call (structuredContent +
+// JSON-escaped content[0].text).
+std::size_t estimatedWireBytes(const Json& payload) {
+    const std::string raw = dumpJson(payload);
+    const std::string escaped = dumpJson(Json(raw));
+    return raw.size() + escaped.size() + kWireEnvelopeHeadroom;
+}
+
+bool exceedsWireBudget(const ControlContext& ctx, const Json& payload) {
+    return ctx.maxResponseBytes > 0 && estimatedWireBytes(payload) > ctx.maxResponseBytes;
+}
 
 /// Method params are closed objects, like op payloads: an unknown key is a
 /// typo the caller believes did something. The refusal repeats a bounded part
@@ -517,6 +531,8 @@ void registerControlMethods(Service& service, ControlContext& ctx) {
                 return Outcome::fail(errc::InvalidParams, "fromBar is before toBar (toBar is exclusive)");
             scope.fromBar = fromBar;
             scope.toBar = toBar;
+            if (ctx.maxResponseBytes > kWireEnvelopeHeadroom)
+                scope.maxBytes = ctx.maxResponseBytes - kWireEnvelopeHeadroom;
             std::string err;
             const auto snapshot = project->read(err);
             if (!err.empty())
@@ -524,6 +540,9 @@ void registerControlMethods(Service& service, ControlContext& ctx) {
                                                                                : "cannot read the project: " + err);
             auto result = projectLevel(snapshot.model, static_cast<int>(level.value_or(0)), scope,
                                        snapshot.head, project->handle(), &snapshot.armShown);
+            if (exceedsWireBudget(ctx, result))
+                return Outcome::fail(errc::OverLimit,
+                                     "the project read exceeds the response frame limit; narrow level, tracks or bar range");
             if (auto denied = requireReadConsent(ctx, call, *project, result)) return std::move(*denied);
             if (result.contains("remarks") && !result.at("remarks").empty())
                 recordRemarkRead(ctx, call);
@@ -558,6 +577,9 @@ void registerControlMethods(Service& service, ControlContext& ctx) {
             auto result = catalogue->page(query == p.end() ? std::string_view{} : query->get_ref<const std::string&>(),
                                           static_cast<std::size_t>(offset.value_or(0)),
                                           static_cast<std::size_t>(limit.value_or(BrowserCatalogue::kDefaultLimit)));
+            if (exceedsWireBudget(ctx, result))
+                return Outcome::fail(errc::OverLimit,
+                                     "the Browser catalogue page exceeds the response frame limit; request a smaller limit");
             if (auto denied = requireReadConsent(ctx, call, *project, result, ConsentData::BrowserCatalogue))
                 return std::move(*denied);
             return Outcome::ok(std::move(result));
@@ -589,6 +611,8 @@ void registerControlMethods(Service& service, ControlContext& ctx) {
                                         {"positionSamples", frame->transport->positionSamples},
                                         {"sampleRate", frame->transport->sampleRate}};
             }
+            if (exceedsWireBudget(ctx, out))
+                return Outcome::fail(errc::OverLimit, "the project manifest exceeds the response frame limit");
             if (auto denied = requireReadConsent(ctx, call, *project, out, ConsentData::ProjectMetadata))
                 return std::move(*denied);
             return Outcome::ok(std::move(out));
@@ -609,6 +633,8 @@ void registerControlMethods(Service& service, ControlContext& ctx) {
             const auto snapshot = project->read(err);
             if (!err.empty()) return Outcome::fail(errc::Internal, "cannot read the project");
             auto out = graph(snapshot.model, project->handle());
+            if (exceedsWireBudget(ctx, out))
+                return Outcome::fail(errc::OverLimit, "the project graph exceeds the response frame limit");
             if (auto denied = requireReadConsent(ctx, call, *project, out, ConsentData::ProjectGraph))
                 return std::move(*denied);
             return Outcome::ok(std::move(out));
@@ -629,6 +655,8 @@ void registerControlMethods(Service& service, ControlContext& ctx) {
             const auto frame = project->telemetry();
             Json out = telemetryJson(frame.get(), ctx.steadyMs(), project->live());
             out["project"] = project->handle();
+            if (exceedsWireBudget(ctx, out))
+                return Outcome::fail(errc::OverLimit, "the project telemetry exceeds the response frame limit");
             if (auto denied = requireReadConsent(ctx, call, *project, out, ConsentData::Telemetry))
                 return std::move(*denied);
             return Outcome::ok(std::move(out));
@@ -650,7 +678,7 @@ void registerControlMethods(Service& service, ControlContext& ctx) {
               {"query", {{"type", "string"}, {"maxLength", kMaxQuery},
                          {"description", "words to find in op names and summaries"}}}}},
             {"additionalProperties", false}};
-        m.run = [](CallContext&, const Json& p) -> Outcome {
+        m.run = [&ctx](CallContext&, const Json& p) -> Outcome {
             if (auto e = closedKeys(p, {"names", "query"})) return failWith(*e);
             const auto& reg = OpRegistry::instance();
             // The query is checked first, whatever else came with it.
@@ -682,7 +710,11 @@ void registerControlMethods(Service& service, ControlContext& ctx) {
                 }
                 if (!unknown.empty())
                     return Outcome::fail(errc::InvalidParams, "no op by these names", {{"unknown", unknown}});
-                return Outcome::ok({{"ops", std::move(ops)}});
+                Json out = {{"ops", std::move(ops)}};
+                if (exceedsWireBudget(ctx, out))
+                    return Outcome::fail(errc::OverLimit,
+                                         "the op description exceeds the response frame limit; request fewer op names");
+                return Outcome::ok(std::move(out));
             }
             Json index = Json::array();
             std::size_t notAllowed = 0;
@@ -696,12 +728,15 @@ void registerControlMethods(Service& service, ControlContext& ctx) {
                     continue;
                 index.push_back({{"name", std::string(d.name)}, {"summary", std::string(d.summary)}});
             }
-            return Outcome::ok(
-                {{"ops", std::move(index)},
-                 {"notAvailable", notAllowed},
-                 {"hint", "call again with names for each op's closed JSON Schema; a changeset may "
-                          "contain only these ops (transport, hardware and file-touching media ops are "
-                          "the user's; Session View ops wait for a Session View)"}});
+            Json out = {{"ops", std::move(index)},
+                        {"notAvailable", notAllowed},
+                        {"hint", "call again with names for each op's closed JSON Schema; a changeset may "
+                                 "contain only these ops (transport, hardware and file-touching media ops are "
+                                 "the user's; Session View ops wait for a Session View)"}};
+            if (exceedsWireBudget(ctx, out))
+                return Outcome::fail(errc::OverLimit,
+                                     "the op index exceeds the response frame limit; narrow the query");
+            return Outcome::ok(std::move(out));
         };
         service.add(std::move(m));
     }
@@ -755,12 +790,22 @@ void registerControlMethods(Service& service, ControlContext& ctx) {
             {"required", Json::array({"request", "ops", "baseHead"})},
             {"additionalProperties", false}};
         m.screen = [&ctx](CallContext& call, Json& p) -> std::optional<Outcome> {
-            return screenProposal(ctx, call.meta, p);
+            auto denied = screenProposal(ctx, call.meta, p);
+            // The review queue may still own this key after a service eviction.
+            if (denied && call.meta.idempotencyKey &&
+                ctx.queue.hasKey(call.who.credential, *call.meta.idempotencyKey))
+                call.cacheable = false;
+            return denied;
         };
         m.run = [&ctx, &service, scopedTier](CallContext& call, const Json& p) -> Outcome {
             RpcError e;
             auto project = ctx.projects.resolve(p, e, call.meta.boundProject);
-            if (!project) return failWith(e);
+            if (!project) {
+                if (call.meta.idempotencyKey &&
+                    ctx.queue.hasKey(call.who.credential, *call.meta.idempotencyKey))
+                    call.cacheable = false;
+                return failWith(e);
+            }
 
             // What the key stands for: the screened params, with the project
             // they resolved to (an omitted project is the bound one).
@@ -775,17 +820,40 @@ void registerControlMethods(Service& service, ControlContext& ctx) {
             // only for the same arguments: a corrected request under an old
             // key is refused, never answered with the old proposal (R2.4).
             if (call.meta.idempotencyKey) {
-                if (auto prior = ctx.queue.findByKey(call.who.credential, *call.meta.idempotencyKey)) {
-                    if (prior->paramsDigest != digest || prior->projectAccess.lock() != project)
+                if (auto prior = ctx.queue.findByKey(call.who.credential, *call.meta.idempotencyKey,
+                                                     call.liveReplay)) {
+                    if (prior->paramsDigest != digest || prior->projectAccess.lock() != project) {
+                        call.cacheable = false;
                         return refusal(errc::InvalidParams, "idempotencyKey reused with different arguments",
                                        "invalid");
+                    }
+                    Review state = prior->state;
+                    if (state != Review::Applied && state != Review::Rejected) {
+                        if (project->wasApplied(prior->changeset.actorDetail)) {
+                            ctx.queue.setState(prior->id, call.who.credential, Review::Applied);
+                            state = Review::Applied;
+                        } else {
+                            ctx.queue.expire(ctx.steadyMs());
+                            if (auto fresh = ctx.queue.find(prior->id, call.who.credential)) state = fresh->state;
+                            if (state == Review::AwaitingReview) {
+                                std::string headError;
+                                const auto headNow = project->head(headError);
+                                if (headError.empty() && headNow != prior->changeset.baseHead)
+                                    state = Review::Stale;
+                            }
+                        }
+                    }
                     auto replay = prior->proposal;
-                    if (prior->state == Review::Rejected) {
-                        replay["status"] = std::string(toString(Review::Rejected));
+                    if (state != Review::AwaitingReview) {
+                        replay["status"] = std::string(toString(state));
                         replay.erase("apply");
                     }
+                    if (exceedsWireBudget(ctx, replay))
+                        return Outcome::fail(errc::OverLimit,
+                                             "the changeset proposal exceeds the response frame limit; propose fewer ops");
                     if (auto denied = requirePreviewConsent(ctx, call, *project, replay))
                         return std::move(*denied);
+                    if (state == Review::Applied || state == Review::Rejected) call.liveReplay.reset();
                     return Outcome::ok(std::move(replay));
                 }
             }
@@ -821,6 +889,13 @@ void registerControlMethods(Service& service, ControlContext& ctx) {
                 cs.ops.push_back(std::move(q));
             }
 
+            // The full changeset must survive even when the summary and
+            // diff are trimmed. Avoid a costly preview if it alone won't fit.
+            auto submitted = changesetJson(cs);
+            if (exceedsWireBudget(ctx, submitted))
+                return Outcome::fail(errc::OverLimit,
+                                     "the changeset proposal exceeds the response frame limit, propose fewer ops");
+
             auto limits = ctx.readLimits ? ctx.readLimits() : ctx.limits;
             limits.measureClipImpact = call.tier == Tier::Apply && project->allowsAutomaticApply();
             const agent::Preview pv = project->preview(cs, limits);
@@ -852,15 +927,17 @@ void registerControlMethods(Service& service, ControlContext& ctx) {
             Json changes = Json::array();
             for (std::size_t i = 0; i < pv.changes.size() && i < kMaxChangesShown; ++i)
                 changes.push_back(changeJson(pv.changes[i]));
+            const std::size_t diffCap =
+                ctx.maxResponseBytes > 0 ? std::min(kMaxDiffBytes, ctx.maxResponseBytes / 8) : kMaxDiffBytes;
             std::string diff = pv.unifiedDiff;
-            const bool diffCut = diff.size() > kMaxDiffBytes;
+            const bool diffCut = diff.size() > diffCap;
             if (diffCut) {
                 // At the last whole line that fits; a newline byte is never
                 // inside a UTF-8 sequence. A single line longer than the cap
                 // is cut on a character boundary instead.
-                std::size_t cut = diff.rfind('\n', kMaxDiffBytes - 1);
+                std::size_t cut = diffCap > 0 ? diff.rfind('\n', diffCap - 1) : std::string::npos;
                 if (cut == std::string::npos || cut == 0) {
-                    cut = kMaxDiffBytes;
+                    cut = diffCap;
                     while (cut > 0 && (static_cast<unsigned char>(diff[cut]) & 0xC0u) == 0x80u) --cut;
                 } else {
                     ++cut;   // keep the newline
@@ -878,11 +955,38 @@ void registerControlMethods(Service& service, ControlContext& ctx) {
                              {"ops", cs.ops.size()},
                              {"diff", std::move(diff)},
                              {"changes", std::move(changes)},
-                             {"changeset", changesetJson(cs)},
+                             {"changeset", std::move(submitted)},
                              {"undo", "applied as one transaction: one undo step restores the project"},
                              {"apply", project->applyHint()}};
             if (diffCut) proposal["diffTruncated"] = true;
             if (pv.changes.size() > kMaxChangesShown) proposal["changesTruncated"] = true;
+            if (exceedsWireBudget(ctx, proposal)) {
+                auto& shownChanges = proposal.at("changes");
+                if (!shownChanges.empty()) {
+                    std::size_t lo = 0;
+                    std::size_t hi = shownChanges.size();
+                    while (lo < hi) {
+                        const std::size_t mid = lo + (hi - lo + 1) / 2;
+                        Json trial = proposal;
+                        trial["changes"].erase(trial["changes"].begin() + static_cast<std::ptrdiff_t>(mid),
+                                               trial["changes"].end());
+                        trial["changesTruncated"] = true;
+                        if (exceedsWireBudget(ctx, trial)) hi = mid - 1;
+                        else lo = mid;
+                    }
+                    shownChanges.erase(shownChanges.begin() + static_cast<std::ptrdiff_t>(lo),
+                                       shownChanges.end());
+                    proposal["changesTruncated"] = true;
+                }
+                if (exceedsWireBudget(ctx, proposal) &&
+                    !proposal.at("diff").get_ref<const std::string&>().empty()) {
+                    proposal["diff"] = std::string{};
+                    proposal["diffTruncated"] = true;
+                }
+                if (exceedsWireBudget(ctx, proposal))
+                    return Outcome::fail(errc::OverLimit,
+                                         "the changeset proposal exceeds the response frame limit; propose fewer ops");
+            }
             if (auto denied = requirePreviewConsent(ctx, call, *project, proposal))
                 return std::move(*denied);
 
@@ -931,6 +1035,10 @@ void registerControlMethods(Service& service, ControlContext& ctx) {
                 proposal["txnId"] = applied.txnId;
                 proposal.erase("apply");
                 entry.proposal = proposal;
+            }
+            if (!entry.idempotencyKey.empty() && entry.state == Review::AwaitingReview) {
+                call.liveReplay = std::make_shared<ProposalReplay>();
+                entry.replay = call.liveReplay;
             }
             ctx.queue.add(std::move(entry));
             if (diffIncludesRemarkText(proposal.at("diff").get_ref<const std::string&>()) ||
@@ -1018,6 +1126,8 @@ void registerControlMethods(Service& service, ControlContext& ctx) {
             } else if (state == Review::Expired) {
                 out["why"] = "it was not applied within 24 hours; read the project again and propose anew";
             }
+            if (exceedsWireBudget(ctx, out))
+                return Outcome::fail(errc::OverLimit, "the changeset status exceeds the response frame limit");
             if (auto denied = requirePreviewConsent(ctx, call, *project, out))
                 return std::move(*denied);
             return Outcome::ok(std::move(out));
