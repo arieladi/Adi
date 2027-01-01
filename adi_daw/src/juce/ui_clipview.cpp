@@ -6151,6 +6151,13 @@ void ClipViewPanel::resized() {
         wasVertical_ = vertical;
         closeEditor();
     }
+    if (editing_ != Field::None) {
+        const auto box = fieldBox(editing_);
+        if (box.isEmpty())
+            closeEditor();
+        else
+            editor_.setBounds(box);
+    }
     if (panelsVertical())
         scroll_ = columnScroll();
     notes.setBounds(editorArea().withTrimmedTop(filterArea().getHeight()).withTrimmedBottom(velocityStripArea().getHeight()));
@@ -6557,7 +6564,8 @@ void ClipViewPanel::frame(const SnapshotReader &reader) {
         trackNamed_ = false;
     }
     if (refresh) {
-        if (!fieldEnabled(editing_))
+        if (editing_ != Field::None &&
+            (generation != editorGeneration_ || !fieldEnabled(editing_) || fieldBox(editing_).isEmpty()))
             closeEditor();
         sample.updateSource();
         layoutValueFields();
@@ -7553,10 +7561,12 @@ bool ClipViewPanel::loopAvailable() const noexcept {
                       std::all_of(others_.begin(), others_.end(), [](const ClipLayer &layer) { return layer.warped; }));
 }
 bool ClipViewPanel::fieldEnabled(Field field) const noexcept {
+    if (!details_ || field == Field::None)
+        return false;
     if (field == Field::WarpValue || field == Field::WarpFlux)
         return warpControl(field).has_value();
     if (field == Field::Pitch || field == Field::Detune)
-        return details_ && details_->pitchEnabled &&
+        return details_->pitchEnabled &&
                std::all_of(others_.begin(), others_.end(),
                            [](const ClipLayer &layer) { return layer.details.pitchEnabled; });
     return (field != Field::Position && field != Field::Length) || loopAvailable();
@@ -7972,6 +7982,7 @@ void ClipViewPanel::openEditor(Field field, int part, juce::juce_wchar first) {
     }
     editing_ = field;
     editPart_ = part;
+    editorGeneration_ = root.projectViewGeneration();
     editorReading_ = fieldText(field);
     editor_.setBounds(fieldBox(field));
     editor_.setJustification(field == Field::Name ? juce::Justification::centredLeft : juce::Justification::centredRight);
@@ -8010,6 +8021,7 @@ bool ClipViewPanel::stepEditedField(const juce::KeyPress &key) {
         slider->stepBy(editPart_, (code == juce::KeyPress::upKey ? 1. : -1.) * ValueSlider::fineScale(mods));
     // Leave the editor on the same part for repeated keys or subsequent typing.
     if (editing_ == field && details_) {
+        editorGeneration_ = root.projectViewGeneration();
         editorReading_ = fieldText(field);
         editor_.setText(editorReading_, false);
         editor_.selectAll();
@@ -8034,6 +8046,7 @@ bool ClipViewPanel::keyPressed(const juce::KeyPress &key) {
     return false;
 }
 void ClipViewPanel::mouseDown(const juce::MouseEvent &e) {
+    closeEditor();
     if (details_ && e.mods.isPopupMenu() && titleArea().contains(e.getPosition())) {
         showTitleMenu(juce::PopupMenu::Options{}.withMousePosition());
         return;

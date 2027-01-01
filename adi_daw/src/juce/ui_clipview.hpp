@@ -1047,6 +1047,7 @@ class ClipViewPanel final : public juce::Component,
     std::unique_ptr<MidiToolPanel> midiTools_;
     std::unique_ptr<juce::Viewport> toolViewport_;
     juce::String editorReading_;
+    std::uint64_t editorGeneration_ = 0;
     juce::Component::SafePointer<juce::DialogWindow> quantizeDialog_;
     class FieldEditor final : public juce::TextEditor {
       public:

@@ -1363,3 +1363,4 @@ Faults and small gaps found by checking ADI against the Live 12 public manual (c
 | SC-1801 | With Focus on, clicks on background notes stay in the foreground clip. The loop bar still switches clips. | A | **Done on branch** | `src/juce/ui_clipview.cpp` | clips | 1 | `test_ui_shell.cpp` |
 | SC-1802 | Velocity clicks pick the closest marker by height. With two equal markers, the selected note takes priority. | B | **Done on branch** | `src/juce/ui_clipview.cpp` | midi | 2 | `test_ui_shell.cpp` |
 | SC-1803 | Switching to Envelopes hides Find, velocity and chance controls so clicks reach the envelope editor. | B | **Done on branch** | `src/juce/ui_clipview.cpp` | clips | 2 | `test_ui_shell.cpp` |
+| SC-1804 | Undo, external edits, clip deletion and hiding a field close its editor. Arrow adjustments keep it open. | B | **Done on branch** | `src/juce/ui_clipview.cpp`, `src/juce/ui_clipview.hpp` | clips | 2 | `test_ui_shell.cpp` |
