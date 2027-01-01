@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <utility>
 
 namespace adi::control {
@@ -20,7 +21,103 @@ constexpr const char* kClosed = "the project is no longer open at this location"
 constexpr const char* kActiveDragRefusal = "Finish the active drag or control edit before applying changes.";
 constexpr const char* kActiveRecordingOrRenderRefusal =
     "Finish the active recording or track render before applying changes.";
+constexpr const char* kOpenPluginEditorRefusal =
+    "Close or save the open plug-in editor before replacing or removing that device.";
 constexpr const char* kStopPlaybackFirst = "Stop playback first.";
+
+std::optional<std::int64_t> signedIdField(const Payload& payload, const char* key) {
+    const auto field = payload.find(key);
+    if (field == payload.end() || !field->is_number_integer()) return std::nullopt;
+    if (field->is_number_unsigned() &&
+        field->get<std::uint64_t>() > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+        return std::nullopt;
+    return field->get<std::int64_t>();
+}
+
+bool deviceSubtreeHasOpenEditor(ui::ProjectDocument& document, SQLite::Database& db, std::int64_t deviceId) {
+    if (document.hasPluginEditorState(deviceId)) return true;
+    SQLite::Statement read(
+        db, "WITH RECURSIVE "
+            "devs(id) AS (SELECT ?1 UNION SELECT d.id FROM devices d "
+            "JOIN device_chains c ON d.chain_id=c.id JOIN devs p ON c.parent_device_id=p.id) "
+            "SELECT id FROM devs");
+    read.bind(1, deviceId);
+    while (read.executeStep())
+        if (document.hasPluginEditorState(read.getColumn(0).getInt64())) return true;
+    return false;
+}
+
+bool chainSubtreeHasOpenEditor(ui::ProjectDocument& document, SQLite::Database& db, std::int64_t chainId) {
+    SQLite::Statement read(
+        db, "WITH RECURSIVE "
+            "chains(id) AS (SELECT ?1 UNION SELECT c.id FROM device_chains c "
+            "JOIN devices d ON d.id=c.parent_device_id JOIN chains p ON p.id=d.chain_id) "
+            "SELECT d.id FROM devices d JOIN chains c ON d.chain_id=c.id");
+    read.bind(1, chainId);
+    while (read.executeStep())
+        if (document.hasPluginEditorState(read.getColumn(0).getInt64())) return true;
+    return false;
+}
+
+bool trackSubtreeHasOpenEditor(ui::ProjectDocument& document, SQLite::Database& db, std::int64_t trackId) {
+    SQLite::Statement read(
+        db, "WITH RECURSIVE "
+            "down(id) AS (SELECT ?1 UNION SELECT t.id FROM tracks t JOIN down d ON t.parent_id=d.id), "
+            "chains(id) AS (SELECT id FROM device_chains WHERE track_id IN (SELECT id FROM down) "
+            "UNION SELECT c.id FROM device_chains c JOIN devices d ON d.id=c.parent_device_id "
+            "JOIN chains p ON p.id=d.chain_id) "
+            "SELECT d.id FROM devices d JOIN chains c ON d.chain_id=c.id");
+    read.bind(1, trackId);
+    while (read.executeStep())
+        if (document.hasPluginEditorState(read.getColumn(0).getInt64())) return true;
+    return false;
+}
+
+bool touchesOpenPluginEditor(ui::ProjectDocument& document, const agent::Changeset& changeset) {
+    if (!document.hasPluginEditorState()) return false;
+    try {
+        auto& db = document.store().db();
+        const bool hasRemoval = std::any_of(changeset.ops.begin(), changeset.ops.end(), [](const OpRequest& op) {
+            return op.opType == "device.remove" || op.opType == "chain.delete" || op.opType == "track.delete";
+        });
+        const bool hasTrackDelete = std::any_of(changeset.ops.begin(), changeset.ops.end(), [](const OpRequest& op) {
+            return op.opType == "track.delete";
+        });
+        for (const auto& op : changeset.ops) {
+            if (op.opType == "device.loadState") {
+                if (const auto dev = signedIdField(op.payload, "dev"); dev && document.hasPluginEditorState(*dev))
+                    return true;
+            } else if (op.opType == "device.remove" || (hasRemoval && op.opType == "device.move")) {
+                if (const auto id = signedIdField(op.payload, "id");
+                    id && deviceSubtreeHasOpenEditor(document, db, *id))
+                    return true;
+            } else if (op.opType == "chain.delete") {
+                if (const auto id = signedIdField(op.payload, "id");
+                    id && chainSubtreeHasOpenEditor(document, db, *id))
+                    return true;
+            } else if (op.opType == "track.delete") {
+                if (const auto id = signedIdField(op.payload, "id");
+                    id && trackSubtreeHasOpenEditor(document, db, *id))
+                    return true;
+            } else if (hasTrackDelete && op.opType == "track.setParent") {
+                if (const auto id = signedIdField(op.payload, "id");
+                    id && trackSubtreeHasOpenEditor(document, db, *id))
+                    return true;
+                if (const auto peers = op.payload.find("companions"); peers != op.payload.end() && peers->is_array()) {
+                    for (const auto& peer : *peers) {
+                        if (!peer.is_object()) continue;
+                        if (const auto id = signedIdField(peer, "id");
+                            id && trackSubtreeHasOpenEditor(document, db, *id))
+                            return true;
+                    }
+                }
+            }
+        }
+    } catch (...) {
+        return true;
+    }
+    return false;
+}
 
 bool trackOrLineageFrozen(SQLite::Database& db, std::int64_t track, bool includeChildren = true) {
     SQLite::Statement read(
@@ -194,6 +291,8 @@ agent::ApplyResult LiveProject::applyChangeset(const agent::Changeset& changeset
         return {false, agent::Refusal::ReadOnly, kActiveRecordingOrRenderRefusal};
     if (document->mixerDragging() || document->hasPendingParameterGestures())
         return {false, agent::Refusal::ReadOnly, kActiveDragRefusal};
+    if (touchesOpenPluginEditor(*document, changeset))
+        return {false, agent::Refusal::ReadOnly, kOpenPluginEditorRefusal};
     if (document->playbackHoldsFreeze() && touchesFrozenTrack(document->store().db(), changeset))
         return {false, agent::Refusal::ReadOnly, kStopPlaybackFirst};
 
