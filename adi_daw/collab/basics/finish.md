@@ -4322,6 +4322,7 @@ CLAIMED SC-1670, core-1, 31 December 2026. Plan 200 lines on codex/files-and-exp
 CLAIMED SC-1671, core-1, 31 December 2026. Plan 110 lines on codex/files-and-exports.
 CLAIMED SC-1672, core-1, 31 December 2026. Plan 40 lines on codex/files-and-exports.
 CLAIMED SC-1673, core-1, 31 December 2026. Plan 160 lines on codex/files-and-exports.
+CLAIMED SC-1674, core-1, 1 January 2027. Plan 30 lines on codex/files-and-exports for the background Freeze refusal seen in SC-693.
 
 ## Song lifecycle and Mix View keyboard navigation · core-4 · 1 January 2027
 
