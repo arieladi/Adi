@@ -1289,9 +1289,12 @@ void followLong() {
         for (; 200 + (25 * n + 4) / 9 < end; ++n) {
             require(index < live.count, "SC-2052: missing a short scene at repeat " + std::to_string(n));
             const auto& edge = live.edges[index++];
+            // At the rounded sample use the continuous 9009/25 ticks per
+            // frame, bounded below by the new anchor if the cut fell early.
+            const auto atSample = 48048 + (edge.sample - 200) * 9009 / 25;
             require(edge.scene == 10 && edge.tick == 48048 + n * 1001 &&
                     edge.sample == 200 + (25 * n + 4) / 9 && edge.offset == edge.sample - start &&
-                    live.session.tickAtSample(edge.sample) == edge.tick &&
+                    live.session.tickAtSample(edge.sample) == std::max(edge.tick, atSample) &&
                     edge.tempoBpm == 180 && edge.signatureNumerator == 7,
                     "SC-2052: repeated scene drifted at repeat " + std::to_string(n));
         }
