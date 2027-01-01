@@ -4410,3 +4410,27 @@ SC-786 · groupTracks, arrangementKeyboardNavigation, arrangementTabOrder, setti
 On the Mac before repair all seven focused suites failed at 808b5c2d4 with 18 checks, including both sides of Settings wrap and the two passes over the groove. The software peer routes the keys and inspects menus without opening a native popup. Windows passed seven of eight focused suites at 3f14dbace. The failing locator check read the previous frame. At b93e19f33 both the committed edit and the next frame passed, but an immediate Tab skipped the remaining locator. The shortcut now reads the current song and continues from the former locator position. The immediate Tab failure also reproduced on Mac. The earlier full Windows run at 3f14dbace failed the locator check, consent, document record, large and render, and the VST3 key Freeze check. All passed in the full run at 8a5e095d3. With warnings as errors Windows passed six validators, 444 core entries with optional FFmpeg skipped, all 18 window suites, four export and four plug-in suites, plus 24 additional GUI targets. Seven separate focused runs passed 2,750 checks. Reviewed the changed automation pictures, Browser device list, Shaper and Euclidean controls. The assertion probe ran and two 32-byte debug allocations remained. Mac passed all 51 tests at 8a5e095d3. The Linux-tested core and core test files are unchanged since f3e1f19b3.
 
 For win: codex/sc786-keyboard-navigation at 8a5e095d3 is ready against b9c064597. Includes codex/sc776-clip-properties edd9b993a, codex/sc778-automation-lanes f3e1f19b3, codex/sc780-browser-hot-swap 3549c18c3, codex/sc782-midi-slider-input 43b81e660 and codex/sc784-note-rulers 4cb448be8. Take the combined head once.
+
+## Follow Actions and scene tempo · Codex Pro inspector · 2027-01-01
+
+CLAIMED SC-2050, inspector, 2027-01-01
+
+CLAIMED SC-2051, inspector, 2027-01-01
+
+CLAIMED SC-2052, inspector, 2027-01-01
+
+CLAIMED SC-2053, inspector, 2027-01-01
+
+CLAIMED SC-2054, inspector, 2027-01-01
+
+CLAIMED SC-2055, inspector, 2027-01-01
+
+CLAIMED SC-2056, inspector, 2027-01-01
+
+CLAIMED SC-2057, inspector, 2027-01-01
+
+CLAIMED SC-2058, inspector, 2027-01-01
+
+CLAIMED SC-2059, inspector, 2027-01-01
+
+Reserved for codex/follow-scene-clock. Plan 650 source and 650 test lines for precomputed clocks, trigger choices, edits, transport, late preparation, performance capture and playback.
