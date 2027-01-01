@@ -7198,6 +7198,34 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
           "SC-295: sixteen pads, C1 at bottom left through D#2 at top right");
     if (!kick || !hat || !empty) return;
     const auto centre = [](juce::Component &item) { return item.getLocalBounds().getCentre().toFloat(); };
+    std::vector<int> swapNotes;
+    root.devices.hotSwap = [&](const DevicePanelData &target, std::optional<std::int32_t> pad) {
+        if (target.id != 71) return;
+        swapNotes.push_back(pad.value_or(-1));
+        root.browser.setHotSwap(BrowserPanel::HotSwapFilter{"drum", "Kit", pad.has_value(), {}, target.id});
+    };
+    refresh();
+    const auto swapPad = [&](juce::Component &cell) {
+        auto *button = dynamic_cast<juce::Button *>(child(cell, "Hot-Swap Sample"));
+        if (!button || !button->isEnabled() || !button->onClick) return false;
+        button->onClick();
+        return true;
+    };
+    check(swapPad(*empty) && swapPad(*kick) && swapNotes == std::vector<int>{37,36},
+          "SC-780: empty and single pads request a sample for their own note");
+    check(root.browser.list.keyPressed(juce::KeyPress('d')) && swapNotes == std::vector<int>{37,36,-1} &&
+              root.browser.shown().empty(), "SC-780: D changes the target from Kick to the Rack");
+    check(root.browser.list.keyPressed(juce::KeyPress('d')) && swapNotes == std::vector<int>{37,36,-1,36},
+          "SC-780: another D returns to the last pad");
+    root.browser.setHotSwap(std::nullopt);
+    swapNotes.clear();
+    auto &rackSwap = root.devices.panels.front()->hotSwapButton;
+    rackSwap.onClick();
+    check(swapNotes == std::vector<int>{-1} && rackSwap.closing && rackSwap.closing(),
+          "SC-780: the Rack title targets the whole Rack and shows the exit button");
+    rackSwap.onClick();
+    check(!root.browser.hotSwapActive() && swapNotes.size() == 1 && !rackSwap.closing(),
+          "SC-780: the title X closes the Browser mode without requesting a new target");
     int preview = -1, releases = 0;
     root.previewMidiNote = [&](std::int64_t track, int key, int velocity, bool held) {
         if (track==2 && velocity>0 && held) preview = key;
@@ -7410,6 +7438,10 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
     check(hat->getName()=="Multi" && list && list->getNumSelectedRows()==2 &&
               list->isRowSelected(0) && list->isRowSelected(1),
           "SC-295: one pad selects both mapped chains");
+    const auto swapCount = swapNotes.size();
+    check(!swapPad(*hat) && swapNotes.size() == swapCount,
+          "SC-780: Hot-Swap stays disabled on a Multi pad");
+    root.devices.hotSwap = {};
     auto *group = dynamic_cast<juce::Button *>(child(*hat, "Mute"));
     if (group && group->onClick) group->onClick();
     refresh();
@@ -10704,6 +10736,33 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
                              (row.plugin && row.plugin->kind != PluginEntry::Kind::Effect);
                   }) && linked("Ice", "First Shell"),
               "SC-285: device Hot-Swap lists compatible devices and their exact preset identities");
+        {
+            browser.setHotSwap(BrowserPanel::HotSwapFilter{"effect", "Renamed", false, vstFirstKey});
+            const int parent = presetRow("Ice") - 1;
+            check(parent >= 0 && browser.list.getSelectedRow() == parent &&
+                      browser.rows()[static_cast<std::size_t>(parent)].folderOpen,
+                  "SC-780: Hot-Swap opens and selects the current device folder");
+            if (parent >= 0) {
+                browser.list.selectRow(parent);
+                check(browser.list.keyPressed(juce::KeyPress(juce::KeyPress::leftKey)) &&
+                          presetRow("Ice") < 0 && linked("Warm", "Second Shell"),
+                      "SC-780: Left folds just this shell member");
+                check(browser.list.keyPressed(juce::KeyPress(juce::KeyPress::rightKey)) && linked("Ice", "First Shell"),
+                      "SC-780: Right reopens its presets");
+            }
+            const auto header = browser.nameHeaderArea();
+            browser.mouseDown(pressAt(browser, {static_cast<float>(header.getRight()-9),
+                                                static_cast<float>(header.getCentreY())},
+                                      juce::ModifierKeys::leftButtonModifier));
+            check(!browser.hotSwapActive() && browser.search.getText() == "ice",
+                  "SC-780: the Hot-Swap bar X restores the previous search");
+            browser.setHotSwap(BrowserPanel::HotSwapFilter{"effect", "Utility"});
+            browser.mouseDown(pressAt(browser, browser.sidebarRowBounds(instruments).getCentre().toFloat(),
+                                      juce::ModifierKeys::leftButtonModifier));
+            check(!browser.hotSwapActive() && browser.selected() == instruments,
+                  "SC-780: a Browser label leaves Hot-Swap");
+            browser.setHotSwap(BrowserPanel::HotSwapFilter{"effect", "Utility"});
+        }
         int normalLoads = 0;
         root.loadPlugin = [&](rows::PluginRef, DeviceLoadTarget, bool) {
             ++normalLoads;
@@ -12546,6 +12605,13 @@ void oneShotTile(AppCommands &commands, const std::filesystem::path &dir) {
               !overlapsControl && panels[0]->getLocalBounds().contains(tile.getBounds()) && tile.getHeight() >= 40,
           "OneShot's declared Sample tile is empty and fits inside the card without covering controls");
     check(!tile.slotChooser.isVisible() && tile.hotSwapButton.isVisible(), "a single slot offers Hot-Swap without a chooser");
+    root.arrangement.canvas.grabKeyboardFocus();
+    check(root.command(AppCommands::HotSwap) && swappingDevice == dev && !swappingSlot,
+          "SC-780: Q with no focused panel targets the instrument on the selected MIDI track");
+    root.browser.setHotSwap(BrowserPanel::HotSwapFilter{"instrument", "OneShot"});
+    check(root.command(AppCommands::HotSwap) && !root.browser.hotSwapActive(),
+          "SC-780: Q exits an open swap rather than choosing a second target");
+    root.browser.setHotSwap(std::nullopt);
     tile.hotSwapButton.onClick();
     check(swappingDevice == dev && swappingSlot == 1, "the sample tile opens the Browser for its exact slot");
     const auto wav = dir / "oneshot-sample.wav";
@@ -12589,6 +12655,14 @@ void oneShotTile(AppCommands &commands, const std::filesystem::path &dir) {
     tile.reveal.onClick();
     check(revealedSamples.size() == 1 && sameAudioCopy(revealedSamples.front(), wav),
           "SC-291: the folder action resolves the assigned sample file");
+    const auto sampleFeed = document->parameterFeed().current();
+    const auto *source = sampleFeed ? publishedDevice(*sampleFeed, dev) : nullptr;
+    check(source != nullptr, "SC-780: sample target still published");
+    if (source) {
+        const auto file = root.devices.swapSampleFile(*source, 1);
+        check(file.name == tile.fileName().toStdString() && sameAudioCopy(file.path, wav),
+              "SC-780: Hot-Swap resolves the current slot to the same sample as Show in Folder");
+    }
     auto &waveforms = document->waveforms();
     for (int i = 0; i < 5000 && waveforms.delivered() == 0; ++i)
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -12703,7 +12777,22 @@ void oneShotTile(AppCommands &commands, const std::filesystem::path &dir) {
     check(tile.fileName() == "oneshot-replacement.wav" && revealedSamples.size() == 2 &&
               sameAudioCopy(revealedSamples.back(), replacement),
           "SC-291: assigning a replacement refreshes the displayed filename and folder action");
+    root.arrangement.canvas.grabKeyboardFocus();
+    root.arrangement.geometry.selection.track = 4;
+    check(!root.command(AppCommands::HotSwap), "SC-780: no fallback to the previous track's panel");
+    check(document->insertBuiltin("org.adidaw.builtin.utility", 4, {}) &&
+              document->insertBuiltin("org.adidaw.builtin.utility", 4, {}), "SC-780: two effects on an audio track");
+    refresh();
+    check(panels.size() == 2 && root.command(AppCommands::HotSwap) &&
+              swappingDevice == panels.front()->id && !swappingSlot,
+          "SC-780: Q falls back to the first audio effect");
     // The Sampler's slots are declared too: its panel draws the first, by its declared name.
+    root.setDetailViews(true, false);
+    root.arrangement.geometry.selection.track = 2;
+    refresh();
+    check(!root.devices.isShowing() && root.command(AppCommands::HotSwap) && swappingDevice == dev && !swappingSlot,
+          "SC-780: when Clip View hides the old panels Q still follows the selected MIDI track");
+    root.setDetailViews(false, true);
     root.arrangement.geometry.selection.track = 3;
     refresh();
     const bool sampler = panels.size() == 1 && panels[0]->sample && panels[0]->sample->slot == 1 &&
@@ -17013,6 +17102,18 @@ void audioDrop(AppCommands &commands, const std::filesystem::path &dir) {
                   instruments.back().second == browser.shown()[0]->path,
               "SC-283: a Browser sample double-click loads an instrument on the selected MIDI track");
         using Swap = BrowserPanel::HotSwapChoice;
+        {
+            const auto &clap = listing.files[1];
+            browser.setHotSwap(BrowserPanel::HotSwapFilter{{}, "OneShot", true, {}, 0, clap});
+            const auto selectedSwap = browser.list.getSelectedRow();
+            const auto &items = browser.rows();
+            check(selectedSwap > 0 && items[static_cast<std::size_t>(selectedSwap)].file &&
+                      items[static_cast<std::size_t>(selectedSwap)].file->path == clap.path &&
+                      items[static_cast<std::size_t>(selectedSwap)-1].folderOpen &&
+                      items[static_cast<std::size_t>(selectedSwap)-1].heading == "Drums",
+                  "SC-780: the current sample is selected in its open folder");
+            browser.setHotSwap(std::nullopt);
+        }
         browser.setHotSwap(BrowserPanel::HotSwapFilter{{}, "OneShot", true});
         browser.search.setText("rim", false);
         browser.search.onTextChange();
@@ -18033,6 +18134,23 @@ void browserCurrentProject(AppCommands &commands, const std::filesystem::path &d
     browser.setListing(shared);
     check(browser.selected() == current && browser.shown().size() == 2,
           "SC-134: the project publication fills the current label and survives an independent Places update");
+    {
+        const auto alternate = take.parent_path() / "Lead 0002.wav";
+        browser.setCurrentProjectSnapshot(std::make_shared<const BrowserLibrarySnapshot>(LibraryListing{
+            {}, {{"Lead 0001.wav", take, {}}, {"Lead 0002.wav", alternate, {}}}, {}}));
+        browser.setHotSwap(BrowserPanel::HotSwapFilter{{}, "OneShot", true, {}, 0, {"Lead 0001.wav", take, {}}});
+        const auto &rowsInFolder = browser.rows();
+        check(rowsInFolder.size() >= 3 && rowsInFolder[0].folderOpen && rowsInFolder[0].heading == "Recorded" &&
+                  rowsInFolder[1].file && rowsInFolder[1].file->path == take && rowsInFolder[1].depth == 1 &&
+                  rowsInFolder[2].file && rowsInFolder[2].file->path == alternate && rowsInFolder[2].depth == 1 &&
+                  browser.list.getSelectedRow() == 1,
+              "SC-780: a project recording opens beside other takes outside the shared library");
+        browser.setCurrentProjectSnapshot(project);
+        check(std::ranges::none_of(browser.shown(), [&](const auto *file) { return file->path == alternate; }) &&
+                  std::ranges::count_if(browser.shown(), [&](const auto *file) { return file->path == take; }) == 1,
+              "SC-780: a refresh removes retired takes and lists the current take once");
+        browser.setHotSwap(std::nullopt);
+    }
     browser.search.setText("0001 lead", false);
     browser.search.onTextChange();
     std::filesystem::path audition;
@@ -25132,6 +25250,50 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
         tools->mouseUp(pressAt(*tools, centre));
         check(tools->reset.isEnabled() && tools->image() && head() == before, "the envelope can be edited in place");
         tools->automatic.onClick();
+        const auto mouseReset = [](ValueSlider &field, double start, double expected) {
+            const auto where = field.getLocalBounds().getCentre().toFloat();
+            const auto primary = juce::ModifierKeys::leftButtonModifier;
+            const auto modified = primary | juce::ModifierKeys::commandModifier;
+            field.setValue(start, juce::sendNotificationSync);
+            field.mouseDoubleClick(pressAt(field, where, primary));
+            const bool twice = field.getValue() == expected;
+            field.setValue(start, juce::sendNotificationSync);
+            field.mouseDown(pressAt(field, where, modified));
+            field.mouseUp(pressAt(field, where, modified));
+            return twice && field.getValue() == expected;
+        };
+        const auto enterDigits = [](ValueSlider &field) {
+            if (!field.keyPressed(juce::KeyPress('6', 0, '6'))) return false;
+            for (auto *child : field.getChildren()) {
+                auto *input = dynamic_cast<juce::TextEditor *>(child);
+                if (!input || !input->isVisible()) continue;
+                const bool first = input->getText() == "6";
+                input->keyPressed(juce::KeyPress('7', 0, '7'));
+                input->keyPressed(juce::KeyPress(juce::KeyPress::returnKey));
+                return first && field.getValue() == 67.;
+            }
+            return false;
+        };
+        check(enterDigits(tools->high) && commands.velocityShaper.high == 67,
+              "SC-782: typing 67 directly on the Shaper maximum commits both digits");
+        check(mouseReset(tools->low, 25., 1.) && mouseReset(tools->high, 70., 127.) &&
+                  mouseReset(tools->amount, 3., 1.) && mouseReset(tools->offset, 42., 0.),
+              "SC-782: double-click and Ctrl/Cmd-click reset each Shaper control");
+        const auto dragMaximum = [&](bool fine) {
+            auto &field = tools->high;
+            field.setValue(64., juce::sendNotificationSync);
+            const auto origin = field.getLocalBounds().getCentre().toFloat();
+            const auto end = origin.translated(static_cast<float>(field.getWidth()) * .35f, 0.f);
+            const int mods = juce::ModifierKeys::leftButtonModifier | (fine ? juce::ModifierKeys::shiftModifier : 0);
+            field.mouseDown(pressAt(field, origin, mods));
+            field.mouseDrag(dragAt(field, origin, end, mods));
+            field.mouseUp(dragAt(field, origin, end, mods));
+            return field.getValue();
+        };
+        const auto coarseValue = dragMaximum(false);
+        const auto fineValue = dragMaximum(true);
+        check(fineValue > 64. && fineValue < coarseValue && head() == before && !tools->image(),
+              "SC-782: Shift makes a smaller change for the same drag without applying notes");
         const juce::KeyPress clearParameter(juce::KeyPress::deleteKey);
         tools->amount.setValue(16, juce::sendNotificationSync);
         tools->offset.setValue(255, juce::sendNotificationSync);
@@ -25152,6 +25314,10 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
         for (auto &turn : tools->rotation)
             test::escapeSliders(*store, nullptr, check, {{"Euclidean rotation", &turn, &turn}});
         check(!tools->image(), "cancelled pattern fields leave no pending generated notes");
+        check(mouseReset(tools->amount, 5., 16.) && mouseReset(tools->offset, 3., 8.) &&
+                  mouseReset(tools->rotation[0], 5., 0.),
+              "SC-782: changing tabs changes the shared controls' defaults to Steps and Density");
+        tools->reset.onClick();
         tools->amount.setValue(6, juce::sendNotificationSync);
         tools->offset.setValue(16, juce::sendNotificationSync);
         check(tools->offset.isEnabled() && tools->offset.getValue() == 16. &&
@@ -25235,6 +25401,9 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
                       tools->pitch[i].keyPressed(eraseValue) && tools->pitch[i].getValue() == 36.,
                   "SC-243: each opening pitch resets to C1 on Delete");
         }
+        check(enterDigits(tools->pitch[0]) && mouseReset(tools->pitch[0], 55., 36.) &&
+                  mouseReset(tools->velocity[0], 82., 100.),
+              "SC-782: typed pitches accept numbers and both voice controls reset independently");
         tools->reset.onClick();
         for (std::size_t i = 1; i < 4; ++i) tools->enabled[i].onClick();
         tools->up.onClick();
@@ -25828,14 +25997,16 @@ void clipViewMore(AppCommands &commands, const std::filesystem::path &dir) {
               panel.details()->notes.size() == 4,
           "with no note selected, Ctrl/Cmd+D is still the editor's and duplicates nothing");
 
-    // Z zooms to the selected note; X goes back.
+    // Z reveals the selected pitch at the current height. X fits the whole clip.
+    const auto pitchHeight = ed.keys.keyHeight;
     const double scale = ed.time.scale, left = ed.time.left;
     ed.select({2});
     check(ed.keyPressed(juce::KeyPress('z')), "Z");
     const auto zoomed = ed.boxOf(note(2));
     check(ed.time.scale > 3 * scale && zoomed && zoomed->x == ed.notesArea().getX() && zoomed->width > ed.notesArea().getWidth() * 0.9,
           "Z fills the editor with the selected note");
-    check(ed.keyPressed(juce::KeyPress('x')) && ed.time.scale == scale && ed.time.left == left, "X goes back to the view before");
+    check(ed.keyPressed(juce::KeyPress('x')) && ed.time.scale == scale && ed.time.left == left &&
+              ed.keys.keyHeight == pitchHeight, "SC-784: Z and X keep the pitch height for the next draw gesture");
 
     // Draw Mode (B, or the header's switch): with Pitch Lock, a stroke across empty space draws a note at each grid
     // step on the key it began on, one undo step; steps a note already fills are skipped; a click on a note deletes it.
@@ -26610,14 +26781,15 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
         ed.selectTime(5 * beat, 5 * beat);
     }
 
-    // Z zooms to the time selection; X goes back.
+    // Z zooms to the time selection. X fits the full clip.
     ed.select({});
     ed.selectTime(5 * beat, 6 * beat);
+    ed.fitWidth();
     const double scaleBefore = ed.time.scale;
     check(ed.keyPressed(key('z')) && std::abs(ed.time.x(5 * beat)) < 1.0 && ed.time.x(6 * beat) > area.getWidth() * 0.9 &&
               ed.time.x(6 * beat) <= area.getWidth(),
           "Z fills the editor with the selected time");
-    check(ed.keyPressed(key('x')) && std::abs(ed.time.scale - scaleBefore) < 1e-9, "and X goes back");
+    check(ed.keyPressed(key('x')) && std::abs(ed.time.scale - scaleBefore) < 1e-9, "and X fits the clip");
 
     // Alt and the arrows walk the notes.
     check(ed.keyPressed(key(juce::KeyPress::escapeKey)) || true, "nothing selected");
@@ -27546,14 +27718,43 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
         ed.mouseDrag(dragAt(ed, piano, {piano.x + 18.f, piano.y - 24.f}));
         ed.mouseUp(dragAt(ed, piano, {piano.x + 18.f, piano.y - 24.f}));
         check(ed.keys.keyHeight == heightBefore + 3, "dragged sideways, the key tracks grow a step every six pixels");
-        // A double-click on either ruler zooms to the notes.
+        // A ruler fits its own axis. X fits the whole clip even after several zooms.
+        ed.select({1});
+        ed.keyPressed(key('w'));
+        const double wholeScale = ed.time.scale, wholeLeft = ed.time.left;
+        ed.keyPressed(key('+'));
+        ed.keyPressed(key('+'));
+        const double horizontal = ed.time.scale, horizontalStart = ed.time.left;
+        ed.keys.keyHeight = 8;
+        ed.keys.scrollY = 0;
+        ed.mouseDoubleClick(pressAt(ed, piano));
+        check(ed.keys.keyHeight > 8 && ed.keys.y(60).value_or(-1) >= 0 &&
+                  ed.keys.y(60).value_or(100000) + ed.keys.keyHeight <= notesView.getHeight() &&
+                  ed.time.scale == horizontal && ed.time.left == horizontalStart,
+              "SC-784: double-clicking the note ruler fits selected pitches without changing time");
+        ed.keys.keyHeight = 11;
+        ed.keys.scrollY = 12;
+        ed.mouseDoubleClick(pressAt(ed, grab));
+        check(ed.time.scale > horizontal && ed.keys.keyHeight == 11 && ed.keys.scrollY == 12,
+              "SC-784: the time ruler fits a selected note without moving the piano");
+        check(ed.keyPressed(key('x')) && std::abs(ed.time.scale - wholeScale) < 1.e-9 &&
+                  std::abs(ed.time.left - wholeLeft) < 1.e-9 && ed.keys.keyHeight == 11 && ed.keys.scrollY == 12,
+              "SC-784: X returns straight to the full clip with pitch zoom intact");
+        ed.select({});
+        ed.keyPressed(key('+'));
+        const double noSelectionZoom = ed.time.scale;
+        ed.mouseDoubleClick(pressAt(ed, piano));
+        check(ed.time.scale == noSelectionZoom && ed.keys.y(60).value_or(-1) >= 0 &&
+                  ed.keys.y(72).value_or(-1) >= 0 &&
+                  ed.keys.y(60).value_or(100000) + ed.keys.keyHeight <= notesView.getHeight(),
+              "SC-784: without a selection the note ruler fits the full pitch range only");
         ed.select({});
         ed.keyPressed(key('h'));
         ed.keyPressed(key('+'));
         ed.mouseDoubleClick(pressAt(ed, grab));
         check(ed.keys.y(60).value_or(-1) >= 0 && ed.keys.y(72).value_or(-1) >= 0 && ed.time.x(bar) >= -0.5 && ed.time.x(bar) < 2.0,
               "a double-click on the time ruler zooms to the notes");
-        check(ed.keyPressed(key('x')), "X goes back");
+        check(ed.keyPressed(key('x')), "X fits the full clip");
         // Full height.
         const int height = root.clipArea().getHeight();
         check(ed.keyPressed(key('e', command | alt)) && root.clipViewFull() && root.clipArea().getHeight() > height + 100 &&
@@ -28627,6 +28828,28 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
                   enabled(NoteEditor::kSelectAll) && enabled(NoteEditor::kQuantize) && enabled(NoteEditor::kCrop) &&
                   named(NoteEditor::kCrop) == "Crop Clip" && !enabled(NoteEditor::kFoldToScale),
               "with nothing selected the menu greys what needs notes or time, and Fold to Scale without a scale of the clip's own");
+        const auto drawEntry = [&]() -> std::optional<juce::PopupMenu::Item> {
+            const auto menu = ed.contextMenu();
+            for (juce::PopupMenu::MenuItemIterator it(menu); it.next();)
+                if (it.getItem().text == "Draw Mode") return it.getItem();
+            return {};
+        };
+        const auto draw = drawEntry();
+        check(draw && draw->isEnabled && !draw->isTicked && ed.chooseContextItem(draw->itemID) &&
+                  ed.drawMode() && drawEntry() && drawEntry()->isTicked && root.transport.draw.getToggleState() &&
+                  ed.chooseContextItem(draw->itemID) && !ed.drawMode() && !root.transport.draw.getToggleState(),
+              "SC-784: Draw Mode in the Note Editor toggles the same switch as the Control Bar");
+        ed.selectTime(song(beat), song(beat));
+        check(!enabled(NoteEditor::kSplit), "SC-784: adjacent note endpoints do not cross the insert marker");
+        ed.selectTime(song(3 * beat), song(3 * beat));
+        check(enabled(NoteEditor::kSplit), "SC-784: an insert inside the long E3 offers Split");
+        ed.selectTime(song(2 * beat), song(4 * beat));
+        check(!enabled(NoteEditor::kSplit), "SC-784: notes ending exactly at the selection edges cannot split");
+        ed.selectTime(song(beat), song(3 * beat));
+        check(enabled(NoteEditor::kSplit), "SC-784: crossing just the right edge is enough for Split");
+        ed.selectTime(song(3 * beat), song(5 * beat));
+        check(enabled(NoteEditor::kSplit), "SC-784: crossing just the left edge is enough for Split");
+        ed.keyPressed(key(juce::KeyPress::escapeKey));
         // A right-click on a note that is not selected selects it.
         if (const auto box = ed.boxOf(note(2))) {
             // The step before the menu opens; the test opens no menu window.
@@ -28708,9 +28931,19 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
         root.frame();
         ed.select({90});
         root.frame();
-        check(ed.spelling == NoteSpelling::Sharps && ed.spellingMenu().getNumItems() == 5 && root.selectionText().contains("Pitch: A#3 (70)") &&
+        check(ed.spelling == NoteSpelling::Sharps && ed.spellingMenu().getNumItems() == 6 && root.selectionText().contains("Pitch: A#3 (70)") &&
                   panel.readings().range == "A#3 - A#3",
               "by default a black key is spelled with a sharp: in the Status Bar and in the Pitch and Time range");
+        const auto pianoAction = [&](const juce::String &text) {
+            const auto menu = ed.spellingMenu();
+            for (juce::PopupMenu::MenuItemIterator it(menu); it.next();)
+                if (it.getItem().text == text && it.getItem().isEnabled) return it.getItem().itemID;
+            return 0;
+        };
+        const auto deactivate = pianoAction("Deactivate Note(s)");
+        check(deactivate == NoteEditor::kDeactivate && ed.chooseContextItem(deactivate) && !note(90).active &&
+                  pianoAction("Activate Note(s)") == deactivate && undo() && note(90).active,
+              "SC-784: the piano ruler can deactivate the selection and offers Activate while it is off");
         check(ed.chooseSpelling(2) && ed.named(70) == "Bb3" && root.selectionText().contains("Pitch: Bb3 (70)") && panel.readings().range == "Bb3 - Bb3" &&
                   kept() == 1,
               "Flats chosen from the piano's menu: the same note reads Bb3 everywhere, and the choice is kept with the window");

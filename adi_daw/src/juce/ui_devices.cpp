@@ -390,6 +390,12 @@ void WrenchButton::paintButton(juce::Graphics &g, bool over, bool) {
 void HotSwapButton::paintButton(juce::Graphics &g, bool over, bool down) {
     const auto centre = getLocalBounds().toFloat().getCentre();
     const float x = centre.x, y = centre.y;
+    if (closing && closing()) {
+        g.setColour(look::accent);
+        g.drawLine(x - 4.f, y - 4.f, x + 4.f, y + 4.f, 1.5f);
+        g.drawLine(x - 4.f, y + 4.f, x + 4.f, y - 4.f, 1.5f);
+        return;
+    }
     juce::Path arrows;
     arrows.startNewSubPath(x - 4.f, y - 1.f);
     arrows.quadraticTo(x - 1.f, y - 6.f, x + 4.f, y - 2.f);
@@ -1850,8 +1856,13 @@ DevicePanelView::DevicePanelView(DeviceChainStrip &s, const DevicePanelData &d, 
     addChildComponent(hotSwapButton);
     hotSwapButton.setTitle("Hot-Swap Device");
     hotSwapButton.setTooltip("Browse replacements for this device.");
+    hotSwapButton.closing = [this] {
+        const auto *swap = strip.root.browser.swapTarget();
+        return swap && swap->device == id;
+    };
     hotSwapButton.onClick = [this] {
-        if (data) requestHotSwap(*data, std::nullopt, menuEpoch_);
+        if (hotSwapButton.closing()) strip.root.browser.cancelHotSwap();
+        else if (data) requestHotSwap(*data, std::nullopt, menuEpoch_);
     };
     addChildComponent(search);
     addChildComponent(functionBand);
@@ -2878,11 +2889,13 @@ bool DevicePanelView::canCompare() const {
     const auto *track = current ? current->findTrack(data->track) : nullptr;
     return track && !track->frozen && !track->frozenByGroup;
 }
+static bool swapSupported(const DevicePanelData &item) {
+    if (item.rack) return item.uid == kDrumRackUid;
+    return item.available && !item.uid.empty() && (item.plugin || !mix::functionForUid(item.uid)) &&
+           (item.format == "internal" || item.format == "clap" || item.format == "vst3");
+}
 bool DevicePanelView::canHotSwap() const {
-    if (!strip.hotSwap || mixCard_ || !data || !data->available || data->uid.empty() || nativeFunction())
-        return false;
-    if (data->format != "internal" && data->format != "clap" && data->format != "vst3")
-        return false;
+    if (!strip.hotSwap || mixCard_ || !data || !swapSupported(*data)) return false;
     const auto current = strip.root.current();
     const auto *track = current ? current->findTrack(data->track) : nullptr;
     return track && !track->frozen && !track->frozenByGroup;
@@ -2894,6 +2907,11 @@ bool DevicePanelView::requestHotSwap(DevicePanelData expected, std::optional<std
         return false;
     if (!safe->strip.validExpected(expected) || !safe || safe->menuEpoch_ != epoch || !safe->strip.hotSwap)
         return false;
+    if (expected.rack && slot) {
+        auto *pads = safe->rack_ ? safe->rack_->pads.get() : nullptr;
+        if (!pads || *slot < 0 || *slot > 127 || pads->notes[static_cast<std::size_t>(*slot)].size() > 1 ||
+            pads->generation != safe->strip.root.projectViewGeneration()) return false;
+    }
     safe->strip.hotSwap(expected, slot);
     return true;
 }
@@ -4568,15 +4586,25 @@ std::optional<std::int64_t> DeviceChainStrip::focusedDevice() const {
             return p->id;
     return std::nullopt;
 }
-DevicePanelView *DeviceChainStrip::focusedHotSwapPanel() const {
+DeviceChainStrip::SwapContext DeviceChainStrip::hotSwapContext() const {
     auto *focused = juce::Component::getCurrentlyFocusedComponent();
-    if (dynamic_cast<const juce::TextEditor *>(focused) != nullptr)
-        return nullptr;
-    // Ordinary Stack tiles share the strip's authority, including when Mix View is detached.
-    for (auto *component = focused; component != nullptr; component = component->getParentComponent())
-        if (auto *panel = dynamic_cast<DevicePanelView *>(component))
-            return &panel->strip == this && !panel->rename.isVisible() && panel->canHotSwap() ? panel : nullptr;
-    return nullptr;
+    if (!hotSwap || dynamic_cast<const juce::TextEditor *>(focused)) return {};
+    for (auto *component = focused; component; component = component->getParentComponent())
+        if (auto *panel = dynamic_cast<DevicePanelView *>(component)) {
+            if (&panel->strip != this || panel->rename.isVisible() || !panel->canHotSwap()) return {};
+            return {panel};
+        }
+    // When Clip View hides the strip, its panels can still belong to the previous track.
+    const auto trackId = root.arrangement.geometry.selection.track;
+    const auto snapshot = root.current();
+    const auto *track = snapshot ? snapshot->findTrack(trackId) : nullptr;
+    if (!track || track->frozen || track->frozenByGroup || (track->kind != "audio" && track->kind != "midi"))
+        return {};
+    if (const auto feed = latestPublication())
+        for (const auto &item : *feed)
+            if (item.track == trackId && item.instrument == (track->kind == "midi") && swapSupported(item))
+                return {nullptr, std::shared_ptr<const DevicePanelData>(feed, &item)};
+    return {};
 }
 const char *DeviceChainStrip::compareLabel(bool bankB, DeviceCompare action) {
     if (action == DeviceCompare::Copy) return bankB ? "Compare: Copy B to A" : "Compare: Copy A to B";
@@ -4600,9 +4628,61 @@ bool DeviceChainStrip::compareFocused(DeviceCompare action) {
 bool DeviceChainStrip::settleAndCompare(const DevicePanelData &expected, DeviceCompare action) {
     return root.settleHeldEdits() && compareDevice(expected, action);
 }
-bool DeviceChainStrip::hasHotSwapContext() const { return focusedHotSwapPanel() != nullptr; }
+bool DeviceChainStrip::hasHotSwapContext() const {
+    if (root.browser.hotSwapActive()) return true;
+    const auto context = hotSwapContext();
+    return context.panel || context.fallback;
+}
+LibraryFile DeviceChainStrip::swapSampleFile(const DevicePanelData &target, int slotNumber) const {
+    const auto view = root.current();
+    if (!view) return {};
+    if (target.rack) {
+        if (slotNumber < 0 || slotNumber > 127) return {};
+        for (const auto &panel : panels) {
+            if (panel->id != target.id || !panel->rack_ || !panel->rack_->pads) continue;
+            const auto &notes = panel->rack_->pads->notes[static_cast<std::size_t>(slotNumber)];
+            if (notes.size() != 1) return {};
+            for (const auto &chain : target.rackChains)
+                if (chain.id == notes.front().id)
+                    for (const auto &child : chain.devices)
+                        if (child.instrument && !child.rack) return swapSampleFile(child, 1);
+        }
+        return {};
+    }
+    const auto sample = sampleSlot(view.get(), target.id, slotNumber);
+    if (!sample || !sample->filePresent || !sample->mediaId) return {};
+    try {
+        auto &store = root.editStore();
+        std::string error;
+        const auto row = media::mediaRow(store.db(), *sample->mediaId);
+        const auto path = media::resolveMedia(media::projectFolder(store), row, error);
+        if (!path.empty()) return {sample->fileName, path, {}};
+    } catch (const std::exception &) {
+        // A missing source can still be replaced from the Samples list.
+    }
+    return {};
+}
+bool DeviceChainStrip::toggleDrumSwap(std::int64_t rack, bool fromPad) {
+    for (const auto &panel : panels)
+        if (panel->id == rack && panel->data && panel->rack_ && panel->rack_->pads) {
+            const auto key = panel->rack_->pads->selected;
+            if (!fromPad && key < 0) return false;
+            return panel->requestHotSwap(*panel->data, fromPad ? std::nullopt : std::optional{key}, panel->menuEpoch_);
+        }
+    return false;
+}
 bool DeviceChainStrip::hotSwapFocused() {
-    if (auto *panel = focusedHotSwapPanel()) {
+    if (root.browser.cancelHotSwap()) return true;
+    const auto [panel, fallback] = hotSwapContext();
+    if (fallback) {
+        const SafePointer<DeviceChainStrip> alive(this);
+        if (!validExpected(*fallback) || !alive || !hotSwap) return false;
+        hotSwap(*fallback, std::nullopt);
+        return true;
+    }
+    if (panel) {
+        if (panel->rack_ && panel->rack_->pads && panel->rack_->pads->hasKeyboardFocus(true))
+            return panel->requestHotSwap(*panel->data, panel->rack_->pads->selected, panel->menuEpoch_);
         const auto slot = panel->sample && panel->sample->hasKeyboardFocus(true) ? std::optional{panel->sample->slot}
                                                                                 : std::nullopt;
         return panel->requestHotSwap(*panel->data, slot, panel->menuEpoch_);
