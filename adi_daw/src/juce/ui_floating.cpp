@@ -204,6 +204,8 @@ struct FloatingHost::Entry final : juce::AsyncUpdater {
             auto id = mappings->findCommandForKeyPress(k);
             if (id == 0 && resolved != k)
                 id = mappings->findCommandForKeyPress(resolved);
+            if (id == 0 && isShiftedDigitKey(k))
+                id = mappings->findCommandForKeyPress(stripShiftForDigit(k));
             // SC-681: only the detached Mix View routes these edits to the song.
             if ((e.ownedKind || e.key == kAnalysersKey) &&
                 (id == AppCommands::DeleteTrack || AppCommands::clipboardOrTimeCommand(id)))
