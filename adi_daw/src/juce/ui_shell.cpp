@@ -2667,10 +2667,28 @@ void AdiRootComponent::enablementChanged() {
     if (pluginHost)
         pluginHost->setPluginEditorsEnabled(isEnabled());
 }
+namespace {
+void selectPluginWindowTrack(AdiRootComponent &root, std::int64_t device) {
+    if (!root.commands().autoHidePluginWindows())
+        return;
+    const auto feed = root.devices.publication ? root.devices.publication() : nullptr;
+    const auto *d = feed ? publishedDevice(*feed, device) : nullptr;
+    if (!d || d->track == 0 || d->track == root.arrangement.geometry.selection.track ||
+        !root.reader().findTrack(d->track))
+        return;
+    auto &sel = root.arrangement.geometry.selection;
+    sel.clearMaterial();
+    sel.track = d->track;
+    sel.toTrack = 0;
+    sel.picked.clear();
+    root.publishSelection();
+}
+} // namespace
 bool AdiRootComponent::openPluginWindow(std::int64_t device) {
     if (!isEnabled())
         return false;
     if (!pluginWindowOpen(device)) return togglePluginWindow(device, false);
+    selectPluginWindowTrack(*this, device);
     pluginWindowsShown_ = true;
     commands_.manager.commandStatusChanged();
     followPluginWindows();
@@ -2759,6 +2777,7 @@ bool AdiRootComponent::togglePluginWindow(std::int64_t device, bool several) {
     if (!opened)
         return fail("The plug-in window could not open.");
     pluginHost->setAlwaysOnTop(key, commands_.pluginWindowsOnTop());
+    selectPluginWindowTrack(*this, device);
     // A window opened on purpose shows, and with it the others Show/Hide had hidden.
     pluginWindowsShown_ = true;
     commands_.manager.commandStatusChanged();
