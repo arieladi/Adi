@@ -1367,3 +1367,4 @@ Faults and small gaps found by checking ADI against the Live 12 public manual (c
 | SC-1805 | After splitting an unwarped sample and changing tempo, the End marker follows playback and a click inside the right piece plays from that position. | B | **Done on branch** | `src/juce/ui_clipview.cpp` | clips | 2 | `test_ui_shell.cpp` |
 | SC-1806 | Selected audio clips share Warp and Warp Mode edits in one Undo step. The controls show mixed states and hide single-clip Source BPM. | B | **Done on branch** | `src/juce/ui_clipview.cpp`, `src/juce/ui_clipview.hpp` | clips | 2 | `test_ui_shell.cpp` |
 | SC-1807 | Both Note Stretch markers remain visible in the strip above the key tracks. | B | **Done on branch** | `src/juce/ui_clipview.cpp` | clips | 2 | `test_ui_shell.cpp` |
+| SC-1808 | Alt on Windows or Command on Mac bypasses the grid when trimming notes. | C | **Done on branch** | `src/juce/ui_clipview.cpp`, `src/juce/ui_clipview.hpp` | midi | 3 | `test_ui_shell.cpp` |

@@ -418,7 +418,7 @@ class NoteEditor final : public juce::Component {
     void rulerDrag(const juce::ModifierKeys &);
     bool rulerKey(const juce::KeyPress &);
     void shapeStroke();
-    void trimStroke();
+    void trimStroke(const juce::ModifierKeys &);
     void handleDrag();
     juce::Rectangle<int> selectedVelocityFrame() const noexcept;
     juce::Rectangle<int> handleBox(LaneHandle, juce::Rectangle<int> frame) const noexcept;

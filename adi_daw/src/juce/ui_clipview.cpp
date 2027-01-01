@@ -372,7 +372,7 @@ void NoteEditor::setTrimMode(bool on) {
     updateCursor();
     panel.repaint();
 }
-void NoteEditor::trimStroke() {
+void NoteEditor::trimStroke(const juce::ModifierKeys &mods) {
     trimPreview_.clear();
     const auto *clip = panel.details();
     if (clip == nullptr)
@@ -382,7 +382,7 @@ void NoteEditor::trimStroke() {
     const auto area = notesArea();
     const auto window = ClipWindow::of(*clip);
     const auto at = time.tick(static_cast<double>(to_.x - area.getX()));
-    const auto cut = window.toSource(time.grid.snap ? time.snap(at, false) : at);
+    const auto cut = window.toSource(snapping(mods) ? time.snap(at, false) : at);
     const int startY = dragAnchorPoint().y;
     const int top = std::min(startY, to_.y), bottom = std::max(startY, to_.y);
     for (const auto &n : clip->notes) {
@@ -3018,7 +3018,7 @@ void NoteEditor::mouseDown(const juce::MouseEvent &e) {
     }
     if (trimMode_ && notesArea().contains(from_)) {
         drag_ = Drag::Trim;
-        trimStroke();
+        trimStroke(e.mods);
         repaint();
         return;
     }
@@ -3271,7 +3271,7 @@ void NoteEditor::updateDrag(const juce::MouseEvent &e, bool scroll) {
     } else if (drag_ == Drag::Shape) {
         shapeStroke();
     } else if (drag_ == Drag::Trim) {
-        trimStroke();
+        trimStroke(e.mods);
     } else if (drag_ == Drag::Handle) {
         handleDrag();
     } else if (drag_ == Drag::Band) {
