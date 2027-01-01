@@ -140,7 +140,7 @@ inline std::size_t handles(const DevicePanelData &d, const Selection &, std::spa
 // Measure the unmodulated path, including the selected circuit. Reuse the
 // last response on spectrum repaints while the filter settings are steady.
 inline void response(const DevicePanelData &d, const Selection &, double rate, std::span<float> out) noexcept {
-    if (!(rate >= 8000. && rate <= 384000.)) rate = 48000.;
+    if (!(rate >= 8000. && rate <= 768000.)) rate = 48000.;
     // v1 projects retain four slope positions on the wire.
     constexpr double oldSlopes[]{Filter::LegacySix, Filter::Twelve, Filter::TwentyFour, Filter::LegacyFortyEight};
     const double slope = legacy(d) ? oldSlopes[static_cast<std::size_t>(std::round(3 * value(d,"2")))] : value(d,"2");

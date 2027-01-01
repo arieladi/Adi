@@ -416,6 +416,48 @@ void midiOverdub() {
     check(raw.clip && raw.clip->notes.size() == 2 && raw.clip->notes[1].startTicks == 360 &&
               history.undo().ok && digestProject(store).text == before,
           "Undo first restores the raw overdub, then removes the new note and the separate take lane");
+    // Orphan note_expression rows in an existing MIDI clip must be included when
+    // choosing the next note ID for linear overdub, matching loop overdub.
+    {
+        Fixture orphanFixture;
+        auto& orphanStore = *orphanFixture.store;
+        auto& orphanDb = orphanStore.db();
+        orphanDb.exec("INSERT INTO tracks(id,kind,name) VALUES(23,'midi','Orphan Expr')");
+        const std::array<notes::NoteValues, 1> seedNotes{{{.start=100, .duration=60, .id=17, .key=60, .velocity=80}}};
+        const std::array<recording::MidiLinearTake, 1> seedTake{{{23, 7, 960, 960, "Base", seedNotes, {}, false}}};
+        auto seeded = recording::prepareMidiLinearCommit(orphanStore, seedTake, 48000);
+        if (!seeded.ok || !recording::commit(orphanStore, seeded).ok)
+            throw std::runtime_error("seed orphan expression overdub fixture");
+        // Insert an orphan note_expression row for note_id 18 (dimension 0 = Pitch),
+        // higher than the clip's highest surviving note ID (17).
+        const std::array<ExpressionPoint, 1> orphanBend{{{0, 1.f, 0.f, 0, 0, {}}}};
+        const auto orphanBlob = writeStream<ExpressionPoint>(
+            FourCC::Expression, std::span<const ExpressionPoint>(orphanBend));
+        SQLite::Statement ins(orphanDb,
+            "INSERT INTO note_expression(id,clip_id,note_id,dimension,data) VALUES(99,7,18,0,?)");
+        ins.bind(1, orphanBlob.data(), static_cast<int>(orphanBlob.size()));
+        ins.exec();
+        const auto orphanBefore = digestProject(orphanStore).text;
+
+        const std::array<notes::NoteValues, 1> nextNotes{{{.start=120, .duration=90, .id=1, .key=67, .velocity=90}}};
+        const std::array<ExpressionPoint, 1> nextBend{{{0, 2.f, 0.f, 0, 0, {}}}};
+        const std::array<recording::MidiExpressionLane, 1> nextExpr{{{1, ExpressionDim::Pitch, nextBend}}};
+        const std::array<recording::MidiLinearTake, 1> mergeTake{{{23, 9, 1200, 240, "Merge", nextNotes, nextExpr, true}}};
+        auto merged = recording::prepareMidiLinearCommit(orphanStore, mergeTake, 48000);
+        check(merged.ok, merged.error.c_str());
+        const auto committedMerge = merged.ok ? recording::commit(orphanStore, merged) : CommitResult{};
+        check(merged.ok && committedMerge.ok && merged.midiLandings.size() == 1 &&
+              !merged.midiLandings[0].inTakeLane &&
+              merged.midiLandings[0].noteIds == std::vector<std::uint64_t>{19} &&
+              orphanDb.execAndGet("SELECT count(*) FROM note_expression WHERE clip_id=7 AND note_id=18 AND dimension=0").getInt() == 1 &&
+              orphanDb.execAndGet("SELECT count(*) FROM note_expression WHERE clip_id=7 AND note_id=19 AND dimension=0").getInt() == 1,
+              committedMerge.error.empty()
+                  ? "linear MIDI overdub skips orphan note_expression IDs instead of colliding on UNIQUE"
+                  : committedMerge.error.c_str());
+        History orphanHistory(orphanStore);
+        check(committedMerge.ok && orphanHistory.undo().ok && digestProject(orphanStore).text == orphanBefore,
+              "one Undo removes the overdubbed note and expression while keeping the orphan expression row intact");
+    }
 }
 
 void midiControllerOnlyTake() {
@@ -492,6 +534,49 @@ void mixedLinearTake() {
     // SC-252: the "Previous Take" lane and its copies come back row for row.
     check(digestProject(store).text == recorded,
           "SC-252: Redo of a take that archived what it covered repeats every project row");
+    // Mixed linear overdub falling back to an Overdub Take lane must reserve take.clip
+    // before splitting/archiving the simultaneous audio track allocates new clip IDs.
+    {
+        Fixture overdubFixture;
+        auto& overdubStore = *overdubFixture.store;
+        auto& overdubDb = overdubStore.db();
+        overdubDb.exec(
+            "INSERT INTO tracks(id,kind,name,record_armed) VALUES(23,'midi','Keys',1);"
+            "INSERT INTO clips(id,track_id,kind,name,pos_ticks,length_ticks) VALUES(8,23,'midi','Earlier MIDI',0,500)");
+        auto seedAudio = overdubFixture.capture(false, Precision::Float32, false, 300, {}, 512);
+        const std::array<recording::ClipIds, 1> seedIds{{{7, 8, "Earlier Audio", "Input Guitar"}}};
+        auto seed = recording::prepareCommit(overdubStore, seedAudio, seedIds);
+        if (!seed.ok || !recording::commit(overdubStore, seed).ok)
+            throw std::runtime_error("could not seed mixed overdub collision fixture");
+        const auto baseline = digestProject(overdubStore).text;
+        auto nextAudio = overdubFixture.capture(false, Precision::Float32, false, 100, {}, 600);
+        // RowIds allocates audio clip 9, then MIDI overdub clip 10 (max existing clip id is 8).
+        const std::array<recording::ClipIds, 1> nextAudioIds{{{9, 10, "New Audio", "Input Guitar"}}};
+        const std::array<notes::NoteValues, 1> overdubNotes{{{.start=10, .duration=25, .id=17, .key=67, .velocity=90}}};
+        const std::array<recording::MidiLinearTake, 1> overdubMidi{{{
+            23, 10, 300, 400, "Overdub MIDI", overdubNotes, {}, true}}};
+        auto overdubPrepared = recording::prepareCommit(overdubStore, nextAudio, nextAudioIds, overdubMidi);
+        int createsForMidiId = 0;
+        for (const auto& request : overdubPrepared.requests)
+            if (request.opType == "arranger.splice")
+                for (const auto& change : request.payload.at("changes"))
+                    if (change.at("table") == "clips" && change.at("before").is_null() &&
+                        change.at("id") == overdubMidi.front().clip)
+                        ++createsForMidiId;
+        check(overdubPrepared.ok && createsForMidiId == 1,
+              "only the MIDI lane claims clip 10 in the mixed recording plan");
+        const auto overdubCommitted = overdubPrepared.ok ? recording::commit(overdubStore, overdubPrepared) : CommitResult{};
+        check(overdubPrepared.ok && overdubCommitted.ok &&
+              overdubPrepared.midiLandings.size() == 1 && overdubPrepared.midiLandings[0].inTakeLane &&
+              overdubDb.execAndGet("SELECT count(*) FROM clips WHERE id=10 AND kind='midi' AND lane_id IS NOT NULL").getInt() == 1 &&
+              overdubDb.execAndGet("SELECT count(*) FROM clips WHERE track_id=21 AND lane_id IS NOT NULL").getInt() == 1,
+              overdubCommitted.error.empty()
+                  ? "mixed audio+MIDI overdub fallback reserves its clip ID before audio splice/archive"
+                  : overdubCommitted.error.c_str());
+        History overdubHistory(overdubStore);
+        check(overdubCommitted.ok && overdubHistory.undo().ok && digestProject(overdubStore).text == baseline,
+              "one Undo unwinds both the mixed audio splice/archive and the Overdub Take lane");
+    }
 }
 
 void linearTakeOverwritesSourceAndAlias() {
@@ -2235,6 +2320,31 @@ void recoverInterruptedLoop() {
           "one Undo does not resurrect a committed interrupted recording");
     check(History(*f.store).redo().ok && takeOrder(*f.store).size()==3 && digestProject(*f.store).text==after,
           "one Redo restores the entire recovered recording including the named passes");
+    // A prefix/ child directory left by keepWrittenPrefix must not block recovery,
+    // while unrelated subdirectories still refuse.
+    {
+        Fixture prefixFixture;
+        const auto prefixRoot = prefixFixture.temporary.path() / "prefix-recordings";
+        fs::path prefixDir;
+        {
+            const auto stopped = prefixFixture.capture(false, Precision::Float32, false, 128, prefixRoot, 512, true);
+            prefixDir = stopped.directory();
+        }
+        fs::create_directory(prefixDir / "prefix");
+        { std::ofstream partial(prefixDir / "prefix" / "take-0.wav", std::ios::binary); partial << "partial"; }
+        {
+            const auto okPrefix = recording::recoverInterrupted(*prefixFixture.store, prefixRoot, prefixDir);
+            check(okPrefix.status == recording::RecoveryStatus::Ready && okPrefix.capture.frames == 128,
+                  okPrefix.error.empty() ? "prefix/ directory left by keepWrittenPrefix remains recoverable" : okPrefix.error.c_str());
+        }
+        fs::create_directory(prefixDir / "stray");
+        {
+            const auto badStray = recording::recoverInterrupted(*prefixFixture.store, prefixRoot, prefixDir);
+            check(badStray.status == recording::RecoveryStatus::Refused &&
+                  badStray.error.find("active") == std::string::npos,
+                  "unrelated subdirectories inside a take folder are still refused");
+        }
+    }
 }
 void recoverPcm24AndReportDeletedTrack() {
     namespace fs=std::filesystem;
@@ -2430,6 +2540,118 @@ void recoveredTakeKeepsItsGaps() {
               again.capture.gaps().empty() &&
               again.capture.recoveryWarning().find("is not known")!=std::string::npos,
           "a damaged gaps note does not stop the recovery, and the recovery says what it does not know");
+    // Live cap hit, oversized (>16 MiB), or damaged midi.jsonl must bound growth,
+    // mark truncatedTail on live overflow, keep the bounded MIDI prefix, and never
+    // hide or refuse intact audio recorded beside it.
+    {
+        Fixture mixedFixture;
+        mixedFixture.store->db().exec("INSERT INTO tracks(id,kind,name,record_armed) VALUES(23,'midi','Keys',1)");
+        const auto mixedRoot = mixedFixture.temporary.path() / "mixed-journal";
+        fs::create_directories(mixedRoot / "take");
+        const auto takeDir = fs::canonical(mixedRoot) / "take";
+        {
+            const std::array<float, 16> pcm{0.25f, -0.25f, 0.5f, -0.5f};
+            audio::WavWriter writer(takeDir / "take-0.wav", 48000, 1, audio::WavFormat::Float32);
+            writer.write(pcm.data(), static_cast<std::uint32_t>(pcm.size()));
+            writer.close();
+        }
+        AudioRecordingSpec mixedSpec;
+        mixedSpec.sampleRate = 48000;
+        mixedSpec.targets = {{21, {0}}};
+        mixedSpec.midi = MidiRecoveryPlan{false, false, 0, 0, {{23, 0, 0}}};
+        std::string configErr;
+        if (!recording::configureRecovery(*mixedFixture.store, mixedSpec, configErr))
+            throw std::runtime_error(configErr);
+        std::string recId;
+        {
+            const auto ownedPlan = recording_recovery::begin(mixedSpec, takeDir, mixedSpec.recoveryProjectUuid);
+            recId = ownedPlan.plan.recordingId;
+            (void)recording_recovery::writeStart(takeDir, recId, 512);
+            recording_recovery::MidiJournalRecord spanRec;
+            spanRec.kind = recording_recovery::MidiJournalRecord::Kind::Span;
+            spanRec.span = {0, 960, {0}, {960}};
+            recording_recovery::MidiJournalRecord noteRec;
+            noteRec.kind = recording_recovery::MidiJournalRecord::Kind::NoteOn;
+            noteRec.note = {0, 0, 0, 10, 1, 60, 100, 0, 0, 0.0};
+            const std::array<recording_recovery::MidiJournalRecord, 2> initial{spanRec, noteRec};
+            recording_recovery::appendMidiRecords(takeDir, recId, initial);
+        }
+        constexpr std::size_t limitBytes = 16U * 1024U * 1024U;
+        const std::string line = "{\"capturedEnd\":960,\"capturedStart\":0,\"ends\":[960],"
+                                 "\"kind\":\"span\",\"recordingId\":\"" + recId +
+                                 "\",\"schema\":1,\"starts\":[0]}\n";
+        // First, pad to just below 16 MiB so a live appendMidiRecords call hits the cap.
+        {
+            std::string chunk;
+            chunk.reserve(65536 + line.size());
+            while (chunk.size() < 65536) chunk += line;
+            std::ofstream journalOut(takeDir / "midi.jsonl", std::ios::binary | std::ios::app);
+            auto current = fs::file_size(takeDir / "midi.jsonl");
+            while (current + chunk.size() + line.size() < limitBytes) {
+                journalOut.write(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+                current += chunk.size();
+            }
+            while (current + line.size() < limitBytes) {
+                journalOut.write(line.data(), static_cast<std::streamsize>(line.size()));
+                current += line.size();
+            }
+        }
+        {
+            recording_recovery::MidiJournalRecord overflow;
+            overflow.kind = recording_recovery::MidiJournalRecord::Kind::Span;
+            overflow.span = {960, 1920, {960}, {1920}};
+            recording_recovery::appendMidiRecords(takeDir, recId, std::span(&overflow, 1));
+            const auto cappedSize = fs::file_size(takeDir / "midi.jsonl");
+            recording_recovery::appendMidiRecords(takeDir, recId, std::span(&overflow, 1));
+            check(cappedSize <= std::uintmax_t{limitBytes} &&
+                  fs::file_size(takeDir / "midi.jsonl") == cappedSize,
+                  "live appendMidiRecords caps midi.jsonl at 16 MiB and stops further growth");
+        }
+        {
+            const auto liveCapped = recording::recoverInterrupted(*mixedFixture.store, mixedRoot, takeDir);
+            check(liveCapped.status == recording::RecoveryStatus::Ready && liveCapped.capture.frames == 16 &&
+                  liveCapped.midi && liveCapped.midi->journal.truncatedTail &&
+                  !liveCapped.midi->journal.records.empty(),
+                  liveCapped.error.empty()
+                      ? "live-capped midi.jsonl marks truncatedTail while recovering audio and prior MIDI"
+                      : liveCapped.error.c_str());
+        }
+        // Next, pad past 16 MiB to test recovery of an already-oversized journal.
+        {
+            std::ofstream journalOut(takeDir / "midi.jsonl", std::ios::binary | std::ios::app);
+            journalOut << '\n' << line << line;
+        }
+        const auto sizeBefore = fs::file_size(takeDir / "midi.jsonl");
+        {
+            recording_recovery::MidiJournalRecord extra;
+            extra.kind = recording_recovery::MidiJournalRecord::Kind::Wrap;
+            recording_recovery::appendMidiRecords(takeDir, recId, std::span(&extra, 1));
+        }
+        check(fs::file_size(takeDir / "midi.jsonl") == sizeBefore,
+              "appendMidiRecords stops appending once midi.jsonl reaches its byte limit");
+        {
+            const auto oversized = recording::recoverInterrupted(*mixedFixture.store, mixedRoot, takeDir);
+            check(oversized.status == recording::RecoveryStatus::Ready && oversized.capture.frames == 16 &&
+                  oversized.midi && oversized.midi->journal.truncatedTail &&
+                  !oversized.midi->journal.records.empty(),
+                  oversized.error.empty()
+                      ? "oversized midi.jsonl recovers both intact audio and the bounded MIDI prefix"
+                      : oversized.error.c_str());
+        }
+        // Corrupt a non-final line of midi.jsonl: intact audio must still recover with a warning.
+        {
+            std::ofstream bad(takeDir / "midi.jsonl", std::ios::binary | std::ios::trunc);
+            bad << "corrupt-line\n{\"schema\":1}\n";
+        }
+        {
+            const auto audioOnly = recording::recoverInterrupted(*mixedFixture.store, mixedRoot, takeDir);
+            check(audioOnly.status == recording::RecoveryStatus::Ready && audioOnly.capture.frames == 16 &&
+                  !audioOnly.midi && audioOnly.capture.recoveryWarning().find("MIDI") != std::string::npos,
+                  audioOnly.error.empty()
+                      ? "corrupt midi.jsonl still recovers intact audio with a warning"
+                      : audioOnly.error.c_str());
+        }
+    }
 }
 void recoverRf64() {
     namespace fs=std::filesystem;
@@ -2502,8 +2724,50 @@ void recoverSongDelay() {
     check(recovered.status==recording::RecoveryStatus::Ready && recovered.capture.placementOffsetSamples==300 &&
               recovered.capture.songDelaySamples==100,
           recovered.error.empty()?"SC-694: a recovered take keeps the song's delay of its plan":recovered.error.c_str());
+    // On POSIX, a reboot/remount can change st_dev while st_ino stays identical
+    // on the same filesystem as take.json; on Windows, volume serials stay fixed.
+    recovered = recording::RecoveryTake{};
+    {
+        std::error_code idErr;
+        const auto id = media::readFileIdentity(directory / "take-0.wav", idErr);
+        check(id && !idErr, "read the recorded native identity for the remount fixture");
+        if (id && !idErr) {
+            std::ifstream in(directory / "take.json", std::ios::binary);
+            std::string json;
+            for (std::string line; std::getline(in, line);) json += line;
+            in.close();
+            const std::string needle = "\"volume\":" + std::to_string(id->volume);
+            const std::string changed = "\"volume\":" + std::to_string(id->volume ^ 1ULL);
+            const auto pos = json.find(needle);
+            check(pos != std::string::npos, "find the recorded volume for the remount fixture");
+            if (pos != std::string::npos) {
+                json.replace(pos, needle.size(), changed);
+                std::ofstream jsonOut(directory / "take.json", std::ios::binary | std::ios::trunc);
+                jsonOut << json;
+                jsonOut.close();
+                const auto remounted = recording::recoverInterrupted(*fixture.store, root, directory);
+#if !defined(_WIN32)
+                check(remounted.status == recording::RecoveryStatus::Ready && remounted.capture.frames == 4,
+                      remounted.error.empty()
+                          ? "POSIX recovery survives a reboot st_dev change when st_ino matches take.json's volume"
+                          : remounted.error.c_str());
+#else
+                check(remounted.status == recording::RecoveryStatus::Refused,
+                      "Windows recovery still refuses a mismatched persistent volume serial");
+#endif
+            }
+        }
+    }
 }
 void refuseReboundRecoveryFile() {
+    using media::detail::rejectWindowsReparse;
+    check(!rejectWindowsReparse(false, 0) && rejectWindowsReparse(true, 0) &&
+          rejectWindowsReparse(true, 0xA000000CU) && rejectWindowsReparse(true, 0xA0000003U) &&
+          rejectWindowsReparse(true, 0xA000001DU), "unknown tags, links and junctions stay refused");
+    check(!rejectWindowsReparse(true, 0x9000001AU) && !rejectWindowsReparse(true, 0x9000601AU),
+          "cloud file tags without a link keep recordings accessible");
+    check(!rejectWindowsReparse(true, 0x80000017U),
+          "system compression without a link keeps recordings accessible");
     namespace fs=std::filesystem;
     Fixture fixture;
     const auto root=fixture.temporary.path()/"recordings";

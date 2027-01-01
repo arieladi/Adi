@@ -469,6 +469,12 @@ public:
     /// `getPluginDescription()` builds a description full of `String`s --
     /// answers once at construction and returns the cached value here.
     [[nodiscard]] virtual EventFlow eventFlow() const noexcept { return EventFlow::Through; }
+    /// Whether a note-producing node resets its own sounding notes on transport
+    /// stop or discontinuity (as MIDI effects do). Pass-through gates leave
+    /// live keyboard notes and loop-spanning clip notes alive.
+    [[nodiscard]] virtual bool resetsNotesOnTransportDiscontinuity() const noexcept {
+        return true;
+    }
 
     [[nodiscard]] virtual const char* name() const noexcept { return "node"; }
 
@@ -854,6 +860,7 @@ public:
         std::int32_t write_ = 0;
         std::int32_t inWrite_ = 0;
         std::int32_t primeRemaining_ = 0;
+        std::int32_t offset_ = 0, blockFrames_ = 0;
     };
     [[nodiscard]] Edge beginEdge() const noexcept;
     /// `process` for one channel of the edge `e` began.
@@ -915,13 +922,17 @@ public:
     /// AUDIO THREAD: this edge's segment went by without its ring being
     /// written, and the source may have been playing -- `Graph::accumulate`'s
     /// zero-delay fast path, and a sleeping source's edge at zero -- so the
-    /// ring no longer holds the edge's history. Two stores, so zero
-    /// compensation stays free. What it buys: a glide away from zero waits,
+    /// ring no longer holds the edge's history. A glide away from zero waits,
     /// held, until the ring holds what its tap reads, instead of reading what
     /// the ring held the last time the edge had a delay (ADR-0079 d2: both
     /// taps read the SAME history). And a handover carries nothing that is
     /// not this edge's.
-    void forget() noexcept { filled_ = 0; quiet_ = 0; }
+    void forget() noexcept {
+        filled_ = 0;
+        quiet_ = 0;
+        segmentGrow_ = Grow::Idle;
+        segmentGlide_ = false;
+    }
 
     /// AUDIO THREAD: the consumer falls asleep, so the ring goes unwritten
     /// through a silence. Every input of a sleeping node is silent, so the
@@ -969,13 +980,20 @@ private:
         if (r < 0) r += ring;
         return hist[r];
     }
+    // The render thread chooses taps once per block. Only ring cursors
+    // and the remaining prime count advance at segment boundaries.
+    Grow segmentGrow_ = Grow::Idle;
+    bool segmentGlide_ = false;
+    std::int32_t segmentTarget_ = 0;
+    [[nodiscard]] Edge beginSegment(std::int32_t offset, std::int32_t blockFrames) noexcept;
+    void readCursors(Edge&) const noexcept;
     // One body for both widths, over the storage of that width.
     template <typename T>
     void run(const Edge& e, std::vector<T>& buf, std::vector<T>& incoming,
              std::int32_t channel, const T* src, T* dst, std::int32_t frames) noexcept;
     template <typename T>
     void processGrowing(std::vector<T>& buf, std::vector<T>& incoming, std::int32_t channel,
-                        const T* src, T* dst, std::int32_t frames, Grow state) noexcept;
+                        const T* src, T* dst, std::int32_t frames, const Edge& e) noexcept;
     /// AUDIO THREAD, once `delay_` holds what a glide or a swap reached: the
     /// glide flag comes down unless a newer delay was asked for meanwhile.
     void settle() noexcept;
@@ -1181,6 +1199,10 @@ public:
     void addHardwareOutput(NodeId, int packed, bool mono, const AudioIo&) const noexcept;
     /// Cached arrival + node latency, at the same output point. No device call.
     [[nodiscard]] std::optional<std::int64_t> outputLatencyOf(NodeId) const noexcept;
+    /// Offline render output latency: arrival + own latency with PDC on,
+    /// or earliest non-loop main-input arrival + own latency with PDC off.
+    /// Reads one coherent applied PDC generation; incomplete publications return empty.
+    [[nodiscard]] std::optional<std::int64_t> offlineOutputLatencyOf(NodeId) const noexcept;
     /// Difference between two output points in one applied PDC generation.
     /// An incomplete retap publication gives no reading for this query.
     /// When supplied, `last` bounds the range of nodes whose declarations
@@ -1359,6 +1381,7 @@ private:
     // Private scratch per executing participant; immutable inputs/splits and
     // independently written Slot outputs are the only data shared by jobs.
     struct RenderState {
+        std::int32_t blockFrames = 0;
         // Per-input state, and 64-bit accumulators for each main/side mix.
         std::vector<InputState> inputStates_;
         std::vector<float> mixBuf_;         ///< summed main inputs for the node in hand
@@ -1570,10 +1593,12 @@ private:
     std::vector<std::atomic<std::int32_t>> slotLatency_;
     /// Each slot's applied arrival, likewise.
     std::vector<std::atomic<std::int32_t>> slotArrival_;
+    /// Earliest non-loop main-input path arrival for uncompensated offline taps, likewise.
+    std::vector<std::atomic<std::int32_t>> slotMinArrival_;
     std::vector<std::atomic<bool>> slotLatencyKnown_;
     std::atomic<std::uint64_t> appliedLatencySequence_{0};
     // One owner writer publishes atomic scalar cells under an even/odd sequence.
-    // Layout: node latencies, arrivals, every main/side/dry target, declaration flags, graph latency.
+    // Layout: node latencies, arrivals, every main/side/dry target, declaration flags, min arrivals, graph latency.
     std::vector<std::atomic<std::int32_t>> pdcPending_;
     std::vector<std::int32_t> pdcOwner_,pdcCandidate_,pdcScratch_,pdcActiveLatency_,pdcActiveArrival_;
     std::vector<DelayLine*> pdcLines_;

@@ -375,6 +375,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     bool endMixerDrag(std::optional<std::int64_t> binding = std::nullopt);
     void cancelMixerDrag(std::optional<std::int64_t> binding = std::nullopt);
     bool mixerDragging() const noexcept { return !mixerDrags_.empty(); }
+    // SC-684: the engine keeps the frozen tracks it plays until Stop.
+    bool playbackHoldsFreeze() const noexcept;
     // Auto Gain Stage (ADR-0195 d4): one offline command, one undo step.
     bool autoGainStage(bool lufs);
     // One track render at a time. The window thread owns plug-in life cycles
@@ -601,8 +603,6 @@ class ProjectDocument final : public engine::BlockProcessor {
     void pollTrackRender();
     void stopTrackRender();
     bool refuseDuringExport();
-    // SC-684: the engine keeps the frozen tracks it plays until Stop.
-    bool playbackHoldsFreeze() const noexcept;
     bool freezeStepAllowed(bool redo, std::string &reason) const;
     bool freezeHistoryJumpAllowed(std::optional<std::int64_t> targetSeq,
                                   std::optional<std::int64_t> snapshotId, std::string &reason) const;

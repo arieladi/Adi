@@ -4270,6 +4270,41 @@ void devicePresetRoundTrip(const std::filesystem::path &dir) {
           "a single Undo removes the loaded preset and its device");
     check(target->ops().redo().ok && target->synchronise() && samePreset(),
           "a single Redo restores the stored parameters and embedded sample on that device");
+    check(renderNote(*target) == expectedAudio, "replayed preset is active after Redo");
+    target->tick(1);
+    // Duplicate in place would add a second instrument to one chain. Paste
+    // onto the other MIDI track in the same project instead.
+    DeviceCopy copied;
+    constexpr std::int64_t destination = 3;
+    const bool pasted = target->copyDevice(loaded, copied) && target->pasteDevice(copied, destination, {});
+    check(pasted, pasted ? "copy a portable preset to the second MIDI track" : target->error().c_str());
+    if (pasted) {
+        const auto pastedId = target->store().db().execAndGet(
+            "SELECT d.id FROM devices d JOIN device_chains c ON c.id=d.chain_id WHERE c.track_id=3").getInt64();
+        const auto available = [&] {
+            const auto view = target->view().current();
+            return std::any_of(view->sampleSlots.begin(), view->sampleSlots.end(), [&](const auto &slot) {
+                return slot && slot->deviceId == pastedId && slot->slot == 1 && !slot->empty && !slot->missing &&
+                       !slot->mediaId && !slot->filePresent;
+            });
+        };
+        {
+            SQLite::Statement hintRow(target->store().db(),
+                                      "SELECT format_hint FROM plugin_state WHERE device_id=? AND stream_role='sample:1'");
+            hintRow.bind(1, pastedId);
+            check(hintRow.executeStep() && hintRow.getColumn(0).getString() == device::kPresetSampleStateHint,
+                  "a pasted embedded sample keeps its portable preset format hint");
+        }
+        const auto *pastedDevice = target->session().instanceFor(pastedId);
+        check(available(), "a pasted embedded sample is available without an external source file");
+        const auto *loadedDevice = target->session().instanceFor(loaded);
+        const auto sampleBytes = loadedDevice ? loadedDevice->saveState("sample:1") : std::vector<std::uint8_t>{};
+        check(pastedDevice && !sampleBytes.empty() && pastedDevice->saveState("sample:1") == sampleBytes,
+              "the pasted instrument has the original sample bytes");
+        check(target->ops().undo().ok && target->synchronise() && !available() &&
+                  target->ops().redo().ok && target->synchronise() && available(),
+              "Undo and Redo remove and restore the pasted embedded sample");
+    }
     target->release();
 
     auto recall = ui::ProjectDocument::open(dir / "preset-hot-swap.adi", true, device::withBuiltinDevices(), error);
@@ -4812,6 +4847,108 @@ void lowHighPreset(const std::filesystem::path &dir) {
     check(record("3",.7) && record("43",.3) && wrote("3",.7) && wrote("43",.3),
           "SC-480: record the two cutoffs in separate lanes");
     song->stopRecording();
+}
+
+void migratedBuiltinPresets(const std::filesystem::path &dir) {
+    const auto *echoInfo = findBuiltin("org.adidaw.builtin.echo");
+    const auto *shifterInfo = findBuiltin("org.adidaw.builtin.shifter");
+    const auto *reverbInfo = findBuiltin("org.adidaw.builtin.reverb");
+    const auto *reduxInfo = findBuiltin("org.adidaw.builtin.redux");
+    const auto *filterInfo = findBuiltin("org.adidaw.builtin.auto-filter");
+    if (!echoInfo || !echoInfo->available || !shifterInfo || !shifterInfo->available ||
+        !reverbInfo || !reverbInfo->available || !reduxInfo || !reduxInfo->available ||
+        !filterInfo || !filterInfo->available)
+        return;
+    std::string error;
+    auto song = ui::ProjectDocument::open(dir / "migrated-presets.adi", true, device::withBuiltinDevices(), error);
+    if (!song) { check(false, "open song for legacy built-in preset migration"); return; }
+    const auto toBytes = [](const Payload &value) {
+        const auto cbor = Payload::to_cbor(value);
+        std::vector<std::byte> out(cbor.size());
+        for (std::size_t i = 0; i < cbor.size(); ++i) out[i] = static_cast<std::byte>(cbor[i]);
+        return out;
+    };
+    // Legacy Echo preset (mappingVersion 1): Input 0 dB was norm 0.5 in [-24, +24]; v2 is (0+100)/139.
+    {
+        preset::Preset legacy;
+        legacy.device = {"internal", "org.adidaw.builtin.echo", {}};
+        legacy.name = legacy.deviceName = "Echo";
+        legacy.parameters = {{"13", 0.5}, {"15", 50.0 / 95.0}};
+        legacy.state = {{"state", toBytes({{"version", 1}, {"uid", "org.adidaw.builtin.echo"},
+                                           {"params", {{"13", 0.5}, {"15", 50.0 / 95.0}}}})}};
+        const auto id = song->loadDevicePreset(legacy, 4, {});
+        const auto *inst = id ? song->session().instanceFor(id) : nullptr;
+        check(inst && std::abs(inst->getParam("13").real) < 1e-3 &&
+                  std::abs(inst->getParam("15").real - 50.0) < 1e-2,
+              "legacy Echo preset keeps 0 dB Input and 50 % Feedback instead of clobbering to -30.5 dB / 78.9 %");
+    }
+    // Legacy Shifter preset (mappingVersion 1): Pitch Coarse +12 st was norm 0.625 in [-48, +48]; v2 is 0.75 in [-24, +24].
+    {
+        preset::Preset legacy;
+        legacy.device = {"internal", "org.adidaw.builtin.shifter", {}};
+        legacy.name = legacy.deviceName = "Shifter";
+        legacy.parameters = {{"1", 0.0}, {"2", 0.625}};
+        legacy.state = {{"state", toBytes({{"version", 1}, {"uid", "org.adidaw.builtin.shifter"},
+                                           {"params", {{"1", 0.0}, {"2", 0.625}}}})}};
+        const auto id = song->loadDevicePreset(legacy, 4, {});
+        const auto *inst = id ? song->session().instanceFor(id) : nullptr;
+        check(inst && std::abs(inst->getParam("2").real - 12.0) < 1e-3,
+              "legacy Shifter preset keeps +12 st instead of clobbering to +6 st");
+        legacy.parameters["2"] = .25;
+        const auto edited = song->loadDevicePreset(legacy, 4, {});
+        const auto *overrideDevice = edited ? song->session().instanceFor(edited) : nullptr;
+        check(overrideDevice && std::abs(overrideDevice->getParam("2").real + 12.) < 1e-3,
+              "a deliberate parameter override still takes precedence over the saved state");
+    }
+    // Legacy v1 Reverb preset: Reflect 0 dB was norm 60/66 in [-60, +6]; v2 is 120/126 in [-120, +6].
+    {
+        const double oldZeroDb = 60.0 / 66.0;
+        preset::Preset legacy;
+        legacy.device = {"internal", "org.adidaw.builtin.reverb", {}};
+        legacy.name = legacy.deviceName = "Reverb";
+        legacy.parameters = {{"29", oldZeroDb}, {"30", oldZeroDb}};
+        legacy.state = {{"state", toBytes({{"version", 1}, {"uid", "org.adidaw.builtin.reverb"},
+                                           {"parameterVersion", 1},
+                                           {"params", {{"29", oldZeroDb}, {"30", oldZeroDb}}},
+                                           {"real", {{"29", 0.0}, {"30", 0.0}}}})}};
+        const auto id = song->loadDevicePreset(legacy, 4, {});
+        const auto *inst = id ? song->session().instanceFor(id) : nullptr;
+        check(inst && std::abs(inst->getParam("29").real) < 1e-3 &&
+                  std::abs(inst->getParam("30").real) < 1e-3,
+              "legacy v1 Reverb preset keeps 0 dB Reflect and Diffuse instead of dropping -5.45 dB");
+    }
+    {
+        preset::Preset legacy;
+        legacy.device = {"internal", "org.adidaw.builtin.redux", {}};
+        legacy.name = legacy.deviceName = "Redux";
+        const double rate = std::log(7800. / 20.) / std::log(48000. / 20.);
+        legacy.parameters = {{"1", rate}, {"3", 6. / 23.}};
+        legacy.state = {{"state", toBytes({{"version", 1}, {"uid", legacy.device.uid},
+                                           {"params", {{"1", rate}, {"3", 6. / 23.}}}})}};
+        const auto id = song->loadDevicePreset(legacy, 4, {});
+        const auto *inst = id ? song->session().instanceFor(id) : nullptr;
+        check(inst && std::abs(inst->getParam("1").real - 7800.) < 1. &&
+                  std::abs(inst->getParam("3").real - 7.) < 1e-4,
+              "legacy Redux preserves the 7800 Hz rate and seven bits");
+    }
+    {
+        preset::Preset legacy;
+        legacy.device = {"internal", "org.adidaw.builtin.auto-filter", {}};
+        legacy.name = legacy.deviceName = "Auto Filter";
+        legacy.parameters = {{"1", 6. / 9.}, {"2", 1. / 3.}};
+        legacy.state = {{"state", toBytes({{"version", 1}, {"uid", legacy.device.uid},
+                                           {"params", {{"1", 6. / 9.}, {"2", 1. / 3.}}}})}};
+        const auto id = song->loadDevicePreset(legacy, 4, {});
+        const auto *inst = id ? song->session().instanceFor(id) : nullptr;
+        check(inst && std::abs(inst->getParam("1").normalized - .6) < 1e-6 &&
+                  inst->getParam("2").normalized == 0.,
+              "legacy Auto Filter converts Type once and keeps the 12 dB slope");
+        SQLite::Statement stored(song->store().db(),
+            "SELECT normalized_value FROM plugin_params WHERE device_id=? AND param_id='2'");
+        stored.bind(1, id);
+        check(stored.executeStep() && stored.getColumn(0).getDouble() == 0.,
+              "the saved slope uses the new two-choice position for 12 dB");
+    }
 }
 
 void chainFilterTypes(const std::filesystem::path &dir) {
@@ -16528,6 +16665,12 @@ int main(int argc, char **argv) {
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
 #endif
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc == 2 && std::string_view(argv[1]) == "--embedded-preset-only") {
+        test::TempDirectory temp("ui_document", "embedded-preset");
+        devicePresetRoundTrip(temp.path());
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--sc09-render-only") {
         test::TempDirectory dir("ui_document", "sc09-render");
         overriddenAutomationInOfflineRenders(dir.path());
@@ -16685,6 +16828,12 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--playing-commit-only") {
         test::TempDirectory directory("ui_document", "playing-commit");
         commitKeepsClipSounding(directory.path());
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--builtin-presets-only") {
+        test::TempDirectory directory("ui_document", "builtin-presets");
+        migratedBuiltinPresets(directory.path());
         std::printf("%d checks, %d failures\n", checks, failures);
         return failures != 0;
     }
@@ -17081,6 +17230,7 @@ int main(int argc, char **argv) {
     groups.run("presets", "trackRackDefaults", [&] { trackRackDefaults(temp.path()); });
     groups.run("presets", "rackChainPresets", [&] { rackChainPresets(temp.path()); });
     groups.run("presets", "lowHighPreset", [&] { lowHighPreset(temp.path()); });
+    groups.run("presets", "migratedBuiltinPresets", [&] { migratedBuiltinPresets(temp.path()); });
     groups.run("presets", "chainFilterTypes", [&] { chainFilterTypes(temp.path()); });
     groups.run("presets", "compareFilterTypes", [&] { compareFilterTypes(temp.path()); });
     groups.run("presets", "chainUtilityChannels", [&] { chainUtilityChannels(temp.path()); });

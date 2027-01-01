@@ -19,6 +19,13 @@ namespace adi::media {
 [[nodiscard]] std::error_code replaceCacheFile(const std::filesystem::path& source,
                                               const std::filesystem::path& target) noexcept;
 enum class PublishStatus { published, exists, failed, cancelled };
+namespace detail {
+// Name surrogates redirect the path. Storage filters such as cloud files
+// and system compression keep the identity of the named file.
+[[nodiscard]] constexpr bool rejectWindowsReparse(bool reparse, std::uint32_t tag) noexcept {
+    return reparse && (tag == 0 || (tag & 0x20000000U) != 0);
+}
+}
 enum class FileIdentityScheme { Posix, Windows128, WindowsLegacy64 };
 struct FileIdentity {
     // Windows FileIdInfo: full 64-bit volume and both little-endian halves of
@@ -41,7 +48,7 @@ struct FileRevision {
     std::array<std::int64_t,2> modified, changed;
     friend bool operator==(const FileRevision&,const FileRevision&) = default;
 };
-/// Like readFileIdentity, but refuses a final symlink or reparse point.
+/// Like readFileIdentity, but refuses a final symlink or name-surrogate reparse point.
 [[nodiscard]] std::optional<FileRevision> readFileRevision(const std::filesystem::path&,
                                                           std::error_code&) noexcept;
 struct FileRevisionDigest {
@@ -52,8 +59,8 @@ struct FileRevisionDigest {
 /// Symlinks and storage without a reliable revision still produce an uncached digest.
 [[nodiscard]] FileRevisionDigest blake3FileWithRevision(const std::filesystem::path&, std::stop_token) noexcept;
 /// Hash one ordinary file without following a final link and without blocking on
-/// a FIFO or device node (O_NOFOLLOW | O_NONBLOCK on POSIX; reparse points
-/// rejected on Windows). Off-callback only.
+/// a FIFO or device node (O_NOFOLLOW | O_NONBLOCK on POSIX; name-surrogate
+/// reparse points rejected on Windows). Off-callback only.
 [[nodiscard]] HashResult blake3FileNoBlock(const std::filesystem::path&,
                                            std::stop_token = {}) noexcept;
 // Roll back a publication by object identity on the owner thread. Missing

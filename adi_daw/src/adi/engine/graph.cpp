@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <map>
 #include <random>
 #include <type_traits>
@@ -581,6 +582,29 @@ DelayLine::Edge DelayLine::beginEdge() const noexcept {
         e.glide_ = false;
         e.target_ = delay_;
     }
+    readCursors(e);
+    return e;
+}
+
+DelayLine::Edge DelayLine::beginSegment(std::int32_t offset, std::int32_t blockFrames) noexcept {
+    Edge e;
+    if (offset == 0) {
+        e = beginEdge();
+        segmentGrow_ = e.grow_;
+        segmentGlide_ = e.glide_;
+        segmentTarget_ = e.target_;
+    } else {
+        e.grow_ = segmentGrow_;
+        e.glide_ = segmentGlide_;
+        e.target_ = segmentTarget_;
+        readCursors(e);
+    }
+    e.offset_ = offset;
+    e.blockFrames_ = blockFrames;
+    return e;
+}
+
+void DelayLine::readCursors(Edge& e) const noexcept {
     e.write_ = write_;
     // The incoming ring's cursor and count are the audio thread's only from
     // Priming to the swap; the acquire above is what makes the offer's
@@ -589,7 +613,6 @@ DelayLine::Edge DelayLine::beginEdge() const noexcept {
         e.inWrite_ = inWrite_;
         e.primeRemaining_ = primeRemaining_;
     }
-    return e;
 }
 
 void DelayLine::endEdge(const Edge& e, bool silentSource) noexcept {
@@ -608,6 +631,9 @@ void DelayLine::endEdge(const Edge& e, bool silentSource) noexcept {
     if (g == Grow::Priming || g == Grow::Ready || g == Grow::Fading)
         inFilled_ = static_cast<std::int32_t>((std::min)(static_cast<std::int64_t>(inCapacity_),
                                                          static_cast<std::int64_t>(inFilled_) + ran));
+    // History advances on every slice. Commit tap and ring changes only
+    // once the entire block has been processed.
+    if (e.offset_ + ran < e.blockFrames_) return;
     if (g == Grow::Idle || g == Grow::Spent || g==Grow::Offered) {
         if (e.glide_) {
             // The delay the crossfade reached, which is the snapshot's: a
@@ -654,7 +680,8 @@ void DelayLine::endEdge(const Edge& e, bool silentSource) noexcept {
 template <typename T>
 void DelayLine::processGrowing(std::vector<T>& buf, std::vector<T>& incoming,
                                std::int32_t channel, const T* src, T* dst,
-                               std::int32_t frames, Grow state) noexcept {
+                               std::int32_t frames, const Edge& e) noexcept {
+    const Grow state = e.grow_;
     T* oldHist = buf.data() + static_cast<std::size_t>(channel) *
                               static_cast<std::size_t>(ring_);
     T* newHist = incoming.data() + static_cast<std::size_t>(channel) *
@@ -687,13 +714,13 @@ void DelayLine::processGrowing(std::vector<T>& buf, std::vector<T>& incoming,
     // taps live in different rings.
     const std::int32_t dOld = delay_;
     const std::int32_t dNew = targetDelay_;
-    const T step = frames > 0 ? T{1} / static_cast<T>(frames) : T{0};
-    T t = T{0};
+    const auto span = e.blockFrames_ > 0 ? e.blockFrames_ : frames;
+    const T step = span > 0 ? T{1} / static_cast<T>(span) : T{0};
     for (std::int32_t i = 0; i < frames; ++i) {
         const T in = src[i];
         oldHist[w] = in;
         newHist[nw] = in;
-        t += step;
+        const T t = static_cast<T>(e.offset_ + i + 1) * step;
         const T a = tapAt(oldHist, w, ring_, dOld);
         const T b = tapAt(newHist, nw, inRing_, dNew);
         dst[i] = a + (b - a) * t;
@@ -716,7 +743,7 @@ void DelayLine::run(const Edge& e, std::vector<T>& buf, std::vector<T>& incoming
     if (g == Grow::Priming || g == Grow::Ready || g == Grow::Fading) {
         inWrite_ = e.inWrite_;
         primeRemaining_ = e.primeRemaining_;
-        processGrowing(buf, incoming, channel, src, dst, frames, g);
+        processGrowing(buf, incoming, channel, src, dst, frames, e);
         return;
     }
 
@@ -750,12 +777,12 @@ void DelayLine::run(const Edge& e, std::vector<T>& buf, std::vector<T>& incoming
     // no crossfade makes that inaudible. What it does buy is that the
     // difference arrives as a brief flange rather than as a click.
     const std::int32_t from = delay_;
-    const T step = T{1} / static_cast<T>(frames);
-    T t = T{0};
+    const auto span = e.blockFrames_ > 0 ? e.blockFrames_ : frames;
+    const T step = T{1} / static_cast<T>(span);
     for (std::int32_t i = 0; i < frames; ++i) {
         const T in = src[i];
         hist[w] = in;
-        t += step;
+        const T t = static_cast<T>(e.offset_ + i + 1) * step;
         const T a = tapAt(hist, w, ring_, from);
         const T b = tapAt(hist, w, ring_, to);
         dst[i] = a + (b - a) * t;
@@ -822,6 +849,21 @@ bool loopEdge(const Node* from, const Node* to) noexcept {
     return (from != nullptr && from->closesFeedback()) || (to != nullptr && to->closesFeedback());
 }
 
+// With compensation off, a main input can sound before the last input
+// arrives. Neither a sidechain nor a feedback edge sets the offline trim.
+struct FirstArrival {
+    std::optional<std::int64_t> earliest;
+    void include(const Node* from, const Node* to, std::int32_t arrival, std::int32_t latency) noexcept {
+        if (loopEdge(from, to)) return;
+        const auto ready = static_cast<std::int64_t>(arrival) + latency;
+        if (!earliest || ready < *earliest) earliest = ready;
+    }
+    std::int32_t samples() const noexcept {
+        return static_cast<std::int32_t>((std::clamp)(earliest.value_or(0), std::int64_t{0},
+            static_cast<std::int64_t>((std::numeric_limits<std::int32_t>::max)())));
+    }
+};
+
 }  // namespace
 
 void Graph::computeCompensation() {
@@ -837,15 +879,20 @@ void Graph::computeCompensation() {
     //
     // Walking `order_` means every input's arrival is already final when it is
     // read. That is what the topological order is for, beyond scheduling.
+    std::vector<std::int32_t> minArrival(slots_.size());
     for (NodeId id : order_) {
         Slot& s = slots_[static_cast<std::size_t>(id)];
         std::int64_t latest = 0;
+        FirstArrival first;
         for (NodeId in : s.inputs) {
             const Slot& u = slots_[static_cast<std::size_t>(in)];
             const std::int64_t ready = static_cast<std::int64_t>(u.arrival) +
                 reports[static_cast<std::size_t>(in)].samples;
             if (ready > latest) latest = ready;
+            const auto i = static_cast<std::size_t>(in);
+            first.include(u.node, s.node, minArrival[i], reports[i].samples);
         }
+        minArrival[static_cast<std::size_t>(id)] = first.samples();
         // ADR-0058 decision 5: a sidechain is compensated WITH the rest, not
         // apart from it. A compressor whose key arrives early ducks early,
         // which is the same defect as a misaligned kick and harder to hear.
@@ -897,11 +944,14 @@ void Graph::computeCompensation() {
         slotLatency_ = std::vector<std::atomic<std::int32_t>>(slots_.size());
     if (slotArrival_.size() != slots_.size())
         slotArrival_ = std::vector<std::atomic<std::int32_t>>(slots_.size());
+    if (slotMinArrival_.size() != slots_.size())
+        slotMinArrival_ = std::vector<std::atomic<std::int32_t>>(slots_.size());
     if (slotLatencyKnown_.size() != slots_.size())
         slotLatencyKnown_ = std::vector<std::atomic<bool>>(slots_.size());
     for (std::size_t i = 0; i < slots_.size(); ++i) {
         slotLatency_[i].store(reports[i].samples, std::memory_order_relaxed);
         slotArrival_[i].store(slots_[i].arrival, std::memory_order_relaxed);
+        slotMinArrival_[i].store(minArrival[i], std::memory_order_relaxed);
         slotLatencyKnown_[i].store(reports[i].known, std::memory_order_relaxed);
     }
     const auto output = static_cast<std::size_t>(output_);
@@ -918,7 +968,8 @@ void Graph::preparePdcStorage() {
         for(auto& d:s.sideDelays)pdcLines_.push_back(&d);
     }
     const auto declarations=2*n+pdcLines_.size();
-    const auto cells=declarations+n+1;
+    const auto minArrivals=declarations+n;
+    const auto cells=minArrivals+n+1;
     pdcPending_=std::vector<std::atomic<std::int32_t>>(cells);
     pdcOwner_.resize(cells);pdcCandidate_.resize(cells);pdcScratch_.resize(cells);
     pdcActiveLatency_.resize(n);pdcActiveArrival_.resize(n);
@@ -926,6 +977,7 @@ void Graph::preparePdcStorage() {
         pdcOwner_[i]=pdcActiveLatency_[i]=slotLatency_[i].load(std::memory_order_relaxed);
         pdcOwner_[n+i]=pdcActiveArrival_[i]=slotArrival_[i].load(std::memory_order_relaxed);
         pdcOwner_[declarations+i]=slotLatencyKnown_[i].load(std::memory_order_relaxed) ? 1 : 0;
+        pdcOwner_[minArrivals+i]=slotMinArrival_[i].load(std::memory_order_relaxed);
     }
     for(std::size_t i=0;i<pdcLines_.size();++i)pdcOwner_[2*n+i]=pdcLines_[i]->delay();
     pdcOwner_.back()=graphLatency_.load(std::memory_order_relaxed);
@@ -938,6 +990,7 @@ bool Graph::computePdcOwner() noexcept {
     const auto n=slots_.size();
     // Main-thread-only SDK calls: one answer per node for the complete plan.
     const auto declarations = 2*n+pdcLines_.size();
+    const auto minArrivals = declarations + n;
     for (std::size_t i = 0; i < n; ++i) {
         const auto report = slots_[i].latencyReport();
         pdcOwner_[i] = report.samples;
@@ -945,19 +998,23 @@ bool Graph::computePdcOwner() noexcept {
     }
     bool allFit = true;
     for (NodeId id : order_) {
-        Slot& s = slots_[static_cast<std::size_t>(id)];
+        const auto idx = static_cast<std::size_t>(id);
+        Slot& s = slots_[idx];
         std::int64_t latest = 0;
+        FirstArrival first;
         for (NodeId in : s.inputs) {
             const auto i=static_cast<std::size_t>(in);
             const std::int64_t ready=static_cast<std::int64_t>(pdcOwner_[n+i])+pdcOwner_[i];
             if (ready > latest) latest = ready;
+            first.include(slots_[i].node, s.node, pdcOwner_[minArrivals+i], pdcOwner_[i]);
         }
         for (NodeId in : s.sidechains) {
             const auto i=static_cast<std::size_t>(in);
             const std::int64_t ready=static_cast<std::int64_t>(pdcOwner_[n+i])+pdcOwner_[i];
             if (ready > latest) latest = ready;
         }
-        s.arrival=pdcOwner_[n+static_cast<std::size_t>(id)]=static_cast<std::int32_t>(latest);
+        s.arrival=pdcOwner_[n+idx]=static_cast<std::int32_t>(latest);
+        pdcOwner_[minArrivals+idx]=first.samples();
     }
     std::size_t line=0;
     const auto target=[&](std::int32_t d) {
@@ -1016,10 +1073,12 @@ void Graph::pinPhysicalPdc(std::uint64_t block) noexcept {
     for(std::size_t i=0;i<pdcLines_.size();++i)pdcLines_[i]->applyGraphTarget(pdcCandidate_[2*n+i]);
     appliedLatencySequence_.fetch_add(1, std::memory_order_acq_rel);
     const auto declarations = 2*n+pdcLines_.size();
+    const auto minArrivals = declarations + n;
     for(std::size_t i=0;i<n;++i) {
         pdcActiveLatency_[i]=pdcCandidate_[i];pdcActiveArrival_[i]=pdcCandidate_[n+i];
         slotLatency_[i].store(pdcActiveLatency_[i],std::memory_order_release);
         slotArrival_[i].store(pdcActiveArrival_[i],std::memory_order_release);
+        slotMinArrival_[i].store(pdcCandidate_[minArrivals+i],std::memory_order_release);
         slotLatencyKnown_[i].store(pdcCandidate_[declarations+i] != 0, std::memory_order_release);
     }
     appliedLatencySequence_.fetch_add(1, std::memory_order_release);
@@ -1461,8 +1520,39 @@ std::int32_t Graph::adoptBypassHistory(const Graph& old) noexcept {
 std::int32_t Graph::adoptNodeHistory(const Graph& old) noexcept {
     if(sampleRate_!=old.sampleRate_)return 0;
     const bool sameFormat = precision_ == old.precision_ && channels_ == old.channels_ && maxFrames_ == old.maxFrames_;
-    std::size_t i=0,j=0;
     std::int32_t carried=0;
+    const auto unownedRelease = [](const Event& e) noexcept {
+        return e.type == EventType::NoteOff &&
+               ((e.paramId != 0u && (e.paramId & 0x80000000u) == 0u) ||
+                (e.noteId & kLiveNoteIdPrefix) != 0u);
+    };
+    const auto pushRelease = [&](Slot& dst, std::int64_t due, const Event& e) noexcept {
+        // releaseMissing already releases an instrument at frame zero if
+        // the route went away, even when the last producer disappeared.
+        if (e.paramId && std::none_of(dst.producers.begin(), dst.producers.end(), [&](NodeId id) {
+                return slots_[static_cast<std::size_t>(id)].output.owner == (e.paramId & 0x7fffffffu);
+            })) return;
+        for (std::int32_t k = 0; k < dst.pendingCount; ++k) {
+            const auto& existing = dst.pending[static_cast<std::size_t>(k)].e;
+            if (existing.type == EventType::NoteOff && existing.noteId == e.noteId &&
+                existing.paramId == e.paramId &&
+                (e.noteId != 0 || (existing.dim == e.dim && existing.channel == e.channel)))
+                return;
+        }
+        if (static_cast<std::size_t>(dst.pendingCount) >= dst.pending.size()) return;
+        dst.pending[static_cast<std::size_t>(dst.pendingCount++)] = {due, e, nullptr};
+        ++carried;
+    };
+    const auto uniqueSlotFor = [](const std::vector<std::pair<Node*, NodeId>>& nodes,
+                                  Node* target) noexcept -> NodeId {
+        if (!target) return kInvalidNode;
+        const auto it = std::lower_bound(nodes.begin(), nodes.end(), target,
+            [](const auto& item, Node* key) noexcept { return std::less<Node*>{}(item.first, key); });
+        if (it == nodes.end() || it->first != target) return kInvalidNode;
+        if (it + 1 != nodes.end() && (it + 1)->first == target) return kInvalidNode;
+        return it->second;
+    };
+    std::size_t i=0,j=0;
     while(i<eventNodes_.size() && j<old.eventNodes_.size()) {
         const auto& a=eventNodes_[i];const auto& b=old.eventNodes_[j];
         if(std::less<Node*>{}(a.first,b.first)){++i;continue;}
@@ -1487,26 +1577,61 @@ std::int32_t Graph::adoptNodeHistory(const Graph& old) noexcept {
             }
             const auto arrival=pdcActiveArrival_[static_cast<std::size_t>(a.second)];
             const auto oldArrival=old.pdcActiveArrival_[static_cast<std::size_t>(b.second)];
-            if(arrival==oldArrival)for(std::int32_t n=0;n<src.pendingCount;++n) {
+            for(std::int32_t n=0;n<src.pendingCount;++n) {
                 if(static_cast<std::size_t>(dst.pendingCount)>=dst.pending.size())break;
                 const auto& pending=src.pending[static_cast<std::size_t>(n)];
                 const auto remaining=pending.due-old.now_;
                 if(remaining<0 || remaining>std::numeric_limits<std::int64_t>::max()-now_)continue;
-                Node* owner=nullptr;
-                for(std::size_t source=0;source<dst.pendingSources.size();++source) {
-                    auto* candidate=dst.pendingSources[source];
-                    if(candidate->canRetainPendingEvent(pending.e)) {
-                        // Ambiguous identities cannot transfer another source's event.
-                        if(owner){owner=nullptr;break;}
-                        owner=candidate;
+                if(arrival==oldArrival) {
+                    Node* owner=nullptr;
+                    for(std::size_t source=0;source<dst.pendingSources.size();++source) {
+                        auto* candidate=dst.pendingSources[source];
+                        if(candidate->canRetainPendingEvent(pending.e)) {
+                            // Ambiguous identities cannot transfer another source's event.
+                            if(owner){owner=nullptr;break;}
+                            owner=candidate;
+                        }
+                    }
+                    if(owner) {
+                        dst.pending[static_cast<std::size_t>(dst.pendingCount++)]={now_+remaining,pending.e,owner};
+                        owner->pendingEventRetained(pending.e);++carried;
+                        continue;
                     }
                 }
-                if(!owner)continue;
-                dst.pending[static_cast<std::size_t>(dst.pendingCount++)]={now_+remaining,pending.e,owner};
-                owner->pendingEventRetained(pending.e);++carried;
+                // Producer and live note-offs have no retaining clip source; keep
+                // them alive across rebuilds so surviving instruments do not hang.
+                if(unownedRelease(pending.e) && dst.track == src.track) {
+                    const std::int64_t due = arrival == oldArrival ? now_ + remaining : now_;
+                    pushRelease(dst, due, pending.e);
+                }
             }
         }
         i=nextI;j=nextJ;
+    }
+    // Transient nodes (such as rebuilt track-head MixNodes) are replaced on
+    // every rebuild. Rehome their pending producer/live releases to any
+    // surviving consumer still holding the note.
+    for (const auto& src : old.slots_) {
+        if (src.pendingCount <= 0) continue;
+        const NodeId matchedDst = uniqueSlotFor(eventNodes_, src.node);
+        if (matchedDst != kInvalidNode &&
+            slots_[static_cast<std::size_t>(matchedDst)].track == src.track)
+            continue;
+        for (std::int32_t n = 0; n < src.pendingCount; ++n) {
+            const auto& pending = src.pending[static_cast<std::size_t>(n)];
+            if (!unownedRelease(pending.e)) continue;
+            const auto remaining = pending.due - old.now_;
+            if (remaining < 0 || remaining > std::numeric_limits<std::int64_t>::max() - now_) continue;
+            for (const NodeId dstId : order_) {
+                auto& dst = slots_[static_cast<std::size_t>(dstId)];
+                if (!dst.node || !dst.node->heldNotes().holds(pending.e)) continue;
+                const NodeId oldDstId = uniqueSlotFor(old.eventNodes_, dst.node);
+                const bool sameArrival = oldDstId != kInvalidNode &&
+                    pdcActiveArrival_[static_cast<std::size_t>(dstId)] ==
+                        old.pdcActiveArrival_[static_cast<std::size_t>(oldDstId)];
+                pushRelease(dst, sameArrival ? now_ + remaining : now_, pending.e);
+            }
+        }
     }
     return carried;
 }
@@ -1586,7 +1711,7 @@ void Graph::accumulate(RenderState& r, std::vector<Acc*>& dst, const Slot& src, 
         if (state == InputState::Excluded && (delay.busy() || delay.delay() != 0)) {
             // Resampling can end in the next slice. Keep the delay and any
             // retap moving while discarding this route's output.
-            const auto edge = delay.beginEdge();
+            const auto edge = delay.beginSegment(begin, r.blockFrames);
             for (std::size_t c = 0; c < ch; ++c)
                 delay.process(edge, static_cast<std::int32_t>(c), from[c] + begin, scratch<Src>(r), frames);
             delay.endEdge(edge, src.silent);
@@ -1639,7 +1764,7 @@ void Graph::accumulate(RenderState& r, std::vector<Acc*>& dst, const Slot& src, 
     // ONE SNAPSHOT for the whole edge, cursors and state together: the message
     // thread grows this line while it plays, and a round trip of cursors it
     // does not own here would overwrite an offer (`DelayLine::Edge`).
-    const DelayLine::Edge edge = delay.beginEdge();
+    const DelayLine::Edge edge = delay.beginSegment(begin, r.blockFrames);
     for (std::size_t c = 0; c < ch; ++c) {
         const Src* s = from[c] + begin;
         Acc* d = dst[c] + begin;
@@ -1753,7 +1878,7 @@ void Graph::accumulateLast(RenderState& r, std::vector<float*>& dst, const std::
         return;
     }
     // Compensated: the same one snapshot per edge as `accumulate`.
-    const DelayLine::Edge edge = delay.beginEdge();
+    const DelayLine::Edge edge = delay.beginSegment(begin, r.blockFrames);
     for (std::size_t c = 0; c < ch; ++c) {
         float* tmp = r.delayScratch_.data();
         std::memcpy(tmp, src.chanPtrs[c] + begin, n * sizeof(float));
@@ -1951,7 +2076,7 @@ std::int32_t Graph::computeSplits(std::int32_t frames) noexcept {
     for (auto& s : slots_) {
         // Sorted here because `runNode` slices each segment's events as one
         // contiguous run, which is only true of a list in frame order.
-        s.events.sortByFrame();
+        s.events.sortByFrame(s.eventOrigins.data());
         for (const Event& e : s.events)
             if (e.frame > 0 && e.frame < frames)
                 frameMark_[static_cast<std::size_t>(e.frame)] = 1;
@@ -2004,6 +2129,7 @@ OutputSilence measureOutputSilence(const std::vector<Sample*>& planes, std::int3
 
 void Graph::runNode(RenderState& r, Slot& s, std::int32_t frames, std::int32_t nsplit,
                     const TransportInfo* transport) noexcept {
+    r.blockFrames = frames;
     const SlotProcessingTimer timer(timingBlock_ == renderBlock_ && s.track ? timingClock_ : nullptr,
                                    s.processingNs);
     const auto ch = static_cast<std::size_t>(channels_);
@@ -2302,7 +2428,7 @@ void Graph::runNode(RenderState& r, Slot& s, std::int32_t frames, std::int32_t n
             // write. A later latency increase primes real history, just as
             // the graph's zero-compensation edges do (ADR-0079).
             if (!immediate || bypass) {
-                const auto edge = s.dryDelay.beginEdge();
+                const auto edge = s.dryDelay.beginSegment(begin, frames);
                 bool drySilent = true;
                 if (!anyMain) {
                     if (wide) std::fill_n(r.delayScratch64_.data(), n, 0.0);
@@ -2485,6 +2611,23 @@ std::optional<std::int64_t> Graph::outputLatencyOf(NodeId id) const noexcept {
            static_cast<std::int64_t>(slotLatency_[i].load(std::memory_order_relaxed));
 }
 
+std::optional<std::int64_t> Graph::offlineOutputLatencyOf(NodeId id) const noexcept {
+    if (!ok_ || !prepared_ || id < 0 || static_cast<std::size_t>(id) >= slotLatency_.size())
+        return std::nullopt;
+    const auto i = static_cast<std::size_t>(id);
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const auto version = appliedLatencySequence_.load(std::memory_order_acquire);
+        if (version & 1) continue;
+        const auto& arrivals = delayCompensation_ ? slotArrival_ : slotMinArrival_;
+        const std::int64_t arrival = arrivals[i].load(std::memory_order_relaxed);
+        const std::int64_t own = slotLatency_[i].load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (appliedLatencySequence_.load(std::memory_order_acquire) == version)
+            return arrival + own;
+    }
+    return std::nullopt;
+}
+
 std::optional<PathLatency> Graph::pathLatencyBetween(NodeId from, NodeId to, NodeId last) const noexcept {
     const auto version = appliedLatencySequence_.load(std::memory_order_acquire);
     if (version & 1) return std::nullopt;
@@ -2588,9 +2731,10 @@ void Graph::processWithExcludedTracks(const AudioIo& io, std::span<const std::in
             s.node->noteRevision_ = io.transport->transportRevision;
         }
         const auto connected = [&](std::uint32_t owner) {
-            return !stopped && std::any_of(s.producers.begin(), s.producers.end(), [&](NodeId id) {
+            return std::any_of(s.producers.begin(), s.producers.end(), [&](NodeId id) {
                 const auto& source = slots_[static_cast<std::size_t>(id)];
-                if (jumped && source.node->transformsNotes_) return false;
+                if ((stopped || (jumped && source.node->transformsNotes_)) &&
+                    source.node->resetsNotesOnTransportDiscontinuity()) return false;
                 return (source.output.owner | (source.bypassForBlock ? 0x80000000u : 0u)) == owner;
             });
         };

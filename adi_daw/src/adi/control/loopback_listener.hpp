@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -23,6 +24,7 @@ struct LoopbackOptions {
 /// and stop are called by its owner, never by a handler or the audio thread.
 class LoopbackListener {
 public:
+    static constexpr std::size_t kFrameBytes = 240 * 1024;
     using SessionId = std::uint64_t;
     using Reply = std::function<void(std::optional<std::string>)>;
     /// Abandon a pending call. Returns true if the owner has not taken it.

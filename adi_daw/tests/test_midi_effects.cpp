@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/builtin_catalog.hpp"
 #include "adi/history.hpp"
+#include "adi/engine/realize.hpp"
 #include "adi/engine/transport.hpp"
+#include <algorithm>
 #include "adi/store.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -474,6 +476,17 @@ void noteLength() {
     check(!f.instrument.count, "off latch waits for all held keys");
     f.play({note(EventType::NoteOff, 13, 63, 2)});
     check(f.instrument.count == 2 && f.instrument.received[0].frame == 13, "off latch starts the held chord together");
+    // Trigger = Note Off + Latch + 100% Release Velocity with vel-0 NoteOff must retire voices instead of leaking all 64 slots.
+    set(*d, "Release Velocity", 1.0);
+    for (int i = 0; i < 70; ++i) {
+        const auto id = static_cast<std::uint64_t>(100 + i);
+        f.play({note(EventType::NoteOn, 0, 60, id, 0.8), note(EventType::NoteOff, 4, 60, id, 0.0)});
+    }
+    set(*d, "Release Velocity", 0.0);
+    f.play({note(EventType::NoteOn, 0, 64, 500, 0.8), note(EventType::NoteOff, 4, 64, 500, 0.0)});
+    check(f.instrument.count == 1 && f.instrument.received[0].type == EventType::NoteOn &&
+              f.instrument.received[0].dim == 64,
+          "Note Length off-latch retires zero-velocity releases without leaking slots or firing ghost notes");
 }
 void echoRepeats() {
     auto d = load("note-echo");
@@ -577,6 +590,22 @@ void arpClock() {
     f.play({note(EventType::NoteOn, 0, 60, 1), note(EventType::NoteOn, 0, 67, 2)}, 192);
     check(f.instrument.count == 4 && f.instrument.received[2].dim == 60,
           "Beat retrigger restarts the order at the quarter boundary");
+    // Chord Trigger (Style 14) with Repeats = 2 on a 3-note chord fires 2 chords (6 attacks), not 2 * 3 = 6 chords.
+    auto chordArp = load("arpeggiator");
+    if (chordArp) {
+        Fixture cf(*chordArp);
+        set(*chordArp, "Sync", 0);
+        set(*chordArp, "Time", 2);
+        set(*chordArp, "Style", 14);
+        set(*chordArp, "Repeats", 2);
+        cf.play({note(EventType::NoteOn, 0, 60, 1), note(EventType::NoteOn, 0, 64, 2),
+                 note(EventType::NoteOn, 0, 67, 3)}, 960);
+        int chordOns = 0;
+        for (int i = 0; i < cf.instrument.count; ++i)
+            if (cf.instrument.received[static_cast<std::size_t>(i)].type == EventType::NoteOn)
+                ++chordOns;
+        check(chordOns == 6, "Arpeggiator Chord Trigger with Repeats=2 plays 2 chords (6 notes), not 6 chords");
+    }
 }
 void ccControl() {
     auto d = load("cc-control");
@@ -639,6 +668,262 @@ void mpeControl() {
     f.play({note(EventType::NoteOff, 7)});
     check(!f.instrument.heldNotes().any(), "MPE release stays with its transformed identity");
 }
+void delayedReleaseSurvivesRebuild() {
+    struct LatentProducer final : Node {
+        explicit LatentProducer(std::int32_t delaySamples) : delay(delaySamples) { enableNoteOutput(); }
+        std::int32_t delay = 0;
+        bool emitOn = false;
+        bool emitOff = false;
+        [[nodiscard]] std::int32_t latencySamples() const noexcept override { return delay; }
+        void process(const NodeIo& io) noexcept override {
+            if (io.blockOffset != 0 || !io.noteOutput) return;
+            if (emitOn) {
+                io.noteOutput->note(0, true, 0, 60, 17, .8);
+                emitOn = false;
+            }
+            if (emitOff) {
+                io.noteOutput->note(16, false, 0, 60, 17, 0.);
+                emitOff = false;
+            }
+        }
+    };
+
+    // A delayed release can wait on the instrument itself or on a temporary
+    // track head. Removing the last producer must release exactly once.
+    enum class Path { Direct, ReplacedHead, Removed };
+    for (const auto route : {Path::Direct, Path::ReplacedHead, Path::Removed}) {
+        LatentProducer producer(200);
+        MixNode head1, head2;
+        Instrument instrument;
+        const auto prepare = [&](Graph& graph, MixNode& head, bool remove) {
+            const NodeId ni = graph.addNode(instrument, std::nullopt, 2);
+            if (!remove) {
+                const NodeId np = graph.addNode(producer, std::nullopt, 1);
+                if (route == Path::Direct) {
+                    graph.connect(np, ni);
+                } else {
+                    const NodeId nh = graph.addNode(head, std::nullopt, 2);
+                    graph.connect(np, nh);
+                    graph.connect(nh, ni);
+                }
+            }
+            graph.setOutput(ni);
+            graph.prepare(48000., 128);
+            check(graph.ok(), "prepare graph for delayed release");
+        };
+
+        Graph first;
+        prepare(first, head1, false);
+        TransportInfo clock;
+        clock.playing = true;
+        AudioIo io;
+        io.frames = 128;
+        io.transport = &clock;
+        const auto playBlock = [&](Graph& graph) {
+            audio::CallbackScope cb;
+            graph.process(io);
+            clock.timelineSample += io.frames;
+        };
+        producer.emitOn = true;
+        playBlock(first);
+        playBlock(first);
+        check(instrument.heldNotes().any(), "delayed producer note-on reaches instrument");
+        producer.emitOff = true;
+        playBlock(first);
+        check(instrument.heldNotes().any(), "delayed producer note-off is still in flight");
+
+        Graph rebuilt;
+        prepare(rebuilt, head2, route == Path::Removed);
+        {
+            audio::CallbackScope cb;
+            (void)rebuilt.adoptNodeHistory(first);
+            (void)rebuilt.releaseArrivedNotes(first);
+        }
+        playBlock(rebuilt);
+        playBlock(rebuilt);
+        const auto& events = instrument.received;
+        const auto releases = std::count_if(events.begin(), events.begin() + instrument.count,
+            [](const auto& e) { return e.type == EventType::NoteOff; });
+        check(!instrument.heldNotes().any() && releases == 1,
+              route == Path::Direct ? "delayed producer note-off survives graph rebuild instead of sticking forever" :
+              route == Path::ReplacedHead ? "delayed note-off in replaced MixNode rehomes to the surviving instrument" :
+              "removing the last producer releases once without replaying the pending note-off");
+    }
+
+    // Rehoming a legacy noteId == 0 NoteOff from a replaced Track 2 MixNode must
+    // release Track 2's instrument without killing an unrelated same-key note on Track 1.
+    {
+        struct LegacyProducer final : Node {
+            explicit LegacyProducer(std::int32_t delaySamples) : delay(delaySamples) { enableNoteOutput(); }
+            std::int32_t delay = 0;
+            bool emitOn = false;
+            bool emitOff = false;
+            [[nodiscard]] std::int32_t latencySamples() const noexcept override { return delay; }
+            void process(const NodeIo& io) noexcept override {
+                if (io.blockOffset != 0 || !io.noteOutput) return;
+                if (emitOn) {
+                    (void)io.noteOutput->events.push(
+                        {io.blockOffset, EventType::NoteOn, 0, 60, 0, io.noteOutput->owner, .8});
+                    emitOn = false;
+                }
+                if (emitOff) {
+                    (void)io.noteOutput->events.push(
+                        {io.blockOffset + 16, EventType::NoteOff, 0, 60, 0, io.noteOutput->owner, 0.});
+                    emitOff = false;
+                }
+            }
+        };
+
+        LegacyProducer producer2(200);
+        MixNode head1, head2;
+        Instrument track1Instrument, track2Instrument;
+        SumNode mainBus;
+        Graph first;
+        const NodeId ni1 = first.addNode(track1Instrument, std::nullopt, 1);
+        const NodeId np2 = first.addNode(producer2, std::nullopt, 2);
+        const NodeId nh2 = first.addNode(head1, std::nullopt, 3);
+        const NodeId ni2 = first.addNode(track2Instrument, std::nullopt, 3);
+        const NodeId nm = first.addNode(mainBus, std::nullopt, 9);
+        first.connect(ni1, nm);
+        first.connect(np2, nh2);
+        first.connect(nh2, ni2);
+        first.connect(ni2, nm);
+        first.setOutput(nm);
+        first.prepare(48000., 128);
+
+        TransportInfo clock;
+        clock.playing = true;
+        AudioIo io;
+        io.frames = 128;
+        io.transport = &clock;
+
+        check(first.pushInputEvent(ni1, {0, EventType::NoteOn, 0, 60, 0, 0, .8}),
+              "queue unrelated noteId == 0 note-on on track 1");
+        producer2.emitOn = true;
+        { audio::CallbackScope cb; first.process(io); }
+        clock.timelineSample += 128;
+        { audio::CallbackScope cb; first.process(io); }
+        clock.timelineSample += 128;
+        check(track1Instrument.heldNotes().any() && track2Instrument.heldNotes().any(),
+              "both instruments hold pitch 60 with noteId == 0 from distinct owners");
+
+        producer2.emitOff = true;
+        { audio::CallbackScope cb; first.process(io); }
+        clock.timelineSample += 128;
+
+        Graph rebuilt;
+        const NodeId rni1 = rebuilt.addNode(track1Instrument, std::nullopt, 1);
+        const NodeId rnp2 = rebuilt.addNode(producer2, std::nullopt, 2);
+        const NodeId rnh2 = rebuilt.addNode(head2, std::nullopt, 3);
+        const NodeId rni2 = rebuilt.addNode(track2Instrument, std::nullopt, 3);
+        const NodeId rnm = rebuilt.addNode(mainBus, std::nullopt, 9);
+        rebuilt.connect(rni1, rnm);
+        rebuilt.connect(rnp2, rnh2);
+        rebuilt.connect(rnh2, rni2);
+        rebuilt.connect(rni2, rnm);
+        rebuilt.setOutput(rnm);
+        rebuilt.prepare(48000., 128);
+        {
+            audio::CallbackScope cb;
+            (void)rebuilt.adoptNodeHistory(first);
+            (void)rebuilt.releaseArrivedNotes(first);
+            rebuilt.process(io);
+        }
+        clock.timelineSample += 128;
+        { audio::CallbackScope cb; rebuilt.process(io); }
+        check(!track2Instrument.heldNotes().any(),
+              "replaced MixNode legacy noteId == 0 note-off still releases its owning track instrument");
+        check(track1Instrument.heldNotes().any(),
+              "rehoming a noteId == 0 note-off does not kill an unrelated track's same-key note");
+    }
+}
+void disarmFlushesThroughMidiEffect() {
+    struct Probe final : DeviceInstance {
+        DeviceIdentity id{"vst3", "test.probe", "Probe", "ADI", "1"};
+        int ons = 0, offs = 0;
+        std::array<int,128> held{};
+        bool pedal = false;
+        const DeviceIdentity& identity() const noexcept override { return id; }
+        bool loaded() const noexcept override { return true; }
+        EventFlow eventFlow() const noexcept override { return EventFlow::Consume; }
+        void process(const NodeIo& io) noexcept override {
+            for (const auto& e : io.events) {
+                if (e.type == EventType::Controller && e.paramId == 64) pedal = e.value >= .5;
+                if (e.dim >= held.size()) continue;
+                if (e.type == EventType::NoteOn) { ++ons; ++held[e.dim]; }
+                else if (e.type == EventType::NoteOff && held[e.dim] > 0) { ++offs; --held[e.dim]; }
+            }
+            if (io.out)
+                for (std::int32_t c = 0; c < io.channels; ++c)
+                    if (io.out[c])
+                        for (std::int32_t i = 0; i < io.frames; ++i)
+                            io.out[c][io.blockOffset + i] = 0.f;
+        }
+    };
+    for (const char* slug : {"pitch", "arpeggiator"}) {
+        test::TempDirectory dir{"midi_effects", slug};
+        StoreError error{};
+        auto store = Store::createNewProject(dir.path() / "song.adi", error);
+        if (!store) { check(false, "create disarm test song"); return; }
+        auto& db = store->db();
+        db.exec("UPDATE tracks SET monitor_mode=2, record_armed=1 WHERE id=2;"
+                "INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(90,'vst3','test.probe','Probe','instrument');"
+                "INSERT INTO device_chains(id,track_id) VALUES(90,2);"
+                "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(91,90,0,90,'Probe');");
+        const auto insert = prepareBuiltinInsert(*store, std::string("org.adidaw.builtin.") + slug, 2);
+        check(insert.ok && commitBuiltinInsert(*store, insert).ok, "insert MIDI effect ahead of instrument");
+        const bool pitchEffect = std::string_view(slug) == "pitch";
+        if (pitchEffect) {
+            OpRequest transpose;
+            transpose.opType = "device.setParam";
+            transpose.payload = {{"dev", insert.deviceId}, {"param", "1"}, {"norm", 140. / 256.}};
+            check(OpJournal(*store).commit(transpose).ok, "transpose live notes up an octave");
+        } else {
+            OpRequest fast;
+            fast.opType = "device.setParam";
+            fast.payload = {{"dev", insert.deviceId}, {"param", "2"}, {"norm", 0.0}}; // Sync off
+            check(OpJournal(*store).commit(fast).ok, "turn off arpeggiator sync");
+            OpRequest rate;
+            rate.opType = "device.setParam";
+            rate.payload = {{"dev", insert.deviceId}, {"param", "3"}, {"norm", 0.0}}; // fast free rate
+            check(OpJournal(*store).commit(rate).ok, "set fast arpeggiator rate");
+        }
+        Probe* probe = nullptr;
+        Session session;
+        auto loader = withBuiltinDevices([&](const DeviceRequest&, std::string&) -> std::unique_ptr<DeviceInstance> {
+            auto p = std::make_unique<Probe>();
+            probe = p.get();
+            return p;
+        });
+        check(session.load(*store, loader, {2, 48000, 128}), "load live MIDI effect session");
+        if (!probe) return;
+        std::array<float, 128> l{}, r{};
+        float* out[]{l.data(), r.data()};
+        std::int64_t sample = 0;
+        const auto step = [&](int blocks) {
+            for (int b = 0; b < blocks; ++b) {
+                AudioIo io;
+                io.out = out; io.numOut = 2; io.frames = 128; io.streamTimeSamples = sample;
+                session.process(io);
+                sample += 128;
+            }
+        };
+        check(session.enqueueMidiInput(sample, {0, EventType::NoteOn, 0, 60, 1, 0, .75}), "play live key");
+        check(session.enqueueMidiInput(sample, {0, EventType::Controller, 0, 0, 0, 64, 1}), "press pedal");
+        step(6);
+        check(probe->pedal && probe->ons >= 1 && (!pitchEffect || probe->held[72] == 1),
+              "MIDI effect delivers the pedal and the processed attack to the instrument");
+        // Both ways of ending monitoring must release the effect's transformed voices.
+        db.exec(pitchEffect ? "UPDATE tracks SET monitor_mode=0 WHERE id=2"
+                            : "UPDATE tracks SET record_armed=0 WHERE id=2");
+        check(session.refresh(*store), "stop monitoring while key and pedal are held");
+        step(2);
+        const int onsAfterDisarm = probe->ons;
+        step(16);
+        check(!probe->pedal && probe->offs == probe->ons && probe->ons == onsAfterDisarm,
+              "disarming flushes through the MIDI effect with no hanging note or runaway arpeggiator");
+    }
+}
 } // namespace
 void adi::test::countReplacedNew() noexcept { if (audio::onAudioThread) ++allocations; }
 int main() {
@@ -668,6 +953,8 @@ int main() {
     lifetime("midi-monitor");
     mpeControl();
     lifetime("mpe-control");
+    disarmFlushesThroughMidiEffect();
+    delayedReleaseSurvivesRebuild();
     check(!allocations, "MIDI effects allocate nothing on the audio thread");
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

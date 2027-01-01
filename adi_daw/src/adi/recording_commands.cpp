@@ -666,6 +666,13 @@ bool prepareOverdub(Store& store, const MidiLinearTake& take, Payload& image, cl
                     throw std::runtime_error(error);
                 highestNoteId = std::max(highestNoteId, note->id);
             }
+            if (captured.ok) {
+                const auto& existing = notes::detail::SnapshotAccess::get(captured)->captured;
+                for (const auto& row : existing.expressionRows)
+                    highestNoteId = std::max(
+                        highestNoteId,
+                        notes::detail::expressionNoteId(row.at("note_id").get<std::int64_t>()));
+            }
             if (captured.ok && highestNoteId <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) - take.notes.size()) {
                 std::map<std::uint64_t, std::uint64_t> remap;
                 auto& children = image.at("children");
@@ -718,6 +725,7 @@ bool prepareOverdub(Store& store, const MidiLinearTake& take, Payload& image, cl
         landing = {clipId, 0, {}, false};
         return true;
     }
+    ids.reserve("clips", take.clip);
     const auto lane = ids.next("lanes");
     auto laneOp = createTakeLane(store, lane, take.track, "Overdub Take");
     laneOp.label = label;
@@ -1072,14 +1080,21 @@ RecoveryTake prepareInterrupted(Store& store,const fs::path& recordingRoot,const
         bool hasAudioStart = !owned.plan.targets.empty() && fs::exists(ownedDirectory / "start.json");
         std::optional<RecoveredMidi> midiRecovered;
         if(owned.plan.midi) {
-            auto journal = engine::recording_recovery::readMidiJournal(ownedDirectory, owned.plan.recordingId);
-            const bool hasEvents = std::any_of(journal.records.begin(), journal.records.end(), [](const auto& rec) {
-                return rec.kind == engine::recording_recovery::MidiJournalRecord::Kind::NoteOn ||
-                       rec.kind == engine::recording_recovery::MidiJournalRecord::Kind::Controller;
-            });
-            if(hasEvents) {
-                midiRecovered = RecoveredMidi{*owned.plan.midi, std::move(journal), owned.plan.recordingId,
-                                              owned.plan.projectUuid, ownedDirectory, owned.plan.sampleRate, {}, false};
+            try {
+                auto journal = engine::recording_recovery::readMidiJournal(ownedDirectory, owned.plan.recordingId);
+                const bool hasEvents = std::any_of(journal.records.begin(), journal.records.end(), [](const auto& rec) {
+                    return rec.kind == engine::recording_recovery::MidiJournalRecord::Kind::NoteOn ||
+                           rec.kind == engine::recording_recovery::MidiJournalRecord::Kind::Controller;
+                });
+                if(hasEvents) {
+                    midiRecovered = RecoveredMidi{*owned.plan.midi, std::move(journal), owned.plan.recordingId,
+                                                  owned.plan.projectUuid, ownedDirectory, owned.plan.sampleRate, {}, false};
+                }
+            } catch(const std::exception& unreadable) {
+                if(!hasAudioStart)throw;
+                const auto warning=std::string("The MIDI recorded beside this take could not be recovered (")+
+                                   unreadable.what()+").";
+                owned.warning=owned.warning.empty()?warning:owned.warning+" "+warning;
             }
         }
         // A crash before the first audio block reached the disk leaves only empty files. The launch

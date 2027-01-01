@@ -17,7 +17,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <windows.h>
+#include "adi/media/windows_file.hpp"
 #else
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -66,8 +66,16 @@ void ordinary(const fs::path& path, bool directory) {
         refuse("expected an ordinary " + std::string(directory ? "directory" : "file"));
 #if defined(_WIN32)
     const DWORD attributes = GetFileAttributesW(path.c_str());
-    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
-        refuse("reparse points and inaccessible paths are not recovery inputs");
+    if (attributes == INVALID_FILE_ATTRIBUTES) refuse("inaccessible recovery path");
+    if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        const auto handle = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (handle == INVALID_HANDLE_VALUE) refuse("inaccessible recovery path");
+        const bool allowed = media::detail::permitsWindowsFilter(handle);
+        (void)CloseHandle(handle);
+        if (!allowed) refuse("reparse links are not recovery inputs");
+    }
 #endif
 }
 fs::path checkedDirectory(const fs::path& directory) {
@@ -114,8 +122,14 @@ void shape(const fs::path& directory, std::size_t targets, bool prepared) {
     for (const auto& entry : fs::directory_iterator(directory)) {
         if (++count > targets + 12)
             refuse("too many files in the take directory");
-        ordinary(entry.path(), false);
         const auto name = entry.path().filename();
+        // keepWrittenPrefix stages repaired WAVs under prefix/ without
+        // touching take-i.wav; ignore that child dir while refusing links/others.
+        if (prepared && name == fs::path("prefix") && fs::is_directory(fs::symlink_status(entry.path()))) {
+            ordinary(entry.path(), true);
+            continue;
+        }
+        ordinary(entry.path(), false);
         if (expected.erase(name) != 0)
             continue;
         if (prepared && (name == fs::path("start.json") || name == fs::path("gaps.json") || name == fs::path("midi.jsonl")))
@@ -154,9 +168,7 @@ std::string readText(const fs::path& path) {
         OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (file.value == INVALID_HANDLE_VALUE)
         refuse("cannot open metadata for reading");
-    BY_HANDLE_FILE_INFORMATION info{};
-    if (!GetFileInformationByHandle(file.value, &info) ||
-        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0)
+    if (!media::detail::openWindowsContents(file.value, path, FILE_SHARE_READ))
         refuse("metadata is not an ordinary file");
 #else
     file.value = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
@@ -643,7 +655,14 @@ std::vector<LaunchTake> findLaunchTakes() {
                             }
                         }
                     }
-                    const bool hasMidi=take.plan.midi.has_value() && hasRecoverableMidi(target,id);
+                    bool hasMidi=false;
+                    if(take.plan.midi.has_value()) {
+                        try {
+                            hasMidi=hasRecoverableMidi(target,id);
+                        } catch(const std::exception&) {
+                            if(!hasAudio)throw;
+                        }
+                    }
                     if(!hasAudio && !hasMidi)continue;
                     auto& item=result.emplace_back(LaunchTake{target,take.plan.sourceProject,take.plan.projectUuid,id,{}});
                     for(const auto& track:take.plan.targets)item.tracks.push_back(track.trackId);
@@ -789,9 +808,30 @@ OwnedPlan openInactive(const fs::path& directory) {
     ordinary(owned / "owner.lock", false);
     auto plan = decode(parse(readText(owned / "take.json")));
     shape(owned, plan.targets.size(), true);
+#if !defined(_WIN32)
+    const auto planIdentity = takeIdentity(owned / "take.json");
+    const bool sameRecordedVolume = plan.identities.empty() || std::all_of(
+        plan.identities.begin(), plan.identities.end(), [&](const auto& item) {
+            return item.scheme == media::FileIdentityScheme::Posix &&
+                   item.fileHigh == 0 && item.volume == plan.identities.front().volume;
+        });
+#endif
     for (std::size_t i = 0; i < plan.targets.size(); ++i) {
-        if (takeIdentity(owned / takeName(i)) != plan.identities[i])
-            refuse("owned take identity changed");
+        const auto current = takeIdentity(owned / takeName(i));
+        if (current == plan.identities[i])
+            continue;
+#if !defined(_WIN32)
+        // POSIX st_dev can change across a reboot or remount (Btrfs, USB, FUSE)
+        // while st_ino stays unchanged on the same mounted volume as take.json.
+        if (sameRecordedVolume && planIdentity.scheme == media::FileIdentityScheme::Posix &&
+            current.scheme == media::FileIdentityScheme::Posix &&
+            current.volume == planIdentity.volume &&
+            current.file == plan.identities[i].file && current.fileHigh == 0) {
+            plan.identities[i].volume = current.volume;
+            continue;
+        }
+#endif
+        refuse("owned take identity changed");
     }
     if (!absent(owned / "start.json"))
         (void)readStart(owned, plan.recordingId);
@@ -816,13 +856,17 @@ MidiOwnedTake beginMidiTake(const AudioRecordingSpec& spec, const fs::path& work
     }
     if (owned.empty())
         refuse("cannot reserve private MIDI recording directory");
+    std::string registeredId;
     try {
         auto plan = begin(spec, owned, projectUuid);
+        auto pendingId = plan.plan.recordingId;
         auto launchWarning = registerLaunchTake(owned, plan.plan);
-        if (!launchWarning.empty())
-            plan.warning = std::move(launchWarning);
+        registeredId.swap(pendingId);
+        if (!launchWarning.empty() && plan.warning != launchWarning)
+            plan.warning = plan.warning.empty() ? std::move(launchWarning) : plan.warning + " " + launchWarning;
         return {std::move(plan), std::move(owned)};
     } catch (...) {
+        if (!registeredId.empty()) forgetLaunchTake(registeredId);
         std::error_code cleanup;
         fs::remove_all(owned, cleanup);
         throw;
@@ -848,6 +892,17 @@ void appendMidiRecords(const fs::path& directory, std::string_view recordingId,
     const auto owned = checkedDirectory(directory);
     if (!hexId(recordingId))
         refuse("invalid MIDI journal recording ID");
+    std::size_t existingBytes = 0;
+    {
+        const auto journalPath = owned / "midi.jsonl";
+        if (!absent(journalPath)) {
+            ordinary(journalPath, false);
+            const auto size = fs::file_size(journalPath);
+            if (size >= maxMidiJournalBytes)
+                return;
+            existingBytes = static_cast<std::size_t>(size);
+        }
+    }
     std::string payload;
     for (const auto& rec : records) {
         Json line{{"schema", 1}, {"recordingId", std::string(recordingId)}};
@@ -906,19 +961,27 @@ void appendMidiRecords(const fs::path& directory, std::string_view recordingId,
             line["val"] = rec.cc.value;
             break;
         }
-        payload += line.dump();
+        const auto encoded = line.dump();
+        const auto room = maxMidiJournalBytes - existingBytes - payload.size();
+        // A partial last line marks truncation without changing the format.
+        // Fill the unused tail once so smaller records cannot follow the gap.
+        if (encoded.size() >= room) {
+            payload.append(room, ' ');
+            break;
+        }
+        payload += encoded;
         payload.push_back('\n');
     }
+    if (payload.empty())
+        return;
     const auto path = owned / "midi.jsonl";
     NativeFile file;
 #if defined(_WIN32)
-    file.value = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,
+    file.value = CreateFileW(path.c_str(), FILE_APPEND_DATA | FILE_READ_ATTRIBUTES, FILE_SHARE_READ, nullptr,
         OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (file.value == INVALID_HANDLE_VALUE)
         refuse("cannot open MIDI journal for append");
-    BY_HANDLE_FILE_INFORMATION info{};
-    if (!GetFileInformationByHandle(file.value, &info) ||
-        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0)
+    if (!media::detail::openWindowsContents(file.value, path, FILE_SHARE_READ, true))
         refuse("MIDI journal is not an ordinary file");
     DWORD written = 0;
     if (!WriteFile(file.value, payload.data(), static_cast<DWORD>(payload.size()), &written, nullptr) ||
@@ -957,9 +1020,7 @@ RecoveredMidiJournal readMidiJournal(const fs::path& directory, std::string_view
         OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (file.value == INVALID_HANDLE_VALUE)
         refuse("cannot open MIDI journal for reading");
-    BY_HANDLE_FILE_INFORMATION info{};
-    if (!GetFileInformationByHandle(file.value, &info) ||
-        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0)
+    if (!media::detail::openWindowsContents(file.value, path, FILE_SHARE_READ))
         refuse("MIDI journal is not an ordinary file");
 #else
     file.value = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
@@ -987,11 +1048,13 @@ RecoveredMidiJournal readMidiJournal(const fs::path& directory, std::string_view
 #endif
         if (count == 0)
             break;
-        if (count > maxMidiJournalBytes - content.size())
-            refuse("MIDI journal exceeds its byte limit");
-        content.append(buffer.data(), count);
+        const auto room = maxMidiJournalBytes - content.size();
+        content.append(buffer.data(), std::min<std::size_t>(room, count));
+        if (content.size() == maxMidiJournalBytes) break;
     }
     RecoveredMidiJournal result;
+    // At the limit even a complete final line may have later records omitted.
+    result.truncatedTail = content.size() == maxMidiJournalBytes;
     std::size_t pos = 0;
     while (pos < content.size()) {
         const auto nl = content.find('\n', pos);

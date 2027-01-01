@@ -6379,8 +6379,12 @@ class AdiApplication final : public juce::JUCEApplication,
             appControl_->configure(std::move(options));
         }
         appControl_->attach(document_.get());
-        std::string error;
-        if (enabled == true && !appControl_->start(error)) juce::Logger::writeToLog(juce::String(error));
+        const auto notice = appControl_->syncListener(enabled == true);
+        if (!notice.empty()) {
+            juce::Logger::writeToLog(juce::String(notice));
+            if (root_) root_->say(notice);
+            else startupProblem(notice);
+        }
     }
 
     void reloadStoredHistory() {

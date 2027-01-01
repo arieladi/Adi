@@ -2326,6 +2326,10 @@ PreparedEdit prepareTakeToMain(Store& store,std::int64_t track,std::int64_t lane
         const auto row = edit::row(store.db(), "lanes", lane);
         if (!row || row->at("kind") != "take" || row->at("track_id") != track)
             throw std::runtime_error("the take lane is no longer on this track");
+        const auto trackRow = detail::captureRow(store.db(), "tracks", "id", track);
+        if (!trackRow)
+            throw std::runtime_error("the take lane's track no longer exists");
+        const auto trackKind = trackRow->at("kind").get<std::string>();
         if(begin.base==end.base && begin.value>end.value)std::swap(begin,end);
         const RangeSelection selection{{track}, begin, end};
         const edit::TimeMap clock(store.db(),edit::TimeMap::Prelude::Playback);
@@ -2335,6 +2339,12 @@ PreparedEdit prepareTakeToMain(Store& store,std::int64_t track,std::int64_t lane
             throw std::runtime_error(copy.error);
         if (copy.images.empty())
             throw std::runtime_error("the selected take range has no clips");
+        for (const auto& image : copy.images) {
+            const auto clipKind = image.at("row").at("kind").get<std::string>();
+            if ((trackKind == "audio" && clipKind != "audio") ||
+                ((trackKind == "midi" || trackKind == "instrument") && clipKind != "midi"))
+                throw std::runtime_error("the take clip does not match the track kind");
+        }
         edit_plan::Options options{referenceRate, {}};
         options.policy.automationFollowsClips = false;
         options.policy.edgeFades = edgeFades;
