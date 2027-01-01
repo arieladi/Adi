@@ -9302,7 +9302,7 @@ void ArrangementCanvas::focusLost(FocusChangeType) {
     clearReleasedFadeHandles();
 }
 void ArrangementCanvas::clearReleasedFadeHandles() {
-    if (showFades && !view.root.input.down('f')) {
+    if (showFades && !shortcutKeyDown(view.root.input, showFadesKey_)) {
         showFades = false;
         repaint();
     }
@@ -12495,6 +12495,7 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
     auto &sel = view.geometry.selection;
     // F held shows every audio clip's fade handles (manual 6.8).
     if ((code == 'f' || code == 'F') && !mods.isAnyModifierKeyDown()) {
+        showFadesKey_ = pressed.getKeyCode();
         if (!showFades) {
             showFades = true;
             repaint();
@@ -12673,7 +12674,7 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
     if (code == juce::KeyPress::leftKey || code == juce::KeyPress::rightKey) {
         if (arrow(code == juce::KeyPress::rightKey, mods))
             return true;
-        return view.root.keyPressed(k);
+        return view.root.keyPressed(pressed);
     }
     // Enter at either edge starts a keyboard resize. At a shared boundary use the earlier clip.
     if (code == juce::KeyPress::returnKey && !mods.isAnyModifierKeyDown() && sel.start == sel.end && sel.marked)
@@ -12719,7 +12720,7 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
         editMaterialSelection(!erase);
         return true;
     }
-    return view.root.keyPressed(k);
+    return view.root.keyPressed(pressed);
 }
 bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
 #if JUCE_MAC

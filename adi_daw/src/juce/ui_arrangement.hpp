@@ -474,6 +474,7 @@ class ArrangementCanvas final : public juce::Component,
     std::optional<FadeHandle> selectedFade() const noexcept { return selectedFade_; }
     // F held: every audio clip's handles show (manual 6.8, §42.25's momentary keys).
     bool showFades = false;
+    int showFadesKey_ = 'f';
     bool keyStateChanged(bool isKeyDown) override;
     void focusLost(FocusChangeType) override;
     void mouseExit(const juce::MouseEvent &) override;

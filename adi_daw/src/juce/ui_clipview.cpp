@@ -3698,7 +3698,7 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
         return true;
     }
     if (!mods.isAnyModifierKeyDown() && (code == 'b' || code == 'B'))
-        return panel.root.commands().key(k, panel.root);
+        return panel.root.commands().key(key, panel.root);
     if (!mods.isAnyModifierKeyDown() && (code == 'f' || code == 'F')) {
         setFold(!folded_);
         return true;

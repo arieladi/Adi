@@ -1887,12 +1887,12 @@ bool AppCommands::key(const juce::KeyPress &pressed, AdiRootComponent &root, boo
         mappings->findCommandForKeyPress(juce::KeyPress('m', pressed.getModifiers(), 0)) == ComputerMidiKeyboard)
         id = ComputerMidiKeyboard;
     if (id == ComputerMidiKeyboard)
-        return allowComputerMidi && root.pressComputerMidiToggle(physical);
+        return allowComputerMidi && root.pressComputerMidiToggle(pressed.getKeyCode());
     // SC-368: a user-assigned key taps once per press, even if the keyboard repeats.
     if (id == TapTempo) {
-        if (root.tapKey_ == key.getKeyCode() && root.input.down(key.getKeyCode()))
+        if (root.tapKey_ == pressed.getKeyCode() && shortcutKeyDown(root.input, pressed.getKeyCode()))
             return true;
-        root.tapKey_ = key.getKeyCode();
+        root.tapKey_ = pressed.getKeyCode();
     }
     if (id == PreviewSelected)
         return root.browser.list.hasKeyboardFocus(true) && root.browser.previewKey(key);
@@ -1932,7 +1932,7 @@ bool AppCommands::key(const juce::KeyPress &pressed, AdiRootComponent &root, boo
         if (focus && root.isParentOf(focus) && dynamic_cast<const juce::TextEditor *>(focus))
             return false;
         if (root.transport.keyboard.getToggleState() &&
-            pressed == juce::KeyPress(id == DrawMode ? 'b' : 'c'))
+            nonLatinShortcutFallback(pressed) == juce::KeyPress(id == DrawMode ? 'b' : 'c'))
             return false;
     }
     // A with the Note Editor's keyboard stays the editor's: Automation Mode is the Arrangement's.
@@ -1941,9 +1941,9 @@ bool AppCommands::key(const juce::KeyPress &pressed, AdiRootComponent &root, boo
     // A latching key runs its command once while it is held (Live 42.25): the root times it. One let
     // go where the window could not see it (the focus elsewhere) goes down anew, and nothing goes back.
     if (AdiRootComponent::latches(id)) {
-        if (root.latch().held() && !root.input.down(root.latch().key()))
+        if (root.latch().held() && !shortcutKeyDown(root.input, root.latch().key()))
             root.letGoUnseen();
-        return root.latchKey(id, key.getKeyCode(), true, root.input.ms());
+        return root.latchKey(id, pressed.getKeyCode(), true, root.input.ms());
     }
     return manager.getKeyMappings()->keyPressed(key, &root);
 }
@@ -3730,7 +3730,7 @@ bool AdiRootComponent::playComputerMidiKey(const juce::KeyPress &key) {
     if (!computerMidi_.press(physical, [this](const engine::Event &event) {
             if (sendComputerMidi)
                 sendComputerMidi(event);
-        }))
+        }, key.getKeyCode()))
         return false;
     switch (std::tolower(static_cast<unsigned char>(physical))) {
     case 'z':
@@ -3747,15 +3747,19 @@ bool AdiRootComponent::playComputerMidiKey(const juce::KeyPress &key) {
 }
 juce::KeyPress AdiRootComponent::computerMidiShortcut(const juce::KeyPress &key) const {
     if (computerMidiEnabled_ && key.getModifiers().getRawFlags() == juce::ModifierKeys::shiftModifier &&
-        ComputerMidiKeyboard::recognizes(computerMidiKeyCode(key)) &&
-        commands_.manager.getKeyMappings()->findCommandForKeyPress(key) == 0 && canUseComputerMidiKeys())
-        return juce::KeyPress(key.getKeyCode());
+        ComputerMidiKeyboard::recognizes(computerMidiKeyCode(key)) && canUseComputerMidiKeys()) {
+        const auto *mappings = commands_.manager.getKeyMappings();
+        const auto resolved = nonLatinShortcutFallback(key);
+        if (mappings->findCommandForKeyPress(key) == 0 &&
+            (resolved == key || mappings->findCommandForKeyPress(resolved) == 0))
+            return juce::KeyPress(key.getKeyCode());
+    }
     return key;
 }
 bool AdiRootComponent::pressComputerMidiToggle(int key) {
     if (!canUseComputerMidiKeys())
         return false;
-    if (computerMidiToggleKey_ && computerMidiKeyDown(input, *computerMidiToggleKey_))
+    if (computerMidiToggleKey_ && shortcutKeyDown(input, *computerMidiToggleKey_))
         return true;
     computerMidiToggleKey_ = key;
     return command(AppCommands::ComputerMidiKeyboard);
@@ -3944,16 +3948,18 @@ std::int64_t AdiRootComponent::referenceTrack(const SnapshotReader &snapshot) co
 }
 bool AdiRootComponent::keyStateChanged(bool isKeyDown) {
     const auto now = input.ms();
-    if (tapKey_ && !input.down(*tapKey_))
+    if (tapKey_ && !shortcutKeyDown(input, *tapKey_))
         tapKey_.reset();
-    if (computerMidiToggleKey_ && !computerMidiKeyDown(input, *computerMidiToggleKey_))
+    if (computerMidiToggleKey_ && !shortcutKeyDown(input, *computerMidiToggleKey_))
         computerMidiToggleKey_.reset();
     const bool releasedMidi = computerMidiEnabled_ && computerMidi_.releaseUp(
-        [this](int key) { return computerMidiKeyDown(input, key); },
+        [this](int letter, int keyCode) {
+            return computerMidiKeyDown(input, letter) || (keyCode != letter && shortcutKeyDown(input, keyCode));
+        },
         [this](const engine::Event &event) { if (sendComputerMidi) sendComputerMidi(event); });
     // A latching key let go: after a hold, the window goes back (Live 42.25).
     bool handled = releasedMidi;
-    if (latch_.held() && !input.down(latch_.key()))
+    if (latch_.held() && !shortcutKeyDown(input, latch_.key()))
         handled = latchKey(0, latch_.key(), false, now) || handled;
     return handled || juce::Component::keyStateChanged(isKeyDown);
 }

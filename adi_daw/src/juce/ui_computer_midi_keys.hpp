@@ -115,4 +115,35 @@ inline bool computerMidiKeyDown(const InputClock &input, int letter) {
 #endif
     return input.down(letter);
 }
+
+inline bool shortcutKeyDown(const InputClock &input, int code) {
+    if (input.down(code))
+        return true;
+    if (code >= 'A' && code <= 'Z' && input.down(code + ('a' - 'A')))
+        return true;
+    if (code >= 'a' && code <= 'z' && input.down(code - ('a' - 'A')))
+        return true;
+    if (code >= 0x0410 && code <= 0x042f && input.down(code + 0x20))
+        return true;
+    if (code >= 0x0430 && code <= 0x044f && input.down(code - 0x20))
+        return true;
+    if (code >= 0x0391 && code <= 0x03a9 && code != 0x03a2 && input.down(code + 0x20))
+        return true;
+    if (code >= 0x03b1 && code <= 0x03c9 && code != 0x03c2 && input.down(code - 0x20))
+        return true;
+#if JUCE_WINDOWS
+    if (!input.keyDown && activeLayoutIsNonLatin()) {
+        int letter = 0;
+        if (code >= 'A' && code <= 'Z')
+            letter = code + ('a' - 'A');
+        else if (code >= 'a' && code <= 'z')
+            letter = code;
+        else if (code > 127 && code <= 0xffff)
+            letter = nonLatinPhysicalLetter(static_cast<juce::juce_wchar>(code));
+        if (letter >= 'a' && letter <= 'z')
+            return windowsMidiLetterDown(letter);
+    }
+#endif
+    return false;
+}
 } // namespace adi::ui
