@@ -466,8 +466,9 @@ Theme contrastedTheme(ThemeId id, int percent) {
     toward(t.noteWhiteRow, paper);
     toward(t.noteBlackRow, control);
     toward(t.noteOctaveLine, edge);
+    toward(t.textBright, letters);
     toward(t.band, lightRuler ? 0xffffffu : 0x000000u);
-    for (auto *role : {&t.textOnBand, &t.rulerLabel, &t.textBright})
+    for (auto *role : {&t.textOnBand, &t.rulerLabel})
         toward(*role, lightRuler ? 0x000000u : 0xffffffu);
     toward(t.marker, lightRuler ? 0xddddddu : 0x303030u);
     toward(t.markerText, lightRuler ? 0x000000u : 0xffffffu);

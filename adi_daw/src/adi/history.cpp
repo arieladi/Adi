@@ -405,6 +405,15 @@ std::optional<History::Step> History::nextRedo() const {
 }
 
 History::Result History::undo(StoredRestore access, std::optional<std::int64_t> expectedHead) {
+    return undoStep(access, expectedHead, {});
+}
+
+History::Result History::takeBackStep(std::int64_t expectedTxn) {
+    return undoStep(StoredRestore::Refuse, {}, expectedTxn);
+}
+
+History::Result History::undoStep(StoredRestore access, std::optional<std::int64_t> expectedHead,
+                                  std::optional<std::int64_t> transientTxn) {
     Result r;
     if (!mutationAllowed(store_, r.error)) return r;
     auto navigation = gesture::detail::beginNavigation(store_);
@@ -430,7 +439,23 @@ History::Result History::undo(StoredRestore access, std::optional<std::int64_t> 
             r.error = "The project changed before Undo.";
             return r;
         }
-        const auto tip = tipOf(db, here);
+        if (transientTxn) {
+            if (*transientTxn != step->txnId || !here || childOf(db, here)) {
+                r.error = "This edit is no longer the latest unbranched step.";
+                return r;
+            }
+            SQLite::Statement pinned(db,
+                "SELECT EXISTS(SELECT 1 FROM history_snapshots WHERE op_seq=?1) "
+                "OR EXISTS(SELECT 1 FROM op_branches WHERE is_current=0 AND head_seq=?1) "
+                "OR EXISTS(SELECT 1 FROM history_checkpoint WHERE base_seq=?1) "
+                "OR EXISTS(SELECT 1 FROM history_roots WHERE seq=?1)");
+            pinned.bind(1, *here);
+            if (pinned.executeStep() && pinned.getColumn(0).getInt() != 0) {
+                r.error = "This edit is kept by a snapshot, branch or checkpoint.";
+                return r;
+            }
+        }
+        const auto tip = transientTxn ? std::nullopt : tipOf(db, here);
         const auto pending = history_detail::capturePendingRedoTip(
             store_, tip, tip && tip == here);
         detail::AppliedBatchBuilder applied(store_, r.sessionReloadRequired ? AppliedBatchKind::ReplayBaseReset
@@ -468,6 +493,13 @@ History::Result History::undo(StoredRestore access, std::optional<std::int64_t> 
             return r;
         }
 
+        if (transientTxn) {
+            // Preserve sequence numbers, but keep this temporary step out of the replay tree.
+            SQLite::Statement retire(db, "UPDATE ops SET tags='ephemeral', parent_seq=NULL WHERE txn_id=?");
+            retire.bind(1, *transientTxn);
+            retire.exec();
+            history_detail::finishPendingRedoTip(db, *here);
+        }
         freeze::validate(store_);
         auto delivery = finishApplied(applied, store_, ops.front().parentSeq);
         history_detail::recordPendingRedoTip(db, pending);

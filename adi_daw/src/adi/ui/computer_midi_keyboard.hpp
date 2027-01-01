@@ -21,7 +21,7 @@ class ComputerMidiKeyboard {
     int velocity() const noexcept { return velocity_; }
 
     template <class Send>
-    bool press(int key, Send &&send) {
+    bool press(int key, Send &&send, int heldKey = 0) {
         if (!recognizes(key))
             return false;
         const auto letter = lower(key);
@@ -31,6 +31,7 @@ class ComputerMidiKeyboard {
         if (held.down)
             return true;
         held.down = true;
+        held.keyCode = heldKey != 0 ? heldKey : letter;
         switch (letter) {
         case 'z': base_ = std::max(0, base_ - 12); break;
         case 'x': base_ = std::min(108, base_ + 12); break;
@@ -50,7 +51,16 @@ class ComputerMidiKeyboard {
         bool released = false;
         for (std::size_t i = 0; i < held_.size(); ++i) {
             auto &held = held_[i];
-            if (!held.down || down(static_cast<int>(i) + 'a'))
+            if (!held.down)
+                continue;
+            const int letter = static_cast<int>(i) + 'a';
+            const bool stillDown = [&] {
+                if constexpr (requires { down(letter, held.keyCode); })
+                    return down(letter, held.keyCode);
+                else
+                    return down(letter);
+            }();
+            if (stillDown)
                 continue;
             if (held.id != 0)
                 send(engine::Event{0, engine::EventType::NoteOff, 0, held.pitch, held.id, 0, 0.0});
@@ -69,6 +79,7 @@ class ComputerMidiKeyboard {
     static int lower(int key) noexcept { return key >= 'A' && key <= 'Z' ? key + ('a' - 'A') : key; }
     struct Held {
         bool down = false;
+        int keyCode = 0;
         std::uint16_t pitch = 0;
         std::uint64_t id = 0;
     };

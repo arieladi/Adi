@@ -351,6 +351,11 @@ std::size_t ParamEditCapture::drainImpl(std::int64_t nowMs, std::vector<ParamEdi
     return out.size() - start;
 }
 
+bool ParamEditCapture::isOpen(std::int64_t deviceId, std::int32_t paramIndex) const noexcept {
+    const auto it = parameters_.find({deviceId, paramIndex});
+    return it != parameters_.end() && it->second.open;
+}
+
 const ParamEditCapture::Stats& ParamEditCapture::stats() const noexcept {
     stats_.pushed = pushed_.load(std::memory_order_relaxed);
     stats_.dropped = dropped_.load(std::memory_order_relaxed);
