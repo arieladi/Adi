@@ -141,6 +141,7 @@ public:
     void pendingEventRetained(const Event&, std::uint64_t program) noexcept;
     [[nodiscard]] bool retainedEventIsValid(const Event&, std::uint64_t program) const noexcept;
     [[nodiscard]] bool holdingNotes() const noexcept;
+    [[nodiscard]] std::uint16_t activeChannels() const noexcept;
     void noteOnDelivered(const Event&) noexcept;
     void noteOnRejected(const Event&) noexcept;
     void noteOffDelivered(const Event&) noexcept;

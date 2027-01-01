@@ -63,24 +63,30 @@ public:
     // An effect can disappear while its instrument survives in the next graph.
     // Keep the release address on the instrument until it has taken the off.
     template<class Connected>
-    void releaseMissing(EventList& events, Connected connected) const noexcept {
+    bool releaseMissing(EventList& events, Connected connected, bool releaseRaw = false) const noexcept {
+        bool allPushed = true;
         for (std::int32_t i = 0; i < count_; ++i) {
             const auto k = static_cast<std::size_t>(i);
-            if (owners_[k] && !connected(owners_[k]))
-                events.push({0, EventType::NoteOff, channels_[k], keys_[k], ids_[k], owners_[k], 0.});
+            if ((owners_[k] && !connected(owners_[k])) || (!owners_[k] && releaseRaw))
+                if (!events.push({0, EventType::NoteOff, channels_[k], keys_[k], ids_[k], owners_[k], 0.}))
+                    allPushed = false;
         }
+        return allPushed;
     }
 
     // SC-686: an instrument that comes back by Undo, or moves to another track,
     // was handed these notes where nothing will release them any more. A note
     // whose off is already on its way to the node is left to that off.
     template<class Releasing>
-    void releaseAll(EventList& events, Releasing releasing) const noexcept {
+    bool releaseAll(EventList& events, Releasing releasing) const noexcept {
+        bool allPushed = true;
         for (std::int32_t i = 0; i < count_; ++i) {
             const auto k = static_cast<std::size_t>(i);
             if (!releasing(ids_[k], keys_[k]))
-                events.push({0, EventType::NoteOff, channels_[k], keys_[k], ids_[k], owners_[k], 0.});
+                if (!events.push({0, EventType::NoteOff, channels_[k], keys_[k], ids_[k], owners_[k], 0.}))
+                    allPushed = false;
         }
+        return allPushed;
     }
 
     // A quiescent driver releases all instruments when the audio device closes.

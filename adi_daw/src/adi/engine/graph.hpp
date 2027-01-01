@@ -1485,6 +1485,7 @@ private:
         bool transportPlaying = false;
         bool silent = true;
         bool releaseHeld = false; ///< SC-686: release every held note next block
+        bool hadRawNotePath = true; ///< upstream raw notes could reach this slot last block
 
         /// The WHOLE audio buffer -- every channel, to maxFrames -- is known to
         /// hold zeros. True after `prepare` and after a suspension clear; false
@@ -1610,6 +1611,9 @@ private:
     std::vector<std::vector<NodeId>> levels_;
     std::vector<std::int32_t> splits_;  ///< segment boundaries, sized at prepare
     std::vector<std::uint8_t> frameMark_; ///< one byte per frame: an event lands here
+    std::vector<std::uint32_t> noteReachMark_;
+    std::vector<NodeId> noteReachStack_;
+    std::uint32_t noteReachGen_ = 0;
 
     /// Samples rendered since `prepare`. Deferred events are keyed to it, so a
     /// delay that crosses any number of block boundaries needs no bookkeeping

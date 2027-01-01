@@ -328,7 +328,7 @@ void MpeRouter::switchRoute(ExpressionRoute route, MpeOutputZone zone, std::int3
         o.previousMpeWire = oldMpeWire;
         if (!out.push(o)) enqueuePendingOff(nt, 0.0, oldMpeWire);
     }
-    if (oldMpeWire || (route_ == ExpressionRoute::MpeMidi && route == ExpressionRoute::MpeMidi)) {
+    if (route_ == ExpressionRoute::MpeMidi) {
         const auto index = zone_.upper ? 1u : 0u;
         pendingPedals_[index] |= heldPedals_;
     }
@@ -404,7 +404,7 @@ const MpeRouter::Note* MpeRouter::find(std::uint64_t id) const noexcept {
     return nullptr;
 }
 
-int MpeRouter::allocate() noexcept {
+int MpeRouter::allocate(std::int16_t key) noexcept {
     // A free member channel, the one released LONGEST ago: a channel freed a
     // moment ago may still be ringing out its release, and a new note there
     // would reset the bend under it. Never-used channels have lastOff_ 0 and
@@ -418,16 +418,24 @@ int MpeRouter::allocate() noexcept {
     }
     if (best >= 0) return best;
 
-    // Every member channel is sounding. MPE 1.0's answer is to SHARE the
-    // channel whose note began longest ago -- both notes then follow its
-    // expression. Ending that note to make room would cut off something the
-    // player is still holding, which changes the music; sharing only blurs it.
+    // Every member channel is sounding. Share the channel whose note began
+    // longest ago, preferring a channel not already holding this key so a
+    // later note-off for the older voice does not cut off the new one.
+    std::uint16_t sameKey = 0;
+    for (const Note& nt : notes_)
+        if (nt.used && nt.key == key && nt.channel < 16)
+            sameKey = static_cast<std::uint16_t>(sameKey | (1u << nt.channel));
+
+    int distinct = -1;
     auto oldest = zone_.memberChannel(0);
-    for (int i = 1; i < zone_.memberCount; ++i) {
+    for (int i = 0; i < zone_.memberCount; ++i) {
         const auto channel = zone_.memberChannel(i);
         if (lastOn_[channel] < lastOn_[oldest]) oldest = channel;
+        if ((sameKey & (1u << channel)) != 0) continue;
+        if (distinct < 0 || lastOn_[channel] < lastOn_[static_cast<std::size_t>(distinct)])
+            distinct = channel;
     }
-    return oldest;
+    return distinct >= 0 ? distinct : oldest;
 }
 
 void MpeRouter::control(std::uint8_t chan, std::uint16_t ctrl, double v, std::int32_t frame,
@@ -554,7 +562,7 @@ void MpeRouter::noteOn(const Event* events, std::int32_t n, std::int32_t i,
             out.drop(4);
             return;
         }
-        chan = static_cast<std::uint8_t>(allocate());
+        chan = static_cast<std::uint8_t>(allocate(key));
 
         // THE CHANNEL IS RESET BEFORE THE NOTE. The previous note on this
         // member channel may have ended bent a fifth up; without a reset the
