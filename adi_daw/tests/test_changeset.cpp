@@ -125,8 +125,11 @@ void testGuardrails() {
           "an op nobody registered is refused");
     // The internal restore ops replay a captured inverse past the forward
     // op's checks; each is registered and editable, and each is refused.
-    for (const char* internal : {"automation.restoreLane", "automation.restoreData", "cc.restoreStream",
-                                 "note.restoreNotes", "track.restoreRecording"}) {
+    for (const char* internal :
+         {"automation.restoreLane", "automation.restoreData", "cc.restoreStream", "note.restoreNotes",
+          "track.restoreRecording", "history.restoreState", "pluginRef.register", "pluginRef.unregister",
+          "track.setFreeze", "group.setFreezeScope", "lane.restore", "chain.restoreMix",
+          "capture.sessionPerformance", "capture.createMidi"}) {
         const auto* d = OpRegistry::instance().find(internal);
         check(d && d->scope == Scope::Edit && !d->ephemeral, std::string(internal) + " is a registered edit op");
         check(!agentMayEmit(internal), std::string(internal) + " is internal: the agent may not emit it");
@@ -151,9 +154,15 @@ void testGuardrails() {
                                {{"table", "marker_details"}, {"id", 1},
                                 {"before", markerBefore}, {"after", markerAfter}}
                            })}});
+    const auto spliceDelete = op("arranger.splice",
+                                 {{"id", 0}, {"changes", Payload::array({
+                                     {{"table", "marker_details"}, {"id", 1},
+                                      {"before", markerBefore}, {"after", nullptr}}
+                                 })}});
     for (const auto& edit : {op("marker.setPrompt", {{"id", 1}, {"text", "New prompt"}}),
                             op("marker.create", {{"id", 2}, {"pos", 0}, {"prompt", "New prompt"}}),
-                            splice}) {
+                            op("marker.delete", {{"id", 1}}),
+                            splice, spliceDelete}) {
         auto markerEdit = begin(*f.store, "write a prompt", "m", kT0);
         markerEdit.ops.push_back(edit);
         check(preview(*f.store, markerEdit).refusal == Refusal::OpNotAllowed,
@@ -167,6 +176,36 @@ void testGuardrails() {
           "marker creation stays available while setting prompts is reserved for the user");
     check(edit::row(f.db(), "marker_details", 1) == markerBefore,
           "the user's prompt stays as written");
+    auto emptyPromptBefore = markerBefore;
+    emptyPromptBefore["prompt"] = "";
+    check(agentMayEmitPayload("arranger.splice",
+                              {{"id", 0}, {"changes", Payload::array({
+                                  {{"table", "marker_details"}, {"id", 1},
+                                   {"before", emptyPromptBefore}, {"after", nullptr}}
+                              })}}),
+          "deleting a marker_details row with an empty prompt remains allowed");
+
+    for (const auto& internalEdit :
+         {op("history.restoreState", {{"state_hash", "0000"}}),
+          op("pluginRef.register", {{"id", 99}, {"row", Payload::object()}})}) {
+        auto blocked = begin(*f.store, "invoke internal op", "m", kT0);
+        blocked.ops.push_back(internalEdit);
+        check(preview(*f.store, blocked).refusal == Refusal::OpNotAllowed,
+              internalEdit.opType + " is refused by preview");
+        const auto applied = apply(*f.store, blocked);
+        check(applied.refusal == Refusal::OpNotAllowed && journal.headSeq() == markerHead,
+              internalEdit.opType + " cannot commit from an agent");
+    }
+    check(journal.commit(op("marker.create", {{"id", 3}, {"pos", 960}, {"note", "Plain note"}})).ok,
+          "seed marker without a prompt");
+    {
+        auto deletePlain = begin(*f.store, "remove plain marker", "m", kT0);
+        deletePlain.ops.push_back(op("marker.delete", {{"id", 3}}));
+        check(preview(*f.store, deletePlain).ok && apply(*f.store, deletePlain).ok,
+              "marker.delete remains allowed when the marker has an empty prompt");
+    }
+    check(edit::row(f.db(), "marker_details", 1) == markerBefore,
+          "the prompted marker survived after deleting the plain marker");
 
     const auto baselineOps = count(*f.store, "SELECT COUNT(*) FROM ops");
     Changeset empty = begin(*f.store, "nothing", "m", kT0);
@@ -190,6 +229,27 @@ void testGuardrails() {
     bad.ops.push_back(op("mixer.setVolume", {{"id", 2}, {"decibels", -6.0}}));
     check(preview(*f.store, bad).refusal == Refusal::Invalid,
           "a payload the schema would reject is refused before anything runs");
+
+    // Inverse-only '_' keys bypass forward bounds checks and raw-row guards.
+    // Agent preview/apply must reject them just like the remote control path.
+    f.db().exec("INSERT INTO clips(id,track_id,kind,name,pos_ticks,length_ticks) "
+                "VALUES (70,2,'audio','Loop',0,960)");
+    const auto fadeHead = journal.headSeq();
+    Changeset fadeRestore = begin(*f.store, "reserved fade field", "m", kT0);
+    fadeRestore.ops.push_back(op(
+        "clip.setFades",
+        {{"id", 70}, {"in", {{"ticks", 120}, {"curve", 1}}}, {"_restore", Payload::object()}}));
+    const auto fadePr = preview(*f.store, fadeRestore);
+    const auto fadeAr = apply(*f.store, fadeRestore);
+    check(fadePr.refusal == Refusal::Invalid && fadePr.error.find("_restore internal field") != std::string::npos,
+          "clip.setFades with _restore is refused at agent preview");
+    check(fadeAr.refusal == Refusal::Invalid && fadeAr.error.find("_restore internal field") != std::string::npos &&
+              journal.headSeq() == fadeHead &&
+              count(*f.store, "SELECT fade_in_ticks FROM clips WHERE id = 70") == 0,
+          "clip.setFades with _restore cannot commit from an agent changeset");
+    Changeset fadeNormal = begin(*f.store, "valid fade", "m", kT0);
+    fadeNormal.ops.push_back(op("clip.setFades", {{"id", 70}, {"in", {{"ticks", 120}, {"curve", 1}}}}));
+    check(preview(*f.store, fadeNormal).ok, "ordinary clip.setFades without _restore stays allowed");
 }
 
 // --- preview ---------------------------------------------------------------------------

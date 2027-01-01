@@ -109,7 +109,17 @@ void allowedState(OpContext& context,const Payload& payload) {
     for(const auto& change:changes) {
         const auto table=change.at("table").get<std::string>();
         const bool child=std::any_of(clip_edit::childTables().begin(),clip_edit::childTables().end(),[&](const auto& item){return table==item.table;});
-        if(table!="lanes"&&table!="clips"&&!child)throw std::runtime_error("unsupported take-lane restore table");
+        const auto hasKind=[&](const char* column,const char* expected) {
+            for(const auto* side:{"before","after"}) {
+                const auto& row=change.at(side);
+                if(!row.is_null() && (!row.is_object() || !row.contains(column) || row.at(column)!=expected))
+                    return false;
+            }
+            return true;
+        };
+        const bool clipOwned=(table=="automation_lanes" && hasKind("owner_kind","clip")) ||
+                             (table=="controller_maps" && hasKind("target_kind","clip"));
+        if(table!="lanes"&&table!="clips"&&!child&&!clipOwned)throw std::runtime_error("unsupported take-lane restore table");
         // Both directions must be admissible. A seemingly useful implicit
         // repair is refused if its captured inverse would recreate corruption.
         for(const auto* side:{"before","after"}) {
@@ -126,6 +136,10 @@ void allowedState(OpContext& context,const Payload& payload) {
                     if(!target||target->at("track_id")!=row.at("track_id"))throw std::runtime_error("restored clip and lane ownership differs");
                     if(target->at("kind")!="take")throw std::runtime_error("restored clip requires a take lane or main");
                 }
+            }else if(clipOwned) {
+                const auto clip=state("clips",positive(row.at(table=="automation_lanes"?"owner_id":"target_id")),side);
+                if(!clip)throw std::runtime_error("restored clip-owned row lacks its clip");
+                track(context.db,positive(clip->at("track_id")));
             }
         }
     }

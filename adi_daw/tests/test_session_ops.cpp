@@ -79,7 +79,8 @@ struct Project {
         auto result = Payload::object();
         for (const auto* table : {"scenes","clip_slots","clip_launch","tracks","lanes","clips","audio_clips","event_streams",
                                   "note_expression","clip_properties","clip_playback_details",
-                                  "clip_warp_fade_domains","extensions","media_files"}) {
+                                  "clip_warp_fade_domains","extensions","media_files","automation_lanes",
+                                  "automation_data","automation_segment_ranges","controller_maps"}) {
             auto& rows = result[table];
             rows = Payload::array();
             SQLite::Statement query(db(),std::string("SELECT * FROM ") + table + " ORDER BY 1,2");
@@ -303,6 +304,68 @@ void genericDeletionUndo() {
     p.redo();
     require(p.rows() == deletedTrack,"generic track deletion Redo is exact");
 }
+
+void mappedAndClipOwnedLaneDeletion() {
+    Project p;
+    p.edit("scene.create",{{"id",11},{"ord",0}});
+    p.edit("scene.create",{{"id",12},{"ord",1}});
+    p.edit("session.setSlotClip",{{"track",21},{"scene",11},{"clip",41}});
+    p.edit("session.setSlotClip",{{"track",22},{"scene",11},{"clip",51}});
+    p.edit("session.setSlotClip",{{"track",21},{"scene",12},{"clip",42}});
+    p.db().exec(
+        "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref) VALUES "
+        "(301,'clip',41,'gain'),(302,'clip',42,'gain'),(303,'clip',51,'gain');"
+        "INSERT INTO automation_data(id,lane_id,clip_id,data) VALUES "
+        "(401,301,41,X'00'),(402,302,42,X'00'),(403,303,51,X'00');"
+        "INSERT INTO controller_maps(id,device_name,protocol,channel,msg_type,msg_num,target_kind,target_id,target_param) VALUES "
+        "(501,'Pad','midi',0,'note',36,'clip',41,'launch'),"
+        "(502,'Pad','midi',0,'note',37,'clip',42,'launch'),"
+        "(503,'Pad','midi',0,'note',38,'clip',51,'launch');");
+    const auto beforeClear = p.rows();
+    p.edit("session.clearSlot",{{"track",21},{"scene",12}});
+    require(p.scalar("SELECT count(*) FROM clips WHERE id=42") == 0 &&
+            p.scalar("SELECT count(*) FROM automation_lanes WHERE id=302") == 0 &&
+            p.scalar("SELECT count(*) FROM controller_maps WHERE id=502") == 0,
+            "clearing a slot removes its clip-owned lane and controller mapping");
+    require(p.scalar("SELECT count(*) FROM pragma_foreign_key_check") == 0, "clearSlot keeps foreign keys valid");
+    p.undo();
+    require(p.rows() == beforeClear &&
+            p.scalar("SELECT count(*) FROM automation_lanes WHERE id=302") == 1 &&
+            p.scalar("SELECT count(*) FROM automation_data WHERE id=402") == 1 &&
+            p.scalar("SELECT count(*) FROM controller_maps WHERE id=502") == 1,
+            "clearSlot Undo restores clip-owned lane, data, and controller mapping");
+
+    const auto beforeReplace = p.rows();
+    p.edit("session.setSlotClip",{{"track",21},{"scene",11},{"clip",42}});
+    require(p.scalar("SELECT count(*) FROM clips WHERE id=41") == 0 &&
+            p.scalar("SELECT count(*) FROM automation_lanes WHERE id=301") == 0 &&
+            p.scalar("SELECT count(*) FROM controller_maps WHERE id=501") == 0,
+            "replacing a slot clip removes the overwritten clip's owned lane and mapping");
+    require(p.scalar("SELECT count(*) FROM pragma_foreign_key_check") == 0, "slot replacement keeps foreign keys valid");
+    p.undo();
+    require(p.rows() == beforeReplace &&
+            p.scalar("SELECT count(*) FROM automation_lanes WHERE id=301") == 1 &&
+            p.scalar("SELECT count(*) FROM controller_maps WHERE id=501") == 1,
+            "setSlotClip overwrite Undo restores the overwritten clip's lane and mapping");
+
+    p.edit("scene.delete",{{"id",11}});
+    require(p.scalar("SELECT count(*) FROM clips WHERE id IN (41,51)") == 0 &&
+            p.scalar("SELECT count(*) FROM automation_lanes WHERE id IN (301,303)") == 0 &&
+            p.scalar("SELECT count(*) FROM controller_maps WHERE id IN (501,503)") == 0,
+            "deleting a scene removes clip-owned lanes and controller mappings of its slot clips");
+    require(p.scalar("SELECT count(*) FROM pragma_foreign_key_check") == 0, "scene deletion keeps foreign keys valid");
+    p.undo();
+    require(p.rows() == beforeReplace &&
+            p.scalar("SELECT count(*) FROM automation_lanes WHERE id IN (301,303)") == 2 &&
+            p.scalar("SELECT count(*) FROM automation_data WHERE id IN (401,403)") == 2 &&
+            p.scalar("SELECT count(*) FROM controller_maps WHERE id IN (501,503)") == 2 &&
+            p.scalar("SELECT count(*) FROM pragma_foreign_key_check") == 0,
+            "scene.delete Undo restores clip-owned lanes, data, and controller mappings cleanly");
+    p.redo();
+    require(p.scalar("SELECT count(*) FROM automation_lanes WHERE id IN (301,303)") == 0 &&
+            p.scalar("SELECT count(*) FROM controller_maps WHERE id IN (501,503)") == 0,
+            "scene.delete Redo removes clip-owned lanes and controller mappings again");
+}
 } // namespace
 
 int main() {
@@ -313,6 +376,7 @@ int main() {
         slotsAndReplacement();
         sceneDeletionAndAtomicFailure();
         genericDeletionUndo();
+        mappedAndClipOwnedLaneDeletion();
         std::printf("Session edit journal: %d checks passed\n",checks);
         return 0;
     } catch (const std::exception& error) {

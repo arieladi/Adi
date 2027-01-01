@@ -880,6 +880,124 @@ void testReplayRollbackCount() {
               !h.head() && trackCount(*s) == 0, "the bad second Redo payload rolls back the first");
 }
 
+void testUndoPastForkOnOlderBranchKeepsRedoLine() {
+    section("SC-1261 Undo and Redo follow the line that was just edited");
+    Scratch sc("fork-older-branch");
+    auto s = project(sc / "p.adi");
+    if (!s) return;
+    OpJournal j(*s);
+    History h(*s);
+    const auto r1 = j.commit(mkTrack(1, "Edit 1"));
+    const auto r2 = j.commit(mkTrack(2, "Edit 2"));
+    check(r1.ok && r2.ok && h.undo().ok, "commit edits 1 and 2 then undo to 1");
+    const auto r3 = j.commit(mkTrack(3, "Edit 3"));
+    check(r3.ok && h.moveTo(r2.seqs.back()).ok, "fork edit 3 then return to older branch at edit 2");
+    const auto r4 = j.commit(mkTrack(4, "Edit 4"));
+    check(r4.ok && h.head() == r4.seqs.back(), "extend older branch with edit 4");
+    check(h.undo().ok && h.undo().ok && h.head() == r1.seqs.back(), "undo twice past the fork point back to edit 1");
+    StoreError error = StoreError::Ok;
+    {
+        auto reader = Store::open(sc / "p.adi", error, true);
+        const auto saved = reader ? History(*reader).nextRedo() : std::nullopt;
+        check(saved && saved->txnId == r2.txnId, "a reopened reader sees the same pending Redo path");
+    }
+    const auto next = h.nextRedo();
+    check(next && next->txnId == r2.txnId, "nextRedo() stays on edit 2 instead of jumping to unrelated edit 3");
+    const auto tl = h.readTimeline();
+    bool step2OnLine = false, step4OnLine = false, step3OnLine = false;
+    for (const auto& step : tl.steps) {
+        if (step.step.txnId == r2.txnId) step2OnLine = step.onCurrentLine;
+        if (step.step.txnId == r4.txnId) step4OnLine = step.onCurrentLine;
+        if (step.step.txnId == r3.txnId) step3OnLine = step.onCurrentLine;
+    }
+    check(step2OnLine && step4OnLine && !step3OnLine,
+          "readTimeline() keeps edits 2 and 4 on the current Redo line rather than edit 3");
+    check(h.redo().ok && h.head() == r2.seqs.back() && h.redo().ok && h.head() == r4.seqs.back(),
+          "two Redos return cleanly to edit 2 and edit 4");
+    check(h.moveTo(r1.seqs.back()).ok && h.nextRedo() && h.nextRedo()->txnId == r2.txnId,
+          "moving directly back across the fork via moveTo() also preserves the active Redo line");
+    const auto r5 = j.commit(mkTrack(5, "Edit 5"));
+    check(r5.ok, "commit edit 5 from edit 1");
+    bool preserved4 = false;
+    for (const auto& b : h.branches())
+        if (!b.isCurrent && b.headSeq == r4.seqs.back() && b.keptRedoStateHash && !b.keptRedoStateHash->empty())
+            preserved4 = true;
+    const int leakedPending = s->db().execAndGet(
+        "SELECT COUNT(*) FROM adi_meta WHERE key='history.pending_redo." + std::to_string(r4.seqs.back()) + "'").getInt();
+    check(preserved4 && leakedPending == 0,
+          "forking at edit 1 preserves departing tip edit 4 in op_branches/kept_redo without leaking pending_redo");
+
+    // Compaction can detach the end of the line onto a branch even though the last op survives.
+    auto s2 = project(sc / "p-compact.adi");
+    if (!s2) return;
+    OpJournal j2(*s2);
+    History h2(*s2);
+    const auto c1 = j2.commit(mkTrack(11, "Fork 1"));
+    const auto c2 = j2.commit(mkTrack(12, "Older 2"));
+    check(c1.ok && c2.ok && h2.undo().ok, "compact redo-tip: build fork base");
+    const auto c3 = j2.commit(mkTrack(13, "Sibling 3"));
+    check(c3.ok && h2.moveTo(c2.seqs.back()).ok, "compact redo-tip: return to older branch c2");
+    const auto c4 = j2.commit(mkTrack(14, "Older 4"));
+    const auto c5 = j2.commit(mkTrack(15, "Older 5"));
+    const auto c6 = j2.commit(mkTrack(16, "Older 6"));
+    check(c4.ok && c5.ok && c6.ok && h2.undo().ok && h2.undo().ok && h2.undo().ok && h2.undo().ok &&
+              h2.head() == c1.seqs.back(),
+          "compact redo-tip: undo four times to fork point c1 with activeRedoTip=c6");
+    check(h2.nextRedo() && h2.nextRedo()->txnId == c2.txnId,
+          "compact redo-tip: activeRedoTip keeps c2 ahead of c3 before compaction");
+    UndoRetentionPolicy detachPolicy;
+    detachPolicy.maxTransactions = 1;
+    const auto compDetach = h2.setUndoRetentionPolicy(detachPolicy);
+    const int tipStillInOps = s2->db().execAndGet(
+        "SELECT COUNT(*) FROM ops WHERE seq=" + std::to_string(c6.seqs.back())).getInt();
+    bool held = false;
+    for (const auto& branch : h2.branches())
+        if (!branch.isCurrent && branch.headSeq == c6.seqs.back() && branch.keptRedoStateHash) held = true;
+    const int staleTip = s2->db().execAndGet(
+        "SELECT count(*) FROM adi_meta WHERE key='history.pending_redo." + std::to_string(c6.seqs.back()) + "'").getInt();
+    check(compDetach.ok && compDetach.removedOps > 0 && tipStillInOps == 1 && staleTip == 0 && held,
+          "compaction moves the detached tip and its before-image from pending Redo to the kept branch");
+
+    // Returning to a non-leaf step on an older branch and stepping back past the fork keeps that branch's Redo line.
+    auto s3 = project(sc / "p-nonleaf-older.adi");
+    if (!s3) return;
+    OpJournal j3(*s3);
+    History h3(*s3);
+    const auto n1 = j3.commit(mkTrack(21, "Base 1"));
+    const auto n2 = j3.commit(mkTrack(22, "Older Mid 2"));
+    const auto snapMid = h3.takeSnapshot("Older Mid", 100, 0);
+    const auto n3 = j3.commit(mkTrack(23, "Older Tip 3"));
+    check(n1.ok && n2.ok && snapMid.ok && n3.ok && h3.undo().ok && h3.undo().ok && h3.head() == n1.seqs.back(),
+          "non-leaf older branch: build 1 -> 2 -> 3 and undo back to 1");
+    const auto n4 = j3.commit(mkTrack(24, "Newer Sibling 4"));
+    check(n4.ok && h3.moveTo(n2.seqs.back()).ok && h3.head() == n2.seqs.back(),
+          "non-leaf older branch: fork 4 then jump to non-leaf step 2 on older branch");
+    check(h3.undo().ok && h3.head() == n1.seqs.back(),
+          "non-leaf older branch: undo from non-leaf step 2 past fork point back to step 1");
+    const auto nextFromNonLeaf = h3.nextRedo();
+    check(nextFromNonLeaf && nextFromNonLeaf->txnId == n2.txnId,
+          "non-leaf older branch: nextRedo() stays on step 2 rather than jumping to unrelated sibling 4");
+    const auto tlNonLeaf = h3.readTimeline();
+    bool midOnLine = false, tipOnLine = false, sibOnLine = false;
+    for (const auto& step : tlNonLeaf.steps) {
+        if (step.step.txnId == n2.txnId) midOnLine = step.onCurrentLine;
+        if (step.step.txnId == n3.txnId) tipOnLine = step.onCurrentLine;
+        if (step.step.txnId == n4.txnId) sibOnLine = step.onCurrentLine;
+    }
+    check(midOnLine && tipOnLine && !sibOnLine,
+          "non-leaf older branch: readTimeline() keeps steps 2 and 3 on the active Redo line");
+    check(h3.redo().ok && h3.head() == n2.seqs.back() && h3.redo().ok && h3.head() == n3.seqs.back(),
+          "non-leaf older branch: Redo walks cleanly back through step 2 to tip 3");
+    const int residualPending = s3->db().execAndGet(
+        "SELECT COUNT(*) FROM adi_meta WHERE key GLOB 'history.pending_redo.*'").getInt();
+    check(residualPending == 0, "non-leaf older branch: reaching tip 3 clears pending_redo");
+    check(h3.moveTo(n4.seqs.back()).ok && h3.revertToSnapshot(snapMid.id, 200).ok &&
+              h3.moveTo(n1.seqs.back()).ok && h3.nextRedo() && h3.nextRedo()->txnId == n2.txnId,
+          "non-leaf older branch: revertToSnapshot to non-leaf step 2 then moveTo(1) preserves Redo line 2 -> 3");
+    check(h3.redo().ok && h3.redo().ok && h3.head() == n3.seqs.back(),
+          "non-leaf older branch: Redo after snapshot revert and moveTo(1) returns to tip 3");
+}
+
 void testReadOnlyRefuses() {
     section("a read-only project refuses to undo");
     Scratch sc("ro");
@@ -922,6 +1040,7 @@ int runAll() {
     testUndoIsAtomic();
     testReplayRollbackCount();
     testReadOnlyRefuses();
+    testUndoPastForkOnOlderBranchKeepsRedoLine();
     std::printf("\n%s -- %d checks, %d failure(s)\n", g_failures ? "FAILED" : "PASS", g_checks,
                 g_failures);
     return g_failures ? 1 : 0;

@@ -53,7 +53,7 @@ void EqEight::set(Param id, double v) noexcept {
     dirty_ = true;
 }
 void EqEight::prepare(double rate) noexcept {
-    rate_ = std::isfinite(rate) ? std::clamp(rate, 8000., 384000.) : 48000.;
+    rate_ = std::isfinite(rate) ? std::clamp(rate, 8000., 768000.) : 48000.;
     current_ = {};
     history_ = {};
     cursor_ = 0;

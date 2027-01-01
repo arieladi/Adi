@@ -16,6 +16,7 @@ inline bool isRackUndoPacket(const Payload& inverse) {
 // Owner-thread causal row image for track.delete's paired track.create inverse.
 // The journal owns the transaction. Audio and shared plug-in blobs stay pooled.
 Payload captureTrack(SQLite::Database&,std::int64_t);
+Payload captureTrackForAudioConversion(SQLite::Database&,std::int64_t);
 Payload captureTrackForCopy(SQLite::Database &, std::int64_t);
 // Keep live switches alongside the clipboard image, including racks in child chains.
 RackAutoSelect::Switches captureTrackSwitches(const Payload &capture, const RackAutoSelect &live);

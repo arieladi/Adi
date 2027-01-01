@@ -431,12 +431,29 @@ UndoCompactionResult compactStoredUndo(Store &store, const UndoRetentionPolicy &
         return result;
     }
     // The checkpoints keep their sequence numbers, but their incoming edges
-    // are removed. Follow Redo's highest-child rule through retained ops only.
+    // are removed. Follow the pending line only through retained ops.
     std::map<std::optional<std::int64_t>, std::int64_t> redoChildren;
+    std::map<std::int64_t, std::optional<std::int64_t>> retainedParents;
     for (const auto &row : rows)
-        if (!removed.contains(row.seq))
+        if (!removed.contains(row.seq)) {
             redoChildren[row.parent] = row.seq;
+            retainedParents[row.seq] = row.parent;
+        }
     auto liveTip = OpJournal(store).headSeq();
+    if (const auto preferred = activeRedoTip(db); preferred && retainedParents.contains(*preferred)) {
+        auto cur = std::optional<std::int64_t>(*preferred);
+        for (std::size_t hops = 0; cur && hops <= retainedParents.size(); ++hops) {
+            if (cur == liveTip) {
+                liveTip = *preferred;
+                break;
+            }
+            const auto it = retainedParents.find(*cur);
+            if (it == retainedParents.end()) break;
+            cur = it->second;
+        }
+        if (!liveTip && !cur && !hasStoredRoots(db))
+            liveTip = *preferred;
+    }
     for (std::size_t hops = 0;; ++hops) {
         const auto child = redoChildren.find(liveTip);
         if (child == redoChildren.end()) break;
@@ -607,6 +624,15 @@ UndoCompactionResult compactStoredUndo(Store &store, const UndoRetentionPolicy &
             unused);
     db.exec("DELETE FROM agent_requests WHERE NOT EXISTS(SELECT 1 FROM ops WHERE "
             "ops.txn_id=agent_requests.txn_id)");
+    {
+        const auto currentHead = OpJournal(store).headSeq();
+        const auto preferred = activeRedoTip(db);
+        if (preferred && preferred != currentHead && !isAncestorOf(db, currentHead, preferred)) {
+            // The named tip lost its connecting steps. Keep its recorded
+            // state on the saved branch instead of choosing it for Redo.
+            (void)keepRedoState(store, *preferred, "before compaction", 0);
+        }
+    }
     pruneCheckpointContent(db, [] {});
     // SC-170: the plug-in states only the pruned steps held go with them (SPEC 7.2 allows it during
     // compaction). One still named by the song or by a retained op stays. A stored state and the older
