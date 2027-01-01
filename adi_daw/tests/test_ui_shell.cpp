@@ -22064,6 +22064,17 @@ void clipView(AppCommands &commands, const std::filesystem::path &dir, bool writ
         deviceGrip.mouseUp(dragAt(deviceGrip, gripAt, stationaryGrip));
         check(root.state().deviceHeight == devices + 10 && ViewStateStore(*store).load("clip-view").deviceHeight == devices + 10,
               "SC-643: a stationary Device View release saves the current height");
+        // Both detail panels in the content area of a 1200 by 720 window, below its title and menus.
+        const auto normalSize = root.getLocalBounds();
+        root.resizeDevices(devices + 40);
+        root.setSize(1200, 670);
+        check(root.clipView.isVisible() && root.devices.isVisible() &&
+                  root.arrangement.canvas.getHeight() >= ArrangementGeometry::kMinTrackHeight &&
+                  root.arrangement.getHeight() >= root.arrangement.canvas.getBottom() + ArrangementView::kTimeRulerHeight,
+              "SC-643: stacked detail views leave a track and the entire lower ruler visible");
+        root.setSize(normalSize.getWidth(), normalSize.getHeight());
+        check(root.deviceArea().getHeight() == devices + 40 && root.clipArea().getHeight() == before + 60,
+              "restoring the window restores both preferred detail heights");
         root.resizeDevices(devices);
     }
     // The director's Mac test of 4 December: it could not be dragged far enough to close the view.
