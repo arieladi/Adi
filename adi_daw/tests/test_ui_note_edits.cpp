@@ -1485,6 +1485,17 @@ void midiClips() {
     check(over.ops.empty() && over.refusal.find("Bass") != std::string::npos,
           "over an existing clip nothing is made on any track, and the track is named");
     check(insertMidiClips(snapshot, {3}, 8 * beat, 9 * beat).refusal.empty(), "right after a clip is free");
+    keys->frozen = true;
+    bass->frozenByGroup = 10;
+    const auto frozenOne = insertMidiClips(snapshot, {1}, 0, beat);
+    const auto frozenGroup = insertMidiClips(snapshot, {3}, 8 * beat, 9 * beat);
+    keys->frozen = false;
+    const auto frozenMixed = insertMidiClips(snapshot, {1, 3}, 8 * beat, 9 * beat);
+    bass->frozenByGroup = 0;
+    check(frozenOne.ops.empty() && frozenOne.refusal.find("Unfreeze the track") != std::string::npos &&
+              frozenGroup.ops.empty() && frozenGroup.refusal.find("Unfreeze the group") != std::string::npos &&
+              frozenMixed.ops.empty() && frozenMixed.refusal.find("Unfreeze the group") != std::string::npos,
+          "insertMidiClips refuses frozen MIDI tracks and frozen-group members without partial ops");
 }
 void loopPlayhead() {
     engine::ClipDetails clip;

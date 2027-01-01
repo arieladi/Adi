@@ -1693,6 +1693,26 @@ void audioDropAsOneStep() {
               !ui::audioDropRefusal(snap, 4).empty() && !ui::audioDropRefusal(snap, 99).empty(),
           "an audio track, an empty MIDI track (SC-567) or the drop area takes the file; a return, Main or no "
           "track refuses it");
+    {
+        engine::Snapshot frozenSnap;
+        auto frozenAudio = std::make_shared<engine::TrackNode>();
+        frozenAudio->id = 11;
+        frozenAudio->kind = "audio";
+        frozenAudio->frozen = true;
+        auto groupChildAudio = std::make_shared<engine::TrackNode>();
+        groupChildAudio->id = 12;
+        groupChildAudio->kind = "audio";
+        groupChildAudio->frozenByGroup = 10;
+        auto frozenMidi = std::make_shared<engine::TrackNode>();
+        frozenMidi->id = 13;
+        frozenMidi->kind = "midi";
+        frozenMidi->frozen = true;
+        frozenSnap.tracks = {frozenAudio, groupChildAudio, frozenMidi};
+        check(ui::audioDropRefusal(frozenSnap, 11).find("Unfreeze the track") != std::string::npos &&
+                  ui::audioDropRefusal(frozenSnap, 12).find("Unfreeze the group") != std::string::npos &&
+                  ui::audioDropRefusal(frozenSnap, 13).find("Unfreeze the track") != std::string::npos,
+              "audioDropRefusal refuses frozen audio tracks, frozen-group members and empty frozen MIDI tracks");
+    }
     // Half a second at 44.1 kHz: a beat at the default 120 BPM.
     const auto wav = temp.path() / "snare.wav";
     {
@@ -2954,6 +2974,15 @@ void midiTrackMixer() {
               !ui::convertsToTake(ret, false) && !ui::convertsToTake(main, false),
           "SC-567: a clip in any lane or a device keeps the kind; content of its own family, a group, a "
           "return or Main changes nothing");
+    {
+        auto frozenAudio = audioTrack, frozenMidi = midiTrack, groupedMidi = midiTrack;
+        frozenAudio.frozen = true;
+        frozenMidi.frozen = true;
+        groupedMidi.frozenByGroup = 10;
+        check(!ui::convertsToTake(frozenAudio, true) && !ui::convertsToTake(frozenMidi, false) &&
+                  !ui::convertsToTake(groupedMidi, false),
+              "convertsToTake refuses frozen tracks and members of a frozen group");
+    }
     auto routedAudio = audioTrack, routedMidi = midiTrack;
     routedAudio.audioInput = rows::TrackAudioInput{1, engine::Tap::PostMixer};
     routedAudio.inputRef = "ext:mono:2";

@@ -2169,6 +2169,77 @@ void groupTracks(AppCommands &commands, const std::filesystem::path &dir) {
         audit = false;
         check(allocations == 0 && order() == tree, "the same tree's order is built again without allocating");
     }
+    {
+        // Folding a group prunes hidden tracks from picked/toTrack and hidden clips from pickedClips.
+        const auto savedSel = lanes.selection;
+        lanes.selection.track = 14;
+        lanes.selection.toTrack = 0;
+        lanes.selection.picked = {11};
+        lanes.selection.clearMaterial();
+        root.arrangement.toggleFold(10);
+        check(lanes.selection.picked.empty() && lanes.selectedTracks(root.reader()) == std::vector<std::int64_t>{14},
+              "folding Drums drops its hidden child from picked tracks while keeping visible Bass selected");
+        root.arrangement.toggleFold(10);
+        lanes.selection.track = 14;
+        lanes.selection.toTrack = 11;
+        lanes.selection.picked.clear();
+        root.arrangement.toggleFold(10);
+        check(lanes.selection.toTrack == 13 &&
+                  lanes.selectedTracks(root.reader()) == std::vector<std::int64_t>{13, 14},
+              "folding Drums trims a track range ending inside it to the shown tracks");
+        root.arrangement.toggleFold(10);
+        lanes.selection.track = 11;
+        lanes.selection.toTrack = 14;
+        lanes.selection.picked.clear();
+        root.arrangement.toggleFold(10);
+        check(lanes.selection.track == 13 && lanes.selection.toTrack == 14 &&
+                  lanes.selectedTracks(root.reader()) == std::vector<std::int64_t>{13, 14},
+              "folding Drums trims a track range anchored inside it without pulling Drums into the range");
+        root.arrangement.toggleFold(10);
+        const auto *track11 = root.reader().findTrack(11);
+        const auto *track14 = root.reader().findTrack(14);
+        if (track11 && !track11->clips.empty() && track14 && !track14->clips.empty()) {
+            const auto clip11 = track11->clips.front()->id;
+            const auto clip14 = track14->clips.front()->id;
+            lanes.selection.track = 14;
+            lanes.selection.toTrack = 0;
+            lanes.selection.picked.clear();
+            lanes.selection.clip = clip14;
+            lanes.selection.pickedClips = {clip11};
+            root.arrangement.toggleFold(10);
+            check(lanes.selection.clip == clip14 && lanes.selection.pickedClips.empty() &&
+                      lanes.selectedClips() == std::vector<std::int64_t>{clip14},
+                  "folding Drums drops its hidden clip from pickedClips while keeping the visible clip selected");
+            check(root.arrangement.canvas.editMaterialSelection(true), "deactivate only the visible clip");
+            root.frame();
+            const auto *after11 = root.reader().findTrack(11);
+            const auto *after14 = root.reader().findTrack(14);
+            check(after11 && !after11->clips.empty() && !after11->clips.front()->muted &&
+                      after14 && !after14->clips.empty() && after14->clips.front()->muted,
+                  "deactivating after folding Drums leaves the hidden clip inside Drums untouched");
+            check(root.command(AppCommands::Undo), "undo clip deactivation");
+            root.frame();
+            root.arrangement.toggleFold(10);
+            lanes.selection.track = 11;
+            lanes.selection.toTrack = 0;
+            lanes.selection.picked.clear();
+            lanes.selection.clip = clip11;
+            lanes.selection.pickedClips = {clip14};
+            root.arrangement.toggleFold(10);
+            check(lanes.selection.clip == clip14 && lanes.selection.pickedClips.empty() &&
+                      lanes.selectedClips() == std::vector<std::int64_t>{clip14},
+                  "folding Drums when its child holds the primary clip promotes the visible picked clip");
+            root.arrangement.toggleFold(10);
+        }
+        lanes.selection.picked = {11};
+        root.arrangement.selectLoop();
+        check(lanes.selection.picked.empty(), "selectLoop clears stale picked tracks");
+        if (root.state().foldedGroups.contains(10))
+            root.arrangement.toggleFold(10);
+        lanes.selection = savedSel;
+        root.arrangement.changed();
+        root.frame();
+    }
     // The names: a band in each group's colour, the switch, then the track's own colour.
     {
         auto &headers = root.arrangement.headers;
@@ -2644,6 +2715,59 @@ void groupTracks(AppCommands &commands, const std::filesystem::path &dir) {
         headers.mouseUp(pressAt(headers, at(15, 16)));
         check(kept && lanes.selection.track == 15 && lanes.selection.toTrack == 0,
               "a plain click on Synths among them keeps them while pressed, then selects Synths alone");
+        {
+            const auto clickHeader = [&](std::int64_t id, int mods) {
+                const auto p = at(id, 16);
+                headers.mouseDown(pressAt(headers, p, mods | juce::ModifierKeys::leftButtonModifier));
+                headers.mouseUp(pressAt(headers, p, mods));
+            };
+            clickHeader(10, 0);
+            clickHeader(14, juce::ModifierKeys::shiftModifier);
+            check(lanes.selectedTracks(root.reader()) == std::vector<std::int64_t>{10, 11, 12, 13, 14},
+                  "Shift+click selects the contiguous range from Drums to Bass");
+            clickHeader(12, juce::ModifierKeys::commandModifier);
+            check(lanes.selectedTracks(root.reader()) == std::vector<std::int64_t>{10, 11, 13, 14},
+                  "Ctrl/Cmd+click removes a track from a Shift-selected range");
+            clickHeader(10, juce::ModifierKeys::commandModifier);
+            check(lanes.selection.track == 11 &&
+                      lanes.selectedTracks(root.reader()) == std::vector<std::int64_t>{11, 13, 14},
+                  "Ctrl/Cmd+click removes the anchor track while other tracks stay selected");
+            clickHeader(14, 0);
+            clickHeader(14, juce::ModifierKeys::commandModifier);
+            check(lanes.selectedTracks(root.reader()) == std::vector<std::int64_t>{14},
+                  "Ctrl/Cmd+click on the sole selected track keeps it selected");
+            const bool openedMixerView = !root.state().mixerView && root.command(AppCommands::ToggleMixerView);
+            root.frame();
+            const auto findStrip = [&](std::int64_t id) -> MixerStrip * {
+                for (const auto &s : root.mixerView.strips())
+                    if (s->isVisible() && s->track() == id)
+                        return s.get();
+                return nullptr;
+            };
+            const auto clickTitle = [&](std::int64_t id, int mods) {
+                if (auto *strip = findStrip(id)) {
+                    const juce::Point<float> p{12.f, 8.f};
+                    strip->mouseDown(pressAt(*strip, p, mods | juce::ModifierKeys::leftButtonModifier));
+                    strip->mouseUp(pressAt(*strip, p, mods));
+                }
+            };
+            if (findStrip(10) && findStrip(12) && findStrip(14)) {
+                clickTitle(10, 0);
+                clickTitle(14, juce::ModifierKeys::shiftModifier);
+                clickTitle(12, juce::ModifierKeys::commandModifier);
+                check(lanes.selectedTracks(root.reader()) == std::vector<std::int64_t>{10, 11, 13, 14},
+                      "Mixer View Ctrl/Cmd+click removes a track from a Shift-selected range");
+                clickTitle(10, juce::ModifierKeys::commandModifier);
+                check(lanes.selection.track == 11 &&
+                          lanes.selectedTracks(root.reader()) == std::vector<std::int64_t>{11, 13, 14},
+                      "Mixer View Ctrl/Cmd+click removes the anchor track while others stay selected");
+            }
+            if (openedMixerView) {
+                root.command(AppCommands::ToggleMixerView);
+                root.frame();
+            }
+            clickHeader(15, 0);
+        }
         // A group never goes inside itself; the refusal says why.
         drag(13, at(16, 30));
         check(order() == tree && root.error() == "A group can't go inside itself.",
@@ -2689,6 +2813,43 @@ void groupTracks(AppCommands &commands, const std::filesystem::path &dir) {
         headers.mouseUp(dragAt(headers, allEdge, allTo));
         check(lanes.height == 60 && lanes.heights.empty(),
               "SC-436: releasing Alt at a stationary split keeps the all-track height without an individual override");
+        // Escape during a track-height drag (header or mixer split line) cancels and restores heights.
+        lanes.height = savedDefault;
+        lanes.heights = savedHeights;
+        lanes.resizeTrack(11, 52);
+        lanes.resizeTrack(12, 60);
+        root.frame();
+        const int beforeEscDefault = lanes.height;
+        const auto beforeEscHeights = lanes.heights;
+        const auto escEdge = at(12, 58);
+        const auto escTo = escEdge.translated(0.f, 22.f);
+        headers.mouseDown(pressAt(headers, escEdge));
+        headers.mouseDrag(dragAt(headers, escEdge, escTo, juce::ModifierKeys::altModifier));
+        check(lanes.heights.empty() && lanes.height != beforeEscDefault,
+              "Alt-dragging a split line previews the all-track height");
+        check(headers.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) &&
+                  lanes.height == beforeEscDefault && lanes.heights == beforeEscHeights &&
+                  lanes.heightFor(11) == 52 && lanes.heightFor(12) == 60,
+              "Escape during a track-height drag restores default and per-track heights");
+        headers.mouseDrag(dragAt(headers, escEdge, escTo.translated(0.f, 10.f), juce::ModifierKeys::altModifier));
+        headers.mouseUp(dragAt(headers, escEdge, escTo.translated(0.f, 10.f)));
+        check(lanes.height == beforeEscDefault && lanes.heights == beforeEscHeights,
+              "further drag movement and release after Escape leave track heights unchanged");
+        for (const auto &strip : root.mixer.strips()) {
+            if (strip->isVisible() && strip->track() == 12) {
+                const juce::Point<float> splitAt{8.f, static_cast<float>(strip->getHeight() - 1)};
+                const auto movedSplit = splitAt.translated(0.f, 20.f);
+                strip->mouseDown(pressAt(*strip, splitAt));
+                strip->mouseDrag(dragAt(*strip, splitAt, movedSplit));
+                check(lanes.heightFor(12) != 60, "dragging a mixer strip split line previews a new track height");
+                check(strip->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) &&
+                          lanes.height == beforeEscDefault && lanes.heights == beforeEscHeights &&
+                          lanes.heightFor(12) == 60,
+                      "Escape during a mixer strip split-line height drag restores track heights");
+                strip->mouseUp(dragAt(*strip, splitAt, movedSplit));
+                break;
+            }
+        }
         lanes.height = savedDefault;
         lanes.heights = savedHeights;
         lanes.resizeTrack(12, 40);
@@ -3022,6 +3183,26 @@ void groupTracks(AppCommands &commands, const std::filesystem::path &dir) {
     scrub.editor.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
     root.frame();
     check(!scrub.editor.isVisible() && meterOf(bar3) == "5/4", "Esc: the field closes, nothing changed");
+    // Losing focus, clicking another strip, or scrolling closes the inline meter editor cleanly.
+    check(root.command(AppCommands::RenameTrack) && scrub.editor.isVisible(), "reopen meter editor for focus loss");
+    scrub.editor.setText("2/2", false);
+    if (scrub.editor.onFocusLost) scrub.editor.onFocusLost();
+    root.frame();
+    check(!scrub.editor.isVisible() && scrub.meterEditing() == -1 && meterOf(bar3) == "5/4",
+          "focus loss closes the meter editor without committing");
+    check(root.command(AppCommands::RenameTrack) && scrub.editor.isVisible(), "reopen meter editor for ruler click");
+    root.arrangement.ruler.mouseDown(pressAt(root.arrangement.ruler, {2.f, 4.f}));
+    root.arrangement.ruler.mouseUp(pressAt(root.arrangement.ruler, {2.f, 4.f}));
+    root.frame();
+    check(!scrub.editor.isVisible() && scrub.meterEditing() == -1,
+          "clicking the ruler dismisses the open meter editor");
+    check(root.command(AppCommands::RenameTrack) && scrub.editor.isVisible(), "reopen meter editor for scrub click");
+    const juce::Point<float> onBar3{static_cast<float>(lanes.x(bar3)) + 6.f, ScrubArea::kBraceHeight + 4.f};
+    scrub.mouseDown(pressAt(scrub, onBar3));
+    scrub.mouseUp(pressAt(scrub, onBar3));
+    root.frame();
+    check(!scrub.editor.isVisible() && scrub.meterEditing() == -1 && root.arrangement.selectedMeter == bar3,
+          "clicking the scrub area dismisses the open meter editor");
     const auto markers = root.reader().meters().size();
     check(root.arrangement.canvas.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)), "Delete");
     root.frame();
@@ -3350,6 +3531,26 @@ void groupTracks(AppCommands &commands, const std::filesystem::path &dir) {
         root.frame();
         check(root.reader().tempo()->events.size() == 1 && rulerPixel() == empty,
               "the original map and plain ruler return after the two undos");
+        // Losing focus, clicking the ruler/scrub strip, or wheel zooming dismisses the inline tempo editor.
+        openTempo("Insert Tempo Change", 20.f);
+        ruler.tempoEditor.setText("135", false);
+        if (ruler.tempoEditor.onFocusLost) ruler.tempoEditor.onFocusLost();
+        root.frame();
+        check(!ruler.tempoEditor.isVisible() && root.reader().tempo()->events.size() == 1,
+              "focus loss closes the tempo editor without adding an event");
+        openTempo("Insert Tempo Change", 20.f);
+        scrub.mouseDown(pressAt(scrub, {2.f, 4.f}));
+        scrub.mouseUp(pressAt(scrub, {2.f, 4.f}));
+        root.frame();
+        check(!ruler.tempoEditor.isVisible() && root.reader().tempo()->events.size() == 1,
+              "clicking the scrub strip dismisses the open tempo editor");
+        openTempo("Insert Tempo Change", 20.f);
+        juce::MouseWheelDetails wheel{};
+        wheel.deltaY = 0.25f;
+        root.arrangement.mouseWheelMove(pressAt(root.arrangement, {20.f, 40.f}), wheel);
+        root.frame();
+        check(!ruler.tempoEditor.isVisible() && root.reader().tempo()->events.size() == 1,
+              "wheel scrolling the Arrangement dismisses the open tempo editor");
     }
     // Tap Tempo (manual 9.1.2): from the second tap the tempo follows; a run is one step.
     check(root.tapTempo(1000), "a first tap");
@@ -13534,7 +13735,7 @@ void toolEditKeys(AdiRootComponent &root, UiPeerRoot &peer, ProjectDocument &doc
         sel.track = midi ? 2 : 4;
         sel.marked = true;
         sel.end = textproj::kPPQ;
-        if (id == C::Split || id == C::RenameTrack || id == C::DeleteFades) {
+        if (id == C::Split || id == C::RenameTrack || id == C::DeleteFades || id == C::Quantize) {
             sel.clip = midi ? 155 : clip;
             sel.insert = textproj::kPPQ;
         }
@@ -13646,6 +13847,60 @@ void toolEditKeys(AdiRootComponent &root, UiPeerRoot &peer, ProjectDocument &doc
         checkKey(peer, tools->accept, "MIDI Tools", C::Split, true);
     root.clipView.showEnvelopes(true);
     checkKey(peer, root.clipView.envelopes, "MIDI envelopes", C::Split);
+
+    // Typing in a TextEditor (main window or detached Mix View) must not leak song-mutating shortcuts.
+    {
+        check(root.submitEdit("note.insert", {{"clip", 155}, {"note", 1}, {"start", 50}, {"dur", textproj::kPPQ / 2}, {"key", 60}},
+                              "Add Off-Grid Note"),
+              "add an off-grid note so Quantize mutates the song if leaked");
+        juce::TextEditor field;
+        root.addAndMakeVisible(field);
+        field.setBounds(10, 10, 160, 24);
+        for (const int id : {C::Duplicate, C::Split, C::InsertSilence, C::InsertAudioTrack, C::DeleteTime, C::Quantize})
+            checkKey(peer, field, "main TextEditor", id);
+        field.grabKeyboardFocus();
+        juce::ApplicationCommandInfo delInfo(C::DeleteTrack), dupInfo(C::Duplicate);
+        commands.getCommandInfo(C::DeleteTrack, delInfo);
+        commands.getCommandInfo(C::Duplicate, dupInfo);
+        check((delInfo.flags & juce::ApplicationCommandInfo::isDisabled) != 0 &&
+                  (dupInfo.flags & juce::ApplicationCommandInfo::isDisabled) != 0 &&
+                  !root.command(C::DeleteTrack) && !root.command(C::Duplicate),
+              "Edit > Delete and Duplicate stay disabled while an editable TextEditor has focus");
+        root.removeChildComponent(&field);
+
+        FloatingHost mixHost(root, commands, document.views(), document.view(), [](std::int64_t) { return true; }, false);
+        root.pluginHost = &mixHost;
+        check(detachMixView(mixHost, root, true) &&
+                  root.chooseMixViewTab(static_cast<int>(MixViewPanel::Tab::Stack)),
+              "detach Mix View onto Stack for TextEditor shortcut isolation");
+        if (auto *mixWin = mixHost.window("Mix View")) {
+            UiPeerRoot mixPeer;
+            mixPeer.setSize(900, 600);
+            mixWin->setBounds(mixPeer.getLocalBounds());
+            mixPeer.addAndMakeVisible(mixWin);
+            mixPeer.setVisible(true);
+            mixPeer.addToDesktop(0);
+            mixHost.frame("Mix View");
+            for (const int id : {C::InsertAudioTrack, C::DeleteTime, C::Quantize})
+                checkKey(mixPeer, root.mixViewPanel.stack.search, "detached Mix View search", id);
+            mixPeer.removeChildComponent(mixWin);
+            mixPeer.removeFromDesktop();
+        }
+        check(root.setMixView(false, true) && !mixHost.shown("Mix View") && !root.state().mixView,
+              "closing detached Mix View via setMixView requests closing the floating window at once");
+        mixHost.collect();
+        check(mixHost.content("Mix View") == nullptr && root.mixViewPanel.getParentComponent() == &root &&
+                  !root.mixViewPanel.isVisible(),
+              "collect destroys the detached Mix View window and re-docks the panel hidden");
+        check(toggleMixViewWindow(mixHost, root) && mixHost.shown("Mix View") && root.state().mixView,
+              "toggling detached Mix View after Esc reopens it on the first press");
+        check(root.setMixView(false, true) && !mixHost.shown("Mix View") && toggleMixViewWindow(mixHost, root) &&
+                  mixHost.shown("Mix View"),
+              "toggling Mix View before collect finalizes the closing window and reopens cleanly");
+        mixHost.close("Mix View");
+        root.setMixView(false, false);
+        root.pluginHost = nullptr;
+    }
 }
 
 // SC-682. Delete in the Clip View's Sample Editor, or in an audio clip's envelopes, with nothing
@@ -16400,6 +16655,23 @@ void midiFileDrop(AppCommands &commands, const std::filesystem::path &dir) {
           "SC-671: named parts replace their spans on successive existing MIDI tracks, skipping the conductor");
     check(root.command(AppCommands::Undo) && engine::readClipDetails(document->store(), replaced).clip,
           "one Undo restores the second destination's clip");
+    document->store().db().exec("UPDATE tracks SET frozen=1 WHERE id=3");
+    document->view().refresh(document->store());
+    root.frame();
+    check(!root.dropMidiFiles({{media::pathUtf8(multiPath), "parts"}}, 3, from, false) &&
+              root.error().find("TM-FC-04") == std::string::npos,
+          "dropping MIDI onto a frozen track refuses with a plain message");
+    const auto beforeFrozenMulti = root.reader().tracks().size();
+    check(root.dropMidiFiles({{media::pathUtf8(multiPath), "parts"}}, 2, from, false),
+          "multitrack MIDI drop onto an unfrozen track skips a frozen MIDI track below it");
+    root.frame();
+    check(root.reader().tracks().size() == beforeFrozenMulti && landed(2, "Keys") && !landed(3, "Bass") &&
+              onNew.clip && landed(onNew.clip->trackId, "Bass") &&
+              engine::readClipDetails(document->store(), replaced).clip && root.command(AppCommands::Undo),
+          "skipped frozen track stays untouched while the second MIDI part lands on the next unfrozen MIDI track");
+    document->store().db().exec("UPDATE tracks SET frozen=0 WHERE id=3");
+    document->view().refresh(document->store());
+    root.frame();
     // SC-567 (ADR-0283 d2, measured in Live 12): dropped on an empty audio track, the file turns it
     // into a MIDI track holding the clip, and one Undo takes both back; an audio track holding a clip
     // refuses it and stays as it was.
@@ -23534,6 +23806,39 @@ void arrangementScrubEdgeScroll(AppCommands &commands, const std::filesystem::pa
     const auto released = loopOf(root.reader().transport());
     check(released.start == releasedStart && released.length() == 2 * beat,
           "SC-225: a loop dragged back from the scrolling edge lands at release with its length intact");
+    // Unsnapped brace edge drags (Snap off or bypass modifier) must not clamp to the grid step.
+    geometry.left = 0;
+    geometry.scale = 100;
+    geometry.grid.fixed = true;
+    geometry.grid.fixedQuarters = 4.;
+    geometry.grid.snap = false;
+    check(root.setLoopRange({0, 4 * beat}), "set a one-bar loop on a one-bar grid");
+    root.frame();
+    const auto dragEdge = [&](float fromX, float toX, juce::ModifierKeys mods = {}) {
+        const juce::Point<float> p0(fromX, 3.f), p1(toX, 3.f);
+        scrub.mouseDown(pressAt(scrub, p0, mods));
+        scrub.mouseDrag(dragAt(scrub, p0, p1, mods));
+        scrub.mouseUp(dragAt(scrub, p0, p1, mods));
+        root.frame();
+    };
+    dragEdge(0.f, 200.f);
+    check(loopOf(root.reader().transport()) == LoopRange{2 * beat, 4 * beat},
+          "dragging loop start right inside a one-bar grid works when Snap is off");
+    dragEdge(400.f, 300.f);
+    check(loopOf(root.reader().transport()) == LoopRange{2 * beat, 3 * beat},
+          "dragging loop end left shorter than one grid step works when Snap is off");
+    dragEdge(200.f, 250.f);
+    check(loopOf(root.reader().transport()) == LoopRange{2 * beat + beat / 2, 3 * beat},
+          "dragging loop start on a sub-grid loop moves forward instead of jumping back to bar 1");
+    geometry.grid.snap = true;
+#if JUCE_MAC
+    const juce::ModifierKeys bypass(juce::ModifierKeys::commandModifier);
+#else
+    const juce::ModifierKeys bypass(juce::ModifierKeys::altModifier);
+#endif
+    dragEdge(300.f, 275.f, bypass);
+    check(loopOf(root.reader().transport()) == LoopRange{2 * beat + beat / 2, 2 * beat + beat * 3 / 4},
+          "holding the snap-bypass modifier allows sub-grid loop end drags when Snap is on");
 }
 void clipViewNoteGrid(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
@@ -28016,6 +28321,21 @@ void cropArrangementAudio(AppCommands &commands, const std::filesystem::path &di
         commands.getCommandInfo(AppCommands::CropClip, frozenInfo);
         check((frozenInfo.flags & juce::ApplicationCommandInfo::isDisabled) != 0,
               "SC-185: Crop Clip(s) disables when any selected clip sits on a frozen track");
+        bdb.exec("UPDATE tracks SET frozen=1 WHERE id=2");
+        bview.refresh(*batchStore);
+        broot.arrangement.selectClip(2, 21);
+        broot.frame();
+        juce::ApplicationCommandInfo frozenMidiCrop(AppCommands::CropClip);
+        commands.getCommandInfo(AppCommands::CropClip, frozenMidiCrop);
+        juce::ApplicationCommandInfo frozenMidiQuantize(AppCommands::Quantize);
+        commands.getCommandInfo(AppCommands::Quantize, frozenMidiQuantize);
+        check((frozenMidiCrop.flags & juce::ApplicationCommandInfo::isDisabled) != 0 &&
+                  !broot.canQuantizeArrangement() &&
+                  (frozenMidiQuantize.flags & juce::ApplicationCommandInfo::isDisabled) != 0,
+              "frozen MIDI track disables Arrangement Crop Clip and Quantize");
+        bdb.exec("UPDATE tracks SET frozen=0 WHERE id=2");
+        bview.refresh(*batchStore);
+        broot.frame();
         // 1e. Time selection spanning audio track 1 and MIDI track 2 crops both in one Undo step.
         auto &bsel = broot.arrangement.geometry.selection;
         bsel.clip = 0;
@@ -32131,6 +32451,43 @@ void arrangementTakeLanes(AppCommands &commands, const std::filesystem::path &di
     const auto *restored = root.reader().findTrack(1);
     check(restored && restored->takeLanes.size() == 3 && restored->takeClips.size() == 2,
           "SC-253: one Undo restores the deleted lane and its take");
+    // While a take-lane selection is active, Delete, 0, and Edit > Delete must not erase or mute hidden Main clips.
+    check(restored && restored->clips.size() == 1 && restored->clips.front()->id == 11 &&
+              !restored->clips.front()->muted, "Main clip is intact before testing take selection");
+    arrangement.takeHeaderTarget.reset();
+    geo.selection = {};
+    geo.selection.track = 1;
+    geo.selection.clip = 11;
+    geo.selection.start = 0;
+    geo.selection.end = bar;
+    arrangement.takeSelection = ArrangementView::TakeSelection{1, 31, 0, bar};
+    commands.activate(root);
+    juce::ApplicationCommandInfo takeDelInfo(AppCommands::DeleteTrack);
+    commands.getCommandInfo(AppCommands::DeleteTrack, takeDelInfo);
+    check((takeDelInfo.flags & juce::ApplicationCommandInfo::isDisabled) != 0,
+          "Edit > Delete stays disabled with a take selection");
+    const auto beforeTakeKeys = OpJournal(*store).headSeq();
+    const auto checkTakeKey = [&](bool consumed, const char *message) {
+        const bool changed = OpJournal(*store).headSeq() != beforeTakeKeys;
+        check(consumed && !changed, message);
+        if (changed) {
+            check(root.command(AppCommands::Undo), "restore Main after a leaked take command");
+            root.frame();
+            arrangement.takeSelection = ArrangementView::TakeSelection{1, 31, 0, bar};
+        }
+    };
+    checkTakeKey(!root.command(AppCommands::DeleteTrack), "a take selection blocks Main-lane deletion via the menu");
+    checkTakeKey(arrangement.canvas.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)),
+                 "a take selection consumes Delete without changing Main");
+    checkTakeKey(arrangement.canvas.keyPressed(juce::KeyPress('0')),
+                 "a take selection consumes 0 without changing Main");
+    root.frame();
+    const auto *afterTakeKeys = root.reader().findTrack(1);
+    check(afterTakeKeys && afterTakeKeys->clips.size() == 1 && afterTakeKeys->clips.front()->id == 11 &&
+              !afterTakeKeys->clips.front()->muted,
+          "Main-lane clip 11 survives unmuted when Delete or 0 is pressed during a take selection");
+    arrangement.releaseTakeSelection();
+    commands.detach(root);
 
     // Folding a track, folding its group, or switching Project View hides its take lanes:
     // audition turns off and take selection/header focus clear without losing shownTakeLanes.
@@ -35249,6 +35606,50 @@ void locators(AppCommands &commands, const std::filesystem::path &dir) {
           "Enter renames it, one step");
     check(root.command(AppCommands::EditInfoText) && scrub.editor.isVisible() && scrub.editor.getText().isEmpty(),
           "Edit Info Text opens its info text");
+    scrub.editor.onCancel();
+    // With a locator selected, focusing a device in Device View still routes Rename and Edit Info Text to that device.
+    {
+        auto pub = std::make_shared<ParameterPublication>();
+        DevicePanelData dev;
+        dev.id = 88;
+        dev.track = 2;
+        dev.instance = 1;
+        dev.available = true;
+        dev.name = "Filter";
+        pub->push_back(dev);
+        const auto prevPub = std::exchange(root.devices.publication, [pub] { return pub; });
+        root.showDeviceView();
+        root.arrangement.geometry.selection.track = 2;
+        root.frame();
+        if (!root.devices.panels.empty()) {
+            UiPeerRoot devPeer;
+            devPeer.setSize(1440, 900);
+            root.setBounds(devPeer.getLocalBounds());
+            devPeer.addAndMakeVisible(root);
+            devPeer.setVisible(true);
+            devPeer.addToDesktop(0);
+            auto &panel = *root.devices.panels.front();
+            panel.grabKeyboardFocus();
+            commands.activate(root);
+            juce::ApplicationCommandInfo renInfo(AppCommands::RenameTrack);
+            commands.getCommandInfo(AppCommands::RenameTrack, renInfo);
+            check(renInfo.shortName == "Rename" && root.command(AppCommands::RenameTrack) &&
+                      panel.rename.isVisible() && !scrub.editor.isVisible(),
+                  "focused Device View panel takes Rename ahead of a selected locator");
+            panel.rename.onCancel();
+            panel.grabKeyboardFocus();
+            const bool editedDeviceInfo = root.command(AppCommands::EditInfoText);
+            check(editedDeviceInfo == root.hasObjectInfo() && !scrub.editor.isVisible(),
+                  "focused Device View panel takes Edit Info Text ahead of a selected locator");
+            root.commitInfoText();
+            devPeer.removeChildComponent(&root);
+            devPeer.removeFromDesktop();
+        }
+        root.devices.publication = prevPub;
+        root.frame();
+    }
+    check(root.command(AppCommands::EditInfoText) && scrub.editor.isVisible() && scrub.editor.getText().isEmpty(),
+          "Edit Info Text returns to the selected locator once Device View yields focus");
     scrub.editor.setText("Big drums in", false);
     scrub.editor.onCommit();
     root.frame();
@@ -35475,6 +35876,44 @@ void locators(AppCommands &commands, const std::filesystem::path &dir) {
                   document->ops().nextUndo()->label == "Delete Locator", "SC-371: only the selected locator is deleted");
         mappings->clearAllKeyPresses(C::PreviousLocator);
         mappings->clearAllKeyPresses(C::NextLocator);
+    }
+    // Navigating tracks or selecting time with keyboard arrows releases locator, meter, and loop selection
+    // so Delete acts on the new selection rather than deleting the old locator or meter.
+    {
+        const auto remaining = located();
+        check(!remaining.empty(), "at least one locator remains for keyboard release check");
+        if (!remaining.empty()) {
+            const auto survivor = remaining.front().id;
+            arrangement.selectedLocator = survivor;
+            sel.track = 2;
+            sel.insert = sel.start = sel.end = 0;
+            sel.marked = true;
+            check(arrangement.canvas.keyPressed(juce::KeyPress(juce::KeyPress::downKey)) &&
+                      arrangement.selectedLocator == 0,
+                  "Down arrow releases a selected locator when changing tracks");
+            arrangement.selectedLocator = survivor;
+            sel.track = 2;
+            sel.insert = sel.start = sel.end = 0;
+            sel.marked = true;
+            check(arrangement.canvas.keyPressed(
+                      juce::KeyPress(juce::KeyPress::rightKey, juce::ModifierKeys::shiftModifier, 0)) &&
+                      arrangement.selectedLocator == 0 && sel.start != sel.end,
+                  "Shift+Right releases a selected locator when extending a time selection");
+            check(arrangement.canvas.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)),
+                  "Delete acts on the selected material rather than the released locator");
+            root.frame();
+            check(posOf(survivor) >= 0, "the locator survives Delete after Shift+Right released it");
+        }
+        pressBrace();
+        check(arrangement.loopSelected, "loop brace is selected before Shift+Right");
+        check(arrangement.canvas.keyPressed(
+                  juce::KeyPress(juce::KeyPress::rightKey, juce::ModifierKeys::shiftModifier, 0)) &&
+                  !arrangement.loopSelected,
+              "Shift+Right releases loopSelected");
+        arrangement.selectedMeter = 0;
+        check(arrangement.canvas.keyPressed(juce::KeyPress(juce::KeyPress::downKey)) &&
+                  arrangement.selectedMeter == -1,
+              "Down arrow releases selectedMeter");
     }
     root.afterEdit = nullptr;
     document->release();
@@ -36730,6 +37169,68 @@ void clipFades(AppCommands &commands, settings::AppSettings &appSettings, const 
         juce::PNGImageFormat().writeImageToStream(picture, out);
         canvas.showFades = false;
     }
+    // Deleting a chosen fade handle on a secondary multi-selected clip or a track scrolled under
+    // the pinned foot deletes only that fade instead of deleting the selected clip(s).
+    {
+        std::vector<OpRequest> bothFades;
+        for (const auto id : {first, second}) {
+            OpRequest r;
+            r.opType = "clip.setFades";
+            r.payload = {{"id", id}, {"in", {{"ticks", bar / 4}}}, {"out", {{"ticks", 0}}}};
+            bothFades.push_back(std::move(r));
+        }
+        check(document->ops().submit(std::move(bothFades)).ok && document->synchronise(),
+              "both clips start with a fade-in");
+        sel = {};
+        sel.track = 4;
+        sel.clip = first;
+        sel.pickedClips = {second};
+        sel.start = 0;
+        sel.end = 2 * bar;
+        root.frame();
+        const auto secondPeak = canvas.fadeHandlePoint({second, 4, true, false});
+        check(secondPeak.has_value(), "secondary selected clip shows its fade-in handle");
+        if (secondPeak) {
+            canvas.mouseDown(pressAt(canvas, *secondPeak, juce::ModifierKeys::leftButtonModifier));
+            canvas.mouseUp(pressAt(canvas, *secondPeak));
+            check(canvas.selectedFade() && canvas.selectedFade()->clip == second && sel.clip == first,
+                  "clicking the secondary clip's fade handle selects it while keeping the primary clip");
+            check(canvas.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)),
+                  "Delete consumes the secondary clip's chosen fade");
+            root.frame();
+            check(clips().size() == 2 && clips()[0]->id == first && clips()[1]->id == second &&
+                      clips()[1]->fadeInTicks == 0 && clips()[0]->fadeInTicks == bar / 4,
+                  "Delete removes only the secondary clip's fade without deleting either selected clip");
+            check(root.command(AppCommands::Undo), "restore the fade pair before the covered-track check");
+            root.frame();
+        }
+        sel = {};
+        sel.track = 4;
+        sel.clip = first;
+        sel.start = 0;
+        sel.end = bar;
+        root.frame();
+        const auto firstPeak = canvas.fadeHandlePoint({first, 4, true, false});
+        check(firstPeak.has_value(), "primary clip shows its fade-in handle before scrolling under the foot");
+        if (firstPeak) {
+            canvas.mouseDown(pressAt(canvas, *firstPeak, juce::ModifierKeys::leftButtonModifier));
+            canvas.mouseUp(pressAt(canvas, *firstPeak));
+            check(canvas.selectedFade() && canvas.selectedFade()->clip == first,
+                  "primary clip's fade handle is chosen");
+            lanes.resizeTrack(2, 220);
+            lanes.resizeTrack(3, 220);
+            // Keep the foot over track 4 even when the host scrolls the selection into view.
+            lanes.scrollY = 0;
+            lanes.lanesHeight = 112;
+            check(!canvas.fadeHandlePoint({first, 4, true, false}).has_value(),
+                  "track 4 is now covered by the pinned foot");
+            check(canvas.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)),
+                  "Delete still consumes the chosen fade while its track is covered by the foot");
+            root.frame();
+            check(clips().size() == 2 && clips()[0]->id == first && clips()[0]->fadeInTicks == 0,
+                  "Delete removes the covered clip's fade instead of deleting the whole audio clip");
+        }
+    }
     commands.detach(root);
     document->release();
 }
@@ -37491,8 +37992,26 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
                       root.command(AppCommands::Undo) && root.command(AppCommands::Undo) &&
                       pool().forClip(id) && pool().amount==100., "SC-240: Undo Commit, Swap and Global Amount");
                 root.frame();
+                check(root.setMixView(true, false) && !root.grooves.isVisible(),
+                      "docked Mix View hides the Groove Pool instead of leaving it focused behind Mix View");
+                check(root.command(AppCommands::ToggleGroovePool) && !root.state().mixView &&
+                          root.grooves.isVisible() && !root.state().panels.find(Panel::Browser)->collapsed,
+                      "ToggleGroovePool in docked Mix View returns to Groove Pool instead of collapsing Browser");
                 check(root.command(AppCommands::ToggleGroovePool) && !root.grooves.isVisible(),
                       "SC-240: close the pool");
+                check(root.command(AppCommands::ToggleMixView) && root.state().mixView && !root.state().mixViewDetached &&
+                          root.command(AppCommands::ToggleGroovePool) && !root.state().mixView &&
+                          !root.state().panels.find(Panel::Browser)->collapsed && root.browser.isVisible() &&
+                          root.grooves.isVisible() && root.command(AppCommands::ToggleGroovePool) &&
+                          !root.grooves.isVisible(),
+                      "View > Groove Pool from docked Mix View opens Groove Pool without collapsing Browser");
+                const bool mixerWasOpen = !root.state().panels.find(Panel::Mixer)->collapsed;
+                check(root.command(AppCommands::ToggleMixView) && root.state().mixView &&
+                          root.command(AppCommands::ToggleMixer) && !root.state().mixView &&
+                          root.mixer.isVisible(),
+                      "View > Track Controls from docked Mix View returns to Arrangement with Track Controls shown");
+                if (!mixerWasOpen)
+                    root.command(AppCommands::ToggleMixer);
             };
             groovePoolControls();
             check(panel.pickGroove(id, 0) && !pool().forClip(id), "SC-228: choose None");
@@ -38126,6 +38645,19 @@ void panelFocusMarkKeyboardOnly(AppCommands &commands, const std::filesystem::pa
           "SC-91: a click after the keyboard hides the mark");
     check(root.command(AppCommands::FocusDeviceView) && device.hasKeyboardFocus(true) && marked(root.devices),
           "SC-91: Focus Device View draws the mark above the chain");
+    check(root.command(AppCommands::ToggleMixView) && root.state().mixView && !root.state().mixViewDetached &&
+              root.command(AppCommands::FocusArrangement) && !root.state().mixView &&
+              root.arrangement.canvas.hasKeyboardFocus(false),
+          "Navigate > Arrangement exits docked Mix View and focuses the Arrangement");
+    check(root.command(AppCommands::ToggleMixView) && root.state().mixView && root.state().docked &&
+              root.command(AppCommands::FocusDeviceView) && !root.state().mixView &&
+              device.hasKeyboardFocus(true),
+          "Navigate > Device View exits docked Mix View even when Device View was already open");
+    check(root.command(AppCommands::ToggleMixView) && root.state().mixView &&
+              root.command(AppCommands::FocusMixer) && !root.state().mixView &&
+              (root.mixerView.hasKeyboardFocus(true) || root.mixer.hasKeyboardFocus(true)) &&
+              root.command(AppCommands::FocusDeviceView) && device.hasKeyboardFocus(true),
+          "Navigate > Mixer exits docked Mix View and focuses the mixer");
     clickDevice();
     check(device.hasKeyboardFocus(true) && !marked(root.devices), "SC-91: a click in the same panel hides it too");
     // The review of PR #870: Esc while a click already gave the track titles the keyboard still moves
@@ -39443,6 +39975,73 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
         check(root.command(AppCommands::Undo), "Undo the freehand line");
         root.frame();
         check(curveNow().size() == 2, "one Undo takes back the whole freehand stroke");
+
+        // Reversing a freehand volume stroke erases crossed forward points instead of creating a sawtooth zigzag.
+        {
+            const float lowY = static_cast<float>(bodyBottom) - 4.f;
+            const float highY = static_cast<float>(bodyTop) + 4.f;
+            const juce::Point<float> revStart{start.x, lowY};
+            canvas.mouseDown(pressAt(canvas, revStart, ctrl));
+            for (int step = 1; step <= 8; ++step)
+                canvas.mouseDrag(dragAt(canvas, revStart, {revStart.x + static_cast<float>(step) * 14.f, lowY}, ctrl));
+            for (int step = 7; step >= 0; --step)
+                canvas.mouseDrag(dragAt(canvas, revStart, {revStart.x + static_cast<float>(step) * 14.f + 7.f, highY}, ctrl));
+            canvas.mouseDrag(dragAt(canvas, revStart, {revStart.x, highY}, ctrl));
+            canvas.mouseUp(dragAt(canvas, revStart, {revStart.x, highY}, juce::ModifierKeys::commandModifier));
+            root.frame();
+            const auto swept = curveNow();
+            std::size_t interior = 0, dips = 0;
+            for (std::size_t i = 1; i + 1 < swept.size(); ++i) {
+                if (swept[i].sourceFrame > swept.front().sourceFrame && swept[i].sourceFrame < swept.back().sourceFrame) {
+                    ++interior;
+                    if (swept[i].db < 0.)
+                        ++dips;
+                }
+            }
+            check(interior >= 4 && dips == 0,
+                  "reversing a freehand clip volume stroke erases crossed points instead of leaving a sawtooth zigzag");
+            check(root.command(AppCommands::Undo), "undo reverse freehand volume stroke");
+            root.frame();
+        }
+        // A vertical stroke changes only the last sample, even on repeated mouse events.
+        {
+            const auto lastX = start.x + 112.f;
+            canvas.mouseDown(pressAt(canvas, start, ctrl));
+            for (int step = 1; step <= 8; ++step)
+                canvas.mouseDrag(dragAt(canvas, start, {start.x + static_cast<float>(step) * 14.f, start.y}, ctrl));
+            for (int step = 1; step <= 8; ++step)
+                canvas.mouseDrag(dragAt(canvas, start, {lastX, start.y - static_cast<float>(step)}, ctrl));
+            canvas.mouseUp(dragAt(canvas, start, {lastX, start.y - 8.f}, juce::ModifierKeys::commandModifier));
+            root.frame();
+            check(curveNow().size() >= 9, "repeated vertical events keep the earlier freehand samples");
+            check(root.command(AppCommands::Undo), "undo the vertical end of the stroke");
+            root.frame();
+        }
+        // Starting a clip volume curve drag pauses Follow and survives panning the clip past the left edge.
+        {
+            const auto savedLeft = root.arrangement.geometry.left;
+            root.arrangement.followPaused = false;
+            const auto curveDots = canvas.volumeCurvePointsOnScreen(clip);
+            check(!curveDots.empty(), "curve point available for follow-pause and off-left drag check");
+            if (!curveDots.empty()) {
+                const auto p0 = curveDots.front();
+                canvas.mouseDown(pressAt(canvas, p0, left));
+                check(root.arrangement.followPaused,
+                      "starting a clip volume curve drag pauses Follow so playback does not scroll the clip off screen");
+                const auto beforePan = curveNow();
+                const auto stepBeforePan = head();
+                root.arrangement.geometry.left = 100.0;
+                canvas.mouseDrag(dragAt(canvas, p0, p0.translated(12.f, -8.f), left));
+                check(canvas.volumeCurveGestureClip() == clip && head() == stepBeforePan,
+                      "a drag beyond the left edge stays pending until release or cancellation");
+                canvas.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+                canvas.mouseUp(dragAt(canvas, p0, p0.translated(12.f, -8.f)));
+                check(!canvas.volumeCurveGestureClip() && head() == stepBeforePan && curveNow() == beforePan,
+                      "Escape cancels the offscreen drag without changing the curve");
+            }
+            root.arrangement.geometry.left = savedLeft;
+            root.frame();
+        }
         check(root.command(AppCommands::Undo), "Undo the removal");
         root.frame();
         check(curveNow().size() == 3, "the next Undo brings the removed point back");
@@ -39636,6 +40235,15 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
         song->out.setText("none", false);
         song->out.onReturnKey();
         check(head() == unchanged && song->out.getText() == "5 ms", "a length that is not a time changes nothing");
+        // Clicking a switch before Return/onFocusLost keeps a typed Auto Fades length in the same commit.
+        song->in.setText("9.5", false);
+        flip(*song, song->fadeInSwitch, true);
+        fades = readAutoFades(store);
+        check(fades.project.fadeIn && fades.project.inMilliseconds == 9.5 && song->in.getText() == "9.5 ms",
+              "toggling an Auto Fades switch commits a pending typed length instead of overwriting it");
+        check(root.command(AppCommands::Undo), "undo pending-length Auto Fades toggle");
+        root.frame();
+        song->refresh();
 
         // One track: its own switches, then back to the song's.
         root.arrangement.showAutoFades(4);
@@ -39939,6 +40547,33 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
                   "a length typed on one side and a curve drawn on the other are written together, one step of Undo");
             check(root.command(AppCommands::Undo), "take both back");
             root.frame();
+        }
+        // Typing a length without pressing Return must be kept by Done, tab switches and unit switches.
+        editor = reopen();
+        if (editor) {
+            editor->lengthUnit.setSelectedId(2, juce::sendNotificationSync);
+            editor->lengthBox.setText("1.5", false);
+            check(editor->done(), "Done commits a length typed without pressing Return");
+            root.frame();
+            check(inPeak() == textproj::kPPQ * 3 / 2, "Done wrote the unreturned typed fade length");
+            check(root.command(AppCommands::Undo), "undo unreturned typed fade length");
+            root.frame();
+        }
+        editor = reopen();
+        if (editor) {
+            editor->lengthUnit.setSelectedId(2, juce::sendNotificationSync);
+            editor->lengthBox.setText("0.75", false);
+            editor->setSide(false);
+            editor->setSide(true);
+            check(editor->lengthBox.getText() == "0.75 beats" && editor->lengthTicks() == textproj::kPPQ * 3 / 4,
+                  "switching tabs keeps a length typed without pressing Return");
+        }
+        editor = reopen();
+        if (editor) {
+            editor->lengthBox.setText("250", false);
+            editor->lengthUnit.setSelectedId(2, juce::sendNotificationSync);
+            check(editor->lengthBox.getText() == "0.5 beats" && editor->lengthTicks() == textproj::kPPQ / 2,
+                  "switching length unit converts a length typed without pressing Return");
         }
         // The Curve slider moved and brought back (the review of 4 December, 3): on a curve of many points each
         // move bends the curve its gesture started from, so back at 0 the curve is that one exactly and Done
@@ -42592,6 +43227,28 @@ void reverseAudioSelection(AppCommands &commands, const std::filesystem::path &d
           "R reverses only the selected middle and leaves its neighbours in place");
     check(root.command(AppCommands::Undo) && db.execAndGet("SELECT count(*) FROM clips WHERE track_id=1").getInt() == 1,
           "one Undo removes both cuts and the reversed section");
+    db.exec("UPDATE tracks SET frozen=1 WHERE id IN (1, 2)");
+    view.refresh(*store);
+    root.frame();
+    bool chooserOpened = false;
+    root.chooseAudioFile = [&](std::function<void(const juce::File &)>) {
+        chooserOpened = true;
+        return true;
+    };
+    bool instrumentLoaded = false;
+    root.loadSampleInstrument = [&](std::int64_t, const std::filesystem::path &, std::string &) {
+        instrumentLoaded = true;
+        return true;
+    };
+    check(!root.canReverseAudio(), "frozen audio track disables Reverse Clip(s)");
+    check(!root.command(AppCommands::ImportAudioFile) && !chooserOpened &&
+              root.error().find("Unfreeze the track") != std::string::npos,
+          "Import Audio File refuses a frozen track before opening the file chooser");
+    check(!root.dropAudioFiles({{"/tmp/sample.wav", "sample"}}, 2, 0, false) && !instrumentLoaded &&
+              root.error().find("Unfreeze the track") != std::string::npos,
+          "dropping audio onto a frozen MIDI track refuses upfront instead of loading an instrument");
+    db.exec("UPDATE tracks SET frozen=0 WHERE id IN (1, 2)");
+    view.refresh(*store);
     commands.detach(root);
 }
 void relinkMissingSample(AppCommands &commands, const std::filesystem::path &dir) {
@@ -44464,8 +45121,21 @@ void pluginEditorsDuringExport(AppCommands &commands, const std::filesystem::pat
               host.shown(visible) && host.contains(hidden) && !host.shown(hidden),
           "after Export the same visible editor returns and the user-hidden one stays hidden");
     const auto openedBefore = opened;
-    check(root.openPluginWindow(103) && opened == openedBefore + 1 && host.contains(unopened),
-          "a fresh editor request works again after Export");
+    bool changingWhileOpening = false, keptClosingDuringOpen = false;
+    const auto previousOpener = root.pluginEditor;
+    root.pluginEditor = [&](std::int64_t device, std::string &why) {
+        changingWhileOpening = host.changingWindows();
+        host.requestClose(hidden);
+        host.collect();
+        keptClosingDuringOpen = host.contains(hidden);
+        return previousOpener(device, why);
+    };
+    check(root.openPluginWindow(103) && opened == openedBefore + 1 && host.contains(unopened) &&
+              changingWhileOpening && keptClosingDuringOpen && !host.changingWindows(),
+          "opening a plug-in editor holds changingWindows() so a pumped song open waits");
+    root.pluginEditor = previousOpener;
+    host.collect();
+    check(!host.contains(hidden), "collect closes the deferred editor once opening finishes");
 
     // The editor pumps messages inside poll. Its own close must wait for poll to return.
     const auto nested = AdiRootComponent::pluginWindowKey(105);
@@ -44991,6 +45661,25 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
         check(nestedOpened && nestedHidden && host.shown(key3), "a plug-in inside a rack opens its window, which shows with its track");
         root.devices.publication = flat;
         root.frame();
+        // Opening or revealing a plug-in on an unselected track with Auto-Hide on selects its track so it shows.
+        host.closeAll(false);
+        root.arrangement.geometry.selection.track = 3;
+        root.publishSelection();
+        root.frame();
+        auto &priorSelection = root.arrangement.geometry.selection;
+        priorSelection.clip = 91;
+        priorSelection.pickedClips = {92};
+        priorSelection.end = priorSelection.start + textproj::kPPQ;
+        check(root.togglePluginWindow(3, false) && host.contains(key3) && host.shown(key3) &&
+                  priorSelection.track == 2 && priorSelection.clip == 0 && priorSelection.pickedClips.empty() &&
+                  priorSelection.start == priorSelection.end,
+              "opening a plug-in window on an unselected track keeps it shown under Auto-Hide");
+        root.arrangement.geometry.selection.track = 3;
+        root.publishSelection();
+        root.frame();
+        check(!host.shown(key3) && root.openPluginWindow(3) && host.shown(key3) &&
+                  root.arrangement.geometry.selection.track == 2,
+              "openPluginWindow on an auto-hidden plug-in selects its track and reveals it");
     }
     // Reopen + same-ID device replacement across History Jump closes the displaced plug-in's window.
     {
@@ -54744,6 +55433,39 @@ void songTempoEnvelope(AppCommands &commands, const std::filesystem::path &dir) 
     check(root.transformAutomationRange(laneId, compressTempo, "Stretch Automation") &&
               root.current()->tempo->bpmAt(0) == 100. && undoTempo(),
           "SC-547: when two breakpoints round to the same tick the later point wins");
+    const edit::AutomationTransform shrinkTempo{0, 4 * beat, 0, 2 * beat, std::nullopt, false};
+    const edit::AutomationTransform pushStretch{0, 4 * beat, 0, 6 * beat, std::nullopt, true};
+    const edit::AutomationTransform pushShrink{0, 4 * beat, 0, 2 * beat, std::nullopt, true};
+    const edit::AutomationTransform shrinkScaled{
+        0, 4 * beat, 0, 2 * beat,
+        edit::AutomationValueTransform{20., 300., 20., 160., 20., 160., false}, false};
+    const auto verifyStretch = [&](const edit::AutomationTransform &change, auto verify, const char *message) {
+        const bool applied = root.transformAutomationRange(laneId, change, "Stretch Automation");
+        check(applied && verify(), message);
+        if (applied)
+            check(undoTempo(), "undo just this tempo transform");
+    };
+    if (const bool added = root.addAutomationPoint(1, 12 * beat, 70.); added) {
+        verifyStretch(shrinkTempo, [&] {
+            return std::abs(root.current()->tempo->bpmAt(2 * beat) - 150.) < 1.e-8 &&
+                   std::abs(root.current()->tempo->bpmAt(4 * beat) - 150.) < 1.e-8 &&
+                   std::abs(root.current()->tempo->bpmAt(9 * beat) - 100.) < 1.e-8;
+        }, "shrinking Song Tempo preserves the outgoing ramp");
+        verifyStretch(shrinkScaled, [&] {
+            return std::abs(root.current()->tempo->bpmAt(2 * beat) - 85.) < 1.e-8;
+        }, "shrinking Song Tempo retains the scaled end value");
+        verifyStretch(pushStretch, [&] {
+            return std::abs(root.current()->tempo->bpmAt(6 * beat) - 150.) < 1.e-8 &&
+                   std::abs(root.current()->tempo->bpmAt(11 * beat) - 100.) < 1.e-8;
+        }, "Shift-stretch preserves the outgoing tempo boundary");
+        verifyStretch(pushShrink, [&] {
+            return std::abs(root.current()->tempo->bpmAt(2 * beat) - 150.) < 1.e-8 &&
+                   std::abs(root.current()->tempo->bpmAt(7 * beat) - 100.) < 1.e-8;
+        }, "Shift-shrink preserves the outgoing tempo boundary");
+        check(undoTempo(), "undo the far anchor for the tempo stretch cases");
+    } else {
+        check(false, "add the far anchor for the tempo stretch cases");
+    }
     auto &canvas = root.arrangement.canvas;
     auto &geometry = root.arrangement.geometry;
     geometry.resizeTrack(1, 112);
@@ -54832,6 +55554,27 @@ void songTempoEnvelope(AppCommands &commands, const std::filesystem::path &dir) 
               !pointAt(beat) && !pointAt(3 * beat) && selectTempo() && root.automationClipboard(TempoCommand::Paste) &&
               pointAt(beat) && root.current()->tempo->bpmAt(3 * beat) == 160. && undoTempo() && undoTempo(),
           "SC-547: copy, delete and paste operate on Song Tempo");
+    {
+        const std::array<automation::NativeSpliceKnot, 2> saw{{
+            {{0, 60., 0.f, 1, 0, 0, 0}, {}},
+            {{4 * beat, 220., 0.f, 1, 0, 0, 0}, {}},
+        }};
+        check(root.replaceAutomationRange(laneId, 0, 4 * beat, saw, "Insert Automation Shape") &&
+                  std::abs(root.current()->tempo->bpmAt(2 * beat) - 140.) < 0.05 &&
+                  root.current()->tempo->bpmAt(4 * beat - 1) == 220. &&
+                  root.current()->tempo->bpmAt(4 * beat) == 160. && undoTempo(),
+              "SC-547: replacing a Song Tempo span preserves the incoming end value before resuming");
+        // Copying a partial Song Tempo ramp (100 -> 130 BPM) and pasting where resume is 160 BPM preserves 130 BPM.
+        check(selectTempo(), "select Song Tempo lane for clipboard end-value check");
+        canvas.selectAutomationSpan(beat, 2 * beat);
+        check(root.automationClipboard(TempoCommand::Copy), "copy partial Song Tempo ramp");
+        canvas.selectAutomationSpan(4 * beat, 5 * beat);
+        check(root.automationClipboard(TempoCommand::Paste) &&
+                  std::abs(root.current()->tempo->bpmAt(4 * beat + beat / 2) - 115.) < 0.05 &&
+                  std::abs(root.current()->tempo->bpmAt(5 * beat - 1) - 130.) < 0.05 &&
+                  root.current()->tempo->bpmAt(5 * beat) == 160. && undoTempo(),
+              "SC-547: copying and pasting a Song Tempo ramp preserves its end value");
+    }
     check(selectTempo() && root.automationClipboard(TempoCommand::Cut) && !pointAt(beat) && undoTempo() &&
               selectTempo() && root.automationClipboard(TempoCommand::Duplicate) && pointAt(5 * beat) &&
               root.current()->tempo->bpmAt(7 * beat) == 160. && undoTempo(),
@@ -56243,6 +56986,58 @@ void automationBreakpointDrags(AppCommands &commands, const std::filesystem::pat
               checkKnot(skewed, 2 * bar, [&](double value) { return value < original[1].value; }),
           "the corner skews the Pan values while keeping the point times");
     undoGesture("one Undo restores the skewed envelope");
+
+    // Dragging a Hold or stepped segment vertically moves only its governing left breakpoint,
+    // leaving the next step intact and allowing 2-state Activator segments to toggle freely.
+    {
+        canvas.clearAutomationSelection();
+        const bool wroteHold =
+            document->ops()
+                .submit({automation::writePoints(41, lane.id, nullptr,
+                    Payload::array({{{"id", 7}, {"time", bar}, {"value", -.375}, {"curve", 0}, {"tension", 0.}},
+                                    {{"id", 9}, {"time", 2 * bar}, {"value", .25}, {"curve", 0}, {"tension", 0.}}}))})
+                .ok &&
+            document->synchronise();
+        root.frame();
+        check(wroteHold, "two Hold Pan breakpoints for stepped segment drag");
+        const auto holdOriginal = readPoints();
+        if (holdOriginal.size() == 2) {
+            const auto holdLeft = pointAt(holdOriginal[0]);
+            const juce::Point<float> holdSegStart{x(3 * bar / 2), holdLeft.y + 6.f};
+            const auto holdSegEnd = holdSegStart.translated(0.f, -24.f);
+            press(holdSegStart);
+            drag(holdSegStart, holdSegEnd);
+            release(holdSegStart, holdSegEnd);
+            const auto holdAfter = readPoints();
+            check(holdAfter.size() == 2 && holdAfter[0].value > -.375 &&
+                      std::abs(holdAfter[1].value - .25) < 1.e-9,
+                  "dragging a Hold segment moves only the left step without shifting the next breakpoint");
+        }
+
+        const auto activator = activatorTarget(track);
+        root.showAutomation(track, activator);
+        check(root.addAutomationPoint(track, activator, bar, 1., true) &&
+                  root.addAutomationPoint(track, activator, 2 * bar, 0., true),
+              "Track Activator holds OFF (1.0) at bar 2 then ON (0.0) at bar 3");
+        root.frame();
+        const auto actBodies = canvas.laneBodies();
+        const auto actBody = std::find_if(actBodies.begin(), actBodies.end(), [&](const auto &item) {
+            return item.track->id == track && item.target == activator;
+        });
+        check(actBody != actBodies.end(), "Track Activator envelope body is visible");
+        if (actBody != actBodies.end()) {
+            const juce::Point<float> actStart{x(3 * bar / 2), actBody->scaleBottom - 6.f};
+            const juce::Point<float> actEnd{x(3 * bar / 2), actBody->top + 4.f};
+            press(actStart);
+            drag(actStart, actEnd);
+            release(actStart, actEnd);
+            const auto env = envelopeOf(*root.current(), activator);
+            check(env.data && env.data->points.size() == 2 &&
+                      std::abs(env.data->points[0].value - 0.) < 1.e-9 &&
+                      std::abs(env.data->points[1].value - 0.) < 1.e-9,
+                  "dragging a 2-state Track Activator segment from OFF to ON succeeds without clamping to zero delta");
+        }
+    }
 }
 void automationShapeMenu(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
@@ -56701,6 +57496,99 @@ void automationRangeEdits(AppCommands &commands,const std::filesystem::path &dir
         check(trackMenus == 1 && !canvas.hasAutomationSelection() && geometry.selection.start == geometry.selection.end,
               "a Mixer title popup clears the automation range before presenting track commands");
     }
+    // Shift+Ctrl/Opt+Right in Automation Mode keeps automation selection instead of selecting the clip.
+    check(root.command(AppCommands::ToggleMixerView), "close Mixer View for edge-key and foot-covered automation tests");
+    root.frame();
+    {
+        canvas.mouseDown(pressAt(canvas, at(0)));
+        canvas.mouseUp(pressAt(canvas, at(0)));
+        root.frame();
+        check(canvas.hasAutomationSelection() && geometry.selection.clip == 0,
+              "automation insert marker sits at bar 1 before edge-key extension");
+#if JUCE_MAC
+        const auto edgeShift = juce::ModifierKeys::altModifier | juce::ModifierKeys::shiftModifier;
+#else
+        const auto edgeShift = juce::ModifierKeys::ctrlModifier | juce::ModifierKeys::shiftModifier;
+#endif
+        check(canvas.keyPressed(juce::KeyPress(juce::KeyPress::rightKey, edgeShift, 0)) &&
+                  canvas.hasAutomationSelection() && geometry.selection.clip == 0 &&
+                  geometry.selection.end == 2 * bar,
+              "Shift+Ctrl/Opt+Right extends the automation range to the clip edge without selecting the clip");
+        check(canvas.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)),
+              "Delete after Shift+Ctrl/Opt+Right acts on the automation range");
+        root.frame();
+        check(clipIntact(), "Delete after Shift+Ctrl/Opt+Right in Automation Mode leaves clip 81 intact");
+        check(root.command(AppCommands::Undo), "undo automation range delete after edge-key extension");
+        root.frame();
+    }
+    // Shift+clicking an automation lane when the anchor track (or an intermediate track) has
+    // scrolled beneath the pinned foot keeps automation selection intact instead of turning into a
+    // clip selection or dropping the covered tracks.
+    {
+        for (int i = 0; i < 4; ++i)
+            check(root.insertTrack(false), "add extra audio tracks above Returns/Main");
+        root.setSize(1440, 420);
+        root.frame();
+        const auto rows = geometry.rows(root.reader());
+        const auto foot = geometry.footStart(rows);
+        check(foot >= 2 && foot < rows.size(), "multiple tracks sit above the pinned foot");
+        if (foot >= 2 && foot < rows.size()) {
+            const auto lastOrdinary = rows[foot - 1].track->id;
+            const auto footTrack = rows[foot].track->id;
+            check(root.addAutomationPoint(lastOrdinary, bar, -6.), "point on track below the foot");
+            root.arrangement.reveal(lastOrdinary);
+            root.frame();
+            const auto scrolledBodies = canvas.laneBodies();
+            const auto lowBody = std::find_if(scrolledBodies.begin(), scrolledBodies.end(),
+                [&](const auto &b) { return b.track->id == lastOrdinary; });
+            check(lowBody != scrolledBodies.end(), "scrolling down exposes the bottom ordinary track");
+            if (lowBody != scrolledBodies.end()) {
+                const juce::Point<float> lowSpot{static_cast<float>(geometry.x(bar / 2)) + 1.f, lowBody->bottom - 4.f};
+                canvas.mouseDown(pressAt(canvas, lowSpot, juce::ModifierKeys::leftButtonModifier));
+                canvas.mouseUp(pressAt(canvas, lowSpot));
+                check(canvas.hasAutomationSelection(), "anchor placed on bottom ordinary track");
+                geometry.scrollY = 0;
+                root.frame();
+                const auto topBodies = canvas.laneBodies();
+                const bool lowCovered = std::none_of(topBodies.begin(), topBodies.end(),
+                    [&](const auto &b) { return b.track->id == lastOrdinary; });
+                const auto topBody = std::find_if(topBodies.begin(), topBodies.end(),
+                    [](const auto &b) { return b.track->id == 2; });
+                check(lowCovered && topBody != topBodies.end(),
+                      "scrolling back to top hides the anchor track beneath the pinned foot");
+                if (lowCovered && topBody != topBodies.end()) {
+                    const juce::Point<float> topSpot{static_cast<float>(geometry.x(3 * bar / 2)) + 1.f, topBody->bottom - 4.f};
+                    const auto shiftLeft = juce::ModifierKeys::leftButtonModifier | juce::ModifierKeys::shiftModifier;
+                    canvas.mouseDown(pressAt(canvas, topSpot, shiftLeft));
+                    canvas.mouseUp(pressAt(canvas, topSpot));
+                    const auto lanes = canvas.automationRangeLanes();
+                    check(canvas.hasAutomationSelection() && lanes &&
+                              std::any_of(lanes->begin(), lanes->end(), [&](const auto &l) { return l.ownerId == lastOrdinary; }),
+                          "Shift+click keeps automation selection intact when the anchor is covered by the foot");
+                    check(canvas.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)),
+                          "Delete acts on the automation range");
+                    root.frame();
+                    check(clipIntact(),
+                          "Delete does not erase or trim clip 81 when extending automation selection from a covered track");
+                    // Extending from Track 2 down into the pinned foot still includes tracks hidden behind the foot.
+                    const auto footBody = std::find_if(topBodies.begin(), topBodies.end(),
+                        [&](const auto &b) { return b.track->id == footTrack; });
+                    if (footBody != topBodies.end()) {
+                        const juce::Point<float> startSpot{static_cast<float>(geometry.x(bar / 2)) + 1.f, topBody->bottom - 4.f};
+                        canvas.mouseDown(pressAt(canvas, startSpot, juce::ModifierKeys::leftButtonModifier));
+                        canvas.mouseUp(pressAt(canvas, startSpot));
+                        const juce::Point<float> footSpot{static_cast<float>(geometry.x(3 * bar / 2)) + 1.f, footBody->bottom - 4.f};
+                        canvas.mouseDown(pressAt(canvas, footSpot, shiftLeft));
+                        canvas.mouseUp(pressAt(canvas, footSpot));
+                        const auto across = canvas.automationRangeLanes();
+                        check(canvas.hasAutomationSelection() && across &&
+                                  std::any_of(across->begin(), across->end(), [&](const auto &l) { return l.ownerId == lastOrdinary; }),
+                              "Shift+click into the pinned foot includes intermediate tracks hidden beneath it");
+                    }
+                }
+            }
+        }
+    }
     document->release();
 }
 
@@ -56851,6 +57739,74 @@ void automationKeyboardEdits(AppCommands &commands, const std::filesystem::path 
     check(canvas.keyPressed(juce::KeyPress(juce::KeyPress::upKey, alt, 0)) &&
               root.automationTarget(track) == volume && points(volume) == original && points(pan) == originalPan,
           "Alt+Up returns to Volume while both envelopes remain unchanged");
+
+    // A keyboard-selected breakpoint enables Edit > Delete while canvas has focus, never deletes the track
+    // when focus moves off canvas, clears on Shift+Right (including uncommitted drafts) and clearAutomationSelection.
+    commands.activate(root);
+    canvas.grabKeyboardFocus();
+    mark(first.time);
+    check(canvas.keyPressed(enter) && picked(first), "Enter selects the first Volume breakpoint");
+    {
+        juce::ApplicationCommandInfo info(AppCommands::DeleteTrack);
+        commands.getCommandInfo(AppCommands::DeleteTrack, info);
+        check((info.flags & juce::ApplicationCommandInfo::isDisabled) == 0,
+              "Edit > Delete is enabled for a keyboard-selected automation breakpoint");
+        root.arrangement.headers.grabKeyboardFocus();
+        juce::ApplicationCommandInfo offCanvasInfo(AppCommands::DeleteTrack);
+        commands.getCommandInfo(AppCommands::DeleteTrack, offCanvasInfo);
+        const auto tracksBefore = root.reader().tracks().size();
+        check((offCanvasInfo.flags & juce::ApplicationCommandInfo::isDisabled) != 0 &&
+                  !root.command(AppCommands::DeleteTrack) && root.reader().tracks().size() == tracksBefore,
+              "Edit > Delete stays disabled and never deletes the track when focus leaves canvas while a point is chosen");
+        canvas.grabKeyboardFocus();
+    }
+    const juce::KeyPress shiftRight(juce::KeyPress::rightKey, juce::ModifierKeys::shiftModifier, 0);
+    for (int step = 0; step < 64 && geometry.selection.end <= second.time; ++step)
+        canvas.keyPressed(shiftRight);
+    check(geometry.selection.start == first.time && geometry.selection.end > second.time &&
+              !canvas.chosenAutomationPoint(),
+          "Shift+Right clears chosenPoint_ when extending an automation range");
+    check(canvas.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)),
+          "Delete erases the highlighted automation range");
+    root.frame();
+    const auto afterRangeDelete = points(volume);
+    const bool bothRemoved = std::none_of(afterRangeDelete.begin(), afterRangeDelete.end(), [&](const auto &p) {
+        return p.id == first.id || p.id == second.id;
+    });
+    check(bothRemoved, "Delete removes both breakpoints inside the range rather than only the old chosen point");
+    check(root.command(AppCommands::Undo) && points(volume) == original, "Undo restores both Volume breakpoints");
+    root.frame();
+
+    mark(first.time);
+    check(canvas.keyPressed(enter) && picked(first) &&
+              canvas.keyPressed(juce::KeyPress(juce::KeyPress::upKey)),
+          "Up begins adjusting the selected Volume breakpoint");
+    check(canvas.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)),
+          "Delete removes the adjusted breakpoint");
+    root.frame();
+    check(points(volume).size() == 1 && !canvas.chosenAutomationPoint(),
+          "only the second breakpoint remains after deleting the adjusted first breakpoint");
+    check(canvas.keyPressed(enter) && canvas.keyPressed(enter),
+          "Enter stages and commits a new breakpoint without hitting a ghost keyboard draft");
+    root.frame();
+    check(points(volume).size() == 2, "a fresh breakpoint was added cleanly after deleting an adjusted point");
+    check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo) && points(volume) == original,
+          "two Undos restore the original Volume envelope");
+    root.frame();
+
+    mark(bar / 2);
+    check(canvas.keyPressed(enter) && points(volume) == original,
+          "Enter stages an uncommitted new breakpoint draft");
+    check(canvas.keyPressed(shiftRight) && geometry.selection.start != geometry.selection.end,
+          "Shift+Right extends an automation range while a new-point draft is open");
+    check(canvas.keyPressed(enter) && points(volume) == original,
+          "Shift+Right cleared the uncommitted new-point draft so Enter does not commit a ghost breakpoint");
+
+    mark(first.time);
+    check(canvas.keyPressed(enter) && picked(first), "Enter selects the first breakpoint before clearing");
+    canvas.clearAutomationSelection();
+    check(!canvas.chosenAutomationPoint(), "clearAutomationSelection also clears chosenPoint_");
+    commands.detach(root);
 }
 
 void reenableArrangementEnvelope(AppCommands &commands, const std::filesystem::path &dir) {
@@ -57294,6 +58250,26 @@ void lockEnvelopes(const std::filesystem::path &parent) {
           "SC-556: with the padlock on, Duplicate Time copies the clip without its Volume breakpoint");
     check(duplicated && root.command(AppCommands::Undo) && points() == original && undoStep() == baseline,
           "SC-556: one Undo restores the original locked selection's envelope");
+    root.frame();
+    selection.track = track;
+    selection.start = start;
+    selection.end = start + bar;
+    root.publishSelection();
+    const bool copiedTime = root.command(AppCommands::CopyTime);
+    selection.start = selection.end = destination;
+    selection.insert = destination;
+    selection.marked = true;
+    root.publishSelection();
+    const bool pastedLocked = copiedTime && root.command(AppCommands::PasteTime);
+    root.frame();
+    const auto pastedLockedPoints = points();
+    const auto *pastedLockedTrack = root.reader().findTrack(track);
+    check(pastedLocked && pastedLockedTrack && pastedLockedTrack->clips.size() == 2 &&
+              std::none_of(pastedLockedPoints.begin(), pastedLockedPoints.end(),
+                           [&](const auto &point) { return point.time == destination + inside; }),
+          "with Lock Envelopes on, Paste Time inserts the clip without copying its Volume breakpoint");
+    check(pastedLocked && root.command(AppCommands::Undo) && points() == original && undoStep() == baseline,
+          "one Undo restores the original locked envelope after Paste Time");
     root.frame();
     const auto move = [&] {
         const bool moved = root.placeClips({{clipId, track, destination}}, "Move Clip");
@@ -57961,6 +58937,36 @@ void automationFloorLine(AppCommands &commands, const std::filesystem::path &dir
     canvas.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
     canvas.mouseUp(dragAt(canvas, half, sideways, left));
     check(readPoints() == halfPoints, "cancelling that drag leaves the breakpoint where it was");
+
+    // At close zoom far from authored breakpoints, viewport clipping keeps hit-testing exact and
+    // prevents createDashedStroke from stalling on million-pixel paths when the lane is overridden.
+    geometry.scale = ArrangementGeometry::kMaxScale;
+    geometry.left = 100.0 * 4.0;
+    root.frame();
+    const juce::Point<float> farExtension{100.f, yAtDepth(meterDepth(0.))};
+    const bool farExtensionHit = canvas.automationLineAt(farExtension).has_value();
+    check(farExtensionHit, "at close zoom 100 bars past the last breakpoint, the automation line remains hittable");
+    if (farExtensionHit) {
+        check(root.submitEdit("mixer.setVolume", {{"id", track}, {"db", -6.0}}, "Override Volume"),
+              "moving track Volume overrides its automation lane");
+        root.frame();
+        const auto overridden = envelopeOf(*root.current(), volume);
+        check(overridden.lane && overridden.lane->overridden, "Volume automation lane is overridden for dashed paint");
+        (void)picture();
+        check(document->ops()
+                  .submit({automation::writePoints(43, lane.id, nullptr,
+                      Payload::array({{{"id", 7}, {"time", bar}, {"value", -12.}, {"curve", 1}, {"tension", 0.}},
+                                      {{"id", 9}, {"time", 201 * bar}, {"value", 0.}, {"curve", 1}, {"tension", 0.}}}))})
+                  .ok &&
+              document->synchronise(),
+              "long ramp spanning 200 bars");
+        geometry.left = 101.0 * 4.0;
+        root.frame();
+        const juce::Point<float> farDiagonal{100.f, yAtDepth(meterDepth(-6.))};
+        check(canvas.automationLineAt(farDiagonal).has_value(),
+              "at close zoom on a 200-bar ramp, diagonal line hit-testing stays accurate");
+        (void)picture();
+    }
 }
 
 // SC-514: a time selection dragged from one track's Pan lane into the next makes the first lane the one being
@@ -59313,6 +60319,18 @@ void mixChannelNavigation(AppCommands &commands, const std::filesystem::path &di
             check(nav.show.getSelectedId() == rhythm && withTools() &&
                       opCount() == beforeFallback && root.undoTitle(false) == undoBeforeFallback,
                   "the detached fallback also preserves the Stack settings and adds no edit or Undo");
+            // Closing detached Mix View via setMixView(false, true) (e.g. Esc in Stack) must close the window.
+            check(root.setMixView(false, true) && !host.shown("Mix View") && !root.state().mixView,
+                  "closing detached Mix View via setMixView requests closing the floating window at once");
+            host.collect();
+            check(host.content("Mix View") == nullptr && mix.getParentComponent() == &root && !mix.isVisible(),
+                  "collect destroys the detached Mix View window and re-docks the panel hidden");
+            check(toggleMixViewWindow(host, root) && host.shown("Mix View") && root.state().mixView,
+                  "toggling detached Mix View after Esc reopens it on the first press");
+            check(root.setMixView(false, true) && !host.shown("Mix View") && toggleMixViewWindow(host, root) &&
+                      host.shown("Mix View"),
+                  "toggling Mix View before collect finalizes the closing window and reopens cleanly");
+            host.close("Mix View");
         }
     }
     fake.removeChildComponent(&root);
@@ -60703,6 +61721,93 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
                     surface.search.setText({}, false);
                     surface.search.onTextChange();
                     first->grabKeyboardFocus();
+                    {
+                        const auto savedTrack = actual.arrangement.geometry.selection.track;
+                        const auto savedLocator = actual.arrangement.selectedLocator;
+                        actual.arrangement.selectedLocator = 777;
+                        actual.arrangement.geometry.selection.track = 0;
+                        juce::ApplicationCommandInfo delInfo(AppCommands::DeleteTrack), renInfo(AppCommands::RenameTrack);
+                        commands.getCommandInfo(AppCommands::DeleteTrack, delInfo);
+                        commands.getCommandInfo(AppCommands::RenameTrack, renInfo);
+                        check(delInfo.shortName == "Delete" && (delInfo.flags & juce::ApplicationCommandInfo::isDisabled) == 0 &&
+                                  renInfo.shortName == "Rename" && (renInfo.flags & juce::ApplicationCommandInfo::isDisabled) == 0,
+                              "Stack device focus owns Edit > Delete and Rename even over a stale locator or empty track selection");
+                        juce::ApplicationCommandInfo delLocInfo(AppCommands::DeleteLocator);
+                        commands.getCommandInfo(AppCommands::DeleteLocator, delLocInfo);
+                        check((delLocInfo.flags & juce::ApplicationCommandInfo::isDisabled) != 0 &&
+                                  !actual.command(AppCommands::DeleteLocator),
+                              "docked Mix View disables DeleteLocator while Arrangement is hidden");
+                        actual.arrangement.selectedLocator = 0;
+                        commands.getCommandInfo(AppCommands::DeleteTrack, delInfo);
+                        commands.getCommandInfo(AppCommands::RenameTrack, renInfo);
+                        check((delInfo.flags & juce::ApplicationCommandInfo::isDisabled) == 0 &&
+                                  (renInfo.flags & juce::ApplicationCommandInfo::isDisabled) == 0,
+                              "Stack device focus keeps Edit > Delete and Rename active with no Arrangement track selected");
+                        auto nativeFeed = std::make_shared<ParameterPublication>();
+                        DevicePanelData nativeMix;
+                        nativeMix.id = 30;
+                        nativeMix.track = 2;
+                        nativeMix.uid = std::string(mix::functionInfo(mix::Function::Limiter)->uid);
+                        nativeFeed->push_back(nativeMix);
+                        const auto prevFeed = std::exchange(actual.devices.publication, [nativeFeed] { return nativeFeed; });
+                        juce::ApplicationCommandInfo dupInfo(AppCommands::Duplicate);
+                        commands.getCommandInfo(AppCommands::Duplicate, dupInfo);
+                        check((dupInfo.flags & juce::ApplicationCommandInfo::isDisabled) != 0,
+                              "Edit > Duplicate is disabled for a native Mix function focused in Stack");
+                        actual.devices.publication = prevFeed;
+                        // Docked Mix View also disables hidden Clip View commands when Clip View was left open.
+                        const bool prevClipView = actual.state().clipView;
+                        actual.state().clipView = true;
+                        actual.resized();
+                        juce::ApplicationCommandInfo expInfo(AppCommands::ExpandClipView);
+                        juce::ApplicationCommandInfo arrInfo(AppCommands::ArrangePanelsVertically);
+                        commands.getCommandInfo(AppCommands::ExpandClipView, expInfo);
+                        commands.getCommandInfo(AppCommands::ArrangePanelsVertically, arrInfo);
+                        check((expInfo.flags & juce::ApplicationCommandInfo::isDisabled) != 0 &&
+                                  (arrInfo.flags & juce::ApplicationCommandInfo::isDisabled) != 0 &&
+                                  !actual.command(AppCommands::ExpandClipView) &&
+                                  !actual.command(AppCommands::ArrangePanelsVertically),
+                              "docked Mix View disables hidden Clip View layout and expand commands");
+                        actual.state().clipView = prevClipView;
+                        actual.resized();
+                        // Focusing a control in Mix View Focus page blocks track/device edit commands.
+                        actual.arrangement.geometry.selection.track = savedTrack;
+                        juce::Component::unfocusAllComponents();
+                        commands.activate(actual);
+                        juce::ApplicationCommandInfo hiddenRename(AppCommands::RenameTrack);
+                        juce::ApplicationCommandInfo hiddenInfo(AppCommands::EditInfoText);
+                        commands.getCommandInfo(AppCommands::RenameTrack, hiddenRename);
+                        commands.getCommandInfo(AppCommands::EditInfoText, hiddenInfo);
+                        check((hiddenRename.flags & juce::ApplicationCommandInfo::isDisabled) != 0 &&
+                                  (hiddenInfo.flags & juce::ApplicationCommandInfo::isDisabled) != 0,
+                              "docked Mix View disables Rename and Edit Info Text for a hidden track");
+                        check(!actual.command(AppCommands::RenameTrack) && !actual.command(AppCommands::EditInfoText) &&
+                                  actual.state().mixView,
+                              "a hidden track cannot open an editor or displace docked Mix View");
+                        check(actual.chooseMixViewTab(static_cast<int>(MixViewPanel::Tab::Focus)),
+                              "switch to Mix View Focus page for edit-guard check");
+                        actual.frame();
+                        actual.mixViewPanel.focusPage.available.grabKeyboardFocus();
+                        juce::ApplicationCommandInfo focusDel(AppCommands::DeleteTrack);
+                        juce::ApplicationCommandInfo focusDup(AppCommands::Duplicate);
+                        commands.getCommandInfo(AppCommands::DeleteTrack, focusDel);
+                        commands.getCommandInfo(AppCommands::Duplicate, focusDup);
+                        check((focusDel.flags & juce::ApplicationCommandInfo::isDisabled) != 0 &&
+                                  (focusDup.flags & juce::ApplicationCommandInfo::isDisabled) != 0 &&
+                                  !actual.command(AppCommands::DeleteTrack) &&
+                                  !actual.command(AppCommands::Duplicate) &&
+                                  !actual.trackGroupingContext() &&
+                                  value(document->store(), "SELECT count(*) FROM tracks") == trackCount,
+                              "Mix View Focus page focus blocks track and device edit commands");
+                        check(actual.chooseMixViewTab(static_cast<int>(MixViewPanel::Tab::Stack)),
+                              "return to Stack tab after Focus page edit-guard check");
+                        actual.frame();
+                        first = findPanel(30);
+                        if (first)
+                            first->grabKeyboardFocus();
+                        actual.arrangement.selectedLocator = savedLocator;
+                        actual.arrangement.geometry.selection.track = savedTrack;
+                    }
                     check(actual.command(AppCommands::RenameTrack) && first->rename.isVisible() &&
                               surface.model().capture().has_value(),
                           "global Rename opens the exact device editor rather than the track editor");
