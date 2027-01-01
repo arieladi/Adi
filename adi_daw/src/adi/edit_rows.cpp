@@ -335,7 +335,7 @@ bool applyRows(OpContext& context,const Payload& payload,std::string& error) {
         for(const auto* change:updates)detail::updateRowKey(context.db,change->spec->table,change->after,change->key);
         auto root=[](const Change& change) {
             const std::string table=change.spec->table;
-            return table=="arranger_sections" || table=="markers" || table=="tempo_map" || table=="time_signature_map" || table=="key_map" || table=="automation_data";
+            return table=="arranger_sections" || table=="markers" || table=="tempo_map" || table=="time_signature_map" || table=="key_map" || table=="automation_data" || table=="audio_clips";
         };
         for(const auto& change:changes)
             if(change.before.is_null() && root(change))detail::restoreRow(context.db,change.spec->table,change.after);

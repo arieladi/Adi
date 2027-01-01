@@ -1331,6 +1331,13 @@ Faults and small gaps found by checking ADI against the Live 12 public manual (c
 | SC-2020 | Project edits keep the selected sample, sample preview, surviving groove selection, and Hot-Swap row intact in the Browser when All or Grooves is open. | B | Fixed · landing 41 | `src/juce/ui_browser.cpp` | browser | 2 | Beside SC-763. `grooveSidebar` checks sample preview, deleting a used groove while another groove is selected, and Hot-Swap over All across project edits. |
 | SC-2021 | Opening Groove Hot-Swap exits active device or sample Hot-Swap, unhides Grooves, clears search, and never restores a hidden sidebar label on reload. | B | Fixed · landing 41 | `src/juce/ui_browser.cpp` | browser | 2 | Beside SC-762. `grooveSidebar` checks `restoreLabel` fallback on hidden `Grooves`, `showGrooves` exiting Hot-Swap and unhiding `Grooves`, and persistence across reload. |
 
+### Undo, older versions and moving clips, 1 January 2027
+
+| SC | Basic, and what happens today | Grade | State | Where | Queue | Wave | Row |
+|---|---|---|---|---|---|---|---|
+| SC-1885 | Deleting or clearing an audio clip that carries Warp settings, a moved 1.1.1 beat origin, RAM mode, or clip modulation and pressing Undo brings the clip and all of those settings back cleanly instead of failing with a database foreign-key error. | A | **Done on branch** | `src/adi/edit_rows.cpp` | edit | 1 | `adi_edit_rows_tests` (`audioClipChildrenRestoreOrder`) deletes an audio clip with `clip_beat_origins` and `clip_warp_settings` via `arranger.splice` and verifies exact Undo and Redo. |
+| SC-1886 | Dragging an Arrangement clip onto the empty drop area to move it onto a new track transfers its track-owned clip envelopes (such as Volume, Pan, or Mute) to the new track so they keep playing and survive if I delete the original track. | A | **Done on branch** | `src/adi/track_image.cpp` | edit | 1 | `adi_track_delete_tests` (`slotsStayInTheirSong`) moves and copies clip 11 onto a new track, verifies the track `volume` lane transfers, deletes source track 1, and checks Undo. |
+
 ### Opening, switching and closing songs
 
 | SC | Basic, and what happens today | Grade | State | Where | Queue | Wave | Row |

@@ -184,7 +184,7 @@ public:
     }
     // Without slots, clips in Session slots and all they own stay out: a slot's scene belongs to its song.
     void collect(const std::string& table, std::int64_t root, std::optional<std::int64_t> onlyClip = std::nullopt,
-                 bool withoutSlots = false) {
+                 bool withoutSlots = false, bool includeClip = true) {
         const auto row=current(db,catalog.get(table),Payload{{"id",root}},inverseLimit_);
         if(row.is_null())throw std::runtime_error("no matching root row in "+table);
         const auto first = pending.size();
@@ -197,7 +197,8 @@ public:
                     if (ignored(foreign.child))
                         continue;
                     if (onlyClip && (foreign.child == "tracks" || foreign.child == "lanes" ||
-                                     (foreign.child == "clips" && *onlyClip == 0)))
+                                     ((!includeClip || *onlyClip == 0) &&
+                                      (foreign.child == "clips" || foreign.child == "automation_data"))))
                         continue;
                     if ((onlyClip || withoutSlots) && (foreign.child == "clip_slots" || foreign.child == "clip_launch"))
                         continue;
@@ -857,7 +858,7 @@ ClipDropTrack copyTrackForClipDrop(SQLite::Database &db, std::int64_t source, st
     if (clipRow.is_null() || signedInteger(clipRow.at("track_id")) != source || !clipRow.at("lane_id").is_null())
         throw std::runtime_error("The clip is no longer on its Arrangement lane.");
     Image image(db, catalog);
-    image.collect("tracks", source, copy ? clip : 0);
+    image.collect("tracks", source, clip, false, copy);
     const auto captured = image.encode(source);
     const TrackCopyImage prepared(db, catalog, captured, retainedDeviceId, false, nullptr, parent);
     ClipDropTrack result;
