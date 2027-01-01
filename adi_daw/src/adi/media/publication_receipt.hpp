@@ -12,8 +12,8 @@ struct PublicationReceiptHooks {
     std::error_code (*syncDirectory)(const std::filesystem::path&) = nullptr;
 };
 
-// A closed ordinary output exposed before its batch has committed. Keep the
-// file open so that rollback operates on its own delivery, not a later file.
+// A closed ordinary output exposed before its batch has committed. Windows
+// holds a rename handle. POSIX verifies the revision and content on rollback.
 class PublicationReceipt {
 public:
     struct Result { std::error_code error, directoryError; };

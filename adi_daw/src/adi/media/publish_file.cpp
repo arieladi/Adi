@@ -65,55 +65,6 @@ std::error_code renameExclusive(const fs::path& source, const fs::path& target) 
     return renameExclusiveAt(AT_FDCWD, source.c_str(), AT_FDCWD, target.c_str());
 #endif
 }
-struct ExclusiveFile {
-#if defined(_WIN32)
-    HANDLE handle = INVALID_HANDLE_VALUE;
-    explicit ExclusiveFile(const fs::path& path, std::error_code& error) {
-        handle = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (handle == INVALID_HANDLE_VALUE) {
-            const auto code = GetLastError();
-            error = (code == ERROR_FILE_EXISTS || code == ERROR_ALREADY_EXISTS) ? std::make_error_code(std::errc::file_exists) : std::error_code(static_cast<int>(code), std::system_category());
-        }
-    }
-    ~ExclusiveFile() { if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle); }
-    void write(const char* data, std::size_t size) {
-        while (size) {
-            DWORD written = 0;
-            if (!WriteFile(handle, data, static_cast<DWORD>(size), &written, nullptr) || written == 0) throw std::runtime_error("publication write failed");
-            data += written; size -= written;
-        }
-    }
-    void finish() {
-        if (!FlushFileBuffers(handle)) throw std::runtime_error("publication flush failed");
-        const auto old = handle; handle = INVALID_HANDLE_VALUE;
-        if (!CloseHandle(old)) throw std::runtime_error("publication close failed");
-    }
-#else
-    int handle = -1;
-    explicit ExclusiveFile(const fs::path& path, std::error_code& error) {
-        handle = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-        if (handle < 0) error = {errno, std::generic_category()};
-    }
-    ~ExclusiveFile() { if (handle >= 0) ::close(handle); }
-    void write(const char* data, std::size_t size) {
-        while (size) {
-            const auto written = ::write(handle, data, size);
-            if (written < 0 && errno == EINTR) continue;
-            if (written <= 0) throw std::runtime_error("publication write failed");
-            data += written; size -= static_cast<std::size_t>(written);
-        }
-    }
-    void finish() {
-        int result;
-        do { result = ::fsync(handle); } while (result < 0 && errno == EINTR);
-        if (result < 0) throw std::runtime_error("publication flush failed");
-        const auto old = handle; handle = -1;
-        if (::close(old) != 0) throw std::runtime_error("publication close failed");
-    }
-#endif
-    ExclusiveFile(const ExclusiveFile&) = delete;
-    ExclusiveFile& operator=(const ExclusiveFile&) = delete;
-};
 class CopyStage {
 public:
     explicit CopyStage(const fs::path& parent) {
@@ -581,6 +532,24 @@ std::error_code fullFlush(NativeFile file) noexcept {
     return plainFlush(file);
 #endif
 }
+void reportUnsupportedFlush(PublishResult& result, const std::error_code& unsupported) noexcept {
+    if (!unsupported || result.status != PublishStatus::published) return;
+    result.flushUnsupported = result.flushUnsupported || result.durabilityConfirmed;
+    result.durabilityConfirmed = false;
+    try {
+        std::string warning = "file published; this volume cannot flush it to disk: " + unsupported.message();
+        if (!result.warning.empty()) warning += "\n" + result.warning;
+        result.warning = std::move(warning);
+    } catch (...) {} // Publication already happened.
+}
+std::error_code flushNative(NativeFile file) noexcept {
+    const auto faults=injectedSyncFaults;
+    const auto full=faults.full?faults.full:fullFlush(file);
+    if(!full || !syncUnsupported(full))return full;
+    // SMB, NFS, FUSE and many FAT32/exFAT volumes refuse F_FULLFSYNC on
+    // macOS. Fall back to fsync, as SQLite's own unixSync does.
+    return faults.plain?faults.plain:plainFlush(file);
+}
 std::error_code syncStaged(const fs::path& path) noexcept {
     NativeOwner file;
 #if defined(_WIN32)
@@ -590,12 +559,7 @@ std::error_code syncStaged(const fs::path& path) noexcept {
     file.value=::open(path.c_str(),O_RDONLY|O_CLOEXEC);
 #endif
     if(file.value==invalidFile)return nativeError();
-    const auto faults=injectedSyncFaults;
-    const auto full=faults.full?faults.full:fullFlush(file.value);
-    if(!full || !syncUnsupported(full))return full;
-    // SMB, NFS, FUSE and many FAT32/exFAT volumes refuse F_FULLFSYNC on
-    // macOS. Fall back to fsync, as SQLite's own unixSync does.
-    return faults.plain?faults.plain:plainFlush(file.value);
+    return flushNative(file.value);
 }
 std::error_code syncFolder(const fs::path& path) noexcept {
     NativeOwner directory;
@@ -1035,9 +999,19 @@ PublishResult replaceFile(const fs::path& selectedSource,const fs::path& selecte
         if(policy==ReplacePolicy::RetryOwnCopy && hooks.expectedDigest.empty())
             return {PublishStatus::failed,false,"a retried save needs the previous copy's exact digest"};
 #endif
+        const auto refused=[](const char* step,const std::error_code& problem,bool fallback=false) {
+            PublishResult result{PublishStatus::failed,fallback,step+problem.message()};
+            result.diskFull=outOfDiskSpace(problem);
+            return result;
+        };
         const auto syncError=hooks.syncFile?hooks.syncFile(source):syncStaged(source);
         if(hooks.stop.stop_requested())return {PublishStatus::cancelled,false,{}};
-        if(syncError)return {PublishStatus::failed,false,"sync staging file: "+syncError.message()};
+        if(syncError && !syncUnsupported(syncError))return refused("sync staging file: ",syncError);
+        const auto unflushed=[unsupported=syncError](PublishResult result) {
+            if(!unsupported || result.status!=PublishStatus::published)return result;
+            reportUnsupportedFlush(result, unsupported);
+            return result;
+        };
         std::string digest=hooks.digest;
         if(digest.empty() && hooks.captureDigest) {
             const auto hashed=blake3FileNoBlock(source,hooks.stop);
@@ -1131,8 +1105,8 @@ PublishResult replaceFile(const fs::path& selectedSource,const fs::path& selecte
                 if(error==std::errc::file_exists)
                     return {PublishStatus::exists,false,"another file took the previously saved name"};
                 if(error)
-                    return {PublishStatus::failed,false,"cannot publish the retried save: "+error.message()};
-                return publishedResult(target,*sourceId,hooks.syncDirectory,std::move(digest),hooks.retryWait);
+                    return refused("cannot publish the retried save: ",error);
+                return unflushed(publishedResult(target,*sourceId,hooks.syncDirectory,std::move(digest),hooks.retryWait));
             }
             if (error && unsupportedRename(error) && policy != ReplacePolicy::LeaseOnly) {
                 const auto currentStage = identityAt(source, error);
@@ -1144,12 +1118,12 @@ PublishResult replaceFile(const fs::path& selectedSource,const fs::path& selecte
                     if (!error) {
                         std::error_code ignored;
                         fs::remove(source, ignored);
-                        return portableResult(target, *sourceId, hooks, {}, std::move(digest));
+                        return unflushed(portableResult(target, *sourceId, hooks, {}, std::move(digest)));
                     }
                     if (error == std::errc::file_exists)
                         return {PublishStatus::exists, true, "Destination appeared before portable publication"};
                     if (policy == ReplacePolicy::PortableBundle || !unsupportedRename(error))
-                        return {PublishStatus::failed, true, "This folder cannot publish an atomic save. Choose another folder. " + error.message()};
+                        return refused("This folder cannot publish an atomic save. Choose another folder. ", error, true);
                     if (hooks.validateFallback && (error = hooks.validateFallback(target)))
                         return {PublishStatus::failed, true, "Destination validation: " + error.message()};
                     error.clear();
@@ -1167,9 +1141,10 @@ PublishResult replaceFile(const fs::path& selectedSource,const fs::path& selecte
                     if (error) {
                         PublishResult failed{PublishStatus::failed, true, "Portable publication: " + error.message()};
                         failed.busy = transientRename(error) || transientLease(error);
+                        failed.diskFull = outOfDiskSpace(error);
                         return failed;
                     }
-                    return portableResult(target, *sourceId, hooks, std::move(warning), std::move(digest));
+                    return unflushed(portableResult(target, *sourceId, hooks, std::move(warning), std::move(digest)));
                 }
                 if (policy == ReplacePolicy::PortableSettings) {
                     const auto expected = lease->identity();
@@ -1191,21 +1166,26 @@ PublishResult replaceFile(const fs::path& selectedSource,const fs::path& selecte
                     if (error) {
                         PublishResult failed{PublishStatus::failed, true, "Portable replacement: " + error.message()};
                         failed.busy = transientRename(error) || transientLease(error);
+                        failed.diskFull = outOfDiskSpace(error);
                         return failed;
                     }
-                    return portableResult(target, *sourceId, hooks, std::move(warning), std::move(digest));
+                    return unflushed(portableResult(target, *sourceId, hooks, std::move(warning), std::move(digest)));
                 }
                 return {PublishStatus::failed, false, "This volume cannot replace the bundle atomically. Choose a new name."};
             }
             if(error==std::errc::operation_not_supported)
                 return {PublishStatus::failed,false,"replace file: this volume cannot replace a file in place; choose a new name"};
-            if(error)return {PublishStatus::failed,false,"replace file: "+error.message()};
+            if(error)return refused("replace file: ",error);
             // DF-E12: the rename freed the old target's inode, so its lease guards nothing now. Holding it through
             // the folder sync below (of no fixed length) would refuse a new file given that inode number meanwhile.
             lease.reset();
-            return publishedResult(target,*sourceId,hooks.syncDirectory,std::move(digest),hooks.retryWait);
+            return unflushed(publishedResult(target,*sourceId,hooks.syncDirectory,std::move(digest),hooks.retryWait));
         }
         return {PublishStatus::failed,false,"destination kept changing during replacement"};
+    }catch(const fs::filesystem_error& exception){
+        PublishResult result{PublishStatus::failed,false,exception.what()};
+        result.diskFull=outOfDiskSpace(exception.code());
+        return result;
     }catch(const std::exception& exception){return {PublishStatus::failed,false,exception.what()};}
 }
 
@@ -1291,7 +1271,10 @@ struct PublicationReceipt::Impl {
     fs::path target, recovery;
     NativeOwner file;
     std::optional<FileRevision> revision;
-    bool visible = false, retained = false;
+#if !defined(_WIN32)
+    std::string digest;
+#endif
+    bool used = false, visible = false, retained = false;
 #if defined(_WIN32)
     std::vector<unsigned char> forward, reverse;
 
@@ -1328,8 +1311,9 @@ PublicationReceipt& PublicationReceipt::operator=(PublicationReceipt&&) noexcept
 
 PublicationReceipt::Result PublicationReceipt::publish(const fs::path& source, const fs::path& target,
                                                         PublicationReceiptHooks hooks) {
-    if (audio::onAudioThread || impl_->file.value != invalidFile)
+    if (audio::onAudioThread || impl_->used)
         return {std::make_error_code(std::errc::operation_not_permitted), {}};
+    impl_->used = true;
     std::error_code error;
     const auto initial = readFileRevision(source, error);
     if (!initial)
@@ -1361,24 +1345,38 @@ PublicationReceipt::Result PublicationReceipt::publish(const fs::path& source, c
     }
     if (error)
         return {error, {}};
+#if defined(_WIN32)
+    auto& file = impl_->file;
+#else
+    NativeOwner stagedFile;
+    auto& file = stagedFile;
+#endif
     do {
 #if defined(_WIN32)
         // Acquired after write sync. Readers must share DELETE. New writers
         // and independent renames cannot interfere with this handle's moves.
-        impl_->file.value = CreateFileW(source.c_str(), DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        file.value = CreateFileW(source.c_str(), DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
             FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
 #else
-        impl_->file.value = ::open(source.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        file.value = ::open(source.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
 #endif
-        if (impl_->file.value != invalidFile)
+        if (file.value != invalidFile)
             break;
         error = nativeError();
     } while (retry(error));
-    if (impl_->file.value == invalidFile)
+    if (file.value == invalidFile)
         return {error, {}};
-    const auto staged = revisionOf(impl_->file.value, error);
+    const auto staged = revisionOf(file.value, error);
     if (staged != initial)
         return {error ? error : std::make_error_code(std::errc::state_not_recoverable), {}};
+#if !defined(_WIN32)
+    const auto hashed = detail::blake3Read(&file.value, readDigestChunk, {});
+    if (!hashed)
+        return {std::make_error_code(std::errc::io_error), {}};
+    if (revisionOf(file.value, error) != staged)
+        return {error ? error : std::make_error_code(std::errc::state_not_recoverable), {}};
+    impl_->digest = hashed.hex;
+#endif
     do {
         if (hooks.beforeRename && (error = hooks.beforeRename(source, target)))
             return {error, {}};
@@ -1394,7 +1392,11 @@ PublicationReceipt::Result PublicationReceipt::publish(const fs::path& source, c
         return {error, {}};
 
     impl_->visible = true; // record the rename before any observer or allocation
-    impl_->revision = revisionOf(impl_->file.value, error);
+    impl_->revision = revisionOf(file.value, error);
+#if !defined(_WIN32)
+    closeNative(file.value);
+    file.value = invalidFile;
+#endif
     try {
         const auto directory = target.parent_path();
         error = hooks.syncDirectory ? hooks.syncDirectory(directory) : syncFolder(directory);
@@ -1435,9 +1437,8 @@ std::error_code PublicationReceipt::rollback() noexcept {
     }
     return error;
 #else
-    const auto held = revisionOf(impl_->file.value, error);
-    if (held != impl_->revision)
-        return error ? error : std::make_error_code(std::errc::state_not_recoverable);
+    if (!impl_->revision || impl_->digest.empty())
+        return std::make_error_code(std::errc::state_not_recoverable);
     error = renameExclusive(impl_->target, impl_->recovery);
     if (error)
         return error == std::errc::no_such_file_or_directory ? std::error_code{} : error;
@@ -1445,7 +1446,10 @@ std::error_code PublicationReceipt::rollback() noexcept {
     // it aside first makes verification possible without destroying bytes.
     impl_->retained = true;
     const auto moved = readFileRevision(impl_->recovery, error);
-    if (moved && moved->identity == held->identity && moved->size == held->size && moved->modified == held->modified) {
+    const auto actual = moved ? blake3FileNoBlock(impl_->recovery) : HashResult{};
+    if (moved && actual && actual.hex == impl_->digest && readFileRevision(impl_->recovery, error) == moved &&
+        moved->identity == impl_->revision->identity && moved->size == impl_->revision->size &&
+        moved->modified == impl_->revision->modified) {
         impl_->visible = false;
         try {
             (void)fs::remove(impl_->recovery, error);
@@ -1470,6 +1474,76 @@ void PublicationReceipt::release() noexcept {
 }
 
 namespace {
+struct ExclusiveFile {
+#if defined(_WIN32)
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    explicit ExclusiveFile(const fs::path& path, std::error_code& error) {
+        handle = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle == INVALID_HANDLE_VALUE) {
+            const auto code = GetLastError();
+            error = (code == ERROR_FILE_EXISTS || code == ERROR_ALREADY_EXISTS)
+                ? std::make_error_code(std::errc::file_exists)
+                : std::error_code(static_cast<int>(code), std::system_category());
+        }
+    }
+    ~ExclusiveFile() { if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle); }
+    std::error_code write(const char* data, std::size_t size) noexcept {
+        while (size) {
+            DWORD written = 0;
+            if (!WriteFile(handle, data, static_cast<DWORD>(size), &written, nullptr) || written == 0) {
+                const auto error = nativeError();
+                return error ? error : std::make_error_code(std::errc::io_error);
+            }
+            data += written; size -= written;
+        }
+        return {};
+    }
+    std::error_code finish(std::error_code& unflushed) noexcept {
+        const auto flushed = flushNative(handle);
+        std::error_code error;
+        if (flushed) {
+            if (syncUnsupported(flushed)) unflushed = flushed;
+            else error = flushed;
+        }
+        const auto old = handle; handle = INVALID_HANDLE_VALUE;
+        if (!CloseHandle(old) && !error) error = nativeError();
+        return error;
+    }
+#else
+    int handle = -1;
+    explicit ExclusiveFile(const fs::path& path, std::error_code& error) {
+        handle = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (handle < 0) error = {errno, std::generic_category()};
+    }
+    ~ExclusiveFile() { if (handle >= 0) ::close(handle); }
+    std::error_code write(const char* data, std::size_t size) noexcept {
+        while (size) {
+            const auto written = ::write(handle, data, size);
+            if (written < 0 && errno == EINTR) continue;
+            if (written <= 0) {
+                const auto error = written < 0 ? nativeError() : std::make_error_code(std::errc::io_error);
+                return error ? error : std::make_error_code(std::errc::io_error);
+            }
+            data += written; size -= static_cast<std::size_t>(written);
+        }
+        return {};
+    }
+    std::error_code finish(std::error_code& unflushed) noexcept {
+        const auto flushed = flushNative(handle);
+        std::error_code error;
+        if (flushed) {
+            if (syncUnsupported(flushed)) unflushed = flushed;
+            else error = flushed;
+        }
+        const auto old = handle; handle = -1;
+        if (::close(old) != 0 && !error) error = nativeError();
+        return error;
+    }
+#endif
+    ExclusiveFile(const ExclusiveFile&) = delete;
+    ExclusiveFile& operator=(const ExclusiveFile&) = delete;
+};
+
 PublishResult publishFileImpl(const fs::path& source, const fs::path& target, const PublishHooks& hooks,
                               PublishPolicy policy, const std::function<std::error_code()>& beforeRename) noexcept {
     if(audio::onAudioThread)return {};
@@ -1521,12 +1595,7 @@ PublishResult publishFileImpl(const fs::path& source, const fs::path& target, co
         // A volume that cannot flush at all (neither F_FULLFSYNC nor fsync)
         // still takes the file; the result says it may not be on disk yet.
         const auto unflushed=[unsupported=synced](PublishResult result) {
-            if(!unsupported || result.status!=PublishStatus::published)return result;
-            std::string warning="file published; this volume cannot flush it to disk: "+unsupported.message();
-            if(!result.warning.empty())warning+="\n"+result.warning;
-            result.warning=std::move(warning);
-            result.flushUnsupported=result.flushUnsupported || result.durabilityConfirmed;
-            result.durabilityConfirmed=false;
+            reportUnsupportedFlush(result, unsupported);
             return result;
         };
         std::error_code error;
@@ -1575,7 +1644,7 @@ PublishResult publishFileImpl(const fs::path& source, const fs::path& target, co
         CopyStage copy(parent);
         std::error_code createError;
         ExclusiveFile out(copy.path, createError);
-        if (createError) return {PublishStatus::failed, true, createError.message()};
+        if (createError) return refused("create verified copy: ", createError, true);
         copy.createdCopy = true;
         std::ifstream in(source, std::ios::binary);
         if (!in) throw std::runtime_error("cannot read staging file");
@@ -1584,10 +1653,15 @@ PublishResult publishFileImpl(const fs::path& source, const fs::path& target, co
             if (hooks.stop.stop_requested()) return {PublishStatus::cancelled, true, {}};
             in.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
             const auto n = in.gcount();
-            if (n > 0) out.write(buffer.data(), static_cast<std::size_t>(n));
+            if (n > 0) {
+                if (const auto writeError = out.write(buffer.data(), static_cast<std::size_t>(n)))
+                    return refused("write verified copy: ", writeError, true);
+            }
         }
         if (!in.eof()) throw std::runtime_error("staging read failed");
-        out.finish();
+        std::error_code copyUnflushed;
+        if (const auto finishError = out.finish(copyUnflushed))
+            return refused("flush verified copy: ", finishError, true);
         if (hooks.afterCopy) hooks.afterCopy(copy.path);
         const auto actual = blake3FileNoBlock(copy.path, hooks.stop);
         if (hooks.stop.stop_requested()) return {PublishStatus::cancelled, true, {}};
@@ -1600,14 +1674,20 @@ PublishResult publishFileImpl(const fs::path& source, const fs::path& target, co
         if (hooks.stop.stop_requested()) return {PublishStatus::cancelled, true, {}};
         fs::create_hard_link(copy.path, target, linkError);
         if (linkError == std::errc::file_exists) return {PublishStatus::exists, true, linkError.message()};
-        if (linkError) return {PublishStatus::failed, true, "publish verified copy: " + linkError.message()};
+        if (linkError) return refused("publish verified copy: ", linkError, true);
         in.close();
         // Failure to remove a private staging name does not invalidate the
         // verified destination; its owning staging directory cleans it later.
         std::error_code ignored; fs::remove(source, ignored);
         sourceLease.reset(); // DF-E12: the staging inode is gone; its lease must not outlive it through the sync
+        const auto effectiveUnflushed = copyUnflushed ? copyUnflushed : synced;
         auto result = publishedResult(target, *copyIdentity, hooks.syncDirectory, actual.hex, hooks.retryWait);
+        reportUnsupportedFlush(result, effectiveUnflushed);
         result.usedFallback = true;
+        return result;
+    } catch (const fs::filesystem_error& e) {
+        PublishResult result{PublishStatus::failed, copying, e.what()};
+        result.diskFull = outOfDiskSpace(e.code());
         return result;
     } catch (const std::exception& e) { return {PublishStatus::failed, copying, e.what()}; }
 }
