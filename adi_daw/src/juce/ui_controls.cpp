@@ -223,11 +223,13 @@ bool ValueSlider::keyPressed(const juce::KeyPress &key) {
         return applied;
     }
     fineKeyValue_.reset();
-    if (!editsEnabled_ || mods.isAnyModifierKeyDown())
+    if (!editsEnabled_)
         return juce::Slider::keyPressed(key);
-    if (code == juce::KeyPress::deleteKey || code == juce::KeyPress::backspaceKey)
+    if (!mods.isAnyModifierKeyDown() && (code == juce::KeyPress::deleteKey || code == juce::KeyPress::backspaceKey))
         return resetValue();
-    if (const auto first = valueEntryStart(key); code == juce::KeyPress::returnKey || first != 0) {
+    // Allow Shift-produced numeric starters ('+' on US QWERTY, '0'-'9' and '.' on AZERTY/Czech/Slovak).
+    const auto first = onlyShift ? valueEntryStart(key) : static_cast<juce::juce_wchar>(0);
+    if ((!mods.isAnyModifierKeyDown() && code == juce::KeyPress::returnKey) || first != 0) {
         cancelClickAction();
         openValueEntry(first);
         return true;
@@ -407,8 +409,9 @@ void ValueSlider::mouseDrag(const juce::MouseEvent &event) {
     jumpTo_.reset();
     // Software peers deliver drag events without a native cursor to reposition.
     const auto *peer = getPeer();
-    if (peer && peer->getNativeHandle() && !penTablet_ && !unboundedMouse_ && !positionalDrag_ && axis_ != DragAxis::Rotary &&
-        event.source.isDragging() && event.source.canDoUnboundedMovement()) {
+    if (peer && peer->getNativeHandle() && !unboundedMouse_ && !positionalDrag_ && axis_ != DragAxis::Rotary &&
+        event.source.isDragging() &&
+        allowsUnboundedMouseDrag(penTablet_, event.source.isPen(), event.source.canDoUnboundedMovement())) {
         unboundedMouse_ = event.source;
         unboundedMouse_->enableUnboundedMouseMovement(true, true);
     }

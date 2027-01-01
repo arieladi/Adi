@@ -84,6 +84,13 @@ public:
         std::size_t size = 0;
     };
 
+    /// With a single producer the consumer can only make more space.
+    [[nodiscard]] bool canPush(std::size_t count) const noexcept {
+        const auto write = written_.load(std::memory_order_relaxed);
+        const auto read = read_.load(std::memory_order_acquire);
+        return count > 0 && count <= capacity - (write - read);
+    }
+
     [[nodiscard]] bool push(std::span<const LaunchRequest> gesture) noexcept {
         if (gesture.empty() || gesture.size() > capacity)
             return false;

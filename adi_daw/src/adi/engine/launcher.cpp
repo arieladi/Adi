@@ -457,7 +457,7 @@ void Launcher::applyUser(const LaunchRequest& request, const LaunchBlock& block,
     case LaunchRequestKind::BackToArrangement: {
         const auto grid = backToArrangementIsImmediate ? LaunchQuantization::None : block.global;
         const Pending back{Action::Arrangement,gridForPress(block,grid,now),0,0,1.0f,grid,false,0,false,admission_};
-        const auto preparedThrough = request.track
+        const auto preparedThrough = request.track || request.preparedSceneToken != 0
             ? std::max({request.preparedSceneToken,
                         block.preparedScene ? block.preparedScene->token : std::uint64_t{0},
                         userScene_ ? userScene_->preparedToken : std::uint64_t{0}})
@@ -476,8 +476,10 @@ void Launcher::applyUser(const LaunchRequest& request, const LaunchBlock& block,
         };
         if (request.track) handBack(*findTrack(*request.track));
         else {
+            // A published clock still settles when the owner cannot withdraw it;
+            // discardUnpublishedScene drops userScene_ once the withdrawn graph lands.
             if (userScene_ && !userScene_->preparedToken) userScene_.reset();
-            stoppedPreparedAllThrough_ = std::max(stoppedPreparedAllThrough_,preparedThrough);
+            if (preparedThrough) stoppedPreparedAllThrough_ = std::max(stoppedPreparedAllThrough_,preparedThrough);
             cancelSceneFollow();
             if (preparedThrough) stopAllSuppressesSceneFollow_ = true;
             for (auto& track : std::span(activeTracks_,trackCount_)) handBack(track);
@@ -604,6 +606,22 @@ void Launcher::discardUnpublishedScene(const LaunchBlock& block) noexcept {
         if (track.user && track.user->sceneGesture && track.user->scene == userScene_->scene) track.user.reset();
     }
     userScene_.reset();
+}
+
+void Launcher::dismissPreparedScene(std::uint64_t token) noexcept {
+    if (!token) return;
+    lastPreparedScene_ = std::max(lastPreparedScene_, token);
+    stoppedPreparedAllThrough_ = std::max(stoppedPreparedAllThrough_, token);
+    if (userScene_ && userScene_->preparedToken && userScene_->preparedToken <= token) {
+        for (auto& track : std::span(activeTracks_,trackCount_)) {
+            if (track.user && track.user->sceneGesture && track.user->scene == userScene_->scene) track.user.reset();
+        }
+        userScene_.reset();
+    }
+    for (auto& track : std::span(activeTracks_,trackCount_)) {
+        if (track.dueScene && track.dueScene->prepared) track.dueScene.reset();
+        track.stoppedPreparedThrough = std::max(track.stoppedPreparedThrough, token);
+    }
 }
 
 void Launcher::settleScene(const ScenePending& pending, bool fromFollow, bool rolling,

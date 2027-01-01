@@ -14,7 +14,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <windows.h>
+#include "adi/media/windows_file.hpp"
 #else
 #include <fcntl.h>
 #include <sys/file.h>
@@ -99,7 +99,8 @@ public:
             BY_HANDLE_FILE_INFORMATION info{};
             if (!GetFileInformationByHandle(handle.value, &info)) ioError("inspect recovery parent");
             require((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
-                    (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0,
+                    ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 ||
+                     media::detail::permitsWindowsFilter(handle.value)),
                     "recovery parent is not an ordinary directory");
             directories_.push_back(std::move(handle));
         };
@@ -122,6 +123,9 @@ public:
         Handle result(CreateFileW(file.c_str(), create ? GENERIC_READ | GENERIC_WRITE : GENERIC_READ,
             FILE_SHARE_READ, nullptr, create ? CREATE_NEW : OPEN_EXISTING,
             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+        if (!create && result.value != invalid)
+            require(media::detail::openWindowsContents(result.value, file, FILE_SHARE_READ),
+                    "recovery source is not an ordinary file");
 #else
         Handle result(::openat(directories_.back().value, file.filename().c_str(),
             (create ? O_RDWR | O_CREAT | O_EXCL : O_RDONLY) | O_CLOEXEC | O_NOFOLLOW, 0600));
@@ -144,8 +148,9 @@ FileState state(Native file, media::FileIdentityScheme scheme) {
     require(GetFileType(file) == FILE_TYPE_DISK, "recovery requires a disk file");
     BY_HANDLE_FILE_INFORMATION info{};
     if (!GetFileInformationByHandle(file, &info)) ioError("inspect recovery file");
-    require((info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0 &&
-            info.nNumberOfLinks == 1, "recovery refuses directories, reparse points and hard links");
+    require((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 &&
+            ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 || media::detail::permitsWindowsFilter(file)) &&
+            info.nNumberOfLinks == 1, "recovery refuses directories, reparse links and hard links");
     result.size = (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
     result.modifiedSeconds = static_cast<std::int64_t>(info.ftLastWriteTime.dwHighDateTime);
     result.modifiedFraction = info.ftLastWriteTime.dwLowDateTime;

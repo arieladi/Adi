@@ -361,7 +361,46 @@ void dropAudioPastSessionSlotClip() {
     check(!noMidi.refusal.empty() && noMidi.ops.empty() && !noDrop.refusal.empty() && noDrop.ops.empty(),
           "SC-880: both commands refuse an exhausted clip ID range without writing a partial batch");
 }
+void unwarpedTempoRamps() {
+    constexpr auto beat = textproj::kPPQ;
+    for (const double tension : {-.8, .8}) {
+        Fixture f;
+        auto& db = f.store->db();
+        SQLite::Statement points(db, "INSERT INTO tempo_map(pos_ticks,bpm,curve,tension) VALUES(0,90,2,?),(?,210,0,0)");
+        points.bind(1, tension);
+        points.bind(2, 4 * beat);
+        points.exec();
+        SQLite::Statement place(db, "INSERT INTO clips(id,track_id,kind,time_base,pos_ticks,length_ticks)"
+                                    " VALUES(1,1,'audio',0,?,?)");
+        place.bind(1, beat);
+        place.bind(2, 2 * beat);
+        place.exec();
+        db.exec("INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) VALUES(1,1,0,100000)");
+        const auto snapshot = [&] { return SnapshotBuilder::fromStore(*f.store); };
+        const auto duration = [&] {
+            const auto current = snapshot();
+            const auto& clip = *current->findTrack(1)->clips.front();
+            return current->tempo->ticksToSeconds(clip.posTicks + clip.lengthTicks) -
+                   current->tempo->ticksToSeconds(clip.posTicks);
+        };
+        const auto before = duration();
+        const auto change = ui::setTempoAt(snapshot()->tempo->events, 2 * beat, "135", true);
+        check(OpJournal(*f.store).commit(change.ops).ok, "SC-734: commit an edit inside a Bezier ramp");
+        const auto after = snapshot();
+        const auto& events = after->tempo->events;
+        check(events.size() == 3 && events.front().bpm == 90 && events.front().tension == tension &&
+                  events[1].posTicks == 2 * beat && events[1].bpm == 135 && events[1].tension == tension &&
+                  events.back().posTicks == 4 * beat && events.back().bpm == 210,
+              "SC-734: the new tempo lands at the playhead with the same curve and both anchors intact");
+        check(std::abs(duration() - before) * 48000 < .5,
+              "SC-734: the unwarped clip retains its audible duration across the split ramp");
+        check(History(*f.store).undo().ok && duration() == before &&
+                  History(*f.store).redo().ok && std::abs(duration() - before) * 48000 < .5,
+              "SC-734: undo and redo recover the original and edited unwarped endpoints");
+    }
+}
 void unwarpedTempoChanges() {
+    unwarpedTempoRamps();
     constexpr auto start = textproj::kPPQ;
     constexpr int sourceFrames = 800;
     for (const bool trimmed : {false, true}) {
@@ -1823,7 +1862,8 @@ void sourceMarkers() {
     Fixture loop;loop.add(1,0,500,7,1000);
     set(*loop.store,"clip.setStartMarker",{{"id",1},{"ticks",12012}});
     set(*loop.store,"clip.setEndMarker",{{"id",1},{"ticks",48048}});
-    set(*loop.store,"clip.setLoop",{{"id",1},{"on",true},{"start",24024},{"length",48048}});
+    // Earlier projects can still contain a physical loop on unwarped audio.
+    loop.store->db().exec("UPDATE clips SET loop_enabled=1,loop_start_ticks=24024,loop_len_ticks=48048 WHERE id=1");
     loop.load(512);const auto repeated=loop.render(512);
     check(repeated[150]==loop.media[414] && repeated[250]==loop.media[214] && repeated[500]==0,
           "Loop uses its own source window while the End marker is inactive");

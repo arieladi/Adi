@@ -3,9 +3,11 @@
 #include "adi/media/media_ops.hpp"
 #include "ui_controls.hpp"
 #include "ui_look.hpp"
+#include "ui_value_entry.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <string_view>
 namespace adi::ui {
 namespace {
 juce::String utf8(const std::string &text) { return juce::String::fromUTF8(text.c_str()); }
@@ -664,9 +666,17 @@ void ExportAdvanced::readCard() {
     }
     // The ceiling as typed; one that is no level the renderer takes is kept as typed and refused by the card's
     // reason (exportFormatRefusal), never left at its old value without a word.
-    const auto typed = cardPeak.getText().trim();
-    if (cardPeak.getText() != cardShownPeak_)
-        f.normalization.truePeakCeilingDb = typed.containsAnyOf("0123456789") ? typed.getDoubleValue() : kNoCeiling;
+    auto raw = cardPeak.getText().trim();
+    for (const char *unit : {"dBTP", "dB"})
+        if (raw.endsWithIgnoreCase(unit)) {
+            raw = raw.dropLastCharacters(static_cast<int>(std::string_view(unit).size())).trimEnd();
+            break;
+        }
+    if (cardPeak.getText() != cardShownPeak_) {
+        const auto ceiling = valueNumber(raw);
+        f.normalization.truePeakCeilingDb = ceiling ? *ceiling : kNoCeiling;
+        cardShownPeak_ = cardPeak.getText();
+    }
     setExportEncodingChoices(cardDepth, cardRate, cardDither, cardLoudness, f.container == "MP3",
                                  f.container == "FLAC", f.bitDepth, batch_->projectRate, true);
     cardPeak.setEnabled(f.container != "MP3" && f.normalize && f.normalization.mode == render::NormalizeMode::Loudness);

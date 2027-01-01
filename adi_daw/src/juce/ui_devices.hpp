@@ -326,6 +326,7 @@ class DevicePanelView final : public juce::Component,
     // Retention is separate from native menu presentation so an embedded owner can cancel it.
     bool beginInteraction(Interaction);
     void endInteraction(Interaction);
+    void cancelDrags();
     void cancelInteractions();
 
   private:
@@ -493,6 +494,7 @@ class DeviceChainStrip final : public juce::Component,
     juce::PopupMenu functionMenuFor(std::int64_t, std::function<bool()> ownerCurrent);
     bool hasFunction(mix::Function) const;
     bool dropFunction(DevicePanelView &, std::optional<std::int64_t> before);
+    void cancelDrags();
     void cancelFunctionInteractions();
     void visibilityChanged() override;
     void parentHierarchyChanged() override;

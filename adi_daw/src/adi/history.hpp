@@ -73,6 +73,8 @@ public:
 
     // A window can bind Undo to the exact transaction it offered, even with another writer.
     Result undo(StoredRestore = StoredRestore::Refuse, std::optional<std::int64_t> expectedHead = {});
+    // Reverts the exact unreferenced leaf transaction without leaving a redo tip or system branch.
+    Result takeBackStep(std::int64_t expectedTxn);
     Result redo(StoredRestore = StoredRestore::Refuse);
 
     /// NULL means the branch is at its root: nothing done, nothing to undo.
@@ -221,6 +223,8 @@ public:
                                            std::int64_t utcMicros, int utcOffsetMinutes);
 
 private:
+    Result undoStep(StoredRestore, std::optional<std::int64_t> expectedHead,
+                    std::optional<std::int64_t> transientTxn);
     Store& store_;
     OpJournal journal_;
 };
