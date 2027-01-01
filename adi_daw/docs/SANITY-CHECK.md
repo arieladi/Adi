@@ -1344,3 +1344,11 @@ Faults and small gaps found by checking ADI against the Live 12 public manual (c
 | SC-925 | Reopening Settings after switching songs follows the new song window and fits the available display. | B | Done · test `windowPlaces` | `src/juce/ui_settings.cpp` | settings | 2 | `windowPlaces` changes the owner and checks placement and height. |
 | SC-926 | Hiding Info View or shrinking the window commits Info Text and releases focus. A failed write leaves the draft available when Info View returns. | B | Done · test `objectInfoText` | `src/juce/ui_shell.cpp` | look | 2 | `objectInfoText` checks Mix View, Browser, resizing, a second window, a refused write and Undo. |
 | SC-927 | With multiple instances off, a second launch brings the song forward even without a valid file. Active prompts stay in front, and hidden dialogs stay closed. | C | Done · test `launchIsolation` | `src/juce/ui_main.cpp` | look | 3 | `launchIsolation` checks window order, missing and existing files, flags and quiet test launches. |
+
+### Mixer, Session launching and Browser, January 2027
+
+| SC | Basic, and what happens today | Grade | State | Where | Queue | Wave | Row |
+|---|---|---|---|---|---|---|---|
+| SC-1830 | Stop cancels a waiting clock scene. Pressing Play keeps the authored map. | A | Covered by SC-2034 on landing 42 | `src/adi/engine/launch_audio_runtime.cpp`, `src/adi/engine/launcher.cpp` | playback | 1 | `adi_session_scene_clock_tests` covers Stop, restart and Freeze. |
+| SC-1831 | An unwarped Session recording crossing a tempo change can be placed from its recorded source ranges. | A | Covered by SC-756 on landing 42 | `src/adi/session_performance_capture.cpp` | playback | 1 | `adi_session_performance_capture_tests` and `adi_session_performance_graph_tests`. |
+| SC-1840 | The Browser sample publication index can use a file path as its key. | A | Already supported on tested toolchains | `src/adi/library/browser_sample_publication.hpp` | browser | 1 | `adi_browser_sample_query_tests` compiles and passes. |
