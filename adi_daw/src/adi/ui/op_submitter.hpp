@@ -199,6 +199,23 @@ public:
         return r;
     }
 
+    /// Reverts `expectedTxn` only if it is still the top undoable step after settling open
+    /// plug-in editors, without creating a Redo entry or spawning a protected fork branch.
+    History::Result takeBackStep(std::int64_t expectedTxn) {
+        if (store_.exportInProgress()) return exportRefusal<History::Result>();
+        History::Result refused;
+        if (prepareUndo_ && !prepareUndo_(refused.error)) return refused;
+        const auto step = nextUndo();
+        if (!step || step->txnId != expectedTxn) {
+            History::Result stale;
+            stale.error = "That step is no longer the latest edit.";
+            return stale;
+        }
+        auto r = History(store_).takeBackStep(expectedTxn);
+        if (r.ok) view_.refresh(store_, overrides());
+        return r;
+    }
+
     void prepareProjectUndo(std::function<bool(std::string&)> prepare) { prepareUndo_ = std::move(prepare); }
     void prepareProjectRedo(std::function<bool(std::string&)> prepare) { prepareRedo_ = std::move(prepare); }
     void prepareProjectHistoryJump(
@@ -347,6 +364,18 @@ public:
         last.ok = history.head() == seq;
         if (!last.ok && last.error.empty()) last.error = "The history could not reach that step.";
         return finish(last);
+    }
+
+    void prepareProjectKeptRedo(std::function<bool(std::string&)> prepare) { prepareKeptRedo_ = std::move(prepare); }
+
+    History::Result restoreKeptRedo(std::int64_t branchId) {
+        if (store_.exportInProgress()) return exportRefusal<History::Result>();
+        History::Result refused;
+        if (prepareKeptRedo_ && !prepareKeptRedo_(refused.error)) return refused;
+        auto result = History(store_).restoreKeptRedo(branchId);
+        if (result.ok && result.opsApplied != 0)
+            view_.refresh(store_, overrides());
+        return result;
     }
 
     /// The session's overridden lanes (ADR-0162), handed to every refresh this
@@ -579,7 +608,7 @@ private:
     Actor actor_;
     std::string actorDetail_;
     std::string root_;
-    std::function<bool(std::string&)> prepareUndo_, prepareRedo_;
+    std::function<bool(std::string&)> prepareUndo_, prepareRedo_, prepareKeptRedo_;
     std::function<bool(std::string&)> landHeld_;
     std::function<bool(std::string&)> validateRouting_;
     std::function<bool(std::optional<std::int64_t>, std::optional<std::int64_t>, std::string&)> prepareHistoryJump_;

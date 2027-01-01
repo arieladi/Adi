@@ -22,6 +22,7 @@
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <array>
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <stdexcept>
@@ -156,6 +157,66 @@ void verifyRenderedMidi(Store& store) {
             notes[1].type == EventType::NoteOff && notes[1].value == 33.0 / 127 &&
             notes[0].noteId == notes[1].noteId && notes[0].channel == 2 && notes[0].dim == 60,
             "reopened MIDI renders the performed note timing, key, channel, and velocities exactly");
+}
+
+void performanceTempoRamps() {
+    for (const bool future : {true, false}) {
+        Project project;
+        project.db().exec(future
+            ? "INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(240240,120,1),(480480,180,0)"
+            : "UPDATE tempo_map SET curve=2,tension=-.75 WHERE id=1;"
+              "INSERT INTO tempo_map(pos_ticks,bpm) VALUES(240240,180)");
+        const auto before = digestProject(*project.store).text;
+        const auto source = project.freeze();
+        auto plan = performance();
+        std::optional<SessionPerformanceClock> tape;
+        if (!future) {
+            const TempoMap ramp{{{0, 120., 2, -.75}, {240240, 180., 0}}};
+            const auto sample = [&](std::int64_t at) { return std::llround(ramp.ticksToSeconds(at) * 48000); };
+            for (auto& span : plan.spans) {
+                span.begin.sample = sample(span.begin.tick);
+                span.end.sample = sample(span.end.tick);
+            }
+            tape = SessionPerformanceClock{{0, 0}, {sample(tick(900)), tick(900)}, 120., {}};
+            auto wrong = plan;
+            ++wrong.spans.front().begin.sample;
+            require(!prepareSessionPerformance(*project.store, source, wrong, 48000, tape).ok,
+                    "SC-756: reject a launch a sample off the curved timeline");
+        }
+        const auto prepared = prepareSessionPerformance(*project.store, source, plan, 48000, tape);
+        if (!prepared.ok) throw std::runtime_error("SC-756: " + prepared.error);
+        require(clip_edit::commitPrepared(*project.store, prepared).ok &&
+                    project.count("SELECT count(*) FROM clips WHERE name='Session notes' AND pos_ticks=72072 "
+                                  "AND length_ticks=48048 AND content_offset_ticks=12012") == 1,
+                "SC-756: a future or active ramp preserves the performed MIDI clip and its source phase");
+        require(History(*project.store).undo().ok && digestProject(*project.store).text == before,
+                "SC-756: Undo restores the Arrangement and tempo map");
+    }
+}
+
+void performedTempoAfterRamp() {
+    Project project;
+    project.db().exec("UPDATE tempo_map SET curve=2,tension=.625 WHERE id=1;"
+                      "INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(240240,90,0),"
+                      "(312312,100,1),(360360,110,0),(480480,110,1),(720720,140,0)");
+    const auto before = digestProject(*project.store).text;
+    const auto source = project.freeze();
+    const TempoMap heard{{{0, 120., 2, .625}, {240240, 90., 0}, {288288, 180., 0}, {360360, 110., 0}}};
+    const auto edge = [&](std::int64_t pos) {
+        return LaunchCaptureTime{std::llround(heard.ticksToSeconds(pos) * 48000), pos};
+    };
+    const SessionPerformanceClock tape{edge(288288), edge(360360), 180., {}};
+    const LaunchCapturePlan plan{LaunchCaptureError::None, {{21, 51, 0, tape.begin, tape.end}}};
+    const auto prepared = prepareSessionPerformance(*project.store, source, plan, 48000, tape);
+    if (!prepared.ok) throw std::runtime_error("SC-756: " + prepared.error);
+    require(clip_edit::commitPrepared(*project.store, prepared).ok &&
+                project.count("SELECT count(*) FROM tempo_map WHERE pos_ticks=0 AND curve=2 AND tension=.625") == 1 &&
+                project.count("SELECT count(*) FROM tempo_map WHERE pos_ticks=288288 AND curve=0 AND bpm=180") == 1 &&
+                project.count("SELECT count(*) FROM tempo_map WHERE pos_ticks=312312") == 0 &&
+                project.count("SELECT count(*) FROM tempo_map WHERE pos_ticks=480480 AND curve=1") == 1,
+            "SC-756: the performed tempo replaces only the covered ramp between two intact curves");
+    require(History(*project.store).undo().ok && digestProject(*project.store).text == before,
+            "SC-756: Undo restores the shadowed ramp exactly");
 }
 
 void captureAndReopen() {
@@ -890,6 +951,8 @@ void multipleHeldControllersCapture() {
 int main() {
     try {
         captureAndReopen();
+        performanceTempoRamps();
+        performedTempoAfterRamp();
         grooveCapture();
         performanceEnvelopes(false);
         performanceEnvelopes(true);

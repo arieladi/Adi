@@ -95,9 +95,18 @@ ParameterControl::ParameterControl(DeviceChainStrip &s, std::int64_t d, const pa
     toggle.addMouseListener(this, false);
     menu.addMouseListener(this, true); // includes the ComboBox's label
     toggle.onClick = [this] {
-        gesture(engine::ParamEventKind::Begin, toggle.getToggleState() ? 0 : 1);
-        gesture(engine::ParamEventKind::Value, toggle.getToggleState() ? 1 : 0);
-        gesture(engine::ParamEventKind::End, toggle.getToggleState() ? 1 : 0);
+        const double previous = toggle.getToggleState() ? 0.0 : 1.0;
+        const double next = toggle.getToggleState() ? 1.0 : 0.0;
+        const SafePointer<ParameterControl> safe(this);
+        if (!gesture(engine::ParamEventKind::Begin, previous)) {
+            if (safe)
+                toggle.setToggleState(previous >= 0.5, juce::dontSendNotification);
+            return;
+        }
+        if (!safe) return;
+        gesture(engine::ParamEventKind::Value, next);
+        if (safe)
+            gesture(engine::ParamEventKind::End, next);
     };
     menu.onChange = [this] {
         if (!record || record->shape != panel::Shape::Menu) return;
@@ -1944,17 +1953,13 @@ void DevicePanelView::cancelHeldControls() {
         for (auto &slider : colorCab_->design) slider.cancelValueDrag();
     endFunctionParameter(engine::ParamEventKind::Cancel);
 }
-void DevicePanelView::cancelInteractions(bool keepConfigure) {
-    // A native menu may complete after this panel was hidden and shown again. Its old action
-    // and completion must neither mutate this target nor end a newly acquired capture.
-    ++menuEpoch_;
+void DevicePanelView::cancelDrags() {
+    parameterReorder_.reset();
     dragTarget_.reset();
     draggedDevices_.clear();
     selectOnRelease_ = false;
     startedDeviceDrag_ = false;
     const auto safe = SafePointer<DevicePanelView>(this);
-    if (!keepConfigure && configuring && data && data->plugin) closeConfigure();
-    if (!safe) return;
     endBuiltinGraph(true);
     if (!safe) return;
     if (hostedXY_) hostedXY_->finish(true);
@@ -1963,6 +1968,15 @@ void DevicePanelView::cancelInteractions(bool keepConfigure) {
     finishEqEdit(true);
     if (!safe) return;
     cancelHeldControls();
+}
+void DevicePanelView::cancelInteractions() {
+    // A native menu may complete after this panel was hidden and shown again. Its old action
+    // and completion must neither mutate this target nor end a newly acquired capture.
+    ++menuEpoch_;
+    const auto safe = SafePointer<DevicePanelView>(this);
+    if (configuring && data && data->plugin) closeConfigure();
+    if (!safe) return;
+    cancelDrags();
     if (!safe) return;
     endRename(false);
     if (!safe) return;
@@ -4318,13 +4332,17 @@ bool DeviceChainStrip::dropFunction(DevicePanelView &source, std::optional<std::
     origin->dragTarget_.reset();
     return destination->moveFunction(captured, track, before);
 }
-void DeviceChainStrip::cancelFunctionInteractions() {
+void DeviceChainStrip::cancelDrags() { cancelFunctionInteractions(/*dragsOnly=*/true); }
+void DeviceChainStrip::cancelFunctionInteractions(bool dragsOnly) {
     ++addMenuEpoch_;
     const auto safe = SafePointer<DeviceChainStrip>(this);
     const auto epoch = frameEpoch_;
     for (std::size_t i = 0; i < panels.size(); ++i) {
-        // Undo cancels gestures but keeps learning plug-in controls. Hiding the strip ends Configure separately.
-        panels[i]->cancelInteractions(/*keepConfigure=*/true);
+        // History cancels a hosted gesture without leaving Configure or ending text entry.
+        if (dragsOnly && !panels[i]->nativeFunction())
+            panels[i]->cancelDrags();
+        else
+            panels[i]->cancelInteractions();
         if (!safe || frameEpoch_ != epoch)
             return;
     }

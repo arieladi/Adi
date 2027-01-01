@@ -608,6 +608,12 @@ std::uint64_t LaunchAudioRuntime::gainRevision() const noexcept {
 
 void LaunchAudioRuntime::startIfQueued(LaunchAudioDriver& driver, LaunchBlock block, Transport& transport) const noexcept {
     if (!project_->stored() || transport.playing() || transport.countInRemaining() != 0) return;
+    if (driver.wasPlaying_ && block.preparedScene && block.preparedScene->token > driver.performedSceneToken()) {
+        const auto token = block.preparedScene->token;
+        if (token > driver.stoppedPreparedScene_.load(std::memory_order_relaxed))
+            driver.stoppedPreparedScene_.store(token, std::memory_order_release);
+        driver.launcher_.dismissPreparedScene(token);
+    }
     block.sample = transport.sampleAt(0);
     block.incarnation = project_->incarnation();
     block.followPass = driver.pass_;
@@ -621,8 +627,10 @@ void LaunchAudioRuntime::startIfQueued(LaunchAudioDriver& driver, LaunchBlock bl
     sink.retargeted = [](void* state, const LaunchSlot& previous, const LaunchSlot& next, std::uint64_t run) noexcept {
         static_cast<LaunchAudioDriver*>(state)->retargetPinnedRun(previous,next,run);
     };
-    if ((block.preparedScene && block.preparedScene->token > driver.performedSceneToken()) ||
-        driver.launcher_.admitWhileStopped(block,view,sink)) transport.play();
+    const bool startForPrepared = block.preparedScene &&
+        block.preparedScene->token > driver.performedSceneToken() &&
+        block.preparedScene->token > driver.stoppedPreparedScene_.load(std::memory_order_relaxed);
+    if (startForPrepared || driver.launcher_.admitWhileStopped(block,view,sink)) transport.play();
     driver.finishRanges();
 }
 
