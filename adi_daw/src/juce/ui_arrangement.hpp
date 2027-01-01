@@ -1389,6 +1389,7 @@ class ArrangementView final : public juce::Component {
     // across every track shown.
     bool selectLoop();
     bool selectTimeRange(LoopRange);
+    void dismissInlineEditors();
     const SnapshotReader &reader() const;
     std::map<std::int64_t, std::int64_t> auditionedTakes;
 

@@ -325,6 +325,7 @@ void ArrangementOverview::paint(juce::Graphics &g) {
     g.drawRect(outline(), look::heavyLine);
 }
 void ArrangementOverview::mouseDown(const juce::MouseEvent &e) {
+    view.dismissInlineEditors();
     last = e.position;
     pressMoved_ = false;
 }
@@ -387,6 +388,22 @@ ScrubArea::ScrubArea(ArrangementView &v) : view(v) {
             editor.selectAll();
     };
     editor.onCancel = [this] { endMeterEdit(); };
+    editor.onFocusLost = [this] {
+        const auto id = std::exchange(locatorEditing_, 0);
+        const bool info = editingInfo_;
+        const bool open = id != 0 || editing_ >= 0 || editor.isVisible();
+        editing_ = -1;
+        editor.setVisible(false);
+        if (id != 0) {
+            const auto text = editor.getText().toStdString();
+            if (info)
+                view.root.setLocatorInfo(id, text);
+            else
+                view.root.renameLocator(id, text);
+        }
+        if (open)
+            repaint();
+    };
 }
 juce::Rectangle<float> ScrubArea::markerBox(const textproj::Meter &m) const {
     const auto text = juce::String(m.numerator) + "/" + juce::String(m.denominator);
@@ -570,6 +587,7 @@ void ScrubArea::mouseMove(const juce::MouseEvent &e) {
 }
 void ScrubArea::mouseExit(const juce::MouseEvent &) { setMouseCursor(juce::MouseCursor::PointingHandCursor); }
 void ScrubArea::mouseDown(const juce::MouseEvent &e) {
+    view.dismissInlineEditors();
     pressMoved_ = false;
     lastDragX_ = e.position.x;
     view.canvas.clearAutomationSelection();
@@ -967,6 +985,10 @@ TimelineRuler::TimelineRuler(ArrangementView &v) : view(v) {
             tempoEditor.selectAll();
     };
     tempoEditor.onCancel = [this] { tempoEditor.setVisible(false); };
+    tempoEditor.onFocusLost = [this] {
+        if (tempoEditor.isVisible())
+            tempoEditor.setVisible(false);
+    };
 }
 bool RenameEditor::keyPressed(const juce::KeyPress &k) {
     if (k == juce::KeyPress::returnKey) {
@@ -1985,7 +2007,14 @@ juce::Rectangle<float> ArrangementView::topButton(TopButton which) const noexcep
 juce::Rectangle<int> ArrangementView::elapsedTimeRulerBounds() const noexcept {
     return {canvas.getX(), canvas.getBottom(), canvas.getWidth(), kTimeRulerHeight};
 }
+void ArrangementView::dismissInlineEditors() {
+    if (scrub.editor.isVisible() && scrub.editor.onFocusLost)
+        scrub.editor.onFocusLost();
+    if (ruler.tempoEditor.isVisible() && ruler.tempoEditor.onFocusLost)
+        ruler.tempoEditor.onFocusLost();
+}
 void ArrangementView::mouseDown(const juce::MouseEvent &e) {
+    dismissInlineEditors();
     elapsedTimeRulerDragX_.reset();
     if (e.mods.isLeftButtonDown() && !e.mods.isPopupMenu() && elapsedTimeRulerBounds().contains(e.getPosition())) {
         elapsedTimeRulerDragX_ = e.position.x;
@@ -5195,6 +5224,7 @@ bool ArrangementView::edgeScroll(int x, int y, bool sideways, bool upAndDown) {
     return moved;
 }
 void ArrangementView::mouseWheelMove(const juce::MouseEvent &e, const juce::MouseWheelDetails &w) {
+    dismissInlineEditors();
     const auto inLanes = e.getEventRelativeTo(&canvas);
     if (const auto zoom = wheelTimeZoom(e.mods); zoom != WheelTimeZoom::None) {
         const auto selected = zoom == WheelTimeZoom::Selection && root.commands().zoomOnSelection()
@@ -5376,6 +5406,7 @@ void TimelineRuler::beginTempoEdit(std::int64_t at) {
     focusIfShowing(tempoEditor);
 }
 void TimelineRuler::mouseDown(const juce::MouseEvent &e) {
+    view.dismissInlineEditors();
     view.canvas.clearAutomationSelection();
     tempoMenuPressed_ = e.mods.isPopupMenu();
     if (tempoMenuPressed_) {
@@ -5984,6 +6015,7 @@ bool TrackHeaderList::focusSelected() {
 }
 bool TrackHeaderList::keyStateChanged(bool down) { return view.menuKeyChanged(down, true); }
 void TrackHeaderList::mouseDown(const juce::MouseEvent &e) {
+    view.dismissInlineEditors();
     pressMoved_ = false;
     resizeDelta_ = 0;
     if (keyboardFocus_) {
@@ -10945,6 +10977,7 @@ void ArrangementCanvas::paintGroupLane(juce::Graphics &g, std::size_t at, int y,
     }
 }
 void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
+    view.dismissInlineEditors();
     pressMoved_ = false;
     lanePress_ = false;
     focusIfShowing(*this);
