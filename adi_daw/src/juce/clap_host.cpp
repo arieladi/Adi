@@ -508,6 +508,14 @@ void ClapDevice::rescanParams() {
     readParamsInto(params_, paramIds_);
 }
 
+void ClapDevice::applyPendingParamRescan() {
+    if (activated_ || !glue_) return;
+    const auto requested = glue_->paramListRescans();
+    if (requested == listRescanSeen_) return;
+    rescanParamsPreservingIndices();
+    listRescanSeen_ = requested;
+}
+
 void ClapDevice::rescanParamsPreservingIndices() {
     // ADR-0179, answering CLAP_PARAM_RESCAN_ALL.
     //
@@ -889,11 +897,7 @@ void ClapDevice::pumpMainThread() {
     // while active, and only once it is NOT active does it clear() the gone
     // ids and rescan(ALL). So this is legal here, and guarded anyway: a
     // scan while active is the mistake ADR-0090 d5 made with ports.
-    const std::uint64_t wantList = glue_->paramListRescans();
-    if (wantList != listRescanSeen_ && !activated_) {
-        listRescanSeen_ = wantList;
-        rescanParamsPreservingIndices();
-    }
+    applyPendingParamRescan();
 
     // ADR-0179: answer `params.clear()` per ADR-0177 d4 -- NOTHING IS DELETED.
     //
@@ -1182,6 +1186,7 @@ void ClapDevice::prepare(double sampleRate, std::int32_t maxFrames) {
     if (activated_) {
         stopClapProcessing(plugin_, processing_);
         if (plugin_->deactivate != nullptr) plugin_->deactivate(plugin_);
+        activated_ = false;
     }
     if (requestedOffline_ != preparedOffline_ && plugin_->get_extension != nullptr) {
         const auto* render = static_cast<const clap_plugin_render_t*>(
@@ -1292,6 +1297,9 @@ void ClapDevice::prepare(double sampleRate, std::int32_t maxFrames) {
             }
         }
     }
+    // SC-723: deactivate can request a new list. The main-thread pump
+    // never sees the inactive interval inside this restart.
+    applyPendingParamRescan();
     preparedOutputs_ = outputRevision_;
     activated_ = plugin_->activate(plugin_, sampleRate, 1u,
                                    static_cast<std::uint32_t>(maxFrames));

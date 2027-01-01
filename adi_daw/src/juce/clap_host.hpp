@@ -454,6 +454,7 @@ public:
     [[nodiscard]] static bool paramIdFromText(const std::string& s, clap_id& out) noexcept;
 
 private:
+    void applyPendingParamRescan();
     /// The plugin's parameter list as it declares it right now.
     void readParamsInto(std::vector<ParamDescriptor>& out,
                         std::vector<clap_id>& ids) const;
