@@ -2783,6 +2783,18 @@ void tempoField() {
     check(later.ops.size() == 2 && later.ops[1].payload.at("pos").get<std::int64_t>() == 8 * q &&
               later.ops[1].payload.at("curve").get<int>() == 1,
           "past a tempo change: that change takes the value, its curve kept");
+    const std::vector<engine::TempoEvent> curved{{0, 90., 2, -.75}, {4 * q, 210., 0}};
+    const auto anchor = ui::setTempoAt(curved, 0, "110", true);
+    check(anchor.ops.size() == 2 && anchor.ops.back().payload.value("tension", 0.) == -.75,
+          "SC-734: editing a Bezier anchor keeps its outgoing tension");
+    const auto inside = ui::setTempoAt(curved, 2 * q, "90", true);
+    check(inside.ops.size() == 1 && inside.ops.front().opType == "project.insertTempoEvent" &&
+              inside.ops.front().payload.at("pos") == 2 * q && inside.ops.front().payload.at("curve") == 2 &&
+              inside.ops.front().payload.value("tension", 0.) == -.75,
+          "SC-734: setting the start BPM midway through a ramp edits the playhead, leaving both anchors");
+    const std::vector<engine::TempoEvent> linear{{0, 90., 1}, {4 * q, 210., 0}};
+    check(ui::setTempoAt(linear, 2 * q, "150", true).ops.empty(),
+          "SC-734: typing the current interpolated tempo creates no history entry");
 }
 
 void meterMarkers() {

@@ -90,7 +90,50 @@ struct Project {
     }
 };
 
+void clockSceneFollows() {
+    Project p;
+    for (int i = 0; i < 3; ++i)
+        p.edit("scene.create", {{"id", 11 + i}, {"ord", i}});
+    p.edit("scene.setTempo", {{"id", 12}, {"bpm", 140.}});
+    p.edit("scene.setEnabled", {{"id", 12}, {"tempo", true}});
+    const auto original = p.rows();
+    const auto count = p.scalar("SELECT count(*) FROM ops");
+    Payload follow{{"scene",11},{"enabled",true},{"duration",5765760},{"actionA",9},{"jumpA",12},
+                   {"actionB",0},{"chanceB",0.}};
+    const auto jump = OpJournal(*p.store).commit(request("session.setFollowAction", follow));
+    require(!jump.ok && jump.error.find("Follow Action") != std::string::npos &&
+                jump.error.find("tempo") != std::string::npos && p.rows() == original &&
+                p.scalar("SELECT count(*) FROM ops") == count,
+            "SC-733: refuse a clock scene Jump with an explanation and no journal entry");
+    follow.erase("jumpA");
+    follow["actionA"] = 4;
+    require(p.refuses("session.setFollowAction", follow), "SC-733: Next reaches the tempo scene");
+    follow["actionA"] = 1;
+    follow["actionB"] = 8;
+    follow["chanceB"] = 25.;
+    require(p.refuses("session.setFollowAction", follow), "SC-733: either active chance branch can hit a clock");
+    follow["chanceB"] = 0.;
+    p.edit("session.setFollowAction", follow);
+    p.edit("scene.setEnabled", {{"id", 12}, {"tempo", false}});
+    follow["actionA"] = 4;
+    p.edit("session.setFollowAction", follow);
+    require(p.refuses("scene.setEnabled", {{"id", 12}, {"signature", true}}),
+            "SC-733: enabling the target signature later also warns");
+    p.edit("scene.setEnabled", {{"id", 13}, {"signature", true}});
+    require(p.refuses("scene.reorder", {{"scenes", Payload::array({11, 13, 12})}}) &&
+                p.refuses("scene.delete", {{"id", 12}}),
+            "SC-733: changing scene order cannot silently retarget Next to a clock scene");
+    follow["enabled"] = false;
+    p.edit("session.setFollowAction", follow);
+    p.edit("scene.setEnabled", {{"id", 12}, {"signature", true}});
+    const auto disabled = p.rows();
+    p.undo();
+    p.redo();
+    require(p.rows() == disabled, "SC-733: dormant follow settings keep their ordinary history");
+}
+
 void scenesAndSettings() {
+    clockSceneFollows();
     Project p;
     p.edit("scene.create",{{"id",11},{"ord",0},{"name","First"},{"color",17}});
     p.edit("scene.create",{{"id",12},{"ord",1},{"name","Second"}});

@@ -370,6 +370,52 @@ void mediaFallbackAndIndependentCapture() {
     check(other.ready() && next.loads == 0 && next.children.loads == 0,
           "new capture ignores missing originals and parked plug-ins beneath an already frozen group");
 }
+void failedRefreshPreservesFrozenState() {
+    GroupProject p;
+    BusCounts counts;
+    auto captured = render::captureFreezeAudio(*p.store, p.groupSpec(), p.loader(counts));
+    auto prepared = freeze::prepareFreeze(*p.store, captured, 0, 100);
+    check(prepared.ready() && freeze::commitFreeze(*p.store, prepared, 0).ok,
+          "failed-refresh fixture freezes group 10");
+
+    engine::Session session;
+    const bool loaded = session.load(*p.store, {}, p.groupSpec().session);
+    check(loaded, session.error().c_str());
+    if (!loaded) return;
+
+    session.transport().play();
+    session.clips()->prime();
+    std::array<float, 64> left{}, right{};
+    float *output[]{left.data(), right.data()};
+    session.process({output, nullptr, 2, 0, 64, 0});
+    check(tap(session, engine::Tap::PostFx, 0.625f),
+          "frozen group plays cached PCM before failed refresh");
+
+    // Keep open stream handles untouched. A transaction makes the cache
+    // unreachable by every lookup path for just this refresh.
+    {
+        SQLite::Transaction offline(p.store->db());
+        p.store->db().exec(
+            "UPDATE media_files SET rel_path='offline/' || id || '.wav',"
+            "orig_name='offline-' || id || '.wav',abs_path_hint=NULL "
+            "WHERE id IN (SELECT pre_media_id FROM frozen_renders WHERE track_id=10 "
+            "UNION SELECT post_media_id FROM frozen_renders WHERE track_id=10)");
+        check(!session.refresh(*p.store) && session.error().find("freeze cache media") != std::string::npos,
+              "refresh fails specifically because frozen cache media is unavailable");
+    }
+
+    // Trigger a rebuild without another refresh (e.g. toggling delay compensation).
+    // Without strong exception safety in readPlayback, frozenSources_ was wiped
+    // and the frozen group goes silent on this rebuild.
+    check(session.setDelayCompensation(false),
+          "rebuild after failed refresh succeeds");
+    session.transport().locate(0);
+    session.transport().play();
+    session.clips()->prime();
+    session.process({output, nullptr, 2, 0, 64, 0});
+    check(tap(session, engine::Tap::PostFx, 0.625f),
+          "frozen group still plays cached PCM after a failed refresh and rebuild");
+}
 } // namespace
 int main() {
     try {
@@ -378,6 +424,7 @@ int main() {
         ownershipSharingAndRecovery();
         analogBus();
         mediaFallbackAndIndependentCapture();
+        failedRefreshPreservesFrozenState();
     } catch (const std::exception &error) {
         check(false, error.what());
     }
