@@ -12943,16 +12943,19 @@ bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
     auto &sel = geo.selection;
     const auto current = view.root.current();
     const auto *track = current ? current->findTrack(sel.track) : nullptr;
-    if (hasAutomationSelection() && !edgeKey) {
+    if (hasAutomationSelection()) {
         if (mods.isShiftDown()) {
             const auto begin = sel.start == sel.end ? sel.insert : sel.start;
-            const auto end = geo.nextGridLine(sel.start == sel.end ? sel.insert : sel.end, forward);
+            const auto from = sel.start == sel.end ? sel.insert : sel.end;
+            const auto end = edgeKey ? clipEdge(from, forward) : geo.nextGridLine(from, forward);
             view.follow(end, true);
             selectAutomationSpan(begin, end);
         } else {
-            const auto at = sel.start == sel.end
-                ? geo.nextGridLine(sel.insert, forward)
+            const auto from = sel.start == sel.end
+                ? sel.insert
                 : (forward ? std::max(sel.start, sel.end) : std::min(sel.start, sel.end));
+            const auto at = edgeKey ? clipEdge(from, forward)
+                                    : (sel.start == sel.end ? geo.nextGridLine(from, forward) : from);
             view.follow(at, true);
             selectAutomationSpan(at, at);
             view.locate();
