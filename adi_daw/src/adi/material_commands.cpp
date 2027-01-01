@@ -671,18 +671,22 @@ std::string dryRecipe(Store& store, std::int64_t id, std::int64_t ns, std::int64
     // Device rows and identities are in the fingerprint. No plug-in is
     // instantiated at this tap. Make clip placement relative to the cut.
     std::size_t tempoRows = 0;
+    bool hasGlobalAutomation = false;
     for (auto& entry : source.at("rows")) {
-        if (entry.at("table") == "tempo_map") ++tempoRows;
+        const auto& table = entry.at("table");
+        if (table == "tempo_map") ++tempoRows;
         auto& row = entry.at("value");
-        if (entry.at("table") == "clips") {
+        if (table == "automation_data" && row.at("clip_id").is_null()) hasGlobalAutomation = true;
+        if (table == "clips") {
             for (const auto field : {"pos_ticks","pos_ns"})
                 if (!row.at(field).is_null())
                     row[field] = row.at(field).get<std::int64_t>() - (field == std::string_view("pos_ns") ? ns : tick);
         }
     }
-    // Tempo points in the fingerprint are absolute. Equal frame counts can span
-    // different beats once the tempo changes, even at identical clip offsets.
-    if (tempoRows > 1) source["start_tick"] = tick;
+    // Tempo points and global grooveAmount automation in the fingerprint are
+    // absolute. Equal frame counts can render differently at another position.
+    if (tempoRows > 1 || hasGlobalAutomation) source["start_tick"] = tick;
+    if (hasGlobalAutomation) source["start_ns"] = ns;
     return recipeHash({{"version",1},{"kind","PreFx"},{"source",source},{"engine",kVersion},
                        {"rate",rate},{"frames",frames},{"format","stereo-f32-peak"}});
 }
