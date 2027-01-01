@@ -1197,6 +1197,7 @@ Faults and small gaps found by checking ADI against the Live 12 public manual (c
 | SC-1963 | Recalling a plug-in state saved in another window keeps a knob whose recalled value matches the previous live value instead of overwriting it with an older opening value, while still restoring knobs outside the state. | A | **Done on branch** | `src/adi/engine/param_ops.cpp`, `test_ui_document.cpp` | plugins | 1 | beside SC-1616 |
 | SC-1964 | Saving after a same-instance audio format change retries an outside device edit that had been deferred while a control was busy. | B | **Done on branch** | `src/adi/engine/param_ops.cpp`, `test_ui_document.cpp` | plugins | 2 | beside SC-1614 |
 | SC-1965 | Cancelling a stale UI drag after an audio format change lets a plug-in-window gesture already in cancellation refresh its token and restore the committed knob value. | B | **Done on branch** | `src/adi/engine/param_ops.cpp`, `test_param_live_replay.cpp` | plugins | 2 | beside SC-1201 |
+| SC-1966 | Pressing global Back to Arrangement right after cancelling a queued tempo scene or pressing Stop All still returns playing Session tracks to the Arrangement immediately even if playback has not yet adopted the cancelled timing. | A | **Done on branch** | `src/adi/engine/session.cpp`, `test_session_scene_clock.cpp` | engine | 1 | beside SC-1226 |
 
 ### MIDI clips and Note Editor, 30 December 2026
 
