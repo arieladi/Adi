@@ -4166,24 +4166,10 @@ void NoteEditor::paint(juce::Graphics &g) {
             g.setColour(look::text);
             g.fillRect(x, area.getY(), 1, area.getHeight());
         }
-        if (const auto pair = stretchSpan()) {
-            // The Note Stretch markers: a pair of downward pointers at the selection's start and end.
-            const auto strip = stretchArea();
-            const auto top = static_cast<float>(strip.getY());
-            for (const auto tick : {pair->first, pair->second}) {
-                const auto x = static_cast<float>(area.getX()) + static_cast<float>(std::clamp(time.x(tick), -1e6, 1e6));
-                juce::Path pointer;
-                pointer.addTriangle(x - 4.f, top + 1.f, x + 4.f, top + 1.f, x, top + static_cast<float>(kStretchHeight));
-                g.setColour(look::textBright);
-                g.fillPath(pointer);
-                g.setColour(look::outline);
-                g.strokePath(pointer, juce::PathStrokeType(1.f));
-            }
-            if (drag_ == Drag::Stretch && stretchPart_ == StretchPart::Middle) {
-                const int x = area.getX() + static_cast<int>(std::clamp(time.x(stretchNow_), -1e6, 1e6));
-                g.setColour(look::textBright.withAlpha(0.7f));
-                g.fillRect(x, area.getY(), 1, area.getHeight());
-            }
+        if (drag_ == Drag::Stretch && stretchPart_ == StretchPart::Middle && stretchSpan()) {
+            const int x = area.getX() + static_cast<int>(std::clamp(time.x(stretchNow_), -1e6, 1e6));
+            g.setColour(look::textBright.withAlpha(0.7f));
+            g.fillRect(x, area.getY(), 1, area.getHeight());
         }
         if (drag_ == Drag::Trim) {
             g.setColour(look::textBright.withAlpha(0.8f));
@@ -4196,6 +4182,22 @@ void NoteEditor::paint(juce::Graphics &g) {
             g.fillRect(band);
             g.setColour(look::textBright.withAlpha(0.7f));
             g.drawRect(band, 1);
+        }
+    }
+    if (const auto pair = stretchSpan()) {
+        // The Note Stretch markers: a pair of downward pointers in the stretch strip above the key tracks.
+        const auto strip = stretchArea();
+        juce::Graphics::ScopedSaveState state(g);
+        g.reduceClipRegion(strip);
+        const auto top = static_cast<float>(strip.getY());
+        for (const auto tick : {pair->first, pair->second}) {
+            const auto x = static_cast<float>(area.getX()) + static_cast<float>(std::clamp(time.x(tick), -1e6, 1e6));
+            juce::Path pointer;
+            pointer.addTriangle(x - 4.f, top + 1.f, x + 4.f, top + 1.f, x, top + static_cast<float>(kStretchHeight));
+            g.setColour(look::textBright);
+            g.fillPath(pointer);
+            g.setColour(look::outline);
+            g.strokePath(pointer, juce::PathStrokeType(1.f));
         }
     }
     {
