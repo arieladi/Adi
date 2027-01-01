@@ -3896,7 +3896,15 @@ bool ProjectDocument::editDeviceRange(std::span<const DevicePanelData> selected,
         }
         // Validate first, then let state capture finish its own journal writes. The range read and
         // removal guards must see that committed state and still name the selected instances.
-        for (const auto &device : deviceRange(selected, remove))
+        const auto validated = deviceRange(selected, remove);
+        if (clipboard) {
+            for (const auto &device : validated) {
+                DeviceCopy probe;
+                if (!readClipboardDevice(*store_, views_.rackAutoSelect(), device.device, probe, error_))
+                    return false;
+            }
+        }
+        for (const auto &device : validated)
             if (!capturePluginState(device.device))
                 return false;
         std::vector<DeviceCopy> copied;
@@ -4237,6 +4245,12 @@ std::optional<ProjectDocument::HotSwapTargetInfo> ProjectDocument::hotSwapTarget
 }
 
 std::int64_t ProjectDocument::hotSwapBuiltin(const DevicePanelData &target, const std::string &uid) {
+    if (!hotSwapTarget(target))
+        return 0;
+    if (const auto probe = prepareBuiltinReplacement(*store_, uid, target.id, retainedDeviceId()); !probe.ok) {
+        error_ = probe.error;
+        return 0;
+    }
     if (!hotSwapTargetAfterCapture(target))
         return 0;
     auto prepared = prepareBuiltinReplacement(*store_, uid, target.id, retainedDeviceId());
@@ -4245,6 +4259,12 @@ std::int64_t ProjectDocument::hotSwapBuiltin(const DevicePanelData &target, cons
 }
 
 std::int64_t ProjectDocument::hotSwapPlugin(const DevicePanelData &target, const rows::PluginRef &ref) {
+    if (!hotSwapTarget(target))
+        return 0;
+    if (const auto probe = preparePluginReplacement(*store_, ref, target.id, retainedDeviceId()); !probe.ok) {
+        error_ = probe.error;
+        return 0;
+    }
     if (!hotSwapTargetAfterCapture(target))
         return 0;
     auto prepared = preparePluginReplacement(*store_, ref, target.id, retainedDeviceId());
@@ -4265,8 +4285,80 @@ ProjectDocument::SampleAssignmentResult ProjectDocument::hotSwapIndexedSample(
     return assignSampleWithIdentity(target.id, slot, file, nowUtc, expectedHash);
 }
 
+static void validatePresetSample(const std::string &uid, const std::string &role,
+                                 const std::vector<std::byte> &bytes, double sampleRate) {
+    if (bytes.empty())
+        throw std::runtime_error("The preset has an empty sample state stream.");
+    const auto sample = json_reader::fromCbor(bytes);
+    const auto info = device::inspectBuiltinSample(sample);
+    if (info.uid != uid || role != "sample:" + std::to_string(info.slot))
+        throw std::runtime_error("The preset contains a sample for a different device or slot.");
+    // Check the embedded PCM before marking the sample portable.
+    (void)device::restoreBuiltinSample(sample, sampleRate);
+}
+
 std::int64_t ProjectDocument::hotSwapPreset(const DevicePanelData &target, preset::Preset presetValue,
                                           const std::optional<rows::PluginRef> &installed) {
+    const auto initial = hotSwapTarget(target);
+    if (!initial)
+        return 0;
+    const bool matchingTarget = initial->device == presetValue.device;
+    const bool matchingBuiltin = presetValue.device.format == "internal" && !presetValue.device.shellId;
+    const bool matchingInstalled =
+        installed && preset::Identity{installed->format, installed->uid, installed->shellId} == presetValue.device;
+    if (!matchingTarget && !matchingBuiltin && !matchingInstalled) {
+        error_ = "The exact plug-in for this preset is unavailable.";
+        return 0;
+    }
+    if (matchingTarget) {
+        if (const auto *instance = session_.instanceFor(target.id)) {
+            for (const auto &[paramId, normalized] : presetValue.parameters) {
+                if (instance->listeningOnlyParam(paramId))
+                    continue;
+                bool known = false;
+                for (std::int32_t i = 0; i < instance->paramCount(); ++i)
+                    if (const auto *d = instance->paramAt(i);
+                        d && d->id == paramId && !d->missing && (d->automatable || d->configurable)) {
+                        known = true;
+                        break;
+                    }
+                if (!known || !std::isfinite(normalized) || normalized < 0 || normalized > 1) {
+                    error_ = "The preset contains an unsupported parameter or value.";
+                    return 0;
+                }
+            }
+            const auto roles = instance->stateRoles();
+            for (const auto &[role, bytes] : presetValue.state) {
+                if (bytes.empty() || std::ranges::find(roles, role) == roles.end()) {
+                    error_ = "The preset contains an unsupported or empty state stream.";
+                    return 0;
+                }
+            }
+        }
+    } else if (matchingBuiltin) {
+        if (const auto probe = prepareBuiltinReplacement(*store_, presetValue.device.uid, target.id, retainedDeviceId());
+            !probe.ok) {
+            error_ = probe.error;
+            return 0;
+        }
+        if (initial->device.format != "internal") {
+            // Capturing the outgoing editor can commit its state and discard Redo.
+            try {
+                for (const auto &[role, bytes] : presetValue.state)
+                    if (role.starts_with("sample:"))
+                        validatePresetSample(presetValue.device.uid, role, bytes, engineRate_);
+            } catch (const std::exception &e) {
+                error_ = e.what();
+                return 0;
+            }
+        }
+    } else if (matchingInstalled) {
+        if (const auto probe = preparePluginReplacement(*store_, *installed, target.id, retainedDeviceId());
+            !probe.ok) {
+            error_ = probe.error;
+            return 0;
+        }
+    }
     const auto identity = hotSwapTargetAfterCapture(target);
     if (!identity)
         return 0;
@@ -4277,9 +4369,9 @@ std::int64_t ProjectDocument::hotSwapPreset(const DevicePanelData &target, prese
         prepared.deviceId = target.id;
         prepared.chainId = target.chain;
         prepared.options.expectHead.emplace(OpJournal(*store_).headSeq());
-    } else if (presetValue.device.format == "internal" && !presetValue.device.shellId) {
+    } else if (matchingBuiltin) {
         prepared = prepareBuiltinReplacement(*store_, presetValue.device.uid, target.id, retainedDeviceId());
-    } else if (installed && preset::Identity{installed->format, installed->uid, installed->shellId} == presetValue.device) {
+    } else if (matchingInstalled) {
         prepared = preparePluginReplacement(*store_, *installed, target.id, retainedDeviceId());
     } else {
         error_ = "The exact plug-in for this preset is unavailable.";
@@ -4358,14 +4450,7 @@ void ProjectDocument::appendDevicePreset(PreparedBuiltinInsert &prepared, preset
     const auto addState = [&](const std::string &role, std::vector<std::byte> bytes) {
         std::string hint = "adi.device-preset";
         if (presetValue.device.format == "internal" && role.starts_with("sample:")) {
-            if (bytes.empty())
-                throw std::runtime_error("The preset has an empty sample state stream.");
-            const auto sample = json_reader::fromCbor(bytes);
-            const auto info = device::inspectBuiltinSample(sample);
-            if (info.uid != presetValue.device.uid || role != "sample:" + std::to_string(info.slot))
-                throw std::runtime_error("The preset contains a sample for a different device or slot.");
-            // Check the embedded PCM before marking the sample portable.
-            (void)device::restoreBuiltinSample(sample, engineRate_);
+            validatePresetSample(presetValue.device.uid, role, bytes, engineRate_);
             hint = device::kPresetSampleStateHint;
         }
         const auto hash = media::blake3Bytes(bytes);
@@ -4424,6 +4509,11 @@ void ProjectDocument::appendDevicePreset(PreparedBuiltinInsert &prepared, preset
         for (const auto &[id, normalized] : presetValue.parameters)
             if (!baseline->parameters.contains(id) || !std::isfinite(normalized) || normalized < 0 || normalized > 1)
                 throw std::runtime_error("The preset contains an unsupported parameter or value.");
+        if (!presetValue.state.empty()) {
+            for (const auto &id : recordedParams)
+                if (!presetValue.parameters.contains(id))
+                    addParam(id, nullptr);
+        }
         for (const auto &[id, oldValue] : baseline->parameters) {
             if (recordedParams.contains(id) || (presetValue.state.empty() && !presetValue.parameters.contains(id)))
                 continue;
