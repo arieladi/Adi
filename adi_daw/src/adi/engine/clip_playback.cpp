@@ -320,13 +320,35 @@ static bool sameSlotGrooves(const ClipProject& a, const ClipProject& b) noexcept
     });
 }
 
+static rows::TimeSignature meterAtZero(const ClipProject& project) noexcept {
+    rows::TimeSignature meter;
+    for (const auto& change : project.rows.signatures) {
+        if (change.posTicks > 0) break;
+        meter = change;
+    }
+    return meter;
+}
+
+static bool sameSlotMeter(const ClipProject& a, const ClipProject& b,
+                          const rows::Clip& leftClip, const rows::Clip& rightClip,
+                          const rows::AudioClip& audio) noexcept {
+    if (!audio.warpEnabled || audio::parseWarpMode(audio.warpMode) != audio::WarpMode::Beats ||
+        audio.warpSettings.preserve != 1)
+        return true;
+    const auto left = meterAtZero(a);
+    const auto right = meterAtZero(b);
+    return leftClip.signatureNumerator.value_or(left.numerator) == rightClip.signatureNumerator.value_or(right.numerator) &&
+        leftClip.signatureDenominator.value_or(left.denominator) == rightClip.signatureDenominator.value_or(right.denominator);
+}
+
 static bool sameSlotAudio(const ClipProject& a, const ClipProject& b) noexcept {
     return std::ranges::all_of(a.rows.slotClips, [&](const auto& clip) {
         if (clip.kind != "audio") return true;
         const auto leftAudio = std::ranges::find(a.rows.audioClips, clip.id, &rows::AudioClip::clipId);
         const auto rightAudio = std::ranges::find(b.rows.audioClips, clip.id, &rows::AudioClip::clipId);
         if (leftAudio == a.rows.audioClips.end()) return rightAudio == b.rows.audioClips.end();
-        if (rightAudio == b.rows.audioClips.end() || *leftAudio != *rightAudio) return false;
+        if (rightAudio == b.rows.audioClips.end() || *leftAudio != *rightAudio ||
+            !sameSlotMeter(a, b, clip, clip, *leftAudio)) return false;
         const auto id = leftAudio->mediaId;
         const auto leftMedia = std::ranges::find(a.rows.media,id,&rows::Media::id);
         const auto rightMedia = std::ranges::find(b.rows.media,id,&rows::Media::id);
@@ -368,8 +390,11 @@ static bool sameStoredAudioBacking(const ClipProject& a, const ClipProject& b, s
 bool sameStoredWarpSource(const ClipProject& a, const ClipProject& b, std::int64_t id) {
     const auto left = std::ranges::find(a.rows.slotClips,id,&rows::Clip::id);
     const auto right = std::ranges::find(b.rows.slotClips,id,&rows::Clip::id);
-    return left != a.rows.slotClips.end() && right != b.rows.slotClips.end() && left->gainDb == right->gainDb &&
-        sameStoredAudioBacking(a,b,id) && sameStoredVolume(a,b,id) && sameSlotGroove(a,b,id);
+    if (left == a.rows.slotClips.end() || right == b.rows.slotClips.end() || left->gainDb != right->gainDb ||
+        !sameStoredAudioBacking(a,b,id) || !sameStoredVolume(a,b,id) || !sameSlotGroove(a,b,id))
+        return false;
+    const auto audio = std::ranges::find(a.rows.audioClips,id,&rows::AudioClip::clipId);
+    return audio != a.rows.audioClips.end() && sameSlotMeter(a,b,*left,*right,*audio);
 }
 
 bool sameLaunchSource(const ClipProject& a, const ClipProject& b) noexcept {
@@ -2974,6 +2999,7 @@ static LaunchAudioClip prepareLaunchClipAudio(const ClipProject& original, const
     project->folder = original.folder;
     project->folderIsNetwork = original.folderIsNetwork;
     project->rows.tempo.push_back({0, bpm, 0, 0.0});
+    project->rows.signatures = original.rows.signatures;
     appendLaunchSource(*project, original, authored, authored.trackId, endTick, endNs);
     TempoMap tempo;
     tempo.events.push_back({0, bpm, 0});
@@ -3064,10 +3090,12 @@ static std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchBank(const C
     std::vector<LaunchAudioClip> pcm;
     auto pagedProject = std::make_shared<ClipProject>();
     pagedProject->folder = original.folder;
+    pagedProject->folderIsNetwork = original.folderIsNetwork;
     pagedProject->rows.tempo.push_back({0, bpm, 0, 0.0});
     pagedProject->rows.signatures = original.rows.signatures;
     auto warpPageProject = std::make_shared<ClipProject>();
     warpPageProject->folder = original.folder;
+    warpPageProject->folderIsNetwork = original.folderIsNetwork;
     warpPageProject->rows.signatures = original.rows.signatures;
     for (const auto& event : clock.events)
         warpPageProject->rows.tempo.push_back({event.posTicks,event.bpm,event.curve,event.tension,event.rampSpan});
