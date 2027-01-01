@@ -1193,6 +1193,7 @@ Faults and small gaps found by checking ADI against the Live 12 public manual (c
 | SC-1622 | The launch playback test waits for its audio to become available. | B | **Done on branch** | `test_launch_audio_runtime.cpp` | engine | 2 | beside SC-1220 |
 | SC-1623 | Removing tracks with auditioned take lanes clears the stale auditions without allocating memory on each display update. | B | **Done on branch** | `src/juce/ui_arrangement.cpp`, `test_ui_shell.cpp` | look | 2 | beside SC-1301 |
 | SC-1961 | While a third-party plug-in editor window is open, agent changesets cannot overwrite its state or delete the device, its chain, or its track, including by reparenting the track into a deleted group. | A | **Done on branch** | `src/adi/control/live_project.cpp`, `test_app_control.cpp` | control | 1 | beside SC-1043 |
+| SC-1962 | Loading a linked Delay or Echo state onto a playing device keeps the Left timing in charge instead of flipping both channels to a hidden Right value, while keeping active automation lanes intact. | A | **Done on branch** | `src/juce/builtin_host.cpp`, `test_builtin_devices.cpp` | devices | 1 | beside SC-1003 |
 
 ### MIDI clips and Note Editor, 30 December 2026
 
