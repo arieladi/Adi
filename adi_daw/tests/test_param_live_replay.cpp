@@ -2120,6 +2120,118 @@ void newerPluginVersionDroppedParameter() {
     check(document->deviceAction("device.remove", {{"id", 7}}),
           "device removal succeeds with obsolete stored parameter row: " + document->error());
 }
+void pairedGestureSkipsUnmovedAutomatedAxis() {
+    class PairedDevice final : public device::DeviceInstance {
+    public:
+        PairedDevice() {
+            identity_.format = "internal";
+            identity_.uid = "test.param.pair";
+            identity_.name = "Pair probe";
+            descriptors_[0].id = "0";
+            descriptors_[0].name = "Frequency";
+            descriptors_[0].defaultValue = device::ParamValue::fromNormalized(0.4);
+            descriptors_[1].id = "1";
+            descriptors_[1].name = "Gain";
+            descriptors_[1].defaultValue = device::ParamValue::fromNormalized(0.25);
+            values_[0].store(0.4, std::memory_order_relaxed);
+            values_[1].store(0.25, std::memory_order_relaxed);
+        }
+        const device::DeviceIdentity& identity() const noexcept override { return identity_; }
+        bool loaded() const noexcept override { return true; }
+        std::int32_t paramCount() const noexcept override { return 2; }
+        const device::ParamDescriptor* paramAt(std::int32_t index) const noexcept override {
+            return index >= 0 && index < 2 ? &descriptors_[static_cast<std::size_t>(index)] : nullptr;
+        }
+        device::ParamValue getParam(const std::string& id) const noexcept override {
+            if (id == "0") return device::ParamValue::fromNormalized(values_[0].load(std::memory_order_relaxed));
+            if (id == "1") return device::ParamValue::fromNormalized(values_[1].load(std::memory_order_relaxed));
+            return {};
+        }
+        bool setParam(const std::string& id, const device::ParamValue& value) override {
+            if (id == "0") { values_[0].store(value.normalized, std::memory_order_relaxed); return true; }
+            if (id == "1") { values_[1].store(value.normalized, std::memory_order_relaxed); return true; }
+            return false;
+        }
+        bool supportsParameterPair(const ParameterPair& values) const noexcept override {
+            return values[0].first == "0" && values[1].first == "1";
+        }
+        bool setParameterPair(const ParameterPair& values) override {
+            if (!supportsParameterPair(values)) return false;
+            values_[0].store(values[0].second, std::memory_order_relaxed);
+            values_[1].store(values[1].second, std::memory_order_relaxed);
+            return true;
+        }
+        void process(const NodeIo& io) noexcept override {
+            for (const auto& event : io.events)
+                if (event.type == EventType::ParamValue && event.paramId < 2u)
+                    values_[static_cast<std::size_t>(event.paramId)].store(event.value, std::memory_order_relaxed);
+            device::passThrough(io);
+        }
+    private:
+        device::DeviceIdentity identity_;
+        std::array<device::ParamDescriptor, 2> descriptors_;
+        std::array<std::atomic<double>, 2> values_{};
+    };
+
+    test::TempDirectory directory("param_live_replay", "pair_unmoved");
+    StoreError status{};
+    auto store = Store::createEmpty(directory.path() / "pair.adi", status);
+    require(static_cast<bool>(store), "create paired automation fixture");
+    store->db().exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'audio','Audio',0),(9,'master','Main',1);"
+                     "INSERT INTO mixer_strip(track_id) VALUES(1),(9);"
+                     "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind) VALUES(1,'track',1,'track',9,'main');"
+                     "INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(1,'internal','test.param.pair','Pair probe','effect');"
+                     "INSERT INTO device_chains(id,track_id) VALUES(1,1);"
+                     "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(7,1,0,1,'Pair probe');"
+                     "INSERT INTO plugin_params(device_id,param_id,normalized_value) VALUES(7,'0',0.4),(7,'1',0.25);"
+                     "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,value_domain,default_value) VALUES(90,'device',7,'0','normalized',0.8)");
+    Session session;
+    session.graph().setFadeFrames(0);
+    PairedDevice* device = nullptr;
+    require(session.load(*store, [&](const DeviceRequest&, std::string&) -> std::unique_ptr<device::DeviceInstance> {
+        auto instance = std::make_unique<PairedDevice>();
+        device = instance.get();
+        return instance;
+    }, {2, 48000, 64}), "load paired automation session");
+    ParamOps ops;
+    require(ops.attachSession(session) == 1, "attach ParamOps to paired automation session");
+    std::array<float, 64> left{}, right{};
+    float* outputs[]{left.data(), right.data()};
+    AudioIo io{};
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = 64;
+    session.transport().play();
+    session.process(io);
+    check(std::fabs(device->getParam("0").normalized - 0.8) < 1e-9 && !session.automationOverridden(),
+          "axis 0 plays its automation lane before a vertical axis-1 paired drag");
+    std::shared_ptr<const gesture::OwnerToken> owner;
+    std::vector<OpRequest> out;
+    const ParameterPair start{{{"0", 0.8}, {"1", 0.25}}};
+    const ParameterPair vertical{{{"0", 0.8}, {"1", 0.65}}};
+    const ParameterPair verticalNext{{{"0", 0.8}, {"1", 0.7}}};
+    check(ops.uiParameterPairEvent(7, start, ParameterPairEvent::Begin, 1, owner, out) && owner &&
+          ops.uiParameterPairEvent(7, vertical, ParameterPairEvent::Value, 2, owner, out) &&
+          !session.overriddenLanes().contains(90),
+          "purely vertical paired drag does not override unmoved axis 0 during preview");
+    // Simulate ramping automation moving axis 0 while the user continues dragging only axis 1.
+    check(device->setParam("0", device::ParamValue::fromNormalized(0.55)),
+          "simulate ramping automation on unmoved axis 0");
+    check(ops.uiParameterPairEvent(7, verticalNext, ParameterPairEvent::Value, 3, owner, out) &&
+          std::fabs(device->getParam("0").normalized - 0.55) < 1e-9 &&
+          std::fabs(device->getParam("1").normalized - 0.7) < 1e-9,
+          "purely vertical paired drag preview does not overwrite ramping automation on unmoved axis 0");
+    check(ops.uiParameterPairEvent(7, verticalNext, ParameterPairEvent::End, 4, owner, out),
+          "ending vertical paired drag succeeds");
+    const auto committed = ops.commitPending(*owner, 5);
+    check(committed.status.ok() && committed.durable && committed.durable->ok && session.refresh(*store),
+          "vertical paired drag commits and refreshes");
+    const double savedFreq = store->db().execAndGet("SELECT normalized_value FROM plugin_params WHERE device_id=7 AND param_id='0'").getDouble();
+    const double savedGain = store->db().execAndGet("SELECT normalized_value FROM plugin_params WHERE device_id=7 AND param_id='1'").getDouble();
+    check(std::fabs(savedFreq - 0.4) < 1e-9 && std::fabs(savedGain - 0.7) < 1e-9 &&
+          !session.overriddenLanes().contains(90),
+          "committing a single-axis paired drag preserves unmoved axis 0's saved value and keeps its automation active");
+}
 } // namespace
 
 int main() {
@@ -2133,6 +2245,7 @@ int main() {
         pendingInputAcrossFormatChange(PendingInput::EditorDrag);
         pendingInputAcrossFormatChange(PendingInput::CopyAndOutsideBeforeTick);
         newerPluginVersionDroppedParameter();
+        pairedGestureSkipsUnmovedAutomatedAxis();
     } catch (const std::exception& exception) {
         check(false, std::string("unexpected fixture exception: ") + exception.what());
     }

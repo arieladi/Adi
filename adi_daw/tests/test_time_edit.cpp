@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "temp_directory.hpp"
+#include "adi/automation_lanes.hpp"
 #include "adi/blob.hpp"
 #include "adi/clip_commands.hpp"
 #include "adi/digest.hpp"
@@ -353,6 +354,18 @@ void timeClipboardGuards() {
               "SC-829: Undo restores the music and retains the lane display");
     }
     db.exec("UPDATE automation_lanes SET visible=0,height=0 WHERE id=91");
+    check(OpJournal(*p.store).commit(automation::setLaneEnabled(91,false)).ok &&
+          OpJournal(*p.store).commit(automation::setDefaultValue(91,0.25)).ok,
+          "change lane enabled state and default_value after Copy Time");
+    db.exec("UPDATE automation_lanes SET param_name='Macro Pan' WHERE id=91");
+    const auto metadataChanged=digestProject(*p.store).text;
+    const auto metadataPaste=clip_edit::preparePasteTime(*p.store,copy,4*q,48000);
+    check(metadataPaste.ok && p.commit(metadataPaste) &&
+          p.integer("SELECT count(*) FROM automation_lanes WHERE id=91 AND enabled=0 AND param_name='Macro Pan' AND default_value=0.25")==1 &&
+          History(*p.store).undo().ok && digestProject(*p.store).text==metadataChanged,
+          "Paste Time succeeds after changing automation lane enabled, param_name, or default_value");
+    db.exec("UPDATE automation_lanes SET param_name='' WHERE id=91");
+    check(History(*p.store).undo().ok && History(*p.store).undo().ok,"restore lane enabled and default_value");
     db.exec("UPDATE automation_lanes SET param_ref='volume' WHERE id=91");
     const auto ownerChanged=digestProject(*p.store).text;const auto refused=clip_edit::preparePasteTime(*p.store,copy,4*q,48000);
     check(!refused.ok && refused.error.find("lane changed")!=std::string::npos && digestProject(*p.store).text==ownerChanged,"copied automation cannot silently bind to a reused lane or another parameter");

@@ -314,6 +314,44 @@ void performanceEnvelopes(bool loop) {
             "reopened performance and track automation undo and redo together");
 }
 
+void subSampleLoopTailEnvelope() {
+    constexpr std::int64_t bar = 4 * textproj::kPPQ;
+    for (const bool leadingStub : {false, true}) {
+        Project project;
+        project.db().exec("UPDATE tempo_map SET bpm=127 WHERE id=1;"
+                          "UPDATE clips SET length_ticks=23063040,loop_enabled=1,loop_start_ticks=0,loop_len_ticks=23063040 WHERE id=51;"
+                          "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref) VALUES(91,'track',21,'pan')");
+        const std::array points{AutomationPoint{0, .25, 0, 1, 0, 0, 1},
+                                AutomationPoint{bar / 2, .75, 0, 1, 0, 0, 2},
+                                AutomationPoint{bar, .25, 0, 1, 0, 0, 3}};
+        const auto bytes = writeStream<AutomationPoint>(FourCC::Automation, points, 1, StreamFlags::SortedByTime);
+        {
+            SQLite::Statement insert(project.db(), "INSERT INTO automation_data(id,lane_id,clip_id,data) VALUES(92,91,51,?)");
+            insert.bind(1, bytes.data(), static_cast<int>(bytes.size()));
+            insert.exec();
+        }
+        // At 127 BPM / 48 kHz, 1 bar (23,063,040 ticks) rounds to sample 90,709,
+        // whose tick boundary is 23,063,126 (+86 ticks = 0.34 samples past loopEnd).
+        LaunchCapturePlan performed;
+        performed.spans.push_back({21, 51, leadingStub ? bar - 80 : std::int64_t{0}, {0, 0}, {90709, bar + 86}});
+        const auto original = digestProject(*project.store).text;
+        const auto edit = prepareSessionPerformance(*project.store, project.freeze(), performed, 48000);
+        require(edit.ok, ("sub-sample Session envelope loop wrap should commit: " + edit.error).c_str());
+        const auto result = clip_edit::commitPrepared(*project.store, edit);
+        require(result.ok, ("commit sub-sample Session envelope loop wrap: " + result.error).c_str());
+        SQLite::Statement row(project.db(), "SELECT data FROM automation_data WHERE lane_id=91 AND clip_id IS NULL");
+        require(row.executeStep(), "sub-sample Session envelope lands on the track lane");
+        const auto blob = row.getColumn(0);
+        StreamReader<AutomationPoint> reader({static_cast<const std::byte*>(blob.getBlob()),
+                                              static_cast<std::size_t>(blob.getBytes())}, FourCC::Automation);
+        require(reader.ok() && reader.count() >= 3 && reader.at(0)->time == 0 &&
+                reader.at(reader.count() - 1)->time == bar + 86,
+                "performed envelope spans exact start and sub-sample wrap end");
+        require(History(*project.store).undo().ok && digestProject(*project.store).text == original,
+                "sub-sample Session envelope capture undoes cleanly");
+    }
+}
+
 void refusals() {
     Project project;
     const auto source = project.freeze();
@@ -893,6 +931,7 @@ int main() {
         grooveCapture();
         performanceEnvelopes(false);
         performanceEnvelopes(true);
+        subSampleLoopTailEnvelope();
         tempoEnvelope(true);
         tempoEnvelope(false);
         refusals();

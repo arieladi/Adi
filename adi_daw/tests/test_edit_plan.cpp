@@ -1190,6 +1190,47 @@ void explicitEnvelopeRanges() {
           tableRows(store,"clips")==before.rows.at("clips"),
           "deleting one selected envelope leaves the other and its clip untouched");
     check(History(store).undo().ok && typedRows(store)==before.rows,"envelope range Delete has exact undo");
+
+    store.db().exec("INSERT INTO plugin_refs(id,format,uid,name) VALUES(1,'internal','test.act','Act');"
+                    "INSERT INTO device_chains(id,track_id) VALUES(1,21);"
+                    "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(7,1,0,1,'Act');"
+                    "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,value_domain,unit,min_value,max_value)"
+                    " VALUES(93,'track',21,'mute','enum','',0,1),(94,'device',7,'enabled','enum','',0,1)");
+    {
+        const std::array<AutomationPoint,2> mutePoints{
+            AutomationPoint{2*q,0.0,0.f,0,0,0,1},
+            AutomationPoint{2*q+q/2,1.0,0.f,0,0,0,2}};
+        check(store.putAutomationData(93,{},writeStream<AutomationPoint>(FourCC::Automation,mutePoints)),
+              "seed Track Activator ON then OFF points");
+    }
+    automation::LaneSpec trackAct;trackAct.id=93;trackAct.ownerKind="track";trackAct.ownerId=21;
+    trackAct.paramRef="mute";trackAct.valueDomain="enum";trackAct.minValue=0;trackAct.maxValue=1;
+    automation::LaneSpec deviceAct;deviceAct.id=94;deviceAct.ownerKind="device";deviceAct.ownerId=7;
+    deviceAct.paramRef="enabled";deviceAct.valueDomain="enum";deviceAct.minValue=0;deviceAct.maxValue=1;
+    const auto copiedAct=edit::copyAutomationRange(store,std::array{trackAct},q,3*q,48000);
+    check(copiedAct.ok && commit(store,edit::preparePasteAutomationRange(store,copiedAct,std::array{deviceAct},5*q,48000)) &&
+          envelopeKnot(store,94,6*q,1.0) && envelopeKnot(store,94,6*q+q/2,0.0),
+          "pasting Track Activator onto Device Activator keeps ON as 1.0 and OFF as 0.0");
+    auto panDest=pan;panDest.id=0;panDest.ownerId=23;panDest.minValue=-1;panDest.maxValue=1;
+    check(commit(store,edit::preparePasteAutomationRange(store,copiedAct,std::array{panDest},5*q,48000)),
+          "paste Track Activator onto Pan");
+    const auto panLane=store.db().execAndGet("SELECT coalesce(max(id),0) FROM automation_lanes WHERE owner_id=23 AND param_ref='pan'").getInt64();
+    check(envelopeKnot(store,panLane,6*q,1.0) && envelopeKnot(store,panLane,6*q+q/2,-1.0),
+          "pasting Track Activator onto Pan maps ON (top) to +1 and OFF (bottom) to -1");
+    {
+        const std::array<AutomationPoint,2> devActPoints{
+            AutomationPoint{6*q,1.0,0.f,0,0,0,1},
+            AutomationPoint{6*q+q/2,0.0,0.f,0,0,0,2}};
+        check(store.putAutomationData(94,{},writeStream<AutomationPoint>(FourCC::Automation,devActPoints)),
+              "seed Device Activator ON then OFF points independently");
+    }
+    const auto copiedDev=edit::copyAutomationRange(store,std::array{deviceAct},5*q,7*q,48000);
+    auto trackAct2=trackAct;trackAct2.id=0;trackAct2.ownerId=22;
+    check(copiedDev.ok && commit(store,edit::preparePasteAutomationRange(store,copiedDev,std::array{trackAct2},q,48000)),
+          "paste Device Activator back onto another Track Activator");
+    const auto trackAct2Lane=store.db().execAndGet("SELECT coalesce(max(id),0) FROM automation_lanes WHERE owner_id=22 AND param_ref='mute'").getInt64();
+    check(envelopeKnot(store,trackAct2Lane,2*q,0.0) && envelopeKnot(store,trackAct2Lane,2*q+q/2,1.0),
+          "pasting Device Activator onto Track Activator restores ON as 0.0 and OFF as 1.0");
 }
 
 void irrelevantRowsAndAliasDeletion() {
