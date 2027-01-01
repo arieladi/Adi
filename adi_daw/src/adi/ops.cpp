@@ -863,8 +863,8 @@ CommitResult OpJournal::commitImpl(std::span<const OpRequest> reqs, const Commit
               freeze::groupControlsLive(db, reqs) &&
               db.execAndGet(
                     "SELECT NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND tbl_name COLLATE "
-                    "NOCASE IN ('tracks','mixer_strip','project') UNION ALL SELECT 1 FROM sqlite_temp_master "
-                    "WHERE type='trigger' AND tbl_name COLLATE NOCASE IN ('tracks','mixer_strip','project'))")
+                    "NOCASE IN ('tracks','mixer_strip','mixer_pan_settings','project') UNION ALL SELECT 1 FROM sqlite_temp_master "
+                    "WHERE type='trigger' AND tbl_name COLLATE NOCASE IN ('tracks','mixer_strip','mixer_pan_settings','project'))")
                       .getInt() != 0));
         std::string appliedError;
         auto delivery = applied.finish(store_, headSeq(), appliedError);

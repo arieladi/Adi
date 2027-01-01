@@ -116,9 +116,10 @@ std::vector<std::int64_t> staleVolumeTracks(Store &store) {
 bool liveControlBatch(std::span<const OpRequest> requests) {
     // These controls are outside every ordinary track's Pre/PostFX caches.
     static const std::set<std::string_view> live{
-        "track.rename",   "track.setColor",       "track.setLocked", "track.setMute",
-        "track.setSolo",  "track.setSoloDefeat",  "mixer.setVolume", "mixer.setPan",
-        "mixer.setWidth", "mixer.setPhaseInvert", "mixer.setDelay",  "project.setName"};
+        "track.rename",   "track.setColor",       "track.setLocked",  "track.setMute",
+        "track.setSolo",  "track.setSoloDefeat",  "mixer.setVolume",  "mixer.setPan",
+        "mixer.setPanMode", "mixer.setPanLeft",   "mixer.setPanRight",
+        "mixer.setWidth", "mixer.setPhaseInvert", "mixer.setDelay",   "project.setName"};
     for (const auto &request : requests)
         if (!live.contains(request.opType))
             return false;
