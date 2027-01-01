@@ -244,11 +244,13 @@ public:
     /// Not moved by our own `loadState` or `setParam` (ADR-0142).
     /// Exact owner-side channel-shape stamp. Equality preserves prepare's
     /// existing total-channel guard without disturbing an already live node.
+    [[nodiscard]] std::uint64_t shapeEpoch() const noexcept override {
+        return shapeEpoch_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] std::uint64_t preparationShapeEpoch() const noexcept override {
         if(!inst_)return 0;
-        const auto input=static_cast<std::uint32_t>(inst_->getTotalNumInputChannels());
-        const auto output=static_cast<std::uint32_t>(inst_->getTotalNumOutputChannels());
-        return ((static_cast<std::uint64_t>(input)<<32)|output) ^ (outputRevision_ << 16) ^ (wantsKeyBusEnabled()?(std::uint64_t{1}<<63):0);
+        return busLayoutStamp() ^ (outputRevision_ * 0x9e3779b97f4a7c15ULL) ^
+               (wantsKeyBusEnabled()?(std::uint64_t{1}<<63):0);
     }
     [[nodiscard]] std::uint64_t stateEpoch() const noexcept override {
         return stateEpoch_.load(std::memory_order_acquire);
@@ -486,7 +488,12 @@ private:
     static void silence(const engine::NodeIo& io) noexcept;
     std::int64_t continuousTime_ = 0;
 
+    [[nodiscard]] std::uint64_t busLayoutStamp() const noexcept;
     std::atomic<std::uint64_t> latencyEpoch_{0};
+    std::atomic<std::uint64_t> shapeEpoch_{0};
+    std::atomic<std::uint32_t> layoutCheckEpoch_{0};
+    std::uint32_t layoutChecked_ = 0;
+    std::uint64_t preparedBusStamp_ = 0;
     std::atomic<std::uint64_t> stateEpoch_{0};
     std::atomic<std::uint64_t> mutedStateSignals_{0};
     std::int32_t maxFrames_ = 0;
