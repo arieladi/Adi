@@ -3287,6 +3287,260 @@ void channelScopeJumpPins() {
     check(m.jumpTarget().track == 2, "Jump Up reaches a matching channel restored by disabling the pin filter");
 }
 
+void setRowsCaptureRemovalNoOob() {
+    section("Removing a captured bottom row reindexes entries before capture release");
+    Fixture f;
+    f.kinds.clear();
+    f.add(1, "Kick");
+    f.add(2, "Snare");
+    f.add(3, "Hat");
+    f.item(3, 31, ItemClass::View, "Transient");
+    f.generation = 1;
+    auto m = model(f, 1200, 600);
+    m.setChannelScope(ChannelScope::AllChannels, 0);
+    m.focusRow(m.rowRef(3), 10);
+    m.advance(400);
+    const double base = m.windowView().baseHeight;
+    const auto r3 = m.row(2);
+    check(m.row(1).height > base && r3.height > m.row(1).height,
+          "fisheye enlarges the bottom row and its neighbour before capture");
+    m.pointerMove(200, r3.top + r3.height * 0.5, false, 410);
+    const auto cap = m.beginCapture(CaptureKind::Menu, m.chainRef(3, 31), 420);
+    f.erase(3);
+    ++f.generation;
+    const auto fx = m.setRows(f.input(), 430);
+    check(cap.refusal == CaptureRefusal::None && fx.captureLost == CaptureStatus::RowRemoved &&
+              m.shownCount() == 2u && m.row(1).height > base && m.busy(),
+          "removing a captured bottom row reindexes entries before release without snapping or out-of-bounds rehit");
+    m.advance(800);
+    check(m.row(1).height == base, "neighbour settles smoothly to base height after captured row removal");
+}
+
+void staleFocusItemClearedOnDelete() {
+    section("Deleting or replacing a focused chain device clears stale focusItem");
+    Fixture f;
+    f.kinds.clear();
+    f.add(1, "Synth");
+    f.item(1, 11, ItemClass::View, "First", 1001);
+    f.item(1, 12, ItemClass::View, "Second", 1002);
+    f.generation = 1;
+    auto m = model(f, 1200, 600);
+    TimeMs now = 0;
+    m.setChannelScope(ChannelScope::AllChannels, ++now);
+    m.setAutoZoom(false, ++now);
+    m.setBaseHeight(136, ++now);
+    m.focusItem(m.chainRef(1, 11), ++now);
+    check(m.focus().item.place == ItemPlace::Chain && m.focus().item.device == 11,
+          "chain device 11 starts focused");
+    f.chains[0].erase(f.chains[0].begin());
+    ++f.generation;
+    m.setRows(f.input(), ++now);
+    check(m.focus().item.place == ItemPlace::None && m.focus().item.row == m.rowRef(1) && m.focus().item.device == 0,
+          "deleting a focused chain device clears stale focusItem back to the row chip");
+
+    m.focusItem(m.chainRef(1, 12), ++now);
+    check(m.focus().item.place == ItemPlace::Chain && m.focus().item.device == 12,
+          "chain device 12 starts focused");
+    f.chains[0][0].identity = 2002;
+    ++f.generation;
+    m.setRows(f.input(), ++now);
+    bool paintedFocused = false;
+    m.forEachChainItem(0, [&](const ItemGeo &g) {
+        if (g.ref.device == 12)
+            paintedFocused = g.focused;
+    });
+    check(m.focus().item.place == ItemPlace::None && m.focus().item.device == 0 && !paintedFocused,
+          "replacing a focused chain device identity clears focusItem and its focused flag");
+}
+
+void laneRetainedPoseClampsAfterEdit() {
+    section("Retained capture lane pose clamps after viewport widening and chain edits");
+    Fixture f;
+    f.kinds.clear();
+    f.add(1, "Long chain");
+    f.add(2, "Other");
+    for (DeviceId id = 11; id < 17; ++id)
+        f.item(1, id, ItemClass::Eq, "EQ");
+    f.generation = 1;
+    auto m = model(f, 800, 700);
+    const auto captureEndPose = [&](TimeMs start) {
+        m.scrollLane(m.rowRef(1), 5, start);
+        m.advance(start + 60);
+        const auto rowPose = m.row(*m.shownIndex(1));
+        const auto lanePose = m.lane(*m.shownIndex(1));
+        std::vector<ItemGeo> items;
+        m.forEachChainItem(*m.shownIndex(1), [&](const ItemGeo &g) { items.push_back(g); });
+        m.focusItem(m.chainRef(1, 16), start + 67);
+        const auto cap = m.beginCapturePresented(CaptureKind::Menu, m.chainRef(1, 16), rowPose, lanePose, items, start + 67);
+        m.endCapture(cap.ref, start + 80);
+        return cap.refusal == CaptureRefusal::None && lanePose.offset > 0 && m.lane(0).offset == lanePose.offset;
+    };
+    const auto drawnCount = [&] {
+        std::size_t n = 0;
+        m.forEachChainItem(0, [&](const ItemGeo &) { ++n; });
+        return n;
+    };
+    check(captureEndPose(0), "capture retains scrolled end-of-lane pose");
+    m.setViewport(2600, 700, 230);
+    check(m.lane(0).offset == 0 && drawnCount() == 6u,
+          "widening the viewport clears retained lane slack and clamps all chain items back into view");
+
+    m.setViewport(800, 700, 240);
+    check(m.lane(0).offset == 0, "narrowing again does not restore the stale capture offset");
+    m.scrollLane(m.rowRef(1), -5, 250);
+    m.advance(390);
+    check(captureEndPose(400), "second capture retains scrolled end-of-lane pose");
+    f.chains[0].resize(1);
+    ++f.generation;
+    m.setRows(f.input(), 530);
+    check(m.lane(0).offset == 0 && drawnCount() == 1u,
+          "deleting devices clears retained lane pose so remaining items never strand off-screen");
+}
+
+void manyDevicesFocusOrder() {
+    section("Keyboard focus reaches past 127 chain devices and survives layout changes without allocating");
+    Fixture f;
+    f.add(1, "Long Chain");
+    f.module(1, kQ).state = ModuleState::Engaged;
+    for (DeviceId d = 1001; d <= 1140; ++d)
+        f.item(1, d, ItemClass::View, "Device " + std::to_string(d));
+    auto m = model(f, 1600, 600);
+    TimeMs now = 0;
+    m.setAutoZoom(false, ++now);
+    m.setBaseHeight(136, ++now);
+    m.setRowLayout(RowLayout::ChainFirst, ++now);
+    m.focusRow(m.rowRef(1), ++now);
+
+    allocations = 0;
+    audit = true;
+    for (int step = 1; step <= 128; ++step)
+        m.key(Key::Right, Mods{}, ++now);
+    audit = false;
+    check(m.focus().item.place == ItemPlace::Chain && m.focus().item.device == 1128 && allocations == 0,
+          "Right reaches device 128 without truncating at 127 or allocating");
+
+    audit = true;
+    for (int step = 129; step <= 140; ++step)
+        m.key(Key::Right, Mods{}, ++now);
+    m.key(Key::Right, Mods{}, ++now);
+    audit = false;
+    check(m.focus().item.place == ItemPlace::Module && m.focus().item.module == kQ && allocations == 0,
+          "Right reaches the module cell after 140 chain devices without allocating");
+
+    m.setShowDormant(false, ++now);
+    check(m.focus().item.place == ItemPlace::Module && m.focus().item.module == kQ,
+          "layoutChanged keeps focus on a module cell after >127 chain devices");
+
+    m.key(Key::Left, Mods{}, ++now);
+    check(m.focus().item.place == ItemPlace::Chain && m.focus().item.device == 1140,
+          "Left from module cell returns to device 140");
+    m.setShowDormant(true, ++now);
+    check(m.focus().item.place == ItemPlace::Chain && m.focus().item.device == 1140,
+          "layoutChanged keeps focus on device 140 instead of resetting to the chip");
+    m.key(Key::Left, Mods{}, ++now);
+    check(m.focus().item.place == ItemPlace::Chain && m.focus().item.device == 1139,
+          "Left from device 140 steps cleanly to device 139");
+}
+
+void underFoldRespectsScopeAndPins() {
+    section("Folded ancestors hidden by Pinned filter or Project View do not hide reachable children");
+    Fixture f;
+    f.kinds.clear();
+    f.add(1, "Drums", 0, 0, kGroupKind);
+    f.track(1).group = true;
+    f.add(2, "Kick", 1, 1);
+    f.generation = 1;
+    auto m = model(f, 1200, 600);
+    TimeMs now = 0;
+    m.setChannelScope(ChannelScope::AllChannels, ++now);
+    m.toggleFold(m.rowRef(1), ++now);
+    check(shownIds(m) == std::vector<TrackId>{1}, "folding group 1 hides child 2 while group 1 is visible");
+
+    m.pin(m.rowRef(2), Mods{}, ++now);
+    m.setFilterPinned(true, ++now);
+    check(shownIds(m) == std::vector<TrackId>{2},
+          "Pinned filter ignores a folded unpinned ancestor so pinned children remain reachable");
+    m.pin(m.rowRef(1), Mods{}, ++now);
+    check(shownIds(m) == std::vector<TrackId>{1},
+          "pinning the folded group restores its fold once the group is visible");
+    m.setFilterPinned(false, ++now);
+    check(shownIds(m) == std::vector<TrackId>{1}, "disabling Pinned filter preserves the saved fold");
+
+    f.track(1).inView = false;
+    ++f.generation;
+    m.setRows(f.input(), ++now);
+    check(shownIds(m) == std::vector<TrackId>{2},
+          "Project View omits an out-of-view folded ancestor so in-view children remain reachable");
+    f.track(1).inView = true;
+    ++f.generation;
+    m.setRows(f.input(), ++now);
+    check(shownIds(m) == std::vector<TrackId>{1},
+          "restoring the folded group to Project View reapplies its saved fold");
+}
+
+void openFromChipAndZeroMsJumpRelease() {
+    section("openFromChip releases completed zero-duration jumps and 0-ms jumps solve scroll first");
+    Fixture f = uniform(15);
+    Constants c;
+    c.continuousLens = true;
+    auto m = model(f, 1200, 700, c);
+    m.focusRow(m.rowRef(1), 10);
+    m.advance(400);
+    m.openFromChip(1, {}, 410);
+    m.advance(2000);
+    const auto r3 = m.row(2);
+    m.pointerMove(200, r3.top + r3.height * 0.5, false, 2010);
+    check(m.enlarged().track == 3,
+          "openFromChip releases its completed zero-duration jump so pointer lens hover resumes");
+
+    Fixture f0 = uniform(20);
+    Constants c0;
+    c0.heightAnimMs = 0;
+    c0.navJumpMs = 0;
+    c0.revealMs = 0;
+    auto m0 = model(f0, 1200, 400, c0);
+    m0.focusRow(m0.rowRef(18), 10);
+    check(m0.scroll() > 0 && m0.row(17).top + m0.row(17).height <= 400.0 + 1e-6,
+          "zero-duration keyboard reveal solves scroll before releasing its jump");
+}
+
+void foldRebuildsJumpMatches() {
+    section("Jump search matches stay aligned when folding and unfolding groups");
+    Fixture f;
+    f.kinds.clear();
+    f.add(1, "FX Group", 0, 0, kGroupKind);
+    f.track(1).group = true;
+    f.add(2, "Match Inside", 1, 1);
+    f.add(3, "Match Outside");
+    f.generation = 1;
+    auto m = model(f, 1800, 600);
+    TimeMs now = 0;
+    m.setChannelScope(ChannelScope::AllChannels, ++now);
+    m.setSearchMode(SearchMode::Jump, ++now);
+    m.setSearch("match", ++now);
+    check(m.jumpTarget().track == 2, "Jump search starts on the grouped match");
+    m.searchKey(Key::Down, ++now);
+    check(m.jumpTarget().track == 3, "Jump Down advances to the ungrouped match");
+    m.searchKey(Key::Up, ++now);
+    check(m.jumpTarget().track == 2, "Jump Up returns to the grouped match");
+
+    m.toggleFold(m.rowRef(1), ++now);
+    check(shownIds(m) == std::vector<TrackId>{1, 3} && m.jumpTarget().track == 3,
+          "folding a group drops its hidden child from Jump matches and advances cursor to a shown match");
+    m.searchKey(Key::Up, ++now);
+    check(m.jumpTarget().track == 3, "Jump Up cannot step back into a folded hidden match");
+    m.searchKey(Key::Enter, ++now);
+    check(m.focus().row.track == 3, "Jump Enter focuses the remaining visible match after fold");
+
+    m.setSearch("inside", ++now);
+    check(!m.jumpTarget().valid(), "search matching only a folded child has no Jump target while folded");
+    m.toggleFold(m.rowRef(1), ++now);
+    check(shownIds(m) == std::vector<TrackId>{1, 2, 3} && m.jumpTarget().track == 2,
+          "unfolding the group adds newly revealed matches to Jump search");
+    m.searchKey(Key::Enter, ++now);
+    check(m.focus().row.track == 2, "Jump Enter reaches and focuses the newly unfolded match");
+}
+
 void jumpCapturePublicationChanges() {
     section("Jump cursor and captures survive record-vector mutation by stable ids");
     const auto fixture = [] {
@@ -4300,6 +4554,13 @@ int main() {
     channelShortcutScope();
     channelSubsetSnapshot();
     channelScopeJumpPins();
+    staleFocusItemClearedOnDelete();
+    laneRetainedPoseClampsAfterEdit();
+    manyDevicesFocusOrder();
+    underFoldRespectsScopeAndPins();
+    openFromChipAndZeroMsJumpRelease();
+    foldRebuildsJumpMatches();
+    setRowsCaptureRemovalNoOob();
     jumpCapturePublicationChanges();
     determinism();
     baseHeight();

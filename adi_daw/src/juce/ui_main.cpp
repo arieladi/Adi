@@ -5219,6 +5219,16 @@ class AdiApplication final : public juce::JUCEApplication,
             cancelAttempt();
             chooser_.reset();
 
+            presetChooser_ = std::make_unique<juce::FileChooser>("Load Preset File", exportDoorsProbe_, "*.vstpreset");
+            accept();
+            check(refused("dialog"), "an open Load Preset File dialog excludes Audio Export");
+            cancelAttempt();
+            const bool concurrentMidi = preparedMidi && chooseMidiFile(true, false);
+            check(!concurrentMidi && !chooser_,
+                  "an open Load Preset File dialog excludes opening another native file chooser");
+            chooser_.reset();
+            presetChooser_.reset();
+
             {
                 // A timed backup in flight gives way to the user's Audio Export: Export stops it, waits the
                 // moment it takes to let go of the project file, and the backup is queued to run again.
@@ -5269,11 +5279,38 @@ class AdiApplication final : public juce::JUCEApplication,
                           root_->error().find("Collect and Export") != std::string::npos,
                       "an active Collect and Export excludes Audio Export");
                 cancelAttempt();
+                finishQuit();
+                saveCopy(exportDoorsProbe_.getSiblingFile("QuitCopy.adi"), false);
+                const bool quitCopyStarted = projectSave_.has_value();
+                stopProjectSave();
+                const bool quitRefusedCommands = quitAfterExport_ && !quitCopyStarted &&
+                    !applicationCommand(AppCommands::SaveDefaultSet) &&
+                    !applicationCommand(AppCommands::CollectAllAndSave);
+                quitAfterExport_ = false;
+                check(quitRefusedCommands,
+                      "quitting during Collect and Export refuses Save Copy, Save Default Set, and Collect All and Save");
             }
             archive->resume.release();
             if (exportResult_.valid()) {
                 exportResult_.wait_for(std::chrono::seconds(10));
+                quitAfterExport_ = true;
+                projectSave_.emplace(PendingProjectSave{exportDoorsProbe_.getSiblingFile("Saving.adi"), SaveKind::as,
+                                                        {}, {}, false, false, false, false});
                 pollCollectAndExport();
+                const bool deferredForSave = !export_.joinable() && !quitAfterExport_ && quitAfterProjectSave_ &&
+                                             !closing_ && !quitPosted_;
+                quitAfterProjectSave_ = false;
+                collectAndExport(exportDoorsProbe_.getSiblingFile("DuringSave.zip"));
+                const bool exportRefused = !export_.joinable() && !exportResult_.valid();
+                if (exportResult_.valid()) {
+                    exportResult_.wait_for(std::chrono::seconds(10));
+                    pollCollectAndExport();
+                }
+                const bool collectAllRefused = !applicationCommand(AppCommands::CollectAllAndSave);
+                projectSave_.reset();
+                check(deferredForSave, "Collect and Export completion defers quit while Save As is still running");
+                check(exportRefused && collectAllRefused,
+                      "an active Save As excludes Collect and Export and Collect All and Save");
             }
             check(!export_.joinable(), "the held archive finishes after release");
 
@@ -5622,7 +5659,19 @@ class AdiApplication final : public juce::JUCEApplication,
             std::string reloadError;
             auto reloadSong = ProjectDocument::open(pathFromUtf8(reloadFile.getFullPathName().toStdString()),
                                                     true, {}, reloadError);
+            // Exercise the outgoing prompt without opening a native window.
+            juce::Component promptParent;
+            auto *pendingSnapshot = new juce::AlertWindow("Take Snapshot", {}, juce::MessageBoxIconType::NoIcon);
+            promptParent.addChildComponent(pendingSnapshot);
+            snapshotPrompt_ = pendingSnapshot;
+            pendingSnapshot->enterModalState(false, nullptr, true);
+            const bool hadSnapshotPrompt = snapshotPrompt_ != nullptr && snapshotPrompt_->isCurrentlyModal() &&
+                                           snapshotPrompt_->getPeer() == nullptr;
             const bool openedHistory = reloadSong && install(reloadFile, false, std::move(reloadSong), projectPlugins_);
+            check(hadSnapshotPrompt && snapshotPrompt_ == nullptr,
+                  "installing another song dismisses an open Snapshot modal prompt from the outgoing song");
+            if (snapshotPrompt_ != nullptr)
+                delete snapshotPrompt_.getComponent();
             check(openedHistory, "open a named song for the history backup check");
             if (openedHistory) {
                 const juce::ScopedValueSetter<bool> backups(probeBackups_, true);
@@ -5671,9 +5720,61 @@ class AdiApplication final : public juce::JUCEApplication,
                         yieldProjectBackup();
                         if (backupJob_.valid()) (void)backupJob_.get();
                     }
+                    // Pin the current song in an import worker and a Color Cab worker until install waits for both.
+                    const auto oldPath = document_->store().path();
+                    const auto afterImportFile = exportDoorsProbe_.getSiblingFile("AfterImport.adi");
+                    auto afterImportSong = ProjectDocument::open(
+                        pathFromUtf8(afterImportFile.getFullPathName().toStdString()), true, {}, reloadError);
+                    std::binary_semaphore readerOpened{0};
+                    importStop_ = std::stop_source{};
+                    import_ = std::thread([oldPath, &readerOpened, stop = importStop_.get_token()] {
+                        StoreError readerErr{};
+                        auto reader = Store::open(oldPath, readerErr, true);
+                        std::unique_ptr<SQLite::Transaction> readLock;
+                        try {
+                            if (reader) {
+                                readLock = std::make_unique<SQLite::Transaction>(reader->db(), SQLite::TransactionBehavior::DEFERRED);
+                                (void)reader->db().execAndGet("SELECT COUNT(*) FROM project").getInt();
+                            }
+                        } catch (const std::exception &) {
+                        }
+                        readerOpened.release();
+                        std::mutex mutex;
+                        std::condition_variable_any wake;
+                        std::unique_lock lock(mutex);
+                        (void)wake.wait(lock, stop, [] { return false; });
+                    });
+                    readerOpened.acquire();
+                    bool colorCabWaited = false;
+                    colorCabEdit_.emplace(ColorCabEdit{
+                        {},
+                        std::async(std::launch::deferred, [&colorCabWaited] {
+                            colorCabWaited = true;
+                            return PreparedSampleAssignment{};
+                        }),
+                        {}, installGeneration_, 0, false});
+                    const bool switchedImport =
+                        afterImportSong && install(afterImportFile, false, std::move(afterImportSong), projectPlugins_);
+                    const bool waitedBoth = switchedImport && !import_.joinable() && !colorCabEdit_ && colorCabWaited;
+                    importStop_.request_stop();
+                    if (import_.joinable())
+                        import_.join();
+                    if (colorCabEdit_) {
+                        colorCabEdit_->result.wait();
+                        colorCabEdit_.reset();
+                    }
+                    check(waitedBoth, "switching songs waits for import and sample-edit readers before closing the old song");
                 }
             }
         }
+        openExport(choices);
+        const bool exportWasOpen = exportWindow_ != nullptr && exportPage_ != nullptr;
+        chooserHistory_ = std::make_unique<CopyHistoryChoice>();
+        presetChooser_ = std::make_unique<juce::FileChooser>("Load Preset File", exportDoorsProbe_, "*.vstpreset");
+        (void)finishShutdown();
+        check(exportWasOpen && !exportWindow_ && !exportPage_ && !chooserHistory_ && !presetChooser_ &&
+                  !document_ && !root_ && exportAdmissionError(choices).empty(),
+              "finishShutdown closes the Export window and open file choosers before document teardown");
         setApplicationReturnValue(failed == 0 ? 0 : 1);
         stopTimer();
         quit();

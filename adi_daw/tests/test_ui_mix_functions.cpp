@@ -3224,6 +3224,462 @@ void externalPluginSidechainControls(AppCommands &commands, const std::filesyste
               "SC-302: disconnecting external sidechain automatically turns off S/C Listen");
     }
 }
+
+void stackKeyboardNavigationAndFocusSync(AppCommands &commands, const std::filesystem::path &directory) {
+    std::string error;
+    auto document = ProjectDocument::open(directory / "stack-keyboard-nav.adi", true, device::withBuiltinDevices(), error);
+    check(document != nullptr &&
+              document->insertBuiltin("org.adidaw.builtin.pitch", 2, {}) &&
+              document->insertBuiltin("org.adidaw.builtin.scale", 2, {}) &&
+              document->insertBuiltin("org.adidaw.builtin.velocity", 2, {}),
+          "Stack keyboard fixture opens with three devices on track 2");
+    if (!document) return;
+    const auto chainIds = [&](std::int64_t track) {
+        std::vector<std::int64_t> ids;
+        SQLite::Statement q(document->store().db(),
+            "SELECT d.id FROM devices d JOIN device_chains c ON c.id=d.chain_id WHERE c.track_id=? ORDER BY d.ord,d.id");
+        q.bind(1, track);
+        while (q.executeStep()) ids.push_back(q.getColumn(0).getInt64());
+        return ids;
+    };
+    const auto initial = chainIds(2);
+    check(initial.size() == 3, "track 2 starts with three built-in devices");
+    if (initial.size() != 3) return;
+    const auto devA = initial[0], devB = initial[1], devC = initial[2];
+
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands,
+                          document->views(), document->sessionState(), "stack-keyboard-nav");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.devices.publication = [&] { return document->parameterFeed().current(); };
+    root.devices.parameterDemand = [&](const void *owner, const auto &ids) { document->setParameterDemand(owner, ids); };
+    root.devices.targetCurrent = [&](std::int64_t id, const engine::DeviceRuntimeToken &token, std::uint64_t stamp) {
+        return document->deviceTargetCurrent(id, token, stamp);
+    };
+    root.devices.submit = [&](const std::string &op, Payload payload) {
+        return document->deviceAction(op, std::move(payload));
+    };
+
+    UiPeerRoot peer;
+    // Fit both expanded tiles in the chain at the same time.
+    peer.setBounds(0, 0, 2400, 1000);
+    peer.setVisible(true);
+    peer.addToDesktop(0);
+    peer.addAndMakeVisible(root);
+    root.setBounds(peer.getLocalBounds());
+
+    auto &stack = root.mixViewPanel.stack;
+    stack::TimeMs clock = 100;
+    stack.clock = [&] { return clock; };
+    root.arrangement.geometry.selection.track = 2;
+    root.chooseMixViewTab(static_cast<int>(MixViewPanel::Tab::Stack));
+    root.setMixView(true, false);
+    stack.model().setChannelScope(stack::ChannelScope::AllChannels, clock);
+    stack.model().setAutoZoom(false, clock);
+    stack.model().setBaseHeight(136, clock);
+    root.state().foldedDevices.insert(devB);
+    const auto refresh = [&] {
+        document->tick(clock += 20);
+        root.frame();
+        stack.frameAt(root.reader(), clock);
+    };
+    refresh();
+
+    const auto findTile = [&](std::int64_t id) -> DevicePanelView * {
+        const auto walk = [&](const auto &self, juce::Component &parent) -> DevicePanelView * {
+            if (auto *panel = dynamic_cast<DevicePanelView *>(&parent); panel && panel->id == id)
+                return panel;
+            for (auto *child : parent.getChildren())
+                if (auto *found = self(self, *child)) return found;
+            return nullptr;
+        };
+        return walk(walk, stack);
+    };
+    juce::Component::SafePointer<DevicePanelView> tileA(findTile(devA));
+    const juce::Component::SafePointer<DevicePanelView> tileC(findTile(devC));
+    auto *hostPeer = peer.getPeer();
+    check(tileA != nullptr && findTile(devB) == nullptr && tileC != nullptr && hostPeer != nullptr,
+          "Stack renders unfolded tiles A and C beside folded pill B");
+    if (!tileA || !tileC || !hostPeer) {
+        peer.removeChildComponent(&root); peer.removeFromDesktop();
+        return;
+    }
+
+    tileA->grabKeyboardFocus();
+    check(tileA->hasKeyboardFocus(true), "tile A starts with JUCE keyboard focus");
+    hostPeer->handleKeyPress(juce::KeyPress(juce::KeyPress::rightKey));
+    check(stack.model().focus().item.place == stack::ItemPlace::Chain &&
+              stack.model().focus().item.device == devB &&
+              tileA && !tileA->hasKeyboardFocus(true) && stack.hasKeyboardFocus(false),
+          "Right onto folded pill B hands JUCE keyboard focus back to StackTab");
+
+    hostPeer->handleKeyPress(juce::KeyPress(juce::KeyPress::rightKey));
+    check(stack.model().focus().item.place == stack::ItemPlace::Chain &&
+              stack.model().focus().item.device == devC &&
+              tileC && tileC->hasKeyboardFocus(true),
+          "second Right crosses folded pill B onto tile C and focuses tile C");
+
+    hostPeer->handleKeyPress(juce::KeyPress(juce::KeyPress::leftKey));
+    check(stack.model().focus().item.device == devB && stack.hasKeyboardFocus(false),
+          "Left from tile C returns keyboard focus to StackTab on folded pill B");
+
+    hostPeer->handleKeyPress(juce::KeyPress(juce::KeyPress::deleteKey));
+    refresh();
+    check(chainIds(2) == std::vector<std::int64_t>{devA, devC},
+          "Delete on folded pill B deletes pill B rather than the previously focused tile");
+
+    tileA = findTile(devA);
+    check(tileA != nullptr, "tile A remains after deleting pill B");
+    if (tileA) {
+        tileA->grabKeyboardFocus();
+        hostPeer->handleKeyPress(juce::KeyPress(juce::KeyPress::downKey));
+        check(stack.model().focus().row.track == 3 &&
+                  stack.model().focus().item.place == stack::ItemPlace::None &&
+                  tileA && !tileA->hasKeyboardFocus(true) && stack.hasKeyboardFocus(false),
+              "Down from tile A moves JUCE keyboard focus off tile A onto track 3");
+        hostPeer->handleKeyPress(juce::KeyPress(juce::KeyPress::deleteKey));
+        refresh();
+        check(chainIds(2) == std::vector<std::int64_t>{devA, devC},
+              "Delete on track 3 chip does not delete track 2 device A");
+    }
+
+    peer.removeChildComponent(&root); peer.removeFromDesktop();
+}
+
+void stackClipboardAndSelectionIsolation(AppCommands &commands, const std::filesystem::path &directory) {
+    std::string error;
+    auto document = ProjectDocument::open(directory / "stack-clipboard.adi", true, device::withBuiltinDevices(), error);
+    check(document != nullptr &&
+              document->insertBuiltin("org.adidaw.builtin.pitch", 2, {}) &&
+              document->insertBuiltin("org.adidaw.builtin.scale", 2, {}) &&
+              document->insertBuiltin("org.adidaw.builtin.velocity", 3, {}) &&
+              document->insertBuiltin("org.adidaw.builtin.chord", 3, {}),
+          "Stack clipboard fixture opens with two devices on track 2 and two on track 3");
+    if (!document) return;
+    const auto chainIds = [&](std::int64_t track) {
+        std::vector<std::int64_t> ids;
+        SQLite::Statement q(document->store().db(),
+            "SELECT d.id FROM devices d JOIN device_chains c ON c.id=d.chain_id WHERE c.track_id=? ORDER BY d.ord,d.id");
+        q.bind(1, track);
+        while (q.executeStep()) ids.push_back(q.getColumn(0).getInt64());
+        return ids;
+    };
+    const auto track2Init = chainIds(2), track3Init = chainIds(3);
+    check(track2Init.size() == 2 && track3Init.size() == 2, "both tracks start with two devices");
+    if (track2Init.size() != 2 || track3Init.size() != 2) return;
+    const auto dev2a = track2Init[0], dev2b = track2Init[1];
+    const auto dev3a = track3Init[0], dev3b = track3Init[1];
+
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands,
+                          document->views(), document->sessionState(), "stack-clipboard");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.devices.publication = [&] { return document->parameterFeed().current(); };
+    root.devices.parameterDemand = [&](const void *owner, const auto &ids) { document->setParameterDemand(owner, ids); };
+    root.devices.targetCurrent = [&](std::int64_t id, const engine::DeviceRuntimeToken &token, std::uint64_t stamp) {
+        return document->deviceTargetCurrent(id, token, stamp);
+    };
+    root.devices.submit = [&](const std::string &op, Payload payload) {
+        return document->deviceAction(op, std::move(payload));
+    };
+    root.devices.removeSelection = [&](std::span<const DevicePanelData> selection) {
+        return document->removeDevices(selection);
+    };
+    std::vector<DeviceCopy> board;
+    root.devices.copy = [&](std::int64_t id, bool cut) {
+        DeviceCopy copy;
+        const bool ok = document->copyDevice(id, copy) &&
+                        (!cut || document->deviceAction("device.remove", {{"id", id}}));
+        if (ok) {
+            board.clear();
+            board.push_back(std::move(copy));
+        }
+        return ok;
+    };
+    root.devices.paste = [&](std::int64_t track, std::optional<std::int64_t> before) {
+        return !board.empty() && document->pasteDevices(board, track, before);
+    };
+    root.devices.duplicate = [&](std::int64_t id, std::int64_t track, std::optional<std::int64_t> before) {
+        DeviceCopy copy;
+        return document->copyDevice(id, copy) &&
+               document->pasteDevices(std::span(&copy, 1), track, before, ProjectDocument::DevicePaste::Duplicate);
+    };
+    root.devices.holdsCopy = [&] {
+        return !board.empty() && commands.latestClipboardSource() == AppCommands::ClipboardSource::Device;
+    };
+
+    UiPeerRoot peer;
+    // Fit both expanded tiles in the chain at the same time.
+    peer.setBounds(0, 0, 2400, 1000);
+    peer.setVisible(true);
+    peer.addToDesktop(0);
+    peer.addAndMakeVisible(root);
+    root.setBounds(peer.getLocalBounds());
+
+    auto &stack = root.mixViewPanel.stack;
+    stack::TimeMs clock = 100;
+    stack.clock = [&] { return clock; };
+    const auto refresh = [&] {
+        document->tick(clock += 20);
+        root.frame();
+        if (stack.isShowing()) stack.frameAt(root.reader(), clock);
+    };
+
+    // Multi-select both devices on track 2 in Device View, then switch to docked Mix View Stack.
+    root.arrangement.geometry.selection.track = 2;
+    root.setMixView(false, false);
+    root.showDeviceView();
+    refresh();
+    check(root.devices.panels.size() == 2, "Device View shows both devices on track 2");
+    if (root.devices.panels.size() == 2) {
+        const auto clickTitle = [](DevicePanelView &panel, bool shift) {
+            const auto pos = panel.title.getLocalBounds().getCentre().toFloat();
+            const auto now = juce::Time::getCurrentTime();
+            const auto mods = shift ? (juce::ModifierKeys::leftButtonModifier | juce::ModifierKeys::shiftModifier)
+                                    : juce::ModifierKeys::leftButtonModifier;
+            const juce::MouseEvent down{juce::Desktop::getInstance().getMainMouseSource(), pos, mods,
+                                        1.f, 0.f, 0.f, 0.f, 0.f, &panel.title, &panel.title, now, pos, now, 1, false};
+            panel.mouseDown(down);
+            panel.mouseUp(down);
+        };
+        clickTitle(*root.devices.panels[0], false);
+        clickTitle(*root.devices.panels[1], true);
+    }
+
+    root.chooseMixViewTab(static_cast<int>(MixViewPanel::Tab::Stack));
+    root.setMixView(true, false);
+    stack.model().setChannelScope(stack::ChannelScope::AllChannels, clock);
+    stack.model().setAutoZoom(false, clock);
+    stack.model().setBaseHeight(136, clock);
+    refresh();
+
+    const auto findTile = [&](std::int64_t id) -> DevicePanelView * {
+        const auto walk = [&](const auto &self, juce::Component &parent) -> DevicePanelView * {
+            if (auto *panel = dynamic_cast<DevicePanelView *>(&parent); panel && panel->id == id)
+                return panel;
+            for (auto *child : parent.getChildren())
+                if (auto *found = self(self, *child)) return found;
+            return nullptr;
+        };
+        return walk(walk, stack);
+    };
+
+    // Deleting device B in Stack must not delete stale multi-selected device A from hidden Device View,
+    // and duplicating device A afterward must read the live publication instead of frozen hidden panels.
+    auto *tile2b = findTile(dev2b);
+    check(tile2b != nullptr, "Stack renders tile for track 2 device B");
+    if (tile2b) {
+        tile2b->grabKeyboardFocus();
+        check(tile2b->keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)), "Delete acts on focused Stack tile B");
+        refresh();
+        check(chainIds(2) == std::vector<std::int64_t>{dev2a},
+              "stale Device View multi-selection does not delete unselected track 2 device A from Stack");
+    }
+    stack.model().focusItem(stack.model().chainRef(2, dev2a), clock += 20);
+    stack.grabKeyboardFocus();
+    check(stack.deviceCommand(AppCommands::Duplicate),
+          "Stack Duplicate on track 2 reads live publication instead of stale deleted neighbour in hidden panels");
+    refresh();
+    const auto track2AfterDup = chainIds(2);
+    check(track2AfterDup.size() == 2 && track2AfterDup[0] == dev2a,
+          "Stack Duplicate succeeds on Device View's last track after deleting its neighbour");
+
+    // Track 3 is not loaded in hidden DeviceChainStrip::panels: Copy, Duplicate and Paste in Stack must work on track 3.
+    stack.model().focusItem(stack.model().chainRef(3, dev3a), clock += 20);
+    stack.grabKeyboardFocus();
+    check(stack.deviceCommand(AppCommands::Copy) && board.size() == 1 &&
+              board.front().insert.value("id", std::int64_t{0}) == dev3a,
+          "Stack Copy succeeds on track 3 even when DeviceChainStrip holds another track");
+
+    check(stack.deviceCommand(AppCommands::Duplicate), "Stack Duplicate succeeds on track 3");
+    refresh();
+    const auto afterDup = chainIds(3);
+    check(afterDup.size() == 3 && afterDup[0] == dev3a && afterDup[2] == dev3b,
+          "Stack Duplicate inserts immediately after device 3A before device 3B");
+
+    stack.model().focusItem(stack.model().chainRef(3, dev3b), clock += 20);
+    check(stack.deviceCommand(AppCommands::Paste), "Stack Paste succeeds before device 3B on track 3");
+    refresh();
+    const auto afterPaste = chainIds(3);
+    check(afterPaste.size() == 4 && afterPaste.back() == dev3b && chainIds(2) == track2AfterDup,
+          "Stack Paste inserts on track 3 before device 3B without touching track 2");
+
+    // An explicit Paste for an unknown device ID must never fall back to pasting onto DeviceChainStrip's selectedTrack.
+    root.setMixView(false, false);
+    root.showDeviceView();
+    refresh();
+    root.devices.grabKeyboardFocus();
+    check(root.devices.endChosen() && !root.devices.clipboard(DeviceChainStrip::Clip::Paste, 999999) &&
+              chainIds(2) == track2AfterDup,
+          "explicit Paste with a missing device ID refuses instead of pasting onto selectedTrack");
+
+    peer.removeChildComponent(&root); peer.removeFromDesktop();
+}
+
+void deviceTextEditorFocusGuards(AppCommands &commands, const std::filesystem::path &directory) {
+    std::string error;
+    auto document = ProjectDocument::open(directory / "device-text-guard.adi", true, device::withBuiltinDevices(), error);
+    check(document != nullptr && document->insertBuiltin("org.adidaw.builtin.pitch", 2, {}),
+          "TextEditor focus guard fixture opens with a device on track 2");
+    if (!document) return;
+    const auto chainCount = [&] {
+        SQLite::Statement q(document->store().db(),
+            "SELECT count(*) FROM devices d JOIN device_chains c ON c.id=d.chain_id WHERE c.track_id=2");
+        return q.executeStep() ? q.getColumn(0).getInt() : -1;
+    };
+
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands,
+                          document->views(), document->sessionState(), "device-text-guard");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.devices.publication = [&] { return document->parameterFeed().current(); };
+    root.devices.parameterDemand = [&](const void *owner, const auto &ids) { document->setParameterDemand(owner, ids); };
+    root.devices.targetCurrent = [&](std::int64_t id, const engine::DeviceRuntimeToken &token, std::uint64_t stamp) {
+        return document->deviceTargetCurrent(id, token, stamp);
+    };
+    root.devices.submit = [&](const std::string &op, Payload payload) {
+        return document->deviceAction(op, std::move(payload));
+    };
+    root.devices.duplicate = [&](std::int64_t id, std::int64_t track, std::optional<std::int64_t> before) {
+        DeviceCopy copy;
+        return document->copyDevice(id, copy) &&
+               document->pasteDevices(std::span(&copy, 1), track, before, ProjectDocument::DevicePaste::Duplicate);
+    };
+
+    UiPeerRoot peer;
+    peer.setBounds(0, 0, 1200, 720);
+    peer.setVisible(true);
+    peer.addToDesktop(0);
+    peer.addAndMakeVisible(root);
+    root.setBounds(peer.getLocalBounds());
+
+    auto &stack = root.mixViewPanel.stack;
+    stack::TimeMs clock = 100;
+    stack.clock = [&] { return clock; };
+    const auto refresh = [&] {
+        document->tick(clock += 20);
+        root.frame();
+        if (stack.isShowing()) stack.frameAt(root.reader(), clock);
+    };
+
+    // Device View: focusing a child TextEditor (search) must clear focusedDevice().
+    root.arrangement.geometry.selection.track = 2;
+    root.setMixView(false, false);
+    root.showDeviceView();
+    refresh();
+    check(root.devices.panels.size() == 1, "Device View renders the device panel");
+    if (root.devices.panels.size() == 1) {
+        auto &panel = *root.devices.panels.front();
+        panel.search.setVisible(true);
+        panel.search.setBounds(0, 0, 80, 20);
+        panel.search.grabKeyboardFocus();
+        check(panel.search.hasKeyboardFocus(true) && !root.devices.focusedDevice().has_value(),
+              "DeviceChainStrip::focusedDevice yields when a child TextEditor has keyboard focus");
+    }
+
+    // Stack: focusing a child TextEditor (such as a parameter value entry) must clear hasDeviceContext()
+    // and prevent StackTab::keyPressed from duplicating or deleting the device.
+    root.chooseMixViewTab(static_cast<int>(MixViewPanel::Tab::Stack));
+    root.setMixView(true, false);
+    stack.model().setChannelScope(stack::ChannelScope::AllChannels, clock);
+    stack.model().setAutoZoom(false, clock);
+    stack.model().setBaseHeight(136, clock);
+    refresh();
+    DevicePanelView *tile = nullptr;
+    const auto findAny = [&](const auto &self, juce::Component &parent) -> void {
+        if (tile) return;
+        if (auto *panel = dynamic_cast<DevicePanelView *>(&parent)) {
+            tile = panel;
+            return;
+        }
+        for (auto *child : parent.getChildren())
+            self(self, *child);
+    };
+    findAny(findAny, stack);
+    check(tile != nullptr, "Stack renders the device tile");
+    if (tile) {
+        stack.model().focusItem(stack.model().chainRef(2, tile->id), clock += 20);
+        juce::TextEditor valueEntry;
+        tile->addAndMakeVisible(valueEntry);
+        valueEntry.setBounds(0, 0, 60, 20);
+        valueEntry.grabKeyboardFocus();
+        const bool editorFocused = valueEntry.hasKeyboardFocus(true);
+        const bool contextCleared = !stack.hasDeviceContext();
+        const bool keyIgnored = !stack.keyPressed(juce::KeyPress('d', juce::ModifierKeys::commandModifier, 0));
+        refresh();
+        check(editorFocused && contextCleared && keyIgnored && chainCount() == 1,
+              "Stack yields device context and shortcuts while a child TextEditor has keyboard focus");
+        tile->removeChildComponent(&valueEntry);
+    }
+
+    peer.removeChildComponent(&root); peer.removeFromDesktop();
+}
+
+void stackShiftWheelMacosHorizontal(AppCommands &commands, const std::filesystem::path &directory) {
+    std::string error;
+    auto document = ProjectDocument::open(directory / "stack-shift-wheel.adi", true, device::withBuiltinDevices(), error);
+    check(document != nullptr &&
+              document->insertBuiltin("org.adidaw.builtin.pitch", 2, {}) &&
+              document->insertBuiltin("org.adidaw.builtin.scale", 2, {}) &&
+              document->insertBuiltin("org.adidaw.builtin.velocity", 2, {}) &&
+              document->insertBuiltin("org.adidaw.builtin.chord", 2, {}) &&
+              document->insertBuiltin("org.adidaw.builtin.pitch", 2, {}) &&
+              document->insertBuiltin("org.adidaw.builtin.scale", 2, {}),
+          "Stack Shift+wheel fixture opens with six devices on track 2");
+    if (!document) return;
+
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands,
+                          document->views(), document->sessionState(), "stack-shift-wheel");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.devices.publication = [&] { return document->parameterFeed().current(); };
+    root.devices.parameterDemand = [&](const void *owner, const auto &ids) { document->setParameterDemand(owner, ids); };
+
+    UiPeerRoot peer;
+    peer.setBounds(0, 0, 1200, 720);
+    peer.setVisible(true);
+    peer.addToDesktop(0);
+    peer.addAndMakeVisible(root);
+    root.setBounds(peer.getLocalBounds());
+
+    auto &stack = root.mixViewPanel.stack;
+    stack::TimeMs clock = 100;
+    stack.clock = [&] { return clock; };
+    root.arrangement.geometry.selection.track = 2;
+    root.chooseMixViewTab(static_cast<int>(MixViewPanel::Tab::Stack));
+    root.setMixView(true, false);
+    stack.model().setChannelScope(stack::ChannelScope::AllChannels, clock);
+    stack.model().setAutoZoom(false, clock);
+    stack.model().setBaseHeight(136, clock);
+    document->tick(clock += 20);
+    root.frame();
+    stack.frameAt(root.reader(), clock);
+
+    DevicePanelView *tile = nullptr;
+    const auto findAny = [&](const auto &self, juce::Component &parent) -> void {
+        if (tile) return;
+        if (auto *panel = dynamic_cast<DevicePanelView *>(&parent)) {
+            tile = panel;
+            return;
+        }
+        for (auto *child : parent.getChildren())
+            self(self, *child);
+    };
+    findAny(findAny, stack);
+    const auto shown = stack.model().shownIndex(2);
+    check(tile != nullptr && shown.has_value() && stack.model().lane(*shown).first == 0 &&
+              stack.model().lane(*shown).right,
+          "six devices overflow track 2's Stack lane");
+    if (tile && shown) {
+        const auto pos = tile->getLocalBounds().getCentre().toFloat();
+        const auto now = juce::Time::getCurrentTime();
+        const juce::MouseEvent ev{juce::Desktop::getInstance().getMainMouseSource(), pos,
+                                  juce::ModifierKeys::shiftModifier, 1.f, 0.f, 0.f, 0.f, 0.f,
+                                  tile, tile, now, pos, now, 1, false};
+        // macOS converts Shift + discrete mouse wheel into non-smooth horizontal deltaX.
+        stack.mouseWheelMove(ev, juce::MouseWheelDetails{-.25f, 0.f, false, false, false});
+        check(stack.model().lane(*shown).first > 0,
+              "Shift + non-smooth horizontal wheel delta scrolls the Stack chain lane");
+    }
+
+    peer.removeChildComponent(&root); peer.removeFromDesktop();
+}
 } // namespace
 int main() {
     juce::ScopedJuceInitialiser_GUI init;
@@ -3251,6 +3707,10 @@ int main() {
     cleanClipViewAndProgressLabels(commands, temporary.path());
     browserLargeLibrarySearchSpeed(commands, settings, temporary.path());
     externalPluginSidechainControls(commands, temporary.path());
+    stackKeyboardNavigationAndFocusSync(commands, temporary.path());
+    stackClipboardAndSelectionIsolation(commands, temporary.path());
+    deviceTextEditorFocusGuards(commands, temporary.path());
+    stackShiftWheelMacosHorizontal(commands, temporary.path());
     std::printf("%d checks, %d failures (software-peer components)\n", checks, failures);
     return failures ? 1 : 0;
 }

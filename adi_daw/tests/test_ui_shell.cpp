@@ -44237,6 +44237,179 @@ void deviceClipboard(AppCommands &commands, const std::filesystem::path &dir) {
         }
         commands.clipClipboard().held = std::move(savedBoard);
     }
+    // Keyboard navigation across many devices scrolls the focused panel into view and keeps its parameter demand live.
+    {
+        std::vector<std::int64_t> demanded;
+        const auto priorDemand = root.devices.parameterDemand;
+        root.devices.parameterDemand = [&](const void *owner, const std::vector<std::int64_t> &ids) {
+            if (owner == &root.devices)
+                demanded = ids;
+            if (priorDemand)
+                priorDemand(owner, ids);
+        };
+        root.arrangement.geometry.selection.track = 2;
+        root.publishSelection();
+        for (int i = 0; i < 10; ++i)
+            check(clipboard && document->pasteDevice(*clipboard, 2, {}),
+                  "paste extra device for horizontal keyboard scroll check");
+        root.setSize(640, 600);
+        refresh();
+        const auto panelVisible = [&](const DevicePanelView &panel) {
+            const auto stripArea = root.devices.getLocalBounds().withTrimmedLeft(30);
+            return root.devices.getLocalArea(&panel, panel.getLocalBounds()).intersects(stripArea);
+        };
+        const bool overflows = root.devices.panels.size() >= 10 && !panelVisible(*root.devices.panels.back());
+        check(overflows, "many-device chain overflows the Device View viewport");
+        if (overflows) {
+            check(focus(0), "focus first device in overflowing chain");
+            for (std::size_t i = 0; i + 1 < root.devices.panels.size(); ++i)
+                root.devices.focusNext(root.devices.panels[i]->id, true);
+            refresh();
+            const auto &last = *root.devices.panels.back();
+            check(root.devices.focusedDevice() == last.id && panelVisible(last) &&
+                      std::ranges::find(demanded, last.id) != demanded.end(),
+                  "stepping Right to an off-screen device scrolls it into view and demands its parameters");
+            root.devices.focusNext(last.id, true);
+            check(root.devices.endChosen(), "stepping Right past the last device chooses the chain end");
+            check(root.devices.keyPressed(juce::KeyPress(juce::KeyPress::leftKey)) &&
+                      root.devices.focusedDevice() == last.id,
+                  "stepping Left from the chain end returns focus to the last device");
+            for (std::size_t i = root.devices.panels.size() - 1; i > 0; --i)
+                root.devices.focusNext(root.devices.panels[i]->id, false);
+            refresh();
+            const auto &first = *root.devices.panels.front();
+            check(root.devices.focusedDevice() == first.id && panelVisible(first) &&
+                      std::ranges::find(demanded, first.id) != demanded.end(),
+                  "stepping Left back to the first device scrolls it back into view and demands its parameters");
+        }
+        root.devices.parameterDemand = priorDemand;
+    }
+    host.removeChildComponent(&root);
+    document->release();
+}
+
+void drumRackTrackMoveRebuildsPads(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "drum-rack-move.adi", true, device::withBuiltinDevices(), error);
+    check(document != nullptr, "open project for Drum Rack track move check");
+    if (!document)
+        return;
+    auto &store = document->store();
+    test::installRackAutoSelect(store);
+    check(test::installDrumChains(store), "install drum chains before moving the rack");
+    auto &db = store.db();
+    db.exec("INSERT INTO device_chains(id,track_id) VALUES(70,2);"
+            "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(71,70,'Kit',1,'drum');"
+            "INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES(72,71,0,'Kick');"
+            "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(80,72,'Low',1,'instrument');"
+            "INSERT INTO rack_drum_chains(chain_id,receive_note,is_return) VALUES(72,36,0);");
+    document->view().refresh(store);
+    OpRequest addTrack;
+    addTrack.opType = "track.create";
+    addTrack.payload = {{"id", 50}, {"kind", "midi"}, {"name", "MIDI Dest"}, {"index", 20}};
+    check(document->ops().submit(std::move(addTrack)).ok && document->synchronise(),
+          "create destination MIDI track for Drum Rack move");
+
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "drum-move");
+    UiPeerRoot host;
+    host.setSize(1280, 820);
+    host.addAndMakeVisible(root);
+    host.setVisible(true);
+    host.addToDesktop(0);
+    root.setSize(1280, 820);
+    root.afterEdit = [&] { document->synchronise(); };
+    root.devices.publication = [&] { return document->parameterFeed().current(); };
+    root.devices.parameterDemand = [&](const void *owner, const std::vector<std::int64_t> &ids) {
+        document->setParameterDemand(owner, ids);
+    };
+    const auto refresh = [&] {
+        document->tick(32);
+        root.frame();
+        root.frame();
+    };
+    const auto child = [](juce::Component &parent, const juce::String &title) -> juce::Component * {
+        for (auto *item : parent.getChildren())
+            if (item->getTitle() == title)
+                return item;
+        return nullptr;
+    };
+
+    root.arrangement.geometry.selection.track = 2;
+    root.setDetailViews(false, true);
+    refresh();
+    auto *padsBefore = root.devices.panels.empty() ? nullptr : child(*root.devices.panels.front(), "Pad View");
+    auto *kickBefore = padsBefore ? child(*padsBefore, "C1") : nullptr;
+    check(kickBefore != nullptr && kickBefore->getName() == "Kick",
+          "Drum Rack Pad View shows Kick on C1 before moving to another track");
+
+    // Hide Device View while moving the Drum Rack so DeviceChainStrip::frame does not frame track 2 in between.
+    root.setDetailViews(false, false);
+    refresh();
+    std::optional<DevicePanelData> rackData;
+    if (const auto feed = document->parameterFeed().current())
+        for (const auto &d : *feed)
+            if (d.id == 71)
+                rackData = d;
+    check(rackData.has_value() && document->moveDevice(*rackData, 50, std::nullopt) && document->synchronise(),
+          "move Drum Rack from track 2 to track 50 while Device View is hidden");
+
+    root.arrangement.geometry.selection.track = 50;
+    root.setDetailViews(false, true);
+    refresh();
+    auto *padsAfter = root.devices.panels.empty() ? nullptr : child(*root.devices.panels.front(), "Pad View");
+    auto *kickAfter = padsAfter ? child(*padsAfter, "C1") : nullptr;
+    std::int64_t previewTrack = 0;
+    root.previewMidiNote = [&](std::int64_t track, int, int velocity, bool held) {
+        if (velocity > 0 && held)
+            previewTrack = track;
+        return true;
+    };
+    if (auto *listen = kickAfter ? child(*kickAfter, "Preview") : nullptr) {
+        const auto centre = listen->getLocalBounds().getCentre().toFloat();
+        listen->mouseDown(pressAt(*listen, centre, juce::ModifierKeys::leftButtonModifier));
+        listen->mouseUp(pressAt(*listen, centre));
+    }
+    check(kickAfter != nullptr && kickAfter->getName() == "Kick" && previewTrack == 50,
+          "moving a Drum Rack to another track rebuilds Pad View for the destination track");
+
+    host.removeChildComponent(&root);
+    document->release();
+}
+
+void deviceStripCancelsAllPanelInteractions(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "cancel-panel-interactions.adi", true, device::withBuiltinDevices(), error);
+    check(document != nullptr && document->insertBuiltin("org.adidaw.builtin.pitch", 2, {}),
+          "open project with an ordinary built-in device for cancelFunctionInteractions check");
+    if (!document)
+        return;
+
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "cancel-panel-interactions");
+    UiPeerRoot host;
+    host.setSize(1200, 720);
+    host.addAndMakeVisible(root);
+    host.setVisible(true);
+    host.addToDesktop(0);
+    root.setSize(1200, 720);
+    root.devices.publication = [&] { return document->parameterFeed().current(); };
+    root.arrangement.geometry.selection.track = 2;
+    root.showDeviceView();
+    document->tick(0);
+    root.frame();
+    root.frame();
+
+    const bool hasPanel = root.devices.panels.size() == 1 && !root.devices.panels.front()->nativeFunction();
+    check(hasPanel, "Device View renders an ordinary non-Mix-function device panel");
+    if (hasPanel) {
+        auto &panel = *root.devices.panels.front();
+        check(panel.beginRename() && panel.rename.isVisible(), "ordinary device enters rename interaction");
+        root.devices.cancelFunctionInteractions();
+        check(!panel.rename.isVisible(),
+              "cancelFunctionInteractions cancels active interactions on non-Mix-function device panels");
+    }
+
     host.removeChildComponent(&root);
     document->release();
 }
@@ -63360,11 +63533,20 @@ struct ListedAudioType final : juce::AudioIODeviceType {
             firstOpen = false;
             return {};
         }
-        void close() override {}
+        juce::AudioIODeviceCallback *callback = nullptr;
+        void close() override { stop(); }
         bool isOpen() override { return true; }
-        void start(juce::AudioIODeviceCallback *) override {}
-        void stop() override {}
-        bool isPlaying() override { return true; }
+        void start(juce::AudioIODeviceCallback *next) override {
+            if (callback == next) return;
+            stop();
+            callback = next;
+            if (callback) callback->audioDeviceAboutToStart(this);
+        }
+        void stop() override {
+            if (auto *previous = std::exchange(callback, nullptr))
+                previous->audioDeviceStopped();
+        }
+        bool isPlaying() override { return callback != nullptr; }
         juce::String getLastError() override { return error; }
         int getCurrentBufferSizeSamples() override { return currentBuffer; }
         double getCurrentSampleRate() override { return currentRate; }
@@ -64243,6 +64425,39 @@ void replugRestoresSavedFormatAndChannels(const std::filesystem::path &dir) {
     check(guard.blocked("Interface", "Interface"), "SC-863: guard suppresses repeat return loop after failure");
     guard.clear();
     check(!guard.blocked("Interface", "Interface"), "SC-863: clearing on unplug allows next replug attempt");
+
+    // Switching back from fallback to the returning device or opening a recording input must acknowledge
+    // the intentional device change so DeviceBridge does not emit a false "Audio device stopped" alert.
+    fakeDriver->dropRateOnInput = false;
+    struct SilentProcessor final : engine::BlockProcessor {
+        void prepare(double, std::int32_t) override {}
+        void process(const engine::AudioIo &) noexcept override {}
+        void release() override {}
+    } silent;
+    device::DeviceBridge bridge(silent);
+    manager.addAudioCallback(&bridge);
+    check(openAudioDevice(manager, fallback, store, false).isEmpty(),
+          "open fallback Speakers with DeviceBridge attached");
+    (void)bridge.takeDeviceProblem();
+    check(reopenReturnedAudioDevice(manager, store, "Interface", "Interface", true).isEmpty() &&
+              bridge.takeDeviceProblem().contains("Audio device stopped: Speakers"),
+          "without acknowledgement the audio callback reports the outgoing Speakers");
+    check(openAudioDevice(manager, fallback, store, false).isEmpty(), "restore Speakers for the acknowledged switch");
+    (void)bridge.takeDeviceProblem();
+    check(reopenReturnedAudioDevice(manager, store, "Interface", "Interface", true).isEmpty() &&
+              bridge.takeDeviceProblem().isEmpty(),
+          "returning to the saved audio device acknowledges the intentional switch and clears bridge stop");
+    juce::AudioDeviceManager::AudioDeviceSetup inputOnly;
+    inputOnly.outputDeviceName = kNoOutputDevice;
+    inputOnly.inputDeviceName = "Interface";
+    check(openAudioDevice(manager, inputOnly, store, true).isEmpty(),
+          "open input-only Interface before switching recording input");
+    (void)bridge.takeDeviceProblem();
+    check(store.set("audio.inputDevice", "USB Mic", {}, why) &&
+              openRecordingInput(manager, store).isEmpty() &&
+              bridge.takeDeviceProblem().isEmpty(),
+          "opening a recording input acknowledges the intentional switch and clears bridge stop");
+    manager.removeAudioCallback(&bridge);
 }
 void heldOutputKeepsInput(const std::filesystem::path &dir) {
     settings::AppSettings fresh(appdata::App::Daw, dir / "held-output-audio.json");
@@ -65513,6 +65728,8 @@ int main(int argc, char **argv) {
         runFixture("transport", "defaultTracksRenumber", [&] { defaultTracksRenumber(commands, temp.path()); });
         runFixture("transport", "stripParamUndo", [&] { stripParamUndo(commands, temp.path()); });
         runFixture("record", "deviceClipboard", [&] { deviceClipboard(commands, temp.path()); });
+        runFixture("record", "drumRackTrackMoveRebuildsPads", [&] { drumRackTrackMoveRebuildsPads(commands, temp.path()); });
+        runFixture("record", "deviceStripCancelsAllPanelInteractions", [&] { deviceStripCancelsAllPanelInteractions(commands, temp.path()); });
         runFixture("record", "pluginWindows", [&] { pluginWindows(commands, settings, temp.path()); });
         runFixture("record", "pluginEditorsDuringExport", [&] { pluginEditorsDuringExport(commands, temp.path()); });
         runFixture("record", "hostedEditorKeepsDeviceAwake", [&] { hostedEditorKeepsDeviceAwake(commands, temp.path()); });
