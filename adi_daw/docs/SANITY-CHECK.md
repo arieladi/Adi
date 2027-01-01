@@ -1356,3 +1356,10 @@ Faults and small gaps found by checking ADI against the Live 12 public manual (c
 | SC-1704 | A folded group hidden by the current view or pin filter leaves its visible children accessible. | B | Done · underFoldRespectsScopeAndPins | `src/adi/ui/stack_model.cpp` | mixer | 2 | fixed |
 | SC-1705 | An instant jump shows the chosen channel and releases the pointer to enlarge another row. | B | Done · openFromChipAndZeroMsJumpRelease | `src/adi/ui/stack_model.cpp` | mixer | 2 | fixed |
 | SC-1706 | Jump search follows the visible matches as I fold and unfold groups. | C | Done · foldRebuildsJumpMatches | `src/adi/ui/stack_model.cpp` | mixer | 3 | fixed |
+| SC-1708 | The arrow keys move keyboard focus with the selected Mix View device, folded device or track chip. | A | Done · stackKeyboardNavigationAndFocusSync | `src/juce/ui_stack.cpp` | mixer | 1 | fixed |
+| SC-1709 | Editing a Mix View device uses its current chain and leaves a hidden Device View selection alone. | A | Done · stackClipboardAndSelectionIsolation | `src/juce/ui_devices.cpp`, `src/juce/ui_builtin_cards.cpp` | mixer | 1 | fixed; beside SC-288, SC-300 |
+| SC-1710 | After moving a Drum Rack to another track, its pads operate on the destination track. | A | Done · drumRackTrackMoveRebuildsPads | `src/juce/ui_devices.cpp` | device | 1 | fixed; beside SC-295, SC-309 |
+| SC-1716 | While I edit text in a device, typing and editing shortcuts stay in the text field. | A | Done · deviceTextEditorFocusGuards | `src/juce/ui_devices.cpp`, `src/juce/ui_stack.cpp` | device | 1 | fixed |
+| SC-1717 | Stepping through the device strip with the arrow keys brings each device and its controls into view. | B | Done · deviceClipboard | `src/juce/ui_devices.cpp` | device | 2 | fixed |
+| SC-1718 | Cancelling an interaction exits editing on every device panel in the strip. | B | Done · deviceStripCancelsAllPanelInteractions | `src/juce/ui_devices.cpp` | device | 2 | fixed |
+| SC-1719 | Shift and the mouse wheel scroll a Mix View chain when the system sends horizontal wheel steps. | B | Done · stackShiftWheelMacosHorizontal | `src/juce/ui_stack.cpp` | mixer | 2 | fixed |

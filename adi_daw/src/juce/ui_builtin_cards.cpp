@@ -652,7 +652,7 @@ std::optional<juce::Colour> DevicePanelView::paintFoldedBuiltinCard(juce::Graphi
     const auto bounds = getLocalBounds().toFloat().reduced(.5f);
     graphics.setGradientFill(juce::ColourGradient(cardTop, bounds.getTopLeft(), cardBottom, bounds.getBottomLeft(), false));
     graphics.fillRoundedRectangle(bounds, 6.f);
-    graphics.setColour(strip.selectionActsOn(id) || hasKeyboardFocus(true) ? cardBorder.brighter(.35f) : cardBorder);
+    graphics.setColour((strip.ownsPanel(this) && strip.selectionActsOn(id)) || hasKeyboardFocus(true) ? cardBorder.brighter(.35f) : cardBorder);
     graphics.drawRoundedRectangle(bounds, 6.f, 1.f);
     return cardInk;
 }
@@ -666,7 +666,7 @@ bool DevicePanelView::paintBuiltinCard(juce::Graphics &graphics) {
     graphics.setGradientFill(juce::ColourGradient(juce::Colour(0xff3a3c43), titleBounds.getTopLeft(),
                                                   juce::Colour(0xff27282d), titleBounds.getBottomLeft(), false));
     graphics.fillRoundedRectangle(titleBounds, 4.f);
-    graphics.setColour(strip.selectionActsOn(id) || hasKeyboardFocus(true) ? cardBorder.brighter(.35f) : cardBorder);
+    graphics.setColour((strip.ownsPanel(this) && strip.selectionActsOn(id)) || hasKeyboardFocus(true) ? cardBorder.brighter(.35f) : cardBorder);
     graphics.drawRoundedRectangle(bounds, 6.f, 1.f);
     const auto power = enabled.getBounds().toFloat().getCentre();
     juce::Path switchRing;

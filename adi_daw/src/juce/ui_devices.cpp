@@ -1944,7 +1944,7 @@ void DevicePanelView::cancelHeldControls() {
         for (auto &slider : colorCab_->design) slider.cancelValueDrag();
     endFunctionParameter(engine::ParamEventKind::Cancel);
 }
-void DevicePanelView::cancelInteractions() {
+void DevicePanelView::cancelInteractions(bool keepConfigure) {
     // A native menu may complete after this panel was hidden and shown again. Its old action
     // and completion must neither mutate this target nor end a newly acquired capture.
     ++menuEpoch_;
@@ -1953,7 +1953,7 @@ void DevicePanelView::cancelInteractions() {
     selectOnRelease_ = false;
     startedDeviceDrag_ = false;
     const auto safe = SafePointer<DevicePanelView>(this);
-    if (configuring && data && data->plugin) closeConfigure();
+    if (!keepConfigure && configuring && data && data->plugin) closeConfigure();
     if (!safe) return;
     endBuiltinGraph(true);
     if (!safe) return;
@@ -1989,7 +1989,7 @@ const DevicePanelData *DevicePanelView::functionDragTarget() const noexcept {
 }
 bool DevicePanelView::beginDeviceDrag() {
     if (mixCard_ || nativeFunction() || !data || !validTarget()) return false;
-    if (strip.selectionActsOn(id)) {
+    if (strip.ownsPanel(this) && strip.selectionActsOn(id)) {
         draggedDevices_ = strip.selectedTargets();
         if (draggedDevices_.empty()) return false;
     } else {
@@ -2762,7 +2762,7 @@ void DevicePanelView::paint(juce::Graphics &g) {
     if (paintBuiltinCard(g)) return;
     // Live's device: grey, its title bar and a 2 pt edge lighter; blue-grey when the
     // device has the focus, as Live marks the selected device.
-    const bool range = !mixCard_ && strip.selectionActsOn(id);
+    const bool range = !mixCard_ && strip.ownsPanel(this) && strip.selectionActsOn(id);
     auto edge = range || hasKeyboardFocus(true) ? look::focus : look::field;
     if (nativeFunction() && !range)
         edge = look::accent;
@@ -2908,7 +2908,7 @@ bool DevicePanelView::keyPressed(const juce::KeyPress &k) {
     if (!validTarget())
         return k == juce::KeyPress::deleteKey || k == juce::KeyPress::backspaceKey;
     if (k == juce::KeyPress::deleteKey || k == juce::KeyPress::backspaceKey)
-        return mixCard_ ? strip.action("device.remove", {{"id", id}}) : strip.deleteDevices(id);
+        return mixCard_ || !strip.ownsPanel(this) ? strip.action("device.remove", {{"id", id}}) : strip.deleteDevices(id);
     // Live moves between devices with the left and right arrows (§41.4.1.5).
     if (k == juce::KeyPress::leftKey || k == juce::KeyPress::rightKey)
         return navigate ? navigate(k == juce::KeyPress::rightKey) : strip.focusNext(id, k == juce::KeyPress::rightKey);
@@ -2921,7 +2921,7 @@ std::unique_ptr<juce::AccessibilityHandler> DevicePanelView::createAccessibility
 }
 void DevicePanelView::focusGained(FocusChangeType) {
     strip.chose(id);
-    if (!mixCard_ && !strip.isSelected(id))
+    if (!mixCard_ && strip.ownsPanel(this) && !strip.isSelected(id))
         strip.selectTitle(*this, false);
     repaint();
 }
@@ -2932,7 +2932,7 @@ void DevicePanelView::focusOfChildComponentChanged(FocusChangeType) {
         endInteraction(Interaction::Text);
     if (hasKeyboardFocus(true)) {
         strip.chose(id);
-        if (!mixCard_ && !strip.isSelected(id))
+        if (!mixCard_ && strip.ownsPanel(this) && !strip.isSelected(id))
             strip.selectTitle(*this, false);
     }
     repaint();
@@ -2957,15 +2957,16 @@ void DevicePanelView::mouseDown(const juce::MouseEvent &e) {
     const bool titleHit = e.eventComponent == &title ||
                           (e.eventComponent == this && !foldSwitchHit().contains(e.getPosition()) &&
                            (e.y < kTitleHeight || strip.folded(id)));
+    const bool inStrip = !mixCard_ && strip.ownsPanel(this);
     if (e.mods.isPopupMenu() && (e.eventComponent == &title || e.eventComponent == this)) {
         if (!mixCard_) {
-            if (!strip.isSelected(id)) strip.selectTitle(*this, false);
+            if (inStrip && !strip.isSelected(id)) strip.selectTitle(*this, false);
             focusIfShowing(*this);
         }
         contextMenu(e.getScreenPosition());
     } else if (!mixCard_ && titleHit && e.mods.isLeftButtonDown()) {
-        selectOnRelease_ = !e.mods.isShiftDown() && strip.selectionActsOn(id);
-        if (!selectOnRelease_) strip.selectTitle(*this, e.mods.isShiftDown());
+        selectOnRelease_ = inStrip && !e.mods.isShiftDown() && strip.selectionActsOn(id);
+        if (inStrip && !selectOnRelease_) strip.selectTitle(*this, e.mods.isShiftDown());
         focusIfShowing(*this);
     } else if (e.eventComponent == this && foldSwitchHit().contains(e.getPosition())) {
         if (e.mods.isLeftButtonDown() && e.getNumberOfClicks() == 1) {
@@ -3029,7 +3030,7 @@ void DevicePanelView::mouseDrag(const juce::MouseEvent &e) {
     auto *container = juce::DragAndDropContainer::findParentDragContainerFor(this);
     if (!container) return;
     const bool function = nativeFunction() != nullptr;
-    if (function && !mixCard_ && strip.selectionActsOn(id)) {
+    if (function && !mixCard_ && strip.ownsPanel(this) && strip.selectionActsOn(id)) {
         strip.root.say("Move native Mix functions one at a time.");
         return;
     }
@@ -3459,8 +3460,9 @@ juce::PopupMenu DevicePanelView::commands() {
         item.action = [safe, c, epoch, selectionEpoch] {
             if (!safe || safe->menuEpoch_ != epoch) return;
             if (safe) safe->endInteraction(Interaction::Menu);
-            if (safe && (safe->mixCard_ || safe->strip.selectionEpoch_ == selectionEpoch) && safe->validTarget())
-                safe->strip.clipboard(c, safe->id, !safe->mixCard_);
+            const bool stripPanel = safe && !safe->mixCard_ && safe->strip.ownsPanel(safe.getComponent());
+            if (safe && (!stripPanel || safe->strip.selectionEpoch_ == selectionEpoch) && safe->validTarget())
+                safe->strip.clipboard(c, safe->id, stripPanel);
         };
         m.addItem(std::move(item));
     };
@@ -3490,10 +3492,11 @@ juce::PopupMenu DevicePanelView::commands() {
     m.addItem("Delete", [safe, epoch, selectionEpoch] {
         if (!safe || safe->menuEpoch_ != epoch) return;
         if (safe) safe->endInteraction(Interaction::Menu);
-        if (!safe || (!safe->mixCard_ && safe->strip.selectionEpoch_ != selectionEpoch) || !safe->validTarget())
+        const bool stripPanel = safe && !safe->mixCard_ && safe->strip.ownsPanel(safe.getComponent());
+        if (!safe || (stripPanel && safe->strip.selectionEpoch_ != selectionEpoch) || !safe->validTarget())
             return;
-        if (safe->mixCard_) safe->strip.action("device.remove", {{"id", safe->id}});
-        else safe->strip.deleteDevices(safe->id);
+        if (stripPanel) safe->strip.deleteDevices(safe->id);
+        else safe->strip.action("device.remove", {{"id", safe->id}});
     });
     m.addItem(strip.folded(id) ? "Unfold" : "Fold", [safe, epoch] {
         if (!safe || safe->menuEpoch_ != epoch) return;
@@ -4112,7 +4115,7 @@ void DeviceChainStrip::mouseDown(const juce::MouseEvent &e) {
 bool DeviceChainStrip::keyPressed(const juce::KeyPress &key) {
     if (key != juce::KeyPress::leftKey || !endChosen() || panels.empty())
         return false;
-    focusIfShowing(*panels.back());
+    focusPanel(*panels.back());
     return true;
 }
 void DeviceChainStrip::chooseEnd() {
@@ -4317,7 +4320,14 @@ bool DeviceChainStrip::dropFunction(DevicePanelView &source, std::optional<std::
 }
 void DeviceChainStrip::cancelFunctionInteractions() {
     ++addMenuEpoch_;
-    for (auto &panel : panels) if (panel->nativeFunction()) panel->cancelInteractions();
+    const auto safe = SafePointer<DeviceChainStrip>(this);
+    const auto epoch = frameEpoch_;
+    for (std::size_t i = 0; i < panels.size(); ++i) {
+        // Undo cancels gestures but keeps learning plug-in controls. Hiding the strip ends Configure separately.
+        panels[i]->cancelInteractions(/*keepConfigure=*/true);
+        if (!safe || frameEpoch_ != epoch)
+            return;
+    }
 }
 DeviceChainStrip::~DeviceChainStrip() {
     cancelPendingUpdate();
@@ -4556,8 +4566,13 @@ bool DeviceChainStrip::deleteDevices(std::optional<std::int64_t> device) {
     const auto targets = selectedTargets();
     return targets.size() > 1 && removeSelection && removeSelection(targets);
 }
+bool DeviceChainStrip::ownsPanel(const DevicePanelView *panel) const noexcept {
+    return std::any_of(panels.begin(), panels.end(), [panel](const auto &p) { return p.get() == panel; });
+}
 std::optional<std::int64_t> DeviceChainStrip::focusedDevice() const {
-    // While its name is being edited the keys are the editor's: no device is chosen.
+    // While any text editor has focus the keys are the editor's: no device is chosen.
+    if (dynamic_cast<const juce::TextEditor *>(juce::Component::getCurrentlyFocusedComponent()) != nullptr)
+        return std::nullopt;
     for (const auto &p : panels)
         if (p->hasKeyboardFocus(true) && !p->rename.isVisible())
             return p->id;
@@ -4614,7 +4629,25 @@ bool DeviceChainStrip::canClipboard(Clip c) const {
         if (const auto *data = dataOf(*device); data && !data->plugin && mix::functionForUid(data->uid)) return false;
     return device.has_value();
 }
+namespace {
+std::optional<std::int64_t> nextPublishedInChain(const ParameterPublication &rows, const DevicePanelData &device) {
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        if (rows[i].id == device.id) {
+            for (std::size_t j = i + 1; j < rows.size(); ++j)
+                if (rows[j].chain == device.chain)
+                    return rows[j].id;
+            return std::nullopt;
+        }
+        for (const auto &chain : rows[i].rackChains)
+            if (const auto next = nextPublishedInChain(chain.devices, device))
+                return next;
+    }
+    return std::nullopt;
+}
+} // namespace
 std::optional<std::int64_t> DeviceChainStrip::nextInChain(const DevicePanelData &device) const {
+    if (const auto feed = latestPublication())
+        return nextPublishedInChain(*feed, device);
     const auto here = std::find_if(panels.begin(), panels.end(), [&](const auto &p) { return p->id == device.id; });
     if (here != panels.end())
         for (auto i = std::next(here); i != panels.end(); ++i)
@@ -4640,11 +4673,15 @@ bool DeviceChainStrip::pasteAt(std::int64_t track, std::optional<std::int64_t> b
     return pasted;
 }
 bool DeviceChainStrip::clipboard(Clip c, std::optional<std::int64_t> device, bool includeSelection) {
-    includeSelection = includeSelection || !device;
+    const bool explicitDevice = device.has_value();
+    includeSelection = includeSelection || !explicitDevice;
     if (!device)
         device = focusedDevice();
     const bool useSelection = includeSelection && device && selectionActsOn(*device);
-    const auto *data = device ? dataOf(*device) : nullptr;
+    const auto feed = latestPublication();
+    const DevicePanelData *data = nullptr;
+    if (device)
+        data = feed ? publishedDevice(*feed, *device) : dataOf(*device);
     switch (c) {
     case Clip::Cut:
     case Clip::Copy: {
@@ -4656,7 +4693,7 @@ bool DeviceChainStrip::clipboard(Clip c, std::optional<std::int64_t> device, boo
     }
     case Clip::Paste:
         return data ? pasteAt(data->track, *device)
-                    : endChosen() && selectedTrack >= 0 && pasteAt(selectedTrack, std::nullopt);
+                    : !explicitDevice && endChosen() && selectedTrack >= 0 && pasteAt(selectedTrack, std::nullopt);
     case Clip::Duplicate: {
         if (useSelection)
             return clipboardSelection(c);
@@ -4763,6 +4800,7 @@ void DeviceChainStrip::frame(std::int64_t track) {
     if (same)
         for (std::size_t i = 0; i < panels.size(); ++i)
             if (panels[i]->id != visible[i]->id ||
+                (panels[i]->data && panels[i]->data->track != visible[i]->track) ||
                 (panels[i]->nativeFunction() && panels[i]->presentedInstance() != visible[i]->instance)) {
                 same = false;
                 break;
@@ -5056,15 +5094,31 @@ bool DeviceChainStrip::setEnabledExpected(const DevicePanelData &expected, bool 
         return safe->action("device.remove", {{"id", id}});
     return safe->action("device.setEnabled", {{"id", id}, {"enabled", enabled}});
 }
+void DeviceChainStrip::focusPanel(DevicePanelView &panel) {
+    const SafePointer<DevicePanelView> target(&panel);
+    const auto view = scroll.getViewArea();
+    if (view.isEmpty()) {
+        focusIfShowing(panel);
+        return;
+    }
+    const auto bounds = panel.getBounds();
+    constexpr int margin = 6;
+    if (bounds.getX() < view.getX())
+        scroll.setViewPosition(std::max(0, bounds.getX() - margin), view.getY());
+    else if (bounds.getRight() > view.getRight())
+        scroll.setViewPosition(
+            std::max(0, std::min(bounds.getX() - margin, bounds.getRight() + margin - view.getWidth())), view.getY());
+    if (target) focusIfShowing(*target);
+}
 bool DeviceChainStrip::focusNext(std::int64_t from, bool forward) {
     for (std::size_t i = 0; i < panels.size(); ++i)
         if (panels[i]->id == from) {
             if (forward && i + 1 < panels.size())
-                focusIfShowing(*panels[i + 1]);
+                focusPanel(*panels[i + 1]);
             else if (forward)
                 chooseEnd();
             else if (i > 0)
-                focusIfShowing(*panels[i - 1]);
+                focusPanel(*panels[i - 1]);
             return true;
         }
     return false;

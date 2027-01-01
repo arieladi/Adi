@@ -697,13 +697,16 @@ void StackTab::syncScroll() {
     state_->syncing = false;
 }
 void StackTab::focusTile(const stack::ItemRef &target) {
-    if (target.place != stack::ItemPlace::Chain) return;
-    for (const auto &row : rows_)
-        for (const auto &tile : row->state_->tiles)
-            if (tile.target == target && tile.view->isShowing()) {
-                tile.view->grabKeyboardFocus();
-                return;
-            }
+    if (target.place == stack::ItemPlace::Chain) {
+        for (const auto &row : rows_)
+            for (const auto &tile : row->state_->tiles)
+                if (tile.target == target && tile.view->isShowing()) {
+                    tile.view->grabKeyboardFocus();
+                    return;
+                }
+    }
+    if (isShowing() && !hasKeyboardFocus(false))
+        grabKeyboardFocus();
 }
 void StackTab::layoutRows() {
     if (root.devices.parameterDemand && (state_->parametersSuspended || !isShowing())) {
@@ -1148,7 +1151,10 @@ void StackTab::mouseWheelMove(const juce::MouseEvent &e, const juce::MouseWheelD
     const auto p = modelPoint(e);
     stack::WheelDelta wheel;
     if (w.isSmooth) { wheel.pixelsX = -w.deltaX * 120; wheel.pixelsY = -w.deltaY * 120; }
-    else wheel.notches = -w.deltaY * 10;
+    else {
+        const float delta = e.mods.isShiftDown() && std::abs(w.deltaX) > std::abs(w.deltaY) ? w.deltaX : w.deltaY;
+        wheel.notches = -delta * 10;
+    }
     effects(model().wheel(p.x, p.y, wheel, mods(e.mods), now()), false);
     layoutRows();
 }
@@ -1158,6 +1164,8 @@ bool StackTab::hasToolbarFocus() const {
 }
 bool StackTab::hasDeviceContext() const {
     if (!hasKeyboardFocus(true) || hasToolbarFocus() || state_->rename.isVisible()) return false;
+    if (dynamic_cast<const juce::TextEditor *>(juce::Component::getCurrentlyFocusedComponent()) != nullptr)
+        return false;
     const auto target = model().focus().item;
     if (target.place != stack::ItemPlace::Chain) return false;
     for (const auto &row : rows_)
@@ -1194,6 +1202,8 @@ bool StackTab::keyPressed(const juce::KeyPress &key) {
         // insert or fall through to an unrelated track-level edit.
         return editShortcut || code == juce::KeyPress::deleteKey || code == juce::KeyPress::backspaceKey;
     }
+    if (dynamic_cast<const juce::TextEditor *>(juce::Component::getCurrentlyFocusedComponent()) != nullptr)
+        return false;
     const auto target = model().focus().item;
     if (target.place == stack::ItemPlace::Chain) {
         const auto code = key.getKeyCode();
@@ -1229,9 +1239,16 @@ bool StackTab::keyPressed(const juce::KeyPress &key) {
         }
     }
     if (const auto k = modelKey(key)) {
+        const juce::Component::SafePointer<StackTab> alive(this);
         const auto fx = model().key(*k, mods(key.getModifiers()), now());
-        effects(fx); layoutRows();
-        if (fx.takeFocus) focusTile(model().focus().item);
+        effects(fx);
+        if (!alive) return fx.consumed;
+        layoutRows();
+        if (!alive) return fx.consumed;
+        const bool movedFocus = *k == stack::Key::Up || *k == stack::Key::Down ||
+                                *k == stack::Key::Left || *k == stack::Key::Right;
+        if (!state_->rename.isVisible() && (fx.takeFocus || (fx.consumed && movedFocus)))
+            focusTile(model().focus().item);
         return fx.consumed;
     }
     return false;

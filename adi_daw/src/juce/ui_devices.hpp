@@ -326,7 +326,7 @@ class DevicePanelView final : public juce::Component,
     // Retention is separate from native menu presentation so an embedded owner can cancel it.
     bool beginInteraction(Interaction);
     void endInteraction(Interaction);
-    void cancelInteractions();
+    void cancelInteractions(bool keepConfigure = false);
 
   private:
     friend class ParameterControl;
@@ -636,6 +636,8 @@ class DeviceChainStrip final : public juce::Component,
     void selectTitle(const DevicePanelView &, bool extend);
     void clearSelection();
     void chooseEnd();
+    bool ownsPanel(const DevicePanelView *panel) const noexcept;
+    void focusPanel(DevicePanelView &);
     std::vector<DevicePanelData> selectedTargets() const;
     std::optional<std::int64_t> nextInChain(const DevicePanelData &) const;
     bool clipboardSelection(Clip);
