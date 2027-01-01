@@ -4,6 +4,32 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2027-01-01 19:36 UTC · SC-211, Complex Pro's Envelope in the Clip View: not built, a question for win
+
+**Branch:** `claude-work/sc211-complex-pro-envelope` at `d2288a979`, from main `ab05b07d4`. It changes documentation only: a dated note on SC-211 and `ENGINE-WARP.md:20-25`. It merges cleanly with today's main `b9c064597`.
+
+**What blocks it.** Win's note of 29 December (item 3): "Live 12 shows Formants and Envelope there, the song stores it and nothing shows it."
+- The stretcher ADI builds unmodified, Rubber Band v4.0.0 in its R3 engine, has nothing Envelope can drive. R3 estimates the formant envelope with a fixed cepstral cutoff, `int(floor(sampleRate / 650.0))` (`third_party/rubberband/src/finer/R3Stretcher.cpp:1469`), with no setter. `setFrequencyCutoff` works on R2 only (`RubberBandStretcher.h:981-992`).
+- OPS.md:787-789 (ADR-0188 d2) says: "R3 has no equivalent control, so Clip View leaves that field out."
+- A control that changes nothing is graded a dead control (SANITY-CHECK columns; WTS-07, ADR-0257 d13).
+
+So win's note and ADR-0188 d2 disagree, and I built neither side.
+
+**Found on main while checking, older than this branch:** one Complex Pro setup does not pass the clip's own Formants. The post pass for a pitched modulation curve on a prepared render builds its own WarpRenderPlan. It keeps Complex Pro but sets the grain to 0.03 s and leaves formant preservation at its default of 1, so the clip's Formants and Tones grain are not used there. I will fix it on this branch, with a test, in the next round.
+
+**Checks:** two separate checkers (sound and window) agreed that stopping with a question is right, with nits. The question must name the conflict between win's note and ADR-0188 d2, as it does below. The row's own Where column (`clip_playback.cpp:579`) is stale as well; the next round fixes it.
+
+**Ran:** the six validators. Nothing else, because no code changed.
+
+QUESTION FOR WIN: your note of 29 December asks for Complex Pro's Envelope in the Clip View. ADR-0188 d2 (OPS.md:787-789) leaves it out, because Rubber Band's R3 has nothing it can drive: a fixed cutoff of sample rate / 650, no setter. Which one?
+- (a) Leave it out as ADR-0188 d2 says, and close SC-211's Envelope part as a named parity gap.
+- (b) Show it beside Formants (8 to 256, default 128, as Live 12), editing the stored value for interchange. It would be a dead control until the stretcher can use it.
+- (c) Make it audible by patching R3 so the cutoff comes from Envelope. ADI would no longer build Rubber Band unmodified (EXTERNAL-CODE.md). It would also need a listening comparison with Live and a mapping of 8 to 256 onto the cutoff, which nothing in docs/ settles.
+
+(b) is a small change once you choose it. I go on with the steps of the song format meanwhile.
+
+For win: not ready: claude-work/sc211-complex-pro-envelope waits for the answer above (documentation only at d2288a979).
+
 ## 2027-01-01 00:52 UTC · 1.1.1 stays on its sound when an edit rewrites the Warp map (SC-210, follow-up to win's 1db1fd213)
 
 **Branch:** `claude-work/warp-from-here-origin` at `716873998`, from main `ab05b07d4` (landing 40).
