@@ -119,6 +119,8 @@ private:
     explicit ProjectFileLease(std::unique_ptr<Impl>);
     // Adopt creation ownership only for a project just published by the Store.
     bool adoptPublished(const FileIdentity&) noexcept;
+    void releaseCreatedOwnership() noexcept;
+    bool ownsCreatedFile() const noexcept;
     static std::shared_ptr<ProjectFileLease> open(const std::filesystem::path&, bool create,
                                                  bool exclusive, std::error_code&) noexcept;
     std::unique_ptr<Impl> impl_;

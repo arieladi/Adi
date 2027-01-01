@@ -486,6 +486,57 @@ void noteLength() {
               f.instrument.received[0].dim == 64,
           "Note Length off-latch retires zero-velocity releases without leaking slots or firing ghost notes");
 }
+void unlatchNoteLength() {
+    for (const bool releaseTrigger : {false, true}) {
+        for (const bool automate : {false, true}) {
+            auto d = load("note-length");
+            if (!d) return;
+            Fixture f(*d);
+            set(*d, "Trigger", releaseTrigger ? 1 : 0);
+            set(*d, "Latch", 1);
+            set(*d, "Time", 1);
+            if (releaseTrigger)
+                f.play({note(EventType::NoteOn, 1), note(EventType::NoteOn, 3, 65, 2),
+                        note(EventType::NoteOff, 8), note(EventType::NoteOff, 9, 65, 2)});
+            else
+                f.play({note(EventType::NoteOn, 1), note(EventType::NoteOff, 9)});
+            const int sounding = releaseTrigger ? 2 : 1;
+            const auto attacks = f.instrument.received;
+            check(f.instrument.count == sounding, "SC-753: the expected notes sound before Latch is disabled");
+            if (automate)
+                f.play({{37, EventType::ParamValue, 0, 0, 0, 9, 0.}});
+            else {
+                set(*d, "Latch", 0);
+                f.play({});
+            }
+            bool exact = f.instrument.count == sounding;
+            for (int i = 0; i < sounding; ++i) {
+                const auto& off = f.instrument.received[static_cast<std::size_t>(i)];
+                exact &= off.type == EventType::NoteOff && off.frame == (automate ? 37 : 0) &&
+                         off.noteId == attacks[static_cast<std::size_t>(i)].noteId;
+            }
+            check(exact, automate ? "SC-753: Latch automation releases each voice at the event frame"
+                                  : "SC-753: switching Latch off releases each voice at the next block start");
+            f.play({note(EventType::NoteOn, 2, 68, 3), note(EventType::NoteOff, 11, 68, 3)});
+            check(f.instrument.count == 2 && f.instrument.received[0].type == EventType::NoteOn &&
+                      f.instrument.received[1].type == EventType::NoteOff &&
+                      f.instrument.received[1].frame == (releaseTrigger ? 59 : 50),
+                  "SC-753: the next note uses its duration with no duplicate release");
+        }
+    }
+    auto d = load("note-length");
+    if (!d) return;
+    Fixture f(*d);
+    set(*d, "Latch", 1);
+    set(*d, "Trigger", 1);
+    set(*d, "Time", 1);
+    f.play({note(EventType::NoteOn, 0), note(EventType::NoteOn, 1, 65, 2), note(EventType::NoteOff, 3),
+            {9, EventType::ParamValue, 0, 0, 0, 9, 0.}, note(EventType::NoteOff, 13, 65, 2)});
+    check(f.instrument.count == 2 && f.instrument.received[0].dim == 65 &&
+              f.instrument.received[0].frame == 13 && f.instrument.received[1].type == EventType::NoteOff &&
+              f.instrument.received[1].frame == 61,
+          "SC-753: a key still down at Latch off triggers a timed note without replaying earlier releases");
+}
 void echoRepeats() {
     auto d = load("note-echo");
     if (!d) return;
@@ -771,6 +822,7 @@ int main() {
     chordVoices();
     lifetime("chord");
     noteLength();
+    unlatchNoteLength();
     lifetime("note-length");
     echoRepeats();
     lifetime("note-echo");

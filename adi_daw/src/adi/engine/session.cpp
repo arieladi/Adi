@@ -5838,8 +5838,8 @@ bool Session::readLaunchStatus(std::span<LaunchTrackStatus> tracks, LaunchStatus
 }
 
 bool Session::enqueueMidiInput(std::int64_t sample, const Event& event, std::int64_t inputSample,
-                               std::uint64_t port) noexcept {
-    return midiInput_->push(sample, event, inputSample < 0 ? sample : inputSample, port);
+                               std::uint64_t port, std::int64_t lateFrames) noexcept {
+    return midiInput_->push(sample, event, inputSample < 0 ? sample : inputSample, port, lateFrames);
 }
 void Session::resetMidiInput() noexcept {
     midiInput_->reset();

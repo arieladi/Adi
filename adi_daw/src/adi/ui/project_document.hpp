@@ -117,6 +117,9 @@ class ProjectDocument final : public engine::BlockProcessor {
     // document updates the daily version after committed history changes.
     using DailyHistoryClock = std::function<std::pair<std::int64_t, int>()>;
     void setDailyHistoryClock(DailyHistoryClock clock) { dailyHistoryClock_ = std::move(clock); }
+    // A reopened recovery source may still anchor a take on an unavailable drive.
+    [[nodiscard]] bool mayDiscardUntitled() const { return createdNew_ && pendingParameterGestures().empty(); }
+    [[nodiscard]] bool canRetireUntitled() const noexcept;
     // A replacement document on the same file still owns its open journal.
     [[nodiscard]] bool reopeningSameFile(const ProjectDocument &next) const noexcept {
         std::error_code error;
@@ -184,6 +187,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     // Save, Export and Quit keep stored state for an unreadable plug-in and
     // mark it stale. A hard storage failure is reported separately in error().
     bool capturePluginState(std::optional<std::int64_t> deviceId = {});
+    bool keepUnnamedInPlace();
     bool beginPluginEditorState(std::int64_t deviceId);
     bool endPluginEditorState(std::int64_t deviceId);
     void abandonPluginEditorState(std::int64_t deviceId) noexcept;
@@ -314,10 +318,12 @@ class ProjectDocument final : public engine::BlockProcessor {
     bool startRecording(std::int64_t insertTick, std::int32_t inputs, bool playing,
                         std::int64_t deviceLatencySamples = 0, const std::string &recordFolder = {},
                         audio::WavFormat format = audio::WavFormat::Float32, bool overdub = false,
-                        bool edgeFades = false);
+                        bool edgeFades = false, std::optional<media::FileIdentity> untitledSource = {});
     // The application owns launch discovery. Headless and transient document
     // hosts do not create entries in the application's recording registry.
     void enableRecordingRecovery() noexcept { recordingRecoveryEnabled_ = true; }
+    [[nodiscard]] std::optional<media::FileIdentity> untitledAtOpen(
+        bool create, const engine::recording_recovery::LaunchTake *startupTake) const;
     bool startTakeRecovery(const engine::recording_recovery::LaunchTake &);
     // The application replaces these routes when the device or its channel config changes.
     // An empty list means the device has no enabled inputs. The view lasts until the next set.
@@ -797,7 +803,9 @@ class ProjectDocument final : public engine::BlockProcessor {
     bool recording_ = false, landing_ = false;
     bool recordEdgeFades_ = false; // the take's Create Fades on Clip Edges, as Record started
     bool recordingRecoveryEnabled_ = false;
+    bool createdNew_ = false;
     std::unique_ptr<RecoveryWork> recoveryWork_;
+    std::optional<media::FileIdentity> recoveringUntitled_;
     std::unique_ptr<MidiRecording> midiRecording_;
     std::optional<engine::AudioRecordingResult> audioTake_;
     bool recordingAudio_ = false;

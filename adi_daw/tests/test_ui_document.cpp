@@ -35,6 +35,7 @@
 #include "adi/ui/plugin_hold_off.hpp"
 #include "adi/ui/project_backup_schedule.hpp"
 #include "adi/ui/project_document.hpp"
+#include "adi/ui/midi_input_feed.hpp"
 #include "adi/ui/recording_edits.hpp"
 #include "adi/ui/arrangement_geometry.hpp"
 #include "adi/ui/automation_mode.hpp"
@@ -874,7 +875,7 @@ void phaseNudgeDuringPlayback(const std::filesystem::path &path) {
           "SC-358 doc: authored tempo_map and Undo history remain untouched after all nudges");
 }
 
-void keptRedoReload(const std::filesystem::path &path) {
+void keptRedoReload(const std::filesystem::path &path, bool firstSave) {
     std::string error;
     auto document = ui::ProjectDocument::open(path, true, {}, error);
     check(document != nullptr, "ADR-0269 d11: open a project for the kept Redo reload");
@@ -957,6 +958,15 @@ void keptRedoReload(const std::filesystem::path &path) {
               "ADR-0269 d11: history navigation preflights reload before undoing any later edits");
     } else {
         check(false, "ADR-0269 d11: add a step after the restore");
+    }
+    if (firstSave) {
+        const auto saved = path.parent_path() / "saved-after-history" / "Kept.adi";
+        std::filesystem::create_directories(saved.parent_path());
+        check(document->saveAs(saved, true), "SC-1736: first Save succeeds after stored history reload");
+        document.reset();
+        check(!std::filesystem::exists(path) && std::filesystem::is_regular_file(saved),
+              "SC-1736: reload keeps the right to retire the same provisional song on first Save");
+        return;
     }
     if (!document->ops().undo().ok || !document->synchronise())
         throw std::runtime_error("could not return to the restored head");
@@ -10775,6 +10785,202 @@ void arrangementMidiAutoTiming(const std::filesystem::path &path, bool overdub) 
 }
 // SC-50. Both tracks receive the same key. The release was played before the wrap but
 // reaches the instrument just after it. Monitor Off records the played time, In the heard time.
+void lateMonitoredMidi(const std::filesystem::path &path) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(path, true,
+        [](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
+            if (request.ref->uid == "record.test.keys")
+                return std::make_unique<SurfaceKnobs>(0, engine::EventFlow::Consume);
+            return nullptr;
+        }, error);
+    if (!doc) throw std::runtime_error(error);
+    const auto set = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        return doc->ops().submit(request).ok;
+    };
+    doc->store().db().exec("INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES"
+                           "(31,'clap','record.test.keys','Keys','instrument')");
+    check(set("chain.create", {{"id", 20}, {"track", 2}, {"ord", 0}, {"name", "Devices"}}) &&
+              set("device.insert", {{"id", 21}, {"chain", 20}, {"ord", 0}, {"ref", 31}, {"name", "Keys"}, {"latency", 0}}) &&
+              set("track.setArm", {{"id", 2}, {"armed", true}}) &&
+              set("track.setArm", {{"id", 3}, {"armed", true}}) &&
+              set("track.setRecordQuantize", {{"id", 2}, {"on", false}}) &&
+              set("track.setRecordQuantize", {{"id", 3}, {"on", false}}) &&
+              set("track.setMonitorMode", {{"id", 2}, {"mode", 1}}) &&
+              set("track.setMonitorMode", {{"id", 3}, {"mode", 0}}) && doc->synchronise(),
+          "SC-761: record the same port with Monitor In and Off");
+    doc->prepare(48000, 100);
+    if (!doc->startRecording(0, 0, false)) throw std::runtime_error(doc->error());
+    std::array<float, 100> left{}, right{};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io{outputs, nullptr, 2, 0, 100, 0};
+    const auto block = [&] {
+        doc->process(io);
+        io.streamTimeSamples += io.frames;
+        doc->tick(io.streamTimeSamples);
+    };
+    block();
+    block();
+    block();
+    auto feed = std::make_unique<ui::MidiInputFeed>();
+    ui::MidiInputFeed::Ring port;
+    const std::array sources{ui::MidiInputFeed::Source{&port, 0, true, false, false, 1}};
+    feed->publish(sources);
+    // The driver delivers three late events and one on time in the same callback.
+    const auto wire = [&](int sample, std::uint8_t key, bool on) {
+        ui::MidiPortEvent event;
+        event.timeMs = 1000. + (sample - 300) / 48.;
+        event.size = 3;
+        event.bytes = {static_cast<std::uint8_t>(on ? 0x90 : 0x80), key, 90};
+        return port.push(event);
+    };
+    check(wire(75, 60, true) && wire(125, 60, false) && wire(150, 64, true) && wire(250, 64, false),
+          "SC-761: feed two timestamped notes");
+    std::array<std::int64_t, 4> schedule{};
+    std::size_t count = 0;
+    feed->pump(io.streamTimeSamples, io.frames, 48000, 1000.,
+               [&](std::int64_t sample, const engine::Event &event, std::int64_t input,
+                   std::uint64_t key, std::int64_t lateFrames) noexcept {
+                   if (count >= schedule.size()) return false;
+                   schedule[count++] = sample;
+                   return doc->session().enqueueMidiInput(sample, event, input, key, lateFrames);
+               });
+    check(count == 4 && schedule == std::array<std::int64_t, 4>{300, 300, 300, 350},
+          "SC-761: live playback stays inside the current block and keeps wire order");
+    block();
+    const auto ticks = [](int sample) { return sample * textproj::kPPQ / 24000; };
+    const auto preview = doc->liveMidiTakes();
+    check(preview.size() == 2, "SC-761: both takes are visible during recording");
+    for (const auto &take : preview) {
+        const int delay = take.track == 2 ? 100 : 0;
+        check(take.notes.size() == 2 && take.notes[0].start == ticks(75 + delay) &&
+                  take.notes[0].end == ticks(125 + delay) && take.notes[1].start == ticks(150 + delay) &&
+                  take.notes[1].end == ticks(250 + delay),
+              take.track == 2 ? "SC-761: monitored preview keeps the original spacing plus one buffer"
+                              : "SC-761: unmonitored preview retains raw port timestamps");
+    }
+    doc->stopRecording();
+    block();
+    doc->release();
+    check(doc->settleRecording(), "SC-761: late MIDI recording settles");
+    const auto landed = doc->takeLanded();
+    check(landed && landed->ok && landed->clips.size() == 2, "SC-761: both MIDI tracks land");
+    if (!landed || !landed->ok) return;
+    for (const auto id : landed->clips) {
+        const auto clip = engine::readClipDetails(doc->store(), id, true, true).clip;
+        if (!clip) throw std::runtime_error("read late MIDI clip");
+        const int delay = clip->trackId == 2 ? 100 : 0;
+        check(clip->notes.size() == 2 && clip->notes[0].startTicks == ticks(75 + delay) &&
+                  clip->notes[0].durationTicks == ticks(50) && clip->notes[1].startTicks == ticks(150 + delay) &&
+                  clip->notes[1].durationTicks == ticks(100),
+              delay != 0 ? "SC-761: monitored clip keeps both late attacks and durations"
+                         : "SC-761: Monitor Off records both physical attacks and durations");
+    }
+    // Pre-start late monitored releases and CCs whose monitored time precedes recording start are dropped.
+    {
+        std::string preError;
+        auto preDoc = ui::ProjectDocument::open(path.parent_path() / "late-monitored-prestart.adi", true,
+            [](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
+                if (request.ref->uid == "record.test.keys")
+                    return std::make_unique<SurfaceKnobs>(0, engine::EventFlow::Consume);
+                return nullptr;
+            }, preError);
+        if (!preDoc) throw std::runtime_error(preError);
+        const auto preSet = [&](const char *type, Payload payload) {
+            OpRequest request;
+            request.opType = type;
+            request.payload = std::move(payload);
+            return preDoc->ops().submit(request).ok;
+        };
+        preDoc->store().db().exec("INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES"
+                                  "(31,'clap','record.test.keys','Keys','instrument')");
+        check(preSet("chain.create", {{"id", 20}, {"track", 2}, {"ord", 0}, {"name", "Devices"}}) &&
+                  preSet("device.insert", {{"id", 21}, {"chain", 20}, {"ord", 0}, {"ref", 31}, {"name", "Keys"}, {"latency", 0}}) &&
+                  preSet("track.setArm", {{"id", 2}, {"armed", true}}) &&
+                  preSet("track.setArm", {{"id", 3}, {"armed", true}}) &&
+                  preSet("track.setRecordQuantize", {{"id", 2}, {"on", false}}) &&
+                  preSet("track.setRecordQuantize", {{"id", 3}, {"on", false}}) &&
+                  preSet("track.setMonitorMode", {{"id", 2}, {"mode", 1}}) &&
+                  preSet("track.setMonitorMode", {{"id", 3}, {"mode", 0}}) && preDoc->synchronise(),
+              "SC-2007: open tracks for pre-start late monitored MIDI");
+        preDoc->prepare(48000, 100);
+        std::array<float, 100> preLeft{}, preRight{};
+        float *preOutputs[]{preLeft.data(), preRight.data()};
+        engine::AudioIo preIo{preOutputs, nullptr, 2, 0, 100, 0};
+        const auto preBlock = [&] {
+            preDoc->process(preIo);
+            preIo.streamTimeSamples += preIo.frames;
+            preDoc->tick(preIo.streamTimeSamples);
+        };
+        auto preFeed = std::make_unique<ui::MidiInputFeed>();
+        ui::MidiInputFeed::Ring prePort;
+        const std::array preSources{ui::MidiInputFeed::Source{&prePort, 0, true, false, false, 1}};
+        preFeed->publish(preSources);
+        const auto pushBytes = [&](int sample, std::array<std::uint8_t, 3> bytes) {
+            ui::MidiPortEvent event;
+            event.timeMs = 1000. + sample / 48.;
+            event.size = 3;
+            event.bytes = bytes;
+            return prePort.push(event);
+        };
+        const auto pumpAt = [&](int blockSample) {
+            return preFeed->pump(preIo.streamTimeSamples, preIo.frames, 48000, 1000. + blockSample / 48.,
+                                 [&](std::int64_t sample, const engine::Event &event, std::int64_t input,
+                                     std::uint64_t key, std::int64_t lateFrames) noexcept {
+                                     return preDoc->session().enqueueMidiInput(sample, event, input, key, lateFrames);
+                                 });
+        };
+        // Hold key 60 before recording starts at stream sample 300.
+        check(pushBytes(0, {0x90, 60, 90}) && pumpAt(0) == 1, "SC-2007: hold key 60 before Record");
+        preBlock();
+        preBlock();
+        preBlock();
+        if (!preDoc->startRecording(0, 0, false)) throw std::runtime_error(preDoc->error());
+        // Deliver late pre-start events at block [300, 400):
+        // - key 60 (held before Record) released at intended 250 (< 300): dropped on both tracks
+        // - key 62 played 175..275 (< 300): dropped on both tracks
+        // - CC 64 at intended 275 (< 300): ignored on both tracks
+        // - key 64 pressed at intended 250 (< 300) and released at intended 350 (>= 300): kept on Monitor In
+        check(pushBytes(75, {0x90, 62, 90}) && pushBytes(150, {0x80, 60, 0}) &&
+                  pushBytes(150, {0x90, 64, 90}) && pushBytes(175, {0x80, 62, 0}) &&
+                  pushBytes(175, {0xb0, 64, 127}) && pushBytes(250, {0x80, 64, 0}) &&
+                  pumpAt(300) == 6,
+              "SC-2007: deliver late pre-start notes and CC at Record start");
+        preBlock();
+        // One on-time note in [400, 500) so Monitor Off also lands a clip.
+        check(pushBytes(325, {0x90, 67, 90}) && pushBytes(375, {0x80, 67, 0}) && pumpAt(400) == 2,
+              "SC-2007: deliver an on-time note after Record start");
+        preBlock();
+        preDoc->stopRecording();
+        preBlock();
+        preDoc->release();
+        check(preDoc->settleRecording(), "SC-2007: pre-start late monitored recording settles");
+        const auto preLanded = preDoc->takeLanded();
+        check(preLanded && preLanded->ok && preLanded->clips.size() == 2,
+              "SC-2007: both tracks land without spurious pre-start events");
+        if (preLanded && preLanded->ok) {
+            for (const auto id : preLanded->clips) {
+                const auto clip = engine::readClipDetails(preDoc->store(), id, true, true).clip;
+                const auto lanes = controllers::readLanes(preDoc->store(), id);
+                if (!clip) throw std::runtime_error("read pre-start late MIDI clip");
+                check(lanes.ok && lanes.lanes.empty(),
+                      "SC-2007: late CC before Record start is ignored on both monitored and unmonitored tracks");
+                if (clip->trackId == 2)
+                    check(clip->notes.size() == 2 && clip->notes[0].key == 64 &&
+                              clip->notes[0].startTicks == 0 && clip->notes[0].durationTicks == ticks(50) &&
+                              clip->notes[1].key == 67 && clip->notes[1].startTicks == ticks(125) &&
+                              clip->notes[1].durationTicks == ticks(50),
+                          "SC-2007: Monitor In drops notes finished before Record and keeps notes held across it");
+                else
+                    check(clip->notes.size() == 1 && clip->notes[0].key == 67 &&
+                              clip->notes[0].startTicks == ticks(25) && clip->notes[0].durationTicks == ticks(50),
+                          "SC-2007: Monitor Off drops every note released before Record");
+            }
+        }
+    }
+}
 void arrangementMidiReleaseTiming(const std::filesystem::path &path) {
     std::string error;
     auto doc = ui::ProjectDocument::open(path, true,
@@ -10865,6 +11071,79 @@ void arrangementMidiReleaseTiming(const std::filesystem::path &path) {
               }),
               monitored ? "SC-239: monitored expression keeps its heard offset across the wrap"
                         : "SC-239: bend, pressure and slide stay where played before the wrap");
+    }
+}
+void lateMonitoredMidiAcrossDropout(const std::filesystem::path &path) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(path, true,
+        [](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
+            if (request.ref->uid == "record.test.keys")
+                return std::make_unique<SurfaceKnobs>(0, engine::EventFlow::Consume);
+            return nullptr;
+        }, error);
+    if (!doc) throw std::runtime_error(error);
+    const auto set = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        return doc->ops().submit(request).ok;
+    };
+    doc->store().db().exec("INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES"
+                           "(31,'clap','record.test.keys','Keys','instrument')");
+    check(set("chain.create", {{"id", 20}, {"track", 2}, {"ord", 0}, {"name", "Devices"}}) &&
+              set("device.insert", {{"id", 21}, {"chain", 20}, {"ord", 0}, {"ref", 31}, {"name", "Keys"}, {"latency", 0}}) &&
+              set("track.setArm", {{"id", 2}, {"armed", true}}) &&
+              set("track.setArm", {{"id", 3}, {"armed", true}}) &&
+              set("track.setRecordQuantize", {{"id", 2}, {"on", false}}) &&
+              set("track.setRecordQuantize", {{"id", 3}, {"on", false}}) &&
+              set("track.setMonitorMode", {{"id", 2}, {"mode", 1}}) &&
+              set("track.setMonitorMode", {{"id", 3}, {"mode", 0}}) && doc->synchronise(),
+          "SC-2008: arm Monitor In and Monitor Off tracks across a dropout");
+    doc->prepare(48000, 100);
+    if (!doc->startRecording(0, 0, false)) throw std::runtime_error(doc->error());
+    std::array<float, 100> left{}, right{};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io{outputs, nullptr, 2, 0, 100, 0};
+    const auto block = [&] {
+        doc->process(io);
+        io.streamTimeSamples += io.frames;
+        doc->tick(io.streamTimeSamples);
+    };
+    block();
+    block();
+    using engine::EventType;
+    check(doc->session().enqueueMidiInput(225, {0, EventType::NoteOn, 0, 60, 1, 0, 90 / 127.0}, 125) &&
+              doc->session().enqueueMidiInput(275, {0, EventType::NoteOff, 0, 60, 1, 0, 0.}, 175),
+          "SC-2008: queue a monitored note scheduled inside the dropped block");
+    doc->processDropout(io.streamTimeSamples, io.frames);
+    io.streamTimeSamples += io.frames;
+    doc->tick(io.streamTimeSamples);
+    block();
+    const auto ticks = [](int sample) { return sample * textproj::kPPQ / 24000; };
+    const auto preview = doc->liveMidiTakes();
+    check(preview.size() == 2, "SC-2008: both takes stay visible after the dropout");
+    for (const auto &take : preview) {
+        const int delay = take.track == 2 ? 100 : 0;
+        check(take.notes.size() == 1 && take.notes[0].start == ticks(125 + delay) &&
+                  take.notes[0].end == ticks(175 + delay),
+              take.track == 2 ? "SC-2008: monitored preview keeps scheduled timing when render clamps after a dropout"
+                              : "SC-2008: unmonitored preview keeps played timing across a dropout");
+    }
+    doc->stopRecording();
+    block();
+    doc->release();
+    check(doc->settleRecording(), "SC-2008: post-dropout monitored take settles");
+    const auto landed = doc->takeLanded();
+    check(landed && landed->ok && landed->clips.size() == 2, "SC-2008: both tracks land across a dropout");
+    if (!landed || !landed->ok) return;
+    for (const auto id : landed->clips) {
+        const auto clip = engine::readClipDetails(doc->store(), id, true, true).clip;
+        if (!clip) throw std::runtime_error("read post-dropout MIDI clip");
+        const int delay = clip->trackId == 2 ? 100 : 0;
+        check(clip->notes.size() == 1 && clip->notes[0].startTicks == ticks(125 + delay) &&
+                  clip->notes[0].durationTicks == ticks(50),
+              delay != 0 ? "SC-2008: monitored clip preserves scheduled start and duration across a dropout"
+                         : "SC-2008: unmonitored clip preserves played start and duration across a dropout");
     }
 }
 void arrangementMidiLoopRecord(const std::filesystem::path &path, bool mixed) {
@@ -16735,16 +17014,80 @@ void midiRecoveryAfterMove() {
     doc->release();
 #endif
 }
+void siblingPendingTakeProtectsUnnamedSource(const std::filesystem::path &dir, const std::filesystem::path &exe) {
+    namespace fs = std::filesystem;
+    std::string error;
+    const auto project = dir / "sibling-pending" / "Untitled" / "Untitled.adi";
+    fs::create_directories(project.parent_path());
+    const auto work1 = dir / "sibling-pending-work1";
+    const auto work2 = dir / "sibling-pending-work2";
+    const auto child1 = scan::runProcess(exe, {"--crash-midi-take", "new-midi",
+                                               media::pathUtf8(project), media::pathUtf8(work1)});
+    const auto child2 = scan::runProcess(exe, {"--crash-midi-take", "midi-linear",
+                                               media::pathUtf8(project), media::pathUtf8(work2)});
+    check(child1.status == scan::ProcessStatus::Exited && child1.exitCode == 37 &&
+              child2.status == scan::ProcessStatus::Exited && child2.exitCode == 37,
+          "two interrupted takes crashed on the same unnamed song");
+    if (child1.exitCode != 37 || child2.exitCode != 37)
+        return;
+    const auto findIn = [](const fs::path &folder) -> std::optional<engine::recording_recovery::LaunchTake> {
+        const auto root = fs::canonical(folder);
+        for (const auto &take : recording::discoverInterrupted()) {
+            std::error_code ec;
+            if (fs::canonical(take.directory.parent_path(), ec) == root && !ec)
+                return take;
+        }
+        return std::nullopt;
+    };
+    const auto take1 = findIn(work1);
+    const auto take2 = findIn(work2);
+    check(take1 && take2, "launch discovery finds both interrupted takes for the same unnamed song");
+    if (!take1 || !take2)
+        return;
+    check(!take1->untitledSource && !take2->untitledSource,
+          "launch discovery clears untitledSource while another take is still pending for the same song");
+    auto doc = ui::ProjectDocument::open(project, false, {}, error);
+    check(doc && !doc->untitledAtOpen(false, &*take1),
+          "reopening for the first of two pending takes does not restore first Save");
+    if (!doc)
+        return;
+    check(doc->startTakeRecovery(*take1) && doc->settleRecording(),
+          "recovering the first pending take succeeds");
+    const auto named = dir / "sibling-pending-saved" / "Saved.adi";
+    fs::create_directories(named.parent_path());
+    check(doc->saveAs(named, true), "saving after the first take writes the new file");
+    doc.reset();
+    check(fs::is_regular_file(project) && findIn(work2).has_value(),
+          "the original unnamed song stays on disk so the second pending take stays recoverable");
+    auto retry = ui::ProjectDocument::open(project, false, {}, error);
+    check(retry && retry->startTakeRecovery(*take2) && retry->settleRecording(),
+          "the second pending take recovers against the preserved unnamed song");
+    const auto second = retry ? retry->takeLanded() : std::nullopt;
+    check(second && second->ok, "the second pending take lands cleanly");
+    engine::recording_recovery::forgetLaunchTake(take2->recordingId);
+}
 int crashMidiTakeChild(std::string_view mode, const std::filesystem::path &project,
                        const std::filesystem::path &workFolder) {
     std::string error;
-    auto doc = ui::ProjectDocument::open(project, false, {}, error);
+    const bool keepInPlace = mode == "new-midi-keep-in-place";
+    const bool create = mode == "new-midi" || mode == "new-mixed" || keepInPlace;
+    const bool staleUntitled = mode == "reopened-midi";
+    auto doc = ui::ProjectDocument::open(project, create, {}, error);
     if (!doc) {
         std::fprintf(stderr, "crashMidiTakeChild open failed: %s\n", error.c_str());
         return 2;
     }
     doc->enableRecordingRecovery();
-    const bool mixed = mode == "mixed-linear";
+    auto unnamed = doc->untitledAtOpen(create, nullptr);
+    if (unnamed.has_value() != create)
+        return 9;
+    if (staleUntitled) {
+        std::error_code idError;
+        unnamed = media::readFileIdentity(project, idError);
+        if (!unnamed)
+            return 10;
+    }
+    const bool mixed = mode == "mixed-linear" || mode == "new-mixed";
     const bool liveReference = mode == "midi-loop-live";
     const bool quantized = liveReference || mode == "midi-loop-quantized";
     const bool loop = mode == "midi-loop" || quantized;
@@ -16771,7 +17114,8 @@ int crashMidiTakeChild(std::string_view mode, const std::filesystem::path &proje
         return 3;
     }
     doc->prepare(48000, 64);
-    if (!doc->startRecording(0, mixed ? 1 : 0, false, 0, media::pathUtf8(workFolder))) {
+    if (!doc->startRecording(0, mixed ? 1 : 0, false, 0, media::pathUtf8(workFolder),
+                             audio::WavFormat::Float32, false, false, unnamed)) {
         std::fprintf(stderr, "crashMidiTakeChild startRecording failed: %s\n", doc->error().c_str());
         return 4;
     }
@@ -16872,6 +17216,10 @@ int crashMidiTakeChild(std::string_view mode, const std::filesystem::path &proje
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
     }
+    if (keepInPlace && !doc->keepUnnamedInPlace()) {
+        std::fprintf(stderr, "crashMidiTakeChild keepUnnamedInPlace failed: %s\n", doc->error().c_str());
+        return 11;
+    }
     // Simulate an immediate process crash before Stop: no destructors, no stopRecording().
     std::_Exit(37);
 }
@@ -16960,9 +17308,221 @@ void mixedMidiOnlyRecoveryReceipt(const std::filesystem::path &dir, const std::f
           "mixed receipt: retrying after full recovery refuses cleanly");
 }
 
+void mixedRefusedAudioKeepsUnnamedSource(const std::filesystem::path &dir, const std::filesystem::path &exe) {
+    namespace fs = std::filesystem;
+    std::string error;
+    const auto project = dir / "audio-refused-unnamed" / "Untitled" / "Untitled.adi";
+    fs::create_directories(project.parent_path());
+    const auto workFolder = dir / "audio-refused-unnamed-work";
+    const auto child = scan::runProcess(exe, {"--crash-midi-take", "new-mixed",
+                                              media::pathUtf8(project), media::pathUtf8(workFolder)});
+    check(child.status == scan::ProcessStatus::Exited && child.exitCode == 37,
+          "mixed recovery refusal fixture crashed mid-take");
+    if (child.status != scan::ProcessStatus::Exited || child.exitCode != 37)
+        return;
+    const auto root = fs::canonical(workFolder);
+    std::optional<engine::recording_recovery::LaunchTake> found;
+    for (const auto &take : recording::discoverInterrupted()) {
+        std::error_code ec;
+        if (fs::canonical(take.directory.parent_path(), ec) == root && !ec) {
+            found = take;
+            break;
+        }
+    }
+    check(found && found->untitledSource, "launch discovery found interrupted mixed take on unnamed song");
+    if (!found)
+        return;
+    // Block Samples/Recorded so audio staging fails (as on a full drive) while MIDI still lands.
+    const auto blocker = project.parent_path() / "Samples";
+    {
+        std::ofstream out(blocker, std::ios::binary);
+        out << "block";
+    }
+    auto doc = ui::ProjectDocument::open(project, false, {}, error);
+    check(doc != nullptr, "reopen unnamed song for partial mixed recovery");
+    if (!doc)
+        return;
+    check(doc->startTakeRecovery(*found) && doc->settleRecording(),
+          "partial mixed recovery runs and settles");
+    const auto landed = doc->takeLanded();
+    check(landed && landed->ok && landed->audioRefused,
+          "mixed recovery lands MIDI and refuses audio when recording folder cannot be staged");
+    const auto named = dir / "audio-refused-unnamed-saved" / "Saved.adi";
+    fs::create_directories(named.parent_path());
+    check(doc->saveAs(named, true), "first Save writes the song to another location");
+    doc.reset();
+    check(fs::is_regular_file(project),
+          "first Save after audio-refused recovery keeps the original unnamed project for later audio retry");
+    std::error_code ec;
+    fs::remove(blocker, ec);
+    auto retry = ui::ProjectDocument::open(project, false, {}, error);
+    check(retry && recording::recoverInterrupted(retry->store(), workFolder, found->directory).status ==
+                       recording::RecoveryStatus::Ready,
+          "unrecovered audio take remains recoverable against the preserved unnamed project");
+    engine::recording_recovery::forgetLaunchTake(found->recordingId);
+}
+
+void savedInPlaceProtectsUnnamedSource(const std::filesystem::path &dir, const std::filesystem::path &exe) {
+    namespace fs = std::filesystem;
+    const auto findIn = [](const fs::path &folder) -> std::optional<engine::recording_recovery::LaunchTake> {
+        if (!fs::is_directory(folder))
+            return std::nullopt;
+        const auto root = fs::canonical(folder);
+        for (const auto &take : recording::discoverInterrupted()) {
+            std::error_code ec;
+            if (fs::canonical(take.directory.parent_path(), ec) == root && !ec)
+                return take;
+        }
+        return std::nullopt;
+    };
+    std::string error;
+    // Path A: unnamed song saved in place during a live recording that later crashes.
+    {
+        const auto project = dir / "keep-in-place-live" / "Untitled" / "Untitled.adi";
+        fs::create_directories(project.parent_path());
+        const auto workFolder = dir / "keep-in-place-live-work";
+        const auto child = scan::runProcess(exe, {"--crash-midi-take", "new-midi-keep-in-place",
+                                                  media::pathUtf8(project), media::pathUtf8(workFolder)});
+        check(child.status == scan::ProcessStatus::Exited && child.exitCode == 37,
+              "in-place save during live recording crashed mid-take");
+        if (child.status == scan::ProcessStatus::Exited && child.exitCode == 37) {
+            const auto found = findIn(workFolder);
+            check(found.has_value(), "launch discovery finds interrupted take after in-place save");
+            if (found) {
+                auto doc = ui::ProjectDocument::open(project, false, {}, error);
+                check(doc != nullptr, "reopen song saved in place before crash");
+                if (doc) {
+                    check(!doc->untitledAtOpen(false, &*found),
+                          "saving an unnamed song in place during recording prevents crash recovery from restoring first Save");
+                    check(doc->startTakeRecovery(*found) && doc->settleRecording(),
+                          "recovering take onto song saved in place succeeds");
+                    const auto landed = doc->takeLanded();
+                    check(landed && landed->ok, "recovered take lands cleanly onto song saved in place");
+                    const auto named = dir / "keep-in-place-live-saved" / "Saved.adi";
+                    fs::create_directories(named.parent_path());
+                    check(doc->saveAs(named, true), "later Save As writes a new file");
+                    doc.reset();
+                    check(fs::is_regular_file(project),
+                          "later Save As keeps the unnamed song that was saved in place before the crash");
+                }
+                engine::recording_recovery::forgetLaunchTake(found->recordingId);
+            }
+        }
+    }
+    // Path B: unnamed song saved in place while startup recovery is already in flight.
+    {
+        const auto project = dir / "keep-in-place-recovery" / "Untitled" / "Untitled.adi";
+        fs::create_directories(project.parent_path());
+        const auto workFolder = dir / "keep-in-place-recovery-work";
+        const auto child = scan::runProcess(exe, {"--crash-midi-take", "new-midi",
+                                                  media::pathUtf8(project), media::pathUtf8(workFolder)});
+        check(child.status == scan::ProcessStatus::Exited && child.exitCode == 37,
+              "unnamed recording crashed before in-flight recovery keep-in-place check");
+        if (child.status == scan::ProcessStatus::Exited && child.exitCode == 37) {
+            const auto found = findIn(workFolder);
+            check(found && found->untitledSource, "launch discovery finds unnamed take for in-flight keep-in-place check");
+            if (found) {
+                auto doc = ui::ProjectDocument::open(project, false, {}, error);
+                check(doc && doc->untitledAtOpen(false, &*found).has_value(),
+                      "reopen unnamed song before in-flight keep-in-place save");
+                if (doc) {
+                    check(doc->startTakeRecovery(*found), "start startup recovery before keeping in place");
+                    check(doc->keepUnnamedInPlace(),
+                          "saving an unnamed song in place succeeds while startup recovery is running");
+                    check(doc->settleRecording(), "in-flight startup recovery settles after keeping in place");
+                    const auto landed = doc->takeLanded();
+                    check(landed && landed->ok, "in-flight startup recovery still lands cleanly");
+                    const auto named = dir / "keep-in-place-recovery-saved" / "Saved.adi";
+                    fs::create_directories(named.parent_path());
+                    check(doc->saveAs(named, true), "Save As after in-flight keep-in-place writes a new file");
+                    doc.reset();
+                    check(fs::is_regular_file(project),
+                          "saving in place while startup recovery runs prevents adoption on later Save As");
+                }
+                engine::recording_recovery::forgetLaunchTake(found->recordingId);
+            }
+        }
+    }
+    // Path C: untouched song saved in place is not discarded on close, and templates do not inherit the mark.
+    {
+        const auto project = dir / "keep-in-place-close" / "Untitled" / "Untitled.adi";
+        fs::create_directories(project.parent_path());
+        auto doc = ui::ProjectDocument::open(project, true, {}, error);
+        check(doc != nullptr, "create fresh unnamed song for in-place close check");
+        if (doc) {
+            const auto identity = doc->untitledAtOpen(true, nullptr);
+            check(identity.has_value() && doc->keepUnnamedInPlace(),
+                  "saving a fresh unnamed song in place succeeds");
+            check(!doc->mayDiscardUntitled() && !doc->canRetireUntitled(),
+                  "a song saved in place can no longer be discarded or retired on close");
+            const auto templateFile = dir / "keep-in-place-template" / "Template.adi";
+            fs::create_directories(templateFile.parent_path());
+            const auto savedTemplate =
+                doc->store().saveCopy(templateFile, StoreFileCollision::Fail, StoreCopyPolicy::projectTemplate);
+            check(savedTemplate.ok, "saving a kept-in-place song as a template succeeds");
+            if (savedTemplate.ok) {
+                StoreError openError{};
+                auto tmpl = Store::open(templateFile, openError, true);
+                std::unique_ptr<Store> fromTemplate;
+                const auto childProject = dir / "keep-in-place-from-template" / "Untitled" / "Untitled.adi";
+                fs::create_directories(childProject.parent_path());
+                const auto createdFromTemplate = tmpl ? tmpl->createFromTemplate(childProject, fromTemplate)
+                                                      : StoreFileResult{};
+                check(createdFromTemplate.ok && fromTemplate &&
+                          fromTemplate->db().execAndGet(
+                              "SELECT EXISTS(SELECT 1 FROM adi_meta WHERE key='untitled.saved_in_place')").getInt() == 0,
+                      "a new song created from a template does not inherit the saved-in-place mark");
+            }
+            doc.reset();
+            check(identity && !discardUntouchedProject(project, *identity) && fs::is_regular_file(project),
+                  "an untouched song saved in place is not discarded on close");
+        }
+    }
+}
+
+void recoveredUnnamedStaysOnClose(const std::filesystem::path &dir) {
+    namespace fs = std::filesystem;
+    const auto project = fs::canonical(dir) / "sc1733" / "Untitled" / "Untitled.adi";
+    fs::create_directories(project.parent_path());
+    std::string error;
+    engine::recording_recovery::LaunchTake take;
+    {
+        auto created = ui::ProjectDocument::open(project, true, {}, error);
+        if (!created) throw std::runtime_error(error);
+        check(created->mayDiscardUntitled(), "SC-1733: a fresh untouched song can still be discarded on close");
+        check(created->canRetireUntitled(), "a newly created song owns creation rights for first Save");
+        take.untitledSource = created->untitledAtOpen(true, nullptr);
+        take.projectUuid = created->store().projectUuid();
+        take.sourceProject = created->deviceCopyIdentity();
+        OpRequest arm;
+        arm.opType = "session.setTrackArm";
+        arm.payload = {{"id", 2}, {"armed", true}};
+        check(created->ops().submit(std::move(arm)).ok, "SC-1733: arm without a lasting song edit");
+    }
+    auto reopened = ui::ProjectDocument::open(project, false, {}, error);
+    if (!reopened) throw std::runtime_error(error);
+    const auto identity = reopened->untitledAtOpen(false, &take);
+    check(identity && identity == take.untitledSource, "SC-1733: reopen the unnamed source for recovery");
+    // Its recording volume is unavailable. Settling a failed recovery must not allow discard.
+    take.directory = dir / "unavailable" / "take";
+    check(reopened->startTakeRecovery(take) && reopened->settleRecording(),
+          "SC-1733: recovery settles with the recording offline");
+    const auto landed = reopened->takeLanded();
+    check(landed && !landed->ok, "SC-1733: the recording is still pending recovery");
+    check(!reopened->canRetireUntitled(), "refused recovery does not grant creation rights on the unnamed song");
+    const bool mayDiscard = reopened->settleRecording() && reopened->mayDiscardUntitled();
+    reopened.reset();
+    if (identity && mayDiscard)
+        (void)discardUntouchedProject(project, *identity);
+    check(fs::is_regular_file(project), "SC-1733: closing after refusal keeps the song for the next attempt");
+}
+
 void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::path &executable) {
+    recoveredUnnamedStaysOnClose(dir);
     namespace fs = std::filesystem;
     const auto exe = fs::canonical(executable);
+    mixedRefusedAudioKeepsUnnamedSource(dir, exe);
+    savedInPlaceProtectsUnnamedSource(dir, exe);
     const auto findTakeIn = [](const fs::path &workFolder) -> std::optional<engine::recording_recovery::LaunchTake> {
         if (!fs::is_directory(workFolder))
             return std::nullopt;
@@ -16975,15 +17535,25 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
         return std::nullopt;
     };
     const auto runCase = [&](const char *mode, const char *slug, bool mixed, bool loop, bool corruptTail,
-                             bool emptyAudio = false, bool heldLoopExpr = false) {
+                             bool emptyAudio = false, bool heldLoopExpr = false, bool instrument = false,
+                             bool deferred = false) {
         std::string error;
-        const auto project = dir / (std::string(slug) + ".adi");
+        const std::string_view scenario(mode);
+        const bool unnamed = scenario == "new-midi" || scenario == "new-mixed";
+        const auto name = scenario == "new-mixed" ? "Untitled(2)" : "Untitled";
+        const auto project = unnamed || scenario == "named-midi"
+                                 ? dir / slug / name / (std::string(name) + ".adi")
+                                 : dir / (std::string(slug) + ".adi");
+        fs::create_directories(project.parent_path());
         const auto workFolder = dir / (std::string(slug) + "-work");
-        {
+        if (!unnamed) {
             auto init = ui::ProjectDocument::open(project, true, {}, error);
             check(init != nullptr, "SC-680: create project for crash recovery");
             if (!init)
                 return;
+            if (instrument)
+                check(init->store().db().exec("UPDATE tracks SET kind='instrument' WHERE id=2") == 1,
+                      "SC-735: the child records on an instrument track");
         }
         const auto child = scan::runProcess(exe, {"--crash-midi-take", mode, media::pathUtf8(project), media::pathUtf8(workFolder)});
         check(child.status == scan::ProcessStatus::Exited && child.exitCode == 37,
@@ -17093,16 +17663,62 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
                            : "SC-680: launch discovery finds interrupted MIDI-only take");
         if (!found)
             return;
-        auto doc = ui::ProjectDocument::open(project, false, {}, error);
+        if (deferred) {
+            auto ordinary = ui::ProjectDocument::open(project, false, {}, error);
+            if (!ordinary) throw std::runtime_error(error);
+            check(ordinary->takeSnapshot("Saved in place", 1000000, 0).ok &&
+                      ordinary->store().db().execAndGet("SELECT count(*) FROM history_snapshots WHERE auto=0").getInt() > 0,
+                  "SC-1734: the original unnamed song was saved in place after Not Now");
+        }
+        auto doc = ui::ProjectDocument::open(deferred ? fs::canonical(project) : project, false, {}, error);
         check(doc != nullptr, "SC-680: reopen project for recovery");
         if (!doc)
             return;
+        if (unnamed && !deferred) {
+            const auto alias = project.parent_path() / "." / project.filename();
+            auto aliasDoc = ui::ProjectDocument::open(alias, false, {}, error);
+            check(aliasDoc && found->untitledSource &&
+                      aliasDoc->untitledAtOpen(false, &*found) == found->untitledSource,
+                  "SC-1730: an alias of the same SQLite project keeps first Save");
+        }
+        const auto firstSave = doc->untitledAtOpen(false, &*found);
+        std::error_code identityError;
+        check(unnamed && !deferred ? firstSave && firstSave == media::readFileIdentity(project, identityError) : !firstSave,
+              deferred ? "SC-1734: a user snapshot protects the saved song when recovery is deferred"
+              : unnamed ? "SC-743: recovering an unnamed song restores first Save for the original file"
+                      : "SC-743: recovery of a named song still offers a snapshot, even when called Untitled");
+        check(!doc->untitledAtOpen(false, nullptr), "SC-743: an ordinary open does not infer first Save from the name");
+        if (unnamed && firstSave) {
+            auto stale = *found;
+            stale.untitledSource->file ^= 1;
+            check(!doc->untitledAtOpen(false, &stale), "SC-743: a replaced file cannot inherit first Save");
+            stale = *found;
+            stale.projectUuid.clear();
+            check(!doc->untitledAtOpen(false, &stale), "SC-743: the original project identity must still match");
+            stale = *found;
+            stale.sourceProject = media::pathUtf8(dir / "another.adi");
+            check(!doc->untitledAtOpen(false, &stale), "SC-743: a different project path cannot inherit first Save");
+        }
         const auto clipsBefore = doc->store().db().execAndGet("SELECT count(*) FROM clips").getInt();
         const auto undoBefore = doc->ops().nextUndo() ? doc->ops().nextUndo()->txnId : 0;
+        if (mixed && !emptyAudio && !instrument) {
+            SQLite::Transaction freeze(doc->store().db());
+            doc->store().db().exec("UPDATE tracks SET frozen=1,record_armed=0 WHERE id=2");
+            const auto blocked = recording::recoverInterrupted(doc->store(), workFolder, found->directory);
+            check(blocked.status == recording::RecoveryStatus::Refused && !blocked.midi && !blocked.capture.recovered() &&
+                      blocked.error.find("recording track 2 ") != std::string::npos,
+                  "SC-735: a frozen MIDI target blocks the whole mixed recovery before audio staging");
+        }
         check(doc->startTakeRecovery(*found) && doc->settleRecording(),
               "SC-680: Recover Interrupted Recording runs and settles");
         const auto landed = doc->takeLanded();
         const int expectedClips = mixed && !emptyAudio ? 2 : 1;
+        if (instrument)
+            check(landed && landed->ok &&
+                      doc->store().db().execAndGet("SELECT count(*) FROM clips c JOIN tracks t ON t.id=c.track_id "
+                                                    "WHERE t.id=2 AND t.kind='instrument' AND c.kind='midi'").getInt() == 1,
+                  mixed ? "SC-735: mixed recovery restores the instrument part alongside the audio"
+                        : "SC-735: MIDI recovery places the interrupted instrument part");
         const int clipsAfter = doc->store().db().execAndGet("SELECT count(*) FROM clips").getInt();
         check(landed && landed->ok && clipsAfter == clipsBefore + expectedClips,
               (std::string(mixed ? "SC-680: mixed recovery places both audio and MIDI clips"
@@ -17206,7 +17822,26 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
               "SC-680: recovered MIDI take is never placed twice");
         check(!findTakeIn(workFolder).has_value(),
               "SC-680: launch discovery no longer offers an already-recovered MIDI take");
+        if (unnamed && !deferred) {
+            check(doc->ops().redo().ok && doc->synchronise(), "SC-1731: redo the recovered take before first Save");
+            const auto named = dir / (std::string(slug) + "-saved") / "Saved.adi";
+            fs::create_directories(named.parent_path());
+            check(doc->saveAs(named, true), "SC-1731: first Save writes the recovered song");
+            doc.reset();
+            check(!fs::exists(project) && !fs::exists(project.parent_path()) && fs::is_regular_file(named),
+                  "SC-1731: first Save retires the temporary song and its copied media");
+            auto saved = ui::ProjectDocument::open(named, false, {}, error);
+            check(saved && saved->store().db().execAndGet("SELECT count(*) FROM clips").getInt() == clipsAfter,
+                  "SC-1731: the named song reopens with the whole take");
+            if (mixed && saved) {
+                const auto wave = saved->store().db().execAndGet(
+                    "SELECT rel_path FROM media_files JOIN audio_clips ON media_files.id=audio_clips.media_id").getString();
+                check(fs::is_regular_file(named.parent_path() / media::pathFromUtf8(wave)),
+                      "SC-1731: the recovered recording is present at its new path");
+            }
+        }
     };
+    siblingPendingTakeProtectsUnnamedSource(dir, exe);
     runCase("midi-linear", "sc680-midi-linear", false, false, false);
     runCase("midi-linear", "sc1403-stale-span", false, false, true);
     runCase("midi-drop", "sc680-midi-drop", false, false, false);
@@ -17214,7 +17849,34 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
     runCase("mixed-linear", "sc680-mixed-empty-audio", true, false, false, true);
     runCase("midi-loop", "sc680-midi-loop", false, true, true);
     runCase("midi-loop", "sc1403-held-loop-expr", false, true, false, false, true);
+    runCase("midi-linear", "sc735-instrument", false, false, false, false, false, true);
+    runCase("mixed-linear", "sc735-mixed-instrument", true, false, false, false, false, true);
+    runCase("new-midi", "sc743-new-midi", false, false, false);
+    runCase("new-mixed", "sc743-new-mixed", true, false, false);
+    runCase("named-midi", "sc743-named-midi", false, false, false);
+    runCase("new-midi", "sc1734-deferred", false, false, false, false, false, false, true);
     runCase("midi-loop-quantized", "sc680-quantized", false, true, false);
+    {
+        const auto project = dir / "unadopted-record" / "Untitled" / "Untitled.adi";
+        fs::create_directories(project.parent_path());
+        std::string error;
+        {
+            auto created = ui::ProjectDocument::open(project, true, {}, error);
+            check(created != nullptr, "create unnamed song for unadopted recording check");
+        }
+        const auto workFolder = dir / "unadopted-record-work";
+        const auto child = scan::runProcess(exe, {"--crash-midi-take", "reopened-midi",
+                                                  media::pathUtf8(project), media::pathUtf8(workFolder)});
+        check(child.status == scan::ProcessStatus::Exited && child.exitCode == 37,
+              "unadopted reopened song crashed mid-recording");
+        if (child.status == scan::ProcessStatus::Exited && child.exitCode == 37) {
+            const auto found = findTakeIn(workFolder);
+            check(found && !found->untitledSource,
+                  "recording on an unadopted reopened song never registers untitledSource");
+            if (found)
+                engine::recording_recovery::forgetLaunchTake(found->recordingId);
+        }
+    }
 }
 
 void recordingBoundaries(const std::filesystem::path &dir) {
@@ -17606,6 +18268,8 @@ int main(int argc, char **argv) {
         arrangementMidiLoopRecord(midiLoopDir.path() / "midi-only.adi", false);
         arrangementMidiLoopRecord(midiLoopDir.path() / "mixed.adi", true);
         arrangementMidiReleaseTiming(midiLoopDir.path() / "late-release.adi");
+        lateMonitoredMidi(midiLoopDir.path() / "late-monitored.adi");
+        lateMonitoredMidiAcrossDropout(midiLoopDir.path() / "late-monitored-dropout.adi");
         test::TempDirectory tripletDir("ui_document", "record-quantize-triplets");
         arrangementMidiRecordTriplets(tripletDir.path(), false);
         arrangementMidiRecordTriplets(tripletDir.path(), true);
@@ -17828,7 +18492,8 @@ int main(int argc, char **argv) {
         overriddenAutomationInOfflineRenders(temp.path());
     });
     groups.run("large", "keptRedoReload", [&] {
-        keptRedoReload(temp.path() / "kept-redo-reload.adi");
+        keptRedoReload(temp.path() / "kept-redo-reload.adi", false);
+        keptRedoReload(temp.path() / "kept-redo-unnamed.adi", true);
     });
     groups.run("large", "historyCompactsBetweenEdits", [&] {
         historyCompactsBetweenEdits(temp.path() / "history-compacts-between-edits.adi");

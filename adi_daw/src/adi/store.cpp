@@ -1507,6 +1507,29 @@ std::unique_ptr<Store> Store::open(const std::filesystem::path& path, StoreError
     return openWithLease(path, err, readOnly, false);
 }
 
+void Store::adoptRecoveredUntitled(const media::FileIdentity& expected) noexcept {
+    // Only the lease on the original file can clean up after a durable first Save.
+    if (!readOnly_ && fileLease_ && !projectFileMoved())
+        (void)fileLease_->adoptPublished(expected);
+}
+
+void Store::inheritUntitledLease(const Store& previous) noexcept {
+    // Keep the new reader's own lock. Only carry creation rights across a
+    // history reload if the original owner still names the same file.
+    if (path_ == previous.path_ && previous.fileLease_ && previous.fileLease_->ownsCreatedFile() &&
+        !previous.projectFileMoved())
+        adoptRecoveredUntitled(previous.fileLease_->identity());
+}
+
+void Store::clearCreatedFileOwnership() noexcept {
+    if (fileLease_)
+        fileLease_->releaseCreatedOwnership();
+}
+
+bool Store::ownsCreatedFile() const noexcept {
+    return !readOnly_ && fileLease_ && fileLease_->ownsCreatedFile() && !projectFileMoved();
+}
+
 std::unique_ptr<Store> Store::openForHeadlessApply(const std::filesystem::path& path, StoreError& err) {
     return openWithLease(path, err, false, true);
 }

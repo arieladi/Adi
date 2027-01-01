@@ -362,11 +362,15 @@ struct ProjectDocument::MidiRecording {
                 ? monitorsAt(track)
                 : held != track.held.end() && held->second.monitored;
             // Live input goes directly to the instrument. A replayed clip passes through the upstream nodes first.
-            const auto sample = monitored ? packet.timelineSample - track.monitor->instrumentArrival : playedSample;
+            // Keep the monitoring buffer, but undo any extra delay from late delivery.
+            const auto sample = monitored ? packet.timelineSample - packet.lateFrames - track.monitor->instrumentArrival
+                                          : playedSample;
             const auto tick = monitored ? tickAt(sample) : played;
             const auto at = std::clamp(tick, capturedStart, capturedEnd - 1);
+            const bool beforeStart =
+                (monitored ? packet.streamSample - packet.lateFrames : packet.inputSample) < firstStreamSample;
             if (control) {
-                if (!monitored && packet.inputSample < firstStreamSample)
+                if (beforeStart)
                     continue;
                 auto &lane = track.capture.controllerPoints[{event.channel, static_cast<int>(address)}];
                 lane.push_back({lane.size() + 1, at - take.start, controlValue});
@@ -395,8 +399,7 @@ struct ProjectDocument::MidiRecording {
                                 std::max(1, velocity), 0, event.channel, pitch.cents};
                     pendingJournal.push_back(std::move(rec));
                 }
-            } else if (event.type == engine::EventType::NoteOff && held != track.held.end() && !monitored &&
-                       packet.inputSample < firstStreamSample) {
+            } else if (event.type == engine::EventType::NoteOff && held != track.held.end() && beforeStart) {
                 dropNote(i, track, take, held);
             } else if (held != track.held.end()) {
                 auto &material = owner(track, held->second);
@@ -1563,8 +1566,10 @@ ProjectDocument::HistoryReload ProjectDocument::reopenAtStoredHistory(HistoryRes
     const auto opening = store_->openingHistory();
     const auto reopen = [&](std::string& error) {
         auto document = open(store_->path(), false, renderLoader_, error, nullptr, {}, automationArmed());
-        if (document && opening)
-            document->store_->retainOpeningHistory(opening->seq);
+        if (document) {
+            document->store_->inheritUntitledLease(*store_);
+            if (opening) document->store_->retainOpeningHistory(opening->seq);
+        }
         return document;
     };
     out.document = reopen(out.error);
@@ -1645,6 +1650,7 @@ void ProjectDocument::OpenJob::prepare() {
     document_.reset(new ProjectDocument(std::move(store),
                                        std::string(reinterpret_cast<const char *>(stem.data()), stem.size())));
     auto &doc = *document_;
+    doc.createdNew_ = create_;
     if (!doc.recoverOpenPluginEditorStates()) {
         fail(doc.error_);
         return;
@@ -2457,6 +2463,39 @@ bool ProjectDocument::capturePluginState(std::optional<std::int64_t> deviceId) {
     if (deviceId && !requirePluginStateOn("SELECT id FROM device_chains WHERE parent_device_id=?", {&*deviceId, 1}))
         return false;
     return capturePluginStateImpl(deviceId, !deviceId);
+}
+bool ProjectDocument::keepUnnamedInPlace() {
+    if (refuseDuringExport()) return false;
+    if (store_->readOnly()) {
+        error_ = "Project is read-only.";
+        return false;
+    }
+    if (store_->projectFileMoved()) {
+        error_ = kProjectMoved;
+        return false;
+    }
+    if (!capturePluginState())
+        return false;
+    try {
+        const bool viewWasCurrent = view_.storeCurrent(*store_);
+        auto *database = store_->db().getHandle();
+        const auto before = sqlite3_total_changes64(database);
+        SQLite::Transaction transaction(store_->db());
+        store_->db().exec(
+            "INSERT INTO adi_meta(key,value) VALUES('untitled.saved_in_place','1') "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value");
+        transaction.commit();
+        const auto written = sqlite3_total_changes64(database) - before;
+        if (viewWasCurrent && written > 0)
+            view_.acknowledgeAdvisoryWrite(*store_, written);
+    } catch (const std::exception &failure) {
+        error_ = std::string("Could not save the project in place: ") + failure.what();
+        return false;
+    }
+    recoveringUntitled_.reset();
+    createdNew_ = false;
+    store_->clearCreatedFileOwnership();
+    return true;
 }
 bool ProjectDocument::beginPluginEditorState(std::int64_t deviceId) {
     if (refuseDuringExport()) return false;
@@ -6791,7 +6830,8 @@ bool ProjectDocument::setPhaseNudge(int direction) {
 }
 bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t inputs, bool playing,
                                      std::int64_t deviceLatencySamples, const std::string &recordFolder,
-                                     audio::WavFormat format, bool overdub, bool edgeFades) {
+                                     audio::WavFormat format, bool overdub, bool edgeFades,
+                                     std::optional<media::FileIdentity> untitledSource) {
     if (refuseDuringExport()) return false;
     if (recording_ || landing_) {
         error_ = recording_ ? "Recording is already running." : "The last take is still being saved.";
@@ -6949,6 +6989,8 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
     }
     std::string why;
     if ((!spec.targets.empty() || midi) && recordingRecoveryEnabled_) {
+        if (canRetireUntitled())
+            spec.untitledSource = untitledSource;
         const bool viewWasCurrent = view_.storeCurrent(*store_);
         if (!recording::configureRecovery(*store_, spec, why)) {
             error_ = "Recording recovery could not be prepared. " + why;
@@ -7110,6 +7152,32 @@ std::span<const LiveMidiTake> ProjectDocument::liveMidiTakes() const noexcept {
         return {};
     return midi->preview;
 }
+bool ProjectDocument::canRetireUntitled() const noexcept {
+    return store_ && store_->ownsCreatedFile();
+}
+std::optional<media::FileIdentity> ProjectDocument::untitledAtOpen(
+    bool create, const engine::recording_recovery::LaunchTake *startupTake) const {
+    if (create) {
+        std::error_code error;
+        return media::readFileIdentity(store_->path(), error);
+    }
+    // First Save can retire the source. A name or project UUID alone also fits a saved copy.
+    if (!startupTake || !startupTake->untitledSource || store_->readOnly() || !store_->fileLease_ ||
+        store_->fileLease_->identity() != *startupTake->untitledSource || store_->projectFileMoved() ||
+        startupTake->projectUuid.empty() || store_->projectUuid() != startupTake->projectUuid)
+        return std::nullopt;
+    try {
+        // A user may have deferred recovery or saved the unnamed song in place.
+        if (deviceCopyIdentity() != startupTake->sourceProject ||
+            store_->db().execAndGet(
+                "SELECT EXISTS(SELECT 1 FROM history_snapshots WHERE auto=0) OR "
+                "EXISTS(SELECT 1 FROM adi_meta WHERE key='untitled.saved_in_place')").getInt() != 0)
+            return std::nullopt;
+    } catch (const SQLite::Exception &) {
+        return std::nullopt;
+    }
+    return startupTake->untitledSource;
+}
 bool ProjectDocument::startTakeRecovery(const engine::recording_recovery::LaunchTake &take) {
     if (refuseDuringExport()) return false;
     if (recording_ || landing_ || store_->readOnly()) {
@@ -7122,6 +7190,7 @@ bool ProjectDocument::startTakeRecovery(const engine::recording_recovery::Launch
     }
     const auto project = store_->path();
     try {
+        const auto unnamed = untitledAtOpen(false, &take);
         auto work = std::make_unique<RecoveryWork>();
         work->result = std::async(std::launch::async, [project, take, stop = work->stop.get_token()] {
             StoreError opened{};
@@ -7131,6 +7200,7 @@ bool ProjectDocument::startTakeRecovery(const engine::recording_recovery::Launch
             return recording::prepareInterrupted(*snapshot, take.directory.parent_path(), take.directory,
                                                  take.recordingId, stop);
         });
+        recoveringUntitled_ = unnamed;
         recoveryWork_ = std::move(work);
         landing_ = true;
         error_.clear();
@@ -7144,7 +7214,15 @@ bool ProjectDocument::startTakeRecovery(const engine::recording_recovery::Launch
 void ProjectDocument::pollRecording(bool deviceStopped) {
     struct ReleaseSettled {
         ProjectDocument &doc;
-        ~ReleaseSettled() { if (!doc.recording_ && !doc.landing_) doc.recordingActivity_.release(); }
+        ~ReleaseSettled() {
+            if (doc.recording_ || doc.landing_) return;
+            // Recovery can finish here or after the audio writer has published.
+            // A refused take must keep its original project for a later retry.
+            if (const auto source = std::exchange(doc.recoveringUntitled_, std::nullopt);
+                source && doc.landed_ && !doc.landed_->warns())
+                doc.store_->adoptRecoveredUntitled(*source);
+            doc.recordingActivity_.release();
+        }
     } releaseSettled{*this};
     if (!recording_ && !landing_)
         return;

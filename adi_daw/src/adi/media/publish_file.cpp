@@ -926,11 +926,15 @@ std::shared_ptr<ProjectFileLease> ProjectFileLease::openShared(const fs::path& p
 std::shared_ptr<ProjectFileLease> ProjectFileLease::createShared(const fs::path& path,std::error_code& error) noexcept {return open(path,true,false,error);}
 std::shared_ptr<ProjectFileLease> ProjectFileLease::openExclusive(const fs::path& path,std::error_code& error) noexcept {return open(path,false,true,error);}
 FileIdentity ProjectFileLease::identity()const noexcept{return impl_->id;}
+bool ProjectFileLease::ownsCreatedFile() const noexcept { return impl_->created; }
 bool ProjectFileLease::adoptPublished(const FileIdentity& published) noexcept {
     if (impl_->id != published)
         return false;
     impl_->created = true;
     return true;
+}
+void ProjectFileLease::releaseCreatedOwnership() noexcept {
+    impl_->created = false;
 }
 const fs::path& ProjectFileLease::path()const noexcept{return impl_->path;}
 bool ProjectFileLease::removeExclusive(const FileRevision& expected, std::error_code& error,

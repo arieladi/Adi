@@ -2272,6 +2272,33 @@ void recoverInterruptedLoop() {
           "an interrupted recording cannot be attached to another project");
     check(recording::recoverInterrupted(*f.store,root,original.parent_path()/".."/"recordings"/original.filename()).status==
           recording::RecoveryStatus::Refused,"a parent traversal is rejected before reading its plan");
+    // SC-735. The second target must be checked before staging even the first WAV.
+    const auto refusedBeforeStaging=[&](const char* what) {
+        const auto take=recording::recoverInterrupted(*f.store,root,original);
+        check(take.status==recording::RecoveryStatus::Refused && !take.capture.recovered() &&
+              take.error.find("recording track 22")!=std::string::npos,what);
+    };
+    {
+        SQLite::Transaction change(f.store->db());
+        f.store->db().exec("UPDATE tracks SET frozen=1,record_armed=0 WHERE id=22");
+        refusedBeforeStaging("SC-735: refuse a frozen audio target before repairing the stale WAV header");
+    }
+    {
+        auto& db=f.store->db();
+        SQLite::Transaction change(db);
+        db.exec("INSERT INTO tracks(id,kind,name,frozen) VALUES(23,'group','Frozen bus',1);"
+                "UPDATE tracks SET parent_id=23,record_armed=0 WHERE id=22");
+        const auto members=encodePayload(Payload::array({{{"id",22},{"armed",1}}}));
+        SQLite::Statement group(db,"INSERT INTO frozen_groups(track_id,members) VALUES(23,?)");
+        group.bind(1,members.data(),static_cast<int>(members.size()));
+        group.exec();
+        refusedBeforeStaging("SC-735: a member of a frozen group is protected even with its own frozen flag clear");
+    }
+    {
+        SQLite::Transaction change(f.store->db());
+        f.store->db().exec("UPDATE tracks SET kind='midi' WHERE id=22");
+        refusedBeforeStaging("SC-1732: a reused MIDI track cannot receive recovered audio");
+    }
     auto recovered=recording::recoverInterrupted(*f.store,root,original);
     check(recovered.status==recording::RecoveryStatus::Ready && recovered.capture.recovered(),
           recovered.error.empty()?"reopen a stale-header recorder take from its plan":recovered.error.c_str());
@@ -2289,6 +2316,12 @@ void recoverInterruptedLoop() {
         }
         check(exact && media::blake3File(damaged).hex==hash.hex,
               "header repair matches captured PCM and leaves the original untouched");
+    }
+    {
+        SQLite::Transaction change(f.store->db());
+        f.store->db().exec("UPDATE tracks SET kind='midi' WHERE id=22");
+        check(!recording::prepareLoopCommit(*f.store,recovered.capture,loopIds(recovered.capture)).ok,
+              "SC-1732: audio commit preparation refuses a MIDI destination");
     }
     auto refused=recording::prepareLoopCommit(*f.store,recovered.capture,loopIds(recovered.capture));
     refused.options.beforeCommit=[](SQLite::Database&,std::int64_t,std::string& text) {
@@ -2719,6 +2752,28 @@ void recoverAfterProcessExit(const std::filesystem::path& executable) {
     check(candidate!=launched.end() && candidate->tracks==std::vector<std::int64_t>{21} &&
           !candidate->projectUuid.empty() && !candidate->recordingId.empty(),
           "startup finds the unclosed process's recording without being given its directory despite Unicode entries");
+    if(candidate!=launched.end()) {
+        const auto name="recording-"+candidate->recordingId+".json";
+        bool tried=false;
+        for(const auto& session:fs::directory_iterator(sessions)) {
+            const auto registration=session.path()/name;
+            if(!fs::is_regular_file(registration))continue;
+            const auto original=[&]{std::ifstream in(registration);return Payload::parse(in);}();
+            auto record=original;
+            record["schema"]=2;
+            for(const auto* scheme:{"posix","windows64","windows128"}) {
+                record["untitledSource"]={{"scheme",scheme},{"volume",1},{"file",2},{"fileHigh",3}};
+                std::ofstream(registration)<<record.dump();
+                const auto trial=recording_recovery::findLaunchTakes();
+                const bool found=std::ranges::any_of(trial,[&](const auto& t){return t.directory==known;});
+                check(found==(std::string_view(scheme)=="windows128"),
+                      "SC-1735: only a wide launch file identity has a high half");
+            }
+            std::ofstream(registration)<<original.dump();
+            tried=true;
+        }
+        check(tried,"SC-1735: exercised the interrupted process's launch registration");
+    }
     check(strays.size()>1 && std::ranges::all_of(strays,[](const auto& path){return fs::is_regular_file(path);}),
           "startup leaves unrelated Unicode entries in the registry and session alone");
     // Change only the timestamp in the exited child's real session. Retain
