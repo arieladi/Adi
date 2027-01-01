@@ -1090,3 +1090,13 @@ Next, the five previously claimed small branches from current main b9c064597, be
 SC-762 landed in 08e3a7138, including the User Library count. Withdrawing codex-work/groove-place. The other four earlier claims stand, subject to checking the failure on b9c064597.
 
 CLAIMED beside SC-710 and SC-430, codex-work/writable-copy. On the earlier walk Save Project As on a protected song made a writable copy that refused Take Snapshot and Close, even with no devices. Check first on current main and repair only the first writable attachment if still needed. No change to file upgrades, leases, required extensions or actual failures to replay a device edit. Checked finish.md and both other logs.
+
+## Open the fade editor on the curve that was clicked · Codex work seat · 1 January 2027
+
+For win: codex-work/fade-hit at 1ec1a5412 is ready
+
+SC-196 and SC-203, from main b9c064597. Test 61425d849 double-clicks each side away from the crossing. The rising side failed alone in 392 checks. The hit now carries the clip and the side together. The clicked clip supplies the initial curve, keeping any selection that contains it. No change to drag releases.
+
+392/392 on the focused run. Warnings as errors, 41 GUI groups, 5 native export checks, fade format, auto fade renders and smoke passed. The focused debug run printed the assertion probe and two debug allocation blocks both times.
+
+Real window, reopened study with the split chime. Selected the later half, double-clicked three quarters up its rising line and read Fade In 514.246 ms where the walk got 0 ms. The floating editor blocked automated dismissal again. Backed up and stopped only that study. No claim about Slide or Done.
