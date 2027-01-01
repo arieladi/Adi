@@ -694,6 +694,9 @@ void FloatingHost::closeEntry(const std::string &key, bool remember) {
     if (e.dock && e.component) {
         e.dock->addAndMakeVisible(e.component);
         e.component->setBounds(e.dockBounds);
+        if (e.component.getComponent() == &root_.mixViewPanel &&
+            (!root_.state().mixView || root_.state().mixViewDetached))
+            e.component->setVisible(false);
     }
     // The native view tears down with its parent window still alive (SC-321).
     e.zoomed.reset();
@@ -770,8 +773,11 @@ bool detachMixView(FloatingHost &host, AdiRootComponent &root, bool detach) {
     return false;
 }
 bool toggleMixViewWindow(FloatingHost &host, AdiRootComponent &root) {
-    if (host.content(kMixViewKey) == nullptr)
+    if (!host.shown(kMixViewKey)) {
+        if (host.content(kMixViewKey) != nullptr)
+            host.close(kMixViewKey);
         return detachMixView(host, root, true);
+    }
     host.close(kMixViewKey);
     return root.setMixView(false, true);
 }

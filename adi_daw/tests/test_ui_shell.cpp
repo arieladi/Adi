@@ -60250,6 +60250,7 @@ void mixChannelNavigation(AppCommands &commands, const std::filesystem::path &di
 
     {
         FloatingHost host(root, commands, persistence, view, [](std::int64_t) { return true; }, false);
+        const juce::ScopedValueSetter<FloatingHost *> connected(root.pluginHost, &host);
         check(root.setMixView(true, false), "open Stack to set up the analyser return fixture");
         root.frame();
         const auto all = nav.show.getItemId(0);

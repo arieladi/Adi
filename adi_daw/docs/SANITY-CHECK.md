@@ -1371,3 +1371,4 @@ Faults and small gaps found by checking ADI against the Live 12 public manual (c
 | SC-1779 | Docking Mix View hides the Groove Pool. View commands return to the requested panel. | B | **Done on branch** | `src/juce/ui_shell.cpp` | window | 2 | `test_ui_shell.cpp` |
 | SC-1780 | Commands for Clip View stay unavailable while docked Mix View covers it. | B | **Done on branch** | `src/juce/ui_shell.cpp` | window | 2 | `test_ui_shell.cpp` |
 | SC-1781 | Navigating to Arrangement, Mixer, Device View or Clip View leaves docked Mix View. | B | **Done on branch** | `src/juce/ui_shell.cpp` | window | 2 | `test_ui_shell.cpp` |
+| SC-1782 | Closing detached Mix View hides its window immediately. One toggle reopens it. | B | **Done on branch** | `src/juce/ui_floating.cpp`, `src/juce/ui_shell.cpp` | window | 2 | `test_ui_shell.cpp` |

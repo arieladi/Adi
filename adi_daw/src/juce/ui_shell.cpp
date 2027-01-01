@@ -4042,6 +4042,9 @@ bool AdiRootComponent::setMixView(bool open, bool detached) {
         if (!alive) return false;
     }
     mixViewPanel.stack.suspendParameters(!open || (!detached && devices.parametersSuspended()));
+    if (!open && pluginHost != nullptr && pluginHost->content("Mix View") == &mixViewPanel)
+        pluginHost->requestClose("Mix View");
+    if (!alive) return false;
     resized();
     return true;
 }
