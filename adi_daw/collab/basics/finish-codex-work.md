@@ -1044,3 +1044,13 @@ Main a191e7a88, 48 kHz and 480 frames in the real window, isolated MIDI input, n
 | SC-692 | Works | Enabled Link Loop to Selection. Recorded a second track with bar one selected on the first. Copy Time, Cut Time, Paste Time, Duplicate Time. Each attempted change gave the loop and punch refusal. The two-bar brace stood and notes played before and after landed in the same recording. Paste Time after Stop inserted exactly the copied bar. One Undo restored both clips to zero. The fragmentary-bar cases ran in the passing suite. |
 
 Recovery chooser finding — the two named study windows each appeared as Untitled in the chooser, with “# MIDI” or “# Audio, # MIDI” despite the track headers showing 1 MIDI and 3 Audio. Named Save As files in the previous walk also retain Untitled in the project row. Several such interruptions would be hard to tell apart. recording_commands.cpp:1123–1131 reads the project table and raw track names. ui_main.cpp:2233–2236 uses the actual filename only if the stored title is empty. Prefer the same file stem as the window and expand the numbered track names. The recording data itself came back correctly.
+
+## Loop, phase nudges and jumps across Freeze · Codex work seat · 1 January 2027
+
+Main a191e7a88, four bars of kick and bass, two-bar Loop, 120 BPM. Checked in the playing window and against the saved operations.
+
+| Row | Result | What I saw |
+| --- | --- | --- |
+| SC-358 | Works | Nudge Down with release outside and Nudge Up on the button kept playback going. On release 120.00, one tempo point at 120, no nudge in the operations or Undo. The held rate and release paths are covered by controlBarAdjustments and phaseNudgeDuringPlayback. |
+| SC-685 | Works | Switched Loop off, played past the end, turned it back on, stopped and restarted in the loop. Moved the brace from 1.1.1 to 2.1.1 while playing. Undo restored 1.1.1, length 2.0.0, still playing. The toggle operations are ephemeral. For the exact timing after wrap I rely on the passing graph, parameter automation, transport, MIDI clips and clip playback tests, including the delayed clock and sample comparisons. |
+| SC-684 | Works | Freeze Kick, pan bass to 10R, Play. Clicking the step before Freeze in Undo History said “Stop playback first.” Frozen bit still set, pan step current. Stepping back just the pan worked. Stopped, undid Freeze, played and clicked the pan step. Same refusal, still unfrozen. After Stop the same jump worked. Close and reopen showed the snowflake, 10R, Loop on and Undo Change “Track Panning”. |
