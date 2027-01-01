@@ -419,6 +419,11 @@ inline void appendNewTrackSends(const engine::Snapshot &snapshot, TrackEdit &edi
     const auto &parent = create.payload.at("parent");
     std::vector<std::int64_t> destinations;
     returnsForParent(snapshot.tracks, parent.is_null() ? 0 : parent.get<std::int64_t>(), destinations);
+    // The snapshot predates Group Tracks. Returns moving inside the new group
+    // belong to its members and are no longer destinations for the group itself.
+    for (const auto &op : edit.ops)
+        if (op.opType == "track.setParent")
+            std::erase(destinations, op.payload.at("id").get<std::int64_t>());
     if (destinations.empty()) return;
     auto count = static_cast<std::int64_t>(destinations.size());
     auto id = newIds(snapshot, count);

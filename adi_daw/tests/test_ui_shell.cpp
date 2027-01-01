@@ -36433,6 +36433,12 @@ void returnInGroup(AppCommands &commands, const std::filesystem::path &dir) {
     root.frame();
     const auto *a = root.reader().findTrack(topBefore.front());
     check(a != nullptr && a->parent != 0, "return A is inside a new group");
+    if (a && a->parent != 0 && topBefore.size() == 2) {
+        const auto &sends = root.reader().sends();
+        const auto *outerSend = findSend(sends, a->parent, topBefore.back());
+        check(!findSend(sends, a->parent, a->id) && outerSend && outerSend->enabled && outerSend->gainDb == kSendSilenceDb,
+              "SC-1847: a group sends only to the return left outside it");
+    }
     check(root.command(AppCommands::Undo), "and one undo puts it back");
     document->synchronise();
     root.frame();
