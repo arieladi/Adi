@@ -161,11 +161,10 @@ bool fadeApply(OpContext& context,const Payload& payload,std::string& error) {
                    it.key()!="source" && it.key()!="shape")throw std::runtime_error("unknown fade field");
             const auto ticks=edit.contains("ticks")?detail::signedInteger(edit.at("ticks")):std::min(clip.ticks[side],clip.span);
             const auto start=edit.contains("startTicks")?detail::signedInteger(edit.at("startTicks")):0;
-            const bool clearing=!restoring && removesFade(edit);
-            const auto curve=edit.contains("curve")?detail::signedInteger(edit.at("curve")):(clearing?std::int64_t{1}:clip.curves[side]);
+            const auto curve=edit.contains("curve")?detail::signedInteger(edit.at("curve")):clip.curves[side];
             if(!restoring && (ticks<0 || ticks>clip.span || curve<0 || curve>5))throw std::runtime_error("fade length or curve is outside range");
             if(start<0 || (start>0 && start>=ticks))throw std::runtime_error("fade start must be before the fade peak");
-            if(hasShape || clearing) {
+            if(hasShape || (!restoring && removesFade(edit))) {
                 if(!updatedShapes)updatedShapes=clip_fade_shapes::read(context.db,clip.id);
                 auto& current=(*updatedShapes)[side];
                 auto next=hasShape?clip_fade_shapes::parse(*authoredShape):engine::FadeShape{};
@@ -201,9 +200,6 @@ bool fadeApply(OpContext& context,const Payload& payload,std::string& error) {
                 SQLite::Statement shape(context.db,std::string("UPDATE clip_playback_details SET ")+tensionColumns[side]+"=? WHERE clip_id=?");
                 if(edit.at("tension").is_null())shape.bind(1);else shape.bind(1,edit.at("tension").get<double>());
                 shape.bind(2,clip.id);shape.exec();
-            } else if(clearing) {
-                SQLite::Statement clearTension(context.db,std::string("UPDATE clip_playback_details SET ")+tensionColumns[side]+"=NULL WHERE clip_id=?");
-                clearTension.bind(1,clip.id);clearTension.exec();
             }
             any=true;
         }

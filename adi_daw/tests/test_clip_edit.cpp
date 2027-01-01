@@ -13,6 +13,7 @@
 #include "adi/edit_rows.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/fade_commands.hpp"
+#include "adi/ui/fade_edits.hpp"
 #include "adi/blob.hpp"
 #include "adi/digest.hpp"
 #include "adi/engine/automation.hpp"
@@ -856,22 +857,54 @@ void manualFadeCommands() {
               "Remove Fade In clears curve and tension while leaving Fade Out intact, and Undo restores both");
     }
     {
-        const bool zeroed = p.fade({{"id", 41}, {"in", {{"ticks", 0}}}});
-        const bool clearedDirect = zeroed && fade(41, true) == 0 &&
-            db.execAndGet("SELECT fade_in_curve FROM clips WHERE id=41").getInt() == 1 &&
-            db.execAndGet("SELECT count(*) FROM clip_playback_details WHERE clip_id=41 AND in_tension IS NULL").getInt() == 1;
-        const bool redrawn = zeroed && p.fade({{"id", 41}, {"in", {{"ticks", q}}}});
+        Project uiDel;
+        auto &ustore = *uiDel.store;
+        auto &udb = ustore.db();
+        udb.exec("INSERT INTO media_files(id,hash_blake3,sample_rate,frames) VALUES(74,'ui-del-fade',48000,192000);"
+                 "INSERT INTO audio_clips(clip_id,media_id,src_len_frames) VALUES(7,74,192000);"
+                 "UPDATE clips SET pos_ticks=0,length_ticks=" + std::to_string(4 * q) + " WHERE id=7");
+        const auto ufade = [&](bool in) {
+            return udb.execAndGet(in ? "SELECT fade_in_ticks FROM clips WHERE id=7"
+                                     : "SELECT fade_out_ticks FROM clips WHERE id=7").getInt64();
+        };
+        check(uiDel.fade({{"id", 7},
+                          {"in", {{"startTicks", q / 4}, {"ticks", q}, {"curve", 5}, {"tension", 0.3}}},
+                          {"out", {{"ticks", q / 2}}}}),
+              "prepare bent audio clip fade for UI delete tests");
+        History uhistory(ustore);
+
+        auto snapshot = SnapshotBuilder::fromStore(ustore);
+        const auto deleted = ui::deleteFades(snapshot->tracks, {7});
+        const bool zeroed = !deleted.ops.empty() && OpJournal(ustore).commit(deleted.ops).ok;
+        const bool clearedDirect = zeroed && ufade(true) == 0 && ufade(false) == 0 &&
+            udb.execAndGet("SELECT fade_in_curve FROM clips WHERE id=7").getInt() == 1 &&
+            udb.execAndGet("SELECT count(*) FROM clip_playback_details WHERE clip_id=7 AND in_tension IS NULL").getInt() == 1;
+        snapshot = SnapshotBuilder::fromStore(ustore);
+        const auto redrag = ui::dragFades(snapshot->tracks, {7}, true, q, std::nullopt);
+        const bool redrawn = zeroed && !redrag.ops.empty() && OpJournal(ustore).commit(redrag.ops).ok;
         const bool startedClean = redrawn &&
-            db.execAndGet("SELECT fade_in_curve FROM clips WHERE id=41").getInt() == 1 &&
-            db.execAndGet("SELECT count(*) FROM clip_playback_details WHERE clip_id=41 AND in_tension IS NULL").getInt() == 1;
+            udb.execAndGet("SELECT fade_in_curve FROM clips WHERE id=7").getInt() == 1 &&
+            udb.execAndGet("SELECT count(*) FROM clip_playback_details WHERE clip_id=7 AND in_tension IS NULL").getInt() == 1;
         bool undoneDirect = true;
-        if (redrawn) undoneDirect = history.undo().ok && undoneDirect;
-        if (zeroed) undoneDirect = history.undo().ok && undoneDirect;
-        undoneDirect = undoneDirect && fade(41, true) == q &&
-            db.execAndGet("SELECT fade_in_curve FROM clips WHERE id=41").getInt() == 5 &&
-            db.execAndGet("SELECT in_tension FROM clip_playback_details WHERE clip_id=41").getDouble() == 0.3;
+        if (redrawn) undoneDirect = uhistory.undo().ok && undoneDirect;
+        if (zeroed) undoneDirect = uhistory.undo().ok && undoneDirect;
+        undoneDirect = undoneDirect && ufade(true) == q && ufade(false) == q / 2 &&
+            udb.execAndGet("SELECT fade_in_curve FROM clips WHERE id=7").getInt() == 5 &&
+            udb.execAndGet("SELECT in_tension FROM clip_playback_details WHERE clip_id=7").getDouble() == 0.3;
         check(clearedDirect && startedClean && undoneDirect,
-              "direct Delete Fades clears curve and tension so a subsequent fade starts clean, and Undo restores them");
+              "Delete Fades clears curve and tension so a subsequent fade starts clean, and Undo restores them");
+
+        snapshot = SnapshotBuilder::fromStore(ustore);
+        const auto draggedZero = ui::dragFades(snapshot->tracks, {7}, true, std::int64_t{0}, std::nullopt);
+        const bool zeroedHandle = !draggedZero.ops.empty() && OpJournal(ustore).commit(draggedZero.ops).ok;
+        const bool clearedHandle = zeroedHandle && ufade(true) == 0 && ufade(false) == q / 2 &&
+            udb.execAndGet("SELECT fade_in_curve FROM clips WHERE id=7").getInt() == 1 &&
+            udb.execAndGet("SELECT count(*) FROM clip_playback_details WHERE clip_id=7 AND in_tension IS NULL").getInt() == 1;
+        const bool undoneHandle = zeroedHandle && uhistory.undo().ok && ufade(true) == q &&
+            udb.execAndGet("SELECT fade_in_curve FROM clips WHERE id=7").getInt() == 5 &&
+            udb.execAndGet("SELECT in_tension FROM clip_playback_details WHERE clip_id=7").getDouble() == 0.3;
+        check(clearedHandle && undoneHandle,
+              "dragging a bent fade handle to zero clears curve and tension, and Undo restores them");
     }
     check(command(prepareRepeatFade(store, last, change)) && fade(43, true) == q && fade(43, false) == q / 2,
           "Repeat Fade applies the saved change to a different selection");
