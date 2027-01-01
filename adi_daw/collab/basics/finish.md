@@ -4471,3 +4471,32 @@ SC-726 · adi_device_ops_tests (testRackDestinations) · planned +150 / -12, fin
 SC-733 · adi_session_ops_tests (clockSceneFollows) · planned +180 / -15, final +105 / -2 at 0d1af702e.
 SC-727 · adi_session_scene_clock_tests · planned +310 / -35, final +168 / -9 at 97403a3ab. Global hand-back corrected by SC-2046 and SC-2047 above.
 All four commits are ancestors of 22601b5b5. The earlier combined e9d6e818e passed 41 Mac entries including all 27 GUI targets. Its whole Windows run failed adi_session_performance_graph_tests. Both clock suites pass on 51b08249f. Please use the landing 42 work and the correction above. No separate merge of codex/scene-clock-return is needed.
+
+## Undo, text and keyboards · core-3 · 1 January 2027
+
+- SC-1260 (8c54e4e9f) testBuiltinRangeUpgradePreservesFreezeAndHistory and testBuiltinUpgradeAfterCompaction, planned +530, final +568/-16.
+- SC-1261 (eb0452169) testUndoPastForkOnOlderBranchKeepsRedoLine, planned +260, final +204/-52.
+- SC-1381 (175a6193c) longNonAsciiCollectExport, planned +110, final +118/-5.
+- SC-1262 (63c0b03b0) colorDeviceUndo, planned +90, final +58/-10.
+- SC-1264 (10f1185a8) pluginWindowStateUndo, planned +75, final +77/-2.
+- SC-1263 (1cc72ce87) restoreStateRefusedDuringPlayback, planned +110, final +93/-6.
+- SC-1380 (427141a84) tempoField, midiMapMode, clipVolumeCurveVisibility, exportPage and exportAdvanced, planned +145, final +131/-40.
+- SC-1382 (2252ec988) exportPage, planned +145, final +131/-12.
+- SC-1383 (bf863733f) independentAnalysers, planned +135, final +130/-23.
+- SC-1384 (d02cd6b52) computerMidiKeyboard, pluginWindows and arrangementTakeLanes, planned +230, final +226/-39.
+- SC-1385 (61eb0eb58) sharedValueSlider, clipViewTime and clipVolumeCurveManyClips, planned +190, final +171/-16.
+- SC-1265 (5300f73c8) groupTracks, sendKnobs and testTransientLeafProtection, planned +205, final +178/-19.
+- SC-1267 (872074236) midDragUndoCancelsDrag, planned +230, final +206/-0.
+- SC-1266 (20d0cec00) testConcurrentBeginRejectedWhileGestureOpen, planned +105, final +100/-4.
+- SC-1268 (497cb3342) selectionReconciledAfterRedoAndUndo, planned +180, final +189/-7.
+- SC-1386 (4aac6eb3b) highContrastAppearance, planned +35, final +27/-14.
+- SC-1387 (cb0e29224) clipViewTime, planned +100, final +93/-7.
+- SC-1269 (544fba68b) recordingBlocksHistoryPanelMutations, planned +60, final +52/-0.
+- SC-1388 (74f1ef75b) locators, planned +25, final +18/-3.
+
+Counts refer to individual repair commits, including tests and register rows. Merge bd88561b2 includes main b9c064597 and reconciles the two Undo paths, MIDI Learn, key mappings and Export resize. Core already landed with landing 41.
+
+Linux 446/447 and Mac 473/474, zero failures, one optional loudness skip each. Both GCC versions passed all 20 portable units. Windows bd88561b2 passed six validators, 18 window, four export and four plug-in groups. First whole run on this head had four failures in 444 core tests plus the optional skip. Auto Fade Renders, document large, document render and Session Warp Legato each passed three isolated repeats on the identical commit. No timeout changed. On 74f1ef75b Auto Fade Renders also timed out once and passed all three repeats. Physical layouts, tablet, touchpad, monitor switching and an external editor remain manual.
+
+For win: codex/undo-day at 6d7926e75 is ready. Already in main.
+For win: codex/undo-day-window at bd88561b2 is ready.
