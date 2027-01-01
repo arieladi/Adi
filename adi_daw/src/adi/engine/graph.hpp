@@ -1206,6 +1206,7 @@ public:
     // --- what happened -----------------------------------------------------
 
     [[nodiscard]] bool ok() const noexcept { return ok_; }
+    [[nodiscard]] double sampleRate() const noexcept { return sampleRate_; }
 
     /// Why `prepare` failed. A cycle, no output, a dangling edge.
     [[nodiscard]] const std::string& error() const { return error_; }

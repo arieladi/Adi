@@ -1500,8 +1500,8 @@ void Graph::release() {
 }
 
 std::int32_t Graph::adoptBypassHistory(const Graph& old) noexcept {
-    // A changed rate describes a different time base, not the same history.
-    if (sampleRate_ != old.sampleRate_) return 0;
+    // A released graph or changed rate does not carry the same time base.
+    if (!old.ok_ || sampleRate_ != old.sampleRate_) return 0;
     std::size_t i = 0, j = 0;
     std::int32_t carried = 0;
     while (i < bypassNodes_.size() && j < old.bypassNodes_.size()) {
@@ -1520,7 +1520,7 @@ std::int32_t Graph::adoptBypassHistory(const Graph& old) noexcept {
 }
 
 std::int32_t Graph::adoptNodeHistory(const Graph& old) noexcept {
-    if(sampleRate_!=old.sampleRate_)return 0;
+    if(!old.ok_ || sampleRate_!=old.sampleRate_)return 0;
     const bool sameFormat = precision_ == old.precision_ && channels_ == old.channels_ && maxFrames_ == old.maxFrames_;
     std::size_t i=0,j=0;
     std::int32_t carried=0;

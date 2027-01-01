@@ -940,7 +940,7 @@ private:
     std::atomic<double> driverSampleRate_{0};
     std::atomic<bool> driverPlaying_{false}, driverSelectionPlayback_{false};
     std::atomic<bool> recordingForDevices_{false}; // SC-333
-    bool loopApplied_=false,loopOn_=false;
+    bool loopApplied_=false,loopOn_=false,loopRateChanged_=false;
     std::int64_t loopBegin_=0,loopEnd_=0;
     std::int64_t loopStartTick_=0,loopEndTick_=0;
     // Driver-thread click state. Latch each voice at its beat boundary.
