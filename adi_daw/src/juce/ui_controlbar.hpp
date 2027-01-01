@@ -63,9 +63,11 @@ class BarItem : public juce::Button {
     // show one "when the Arrangement contains time signature changes").
     bool automationLed = false;
     bool overloadLed = false;
+    void setCpuLevels(int average, int current);
     void setCountInPulse(bool counting, bool downbeat);
 
   private:
+    int averageLevel_ = -1, currentLevel_ = -1;
     bool ring_ = false;
     bool countIn_ = false, pulse_ = false;
     bool dropdownPress_ = false;
@@ -205,8 +207,7 @@ class TransportBar final : public juce::Component {
     juce::String adjustTime(TimeField, int part, double steps, bool commit);
     BarValue *editing_ = nullptr;
     std::function<bool(const std::string &)> commit_;
-    enum class CpuMode { Average, Current, Off };
-    CpuMode cpuMode_ = CpuMode::Average;
+    bool showAverage_ = true, showCurrent_ = false, textCurrent_ = false;
     std::optional<CpuLoad> cpuLoad_;
     std::int64_t diskUntil_ = 0;
     int shownCpuPercent_ = -1;

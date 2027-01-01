@@ -1796,6 +1796,8 @@ bool AppCommands::key(const juce::KeyPress &pressed, AdiRootComponent &root, boo
         if (direct >= ToggleFavorite && direct <= ToggleCollectionGray)
             return root.command(direct);
     }
+    if (root.arrangement.canvas.hasKeyboardFocus(false) && root.arrangement.canvas.automationShortcut(pressed))
+        return true;
     if (allowComputerMidi && root.playComputerMidiKey(pressed))
         return true;
     const auto key = allowComputerMidi ? root.computerMidiShortcut(pressed) : pressed;
@@ -2447,8 +2449,8 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
     namesBar.returns.onClick = [this] { command(AppCommands::ToggleReturnTracks); };
     namesBar.mixer.onClick = [this] { command(AppCommands::ToggleTrackMixer); };
     namesBar.delay.onClick = [this] { command(AppCommands::ToggleTrackOptions); };
-    namesBar.height.onClick = [this] { command(AppCommands::OptimizeHeight); };
-    namesBar.width.onClick = [this] { command(AppCommands::OptimizeWidth); };
+    namesBar.height.onClick = [this] { if (isEnabled()) arrangement.command(AppCommands::OptimizeHeight); };
+    namesBar.width.onClick = [this] { if (isEnabled()) arrangement.command(AppCommands::OptimizeWidth); };
     namesBar.automation.onClick = [this] { setAutomationMode(!automationMode_); };
     namesBar.lock.onClick = [this] { command(AppCommands::LockEnvelopes); };
     namesBar.lock.setToggleState(commands_.envelopesLocked(), juce::dontSendNotification);
@@ -7445,7 +7447,8 @@ void AdiRootComponent::refreshAdditionalAutomationLanes() {
                 }))
                 continue;
             const auto height = lane->height == 0 ? 42 : static_cast<int>(std::clamp<std::int64_t>(lane->height, 24, 512));
-            trackLanes.push_back({std::move(entry->second), height});
+            const auto resized = laneViewHeights_.find(lane->id);
+            trackLanes.push_back({std::move(entry->second), resized == laneViewHeights_.end() ? height : resized->second});
         }
     layoutAdditionalAutomationLanes();
 }
@@ -7543,14 +7546,44 @@ bool AdiRootComponent::addAutomationLane(std::int64_t track, const AutomationTar
     return true;
 }
 
-bool AdiRootComponent::addAutomatedLanes(std::int64_t track) {
+void AdiRootComponent::resizeAutomationLane(std::int64_t track, const AutomationTarget &target, int height) {
+    const auto snapshot = current();
+    const auto found = additionalAutomationLanes_.find(track);
+    if (!snapshot || found == additionalAutomationLanes_.end())
+        return;
+    const auto *lane = envelopeOf(*snapshot, target).lane;
+    if (!lane || !lane->visible)
+        return;
+    for (auto &entry : found->second)
+        if (entry.target == target) {
+            entry.height = std::clamp(height, 24, 512);
+            laneViewHeights_[lane->id] = entry.height;
+            layoutAdditionalAutomationLanes();
+            return;
+        }
+}
+
+bool AdiRootComponent::addAutomatedLanes(std::int64_t track, bool includeSelection) {
     const auto snapshot = view_.current();
     if (!snapshot || !snapshot->findTrack(track))
         return fail("That track is gone.");
     const auto published = devices.publication ? devices.publication() : nullptr;
     std::vector<OpRequest> requests;
+    const auto selected = automationTarget(track);
+    const auto *promoted = includeSelection ? envelopeOf(*snapshot, selected).lane : nullptr;
+    if (includeSelection && !isSongTempo(selected) && (!promoted || !promoted->visible)) {
+        if (promoted) {
+            requests.push_back(automation::setLaneVisible(promoted->id, true));
+        } else {
+            RowIds rows(submitter_.store().db());
+            auto spec = automationLaneSpec(selected, automationCurrent(selected), rows.next("automation_lanes"), true);
+            spec.visible = true;
+            requests.push_back(automation::createLane(spec));
+        }
+        requests.back().label = "Add Automated Lanes";
+    }
     for (const auto &lane : snapshot->automationLanes) {
-        if (!lane || lane->visible || std::none_of(lane->envelopes.begin(), lane->envelopes.end(), [](const auto &data) {
+        if (!lane || lane.get() == promoted || lane->visible || std::none_of(lane->envelopes.begin(), lane->envelopes.end(), [](const auto &data) {
                 return data && !data->clipId && !data->points.empty();
             }))
             continue;
@@ -7577,17 +7610,23 @@ bool AdiRootComponent::addAutomatedLanes(std::int64_t track) {
     return true;
 }
 
-bool AdiRootComponent::removeAutomationLane(std::int64_t track, const AutomationTarget &target) {
+bool AdiRootComponent::removeAutomationLane(std::int64_t track, const AutomationTarget &target, bool following) {
     const auto snapshot = view_.current();
     const auto &lanes = additionalAutomationLanes(track);
-    if (!snapshot || std::none_of(lanes.begin(), lanes.end(), [&](const auto &lane) { return lane.target == target; }))
+    auto entry = std::find_if(lanes.begin(), lanes.end(), [&](const auto &lane) { return lane.target == target; });
+    if (!snapshot || entry == lanes.end())
         return fail("That automation lane is no longer visible.");
-    const auto envelope = envelopeOf(*snapshot, target);
-    if (!envelope.lane || !envelope.lane->visible)
-        return fail("That automation lane is no longer visible.");
-    auto request = automation::setLaneVisible(envelope.lane->id, false);
-    request.label = "Remove Automation Lane";
-    if (!submitEdits({std::move(request)}))
+    std::vector<OpRequest> requests;
+    for (; entry != lanes.end(); ++entry) {
+        const auto *lane = envelopeOf(*snapshot, entry->target).lane;
+        if (!lane || !lane->visible)
+            return fail("That automation lane is no longer visible.");
+        requests.push_back(automation::setLaneVisible(lane->id, false));
+        requests.back().label = "Remove Automation Lane";
+        if (!following)
+            break;
+    }
+    if (!submitEdits(std::move(requests)))
         return false;
     arrangement.canvas.clearAutomationSelection();
     arrangement.canvas.resetAutomationValueInput();
@@ -8824,7 +8863,22 @@ bool AdiRootComponent::setKeepMonitoringLatency(std::int64_t track, bool on) {
     const auto *t = current ? current->findTrack(track) : nullptr;
     if (t == nullptr)
         return fail("That track is gone.");
+    if (t->frozen || t->frozenByGroup != 0)
+        return false; // The track may have frozen while the monitor menu was open.
+    // SC-766: the Track Options button and In/Auto menu share one undo step.
     auto edit = ::adi::ui::setKeepMonitoringLatency(*t, on);
+    const auto selected = arrangement.geometry.selectedTracks(reader());
+    if (selected.size() > 1 && std::find(selected.begin(), selected.end(), track) != selected.end()) {
+        for (const auto id : selected) {
+            if (id == track)
+                continue;
+            const auto *other = current->findTrack(id);
+            if (!other || !armable(*other) || other->frozen || other->frozenByGroup != 0)
+                continue;
+            auto change = ::adi::ui::setKeepMonitoringLatency(*other, on);
+            edit.ops.insert(edit.ops.end(), std::make_move_iterator(change.ops.begin()), std::make_move_iterator(change.ops.end()));
+        }
+    }
     return edit.ops.empty() || submitEdits(std::move(edit.ops));
 }
 bool AdiRootComponent::toggleSoloInPlace() {
@@ -9658,6 +9712,7 @@ bool AdiRootComponent::command(int id) {
             commands_.manager.commandStatusChanged();
             return true;
         }
+        const auto beforeUndo = id == AppCommands::Undo && automationMode() ? current() : nullptr;
         const auto result = id == AppCommands::Undo ? submitter_.undo() : submitter_.redo();
         if (result.sessionReloadRequired && restoreStoredHistory) {
             const bool undo = id == AppCommands::Undo;
@@ -9670,6 +9725,8 @@ bool AdiRootComponent::command(int id) {
             return fail(result.error);
         commands_.manager.commandStatusChanged();
         arrangement.followPaused = true;
+        if (beforeUndo)
+            arrangement.canvas.pulseAutomationUndo(*beforeUndo);
         // Undo puts back what was selected before the undone step (ADR-0021).
         if (id == AppCommands::Undo && result.selBefore) {
             const auto priorTrack = session_.selection().track;

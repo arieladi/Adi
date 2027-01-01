@@ -1266,8 +1266,9 @@ class AdiRootComponent final : public juce::Component,
     bool automationLanesExpanded(std::int64_t track) const;
     bool automationOverlayShown(std::int64_t track) const;
     bool addAutomationLane(std::int64_t track, const AutomationTarget &);
-    bool addAutomatedLanes(std::int64_t track);
-    bool removeAutomationLane(std::int64_t track, const AutomationTarget &);
+    bool addAutomatedLanes(std::int64_t track, bool includeSelection = false);
+    bool removeAutomationLane(std::int64_t track, const AutomationTarget &, bool following = false);
+    void resizeAutomationLane(std::int64_t track, const AutomationTarget &, int height);
     void toggleAutomationLanes(std::int64_t track);
     void hideAutomationOverlay(std::int64_t track);
     bool automationTargetShown(std::int64_t track, const AutomationTarget &) const;
@@ -1554,6 +1555,7 @@ class AdiRootComponent final : public juce::Component,
     // Descriptor metadata for a selection whose device panel is hidden.
     mutable std::map<std::int64_t, AutomationTarget> automationTargets_;
     std::map<std::int64_t, std::vector<AdditionalAutomationLane>> additionalAutomationLanes_;
+    std::map<std::int64_t, int> laneViewHeights_;
     std::shared_ptr<const engine::Snapshot> automationLaneSnapshot_;
     std::shared_ptr<const ParameterPublication> automationLanePublication_;
     void refreshAdditionalAutomationLanes();
