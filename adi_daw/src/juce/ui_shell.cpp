@@ -9236,6 +9236,13 @@ bool AdiRootComponent::fullScreen() const {
 bool AdiRootComponent::focusView(int id) {
     // Live's Navigate menu (§41.4.1): the keyboard focus moves to a view, shown first if it
     // was hidden.
+    if (state_.mixView && !state_.mixViewDetached &&
+        (id == AppCommands::FocusArrangement || id == AppCommands::FocusClipView ||
+         id == AppCommands::FocusClipPanels || id == AppCommands::FocusDeviceView ||
+         id == AppCommands::FocusMixer)) {
+        if (!setMixView(false, false))
+            return false;
+    }
     switch (id) {
     case AppCommands::FocusControlBar:
         transport.focus();
