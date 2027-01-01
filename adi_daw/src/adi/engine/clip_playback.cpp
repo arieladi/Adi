@@ -416,11 +416,9 @@ std::int32_t contiguousPlayback(const Transport& transport,std::int32_t offset,s
     return delay ? transport.delayedContiguousFrames(offset,delay,frames)
                  : transport.inputContiguousFrames(transport.sampleAt(offset),frames);
 }
-// SC-211. Both Arrangement and Session use the clip's own parameters. Grid
-// Preserve divides musical time, then projects back through the saved AWRP map.
-std::int64_t configureWarp(audio::WarpRenderPlan& plan,const ClipWarpSettings& settings,
-                           std::span<const WarpMarker> markers,const rows::Clip& clip,
-                           const rows::Model& model,std::int64_t position) {
+// SC-211. Every plan built for a clip, including a pass over prepared PCM,
+// takes the clip's own settings for its mode from here.
+void applyWarpSettings(audio::WarpRenderPlan& plan,const ClipWarpSettings& settings) noexcept {
     using audio::WarpMode;
     if (plan.mode == WarpMode::Tones) plan.grainSeconds=settings.tonesGrain/1000.;
     if (plan.mode == WarpMode::Texture) {
@@ -429,10 +427,17 @@ std::int64_t configureWarp(audio::WarpRenderPlan& plan,const ClipWarpSettings& s
         plan.seed=settings.seed;
     }
     if (plan.mode == WarpMode::ComplexPro) plan.formantPreservation=settings.formants/100.;
-    if (plan.mode != WarpMode::Beats) return 0;
+    if (plan.mode != WarpMode::Beats) return;
     plan.transientEnvelope=settings.transientEnvelope/100.;
     plan.transientLoop=static_cast<audio::TransientLoop>(settings.loopMode);
-    if (settings.preserve == 0) return 0;
+}
+// SC-211. Both Arrangement and Session use the clip's own parameters. Grid
+// Preserve divides musical time, then projects back through the saved AWRP map.
+std::int64_t configureWarp(audio::WarpRenderPlan& plan,const ClipWarpSettings& settings,
+                           std::span<const WarpMarker> markers,const rows::Clip& clip,
+                           const rows::Model& model,std::int64_t position) {
+    applyWarpSettings(plan,settings);
+    if (plan.mode != audio::WarpMode::Beats || settings.preserve == 0) return 0;
     if (markers.size()<2 || settings.preserve<1 || settings.preserve>32)
         throw std::runtime_error("invalid Beats Preserve grid");
     std::int64_t step=textproj::kWhole/settings.preserve;
@@ -2413,7 +2418,9 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                 audio::WarpRenderPlan post;
                 post.mode = *warpMode == audio::WarpMode::ComplexPro ? audio::WarpMode::ComplexPro :
                             *warpMode == audio::WarpMode::Tones ? audio::WarpMode::Tones : audio::WarpMode::Complex;
-                post.grainSeconds = .03;
+                // The clip's Tones grain and Complex Pro Formants, as on
+                // the live voice. Its transpose is already in the render.
+                applyWarpSettings(post, a->warpSettings);
                 post.outputRate = clip->rate;
                 if (!clip->preparedLaps.empty()) {
                     if (clip->end > clip->start) {
