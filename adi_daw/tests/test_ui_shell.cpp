@@ -39699,7 +39699,7 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
         const auto fadeX = static_cast<float>(lanes.x(duration / 8));
         std::optional<float> onLine;
         for (int y = bodyTop; y < bodyBottom && !onLine; ++y)
-            if (canvas.fadeLineAt({fadeX, static_cast<float>(y)}) == std::optional<bool>(true))
+            if (const auto hit = canvas.fadeLineAt({fadeX, static_cast<float>(y)}); hit && hit->clip == clip && hit->in)
                 onLine = static_cast<float>(y);
         float away = static_cast<float>(bodyBottom - 2);
         if (onLine && std::abs(*onLine - away) < 20.f)
@@ -39717,7 +39717,7 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
         onLine.reset();
         const int rowNow = laneTop(root, 4);
         for (int y = rowNow; y < rowNow + lanes.heightFor(4) && !onLine; ++y)
-            if (canvas.fadeLineAt({fadeX, static_cast<float>(y)}) == std::optional<bool>(true))
+            if (const auto hit = canvas.fadeLineAt({fadeX, static_cast<float>(y)}); hit && hit->clip == clip && hit->in)
                 onLine = static_cast<float>(y);
         if (onLine)
             doubleClick({fadeX, *onLine + 2.f});
