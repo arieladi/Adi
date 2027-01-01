@@ -1353,3 +1353,4 @@ Faults and small gaps found by checking ADI against the Live 12 public manual (c
 | SC-1761 | Dragging or drawing a clip volume curve pauses Follow. Dragging beyond the left edge stays safe. | A | **Done on branch** | `src/juce/ui_arrangement.cpp` | edit | 1 | `test_ui_shell.cpp` |
 | SC-1762 | Opening a plug-in editor delays new project requests until the editor returns. | A | **Done on branch** | `src/juce/ui_floating.cpp`, `src/juce/ui_shell.hpp` | window | 1 | `test_ui_shell.cpp` |
 | SC-1763 | Automation lines stay visible and selectable at close zoom, even far from their breakpoints. | A | **Done on branch** | `src/juce/ui_arrangement.cpp` | automation | 1 | `test_ui_shell.cpp` |
+| SC-1764 | Delete, Backspace and 0 on a take selection leave the main lane intact. | A | **Done on branch** | `src/juce/ui_arrangement.cpp`, `src/juce/ui_shell.cpp` | edit | 1 | `test_ui_shell.cpp` |

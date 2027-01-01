@@ -1225,6 +1225,11 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
             info.setActive(active_->arrangement.canDeleteTakeHeader());
             break;
         }
+        if (active_ != nullptr && active_->arrangement.isVisible() && active_->arrangement.takeSelection) {
+            info.shortName = "Delete";
+            info.setActive(false);
+            break;
+        }
         if (active_ != nullptr && active_->arrangement.canvas.hasAutomationSelection()) {
             const auto &selection = active_->arrangement.geometry.selection;
             info.shortName = "Delete Automation Range";
@@ -9957,6 +9962,8 @@ bool AdiRootComponent::command(int id) {
             return devices.deleteDevices();
         if (arrangement.takeHeaderTarget)
             return arrangement.deleteTakeHeader();
+        if (arrangement.isVisible() && arrangement.takeSelection)
+            return false;
         if (arrangement.canvas.hasAutomationSelection())
             return deleteAutomationRange();
         if (arrangement.selectedLocator != 0)

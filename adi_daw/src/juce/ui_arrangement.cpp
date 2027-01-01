@@ -12685,6 +12685,8 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
             view.releaseTakeSelection();
             return true;
         }
+        if (takeKey == juce::KeyPress::deleteKey || takeKey == juce::KeyPress::backspaceKey || takeKey == '0')
+            return true;
     }
     if (view.root.playComputerMidiKey(pressed))
         return true;
