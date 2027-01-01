@@ -1014,6 +1014,77 @@ void digestRemovalAndFifo() {
           "FIFO is refused without blocking by both blake3FileNoBlock and 3-arg removePublishedFile");
 }
 #endif
+void longNonAsciiCollectExport() {
+    adi::test::TempDirectory temp{"collect_export", "long_unicode"};
+    std::string longCjk;
+    for (int i = 0; i < 61; ++i)
+        longCjk += "\xE9\x9F\xB3"; // 61 * 3 = 183 UTF-8 bytes (> 180)
+    const auto prefix = longCjk.substr(0, 58 * 3);
+    using media::detail::portableFilename;
+    const auto ascii = std::string(174, 'z');
+    check(portableFilename(ascii + "\xF0\x9F\x8E\xB5.wav", "x.bin") == ascii + ".wav",
+          "a four-byte character crossing the limit is dropped whole");
+    check(portableFilename("conin$.wav", "x.bin") == "_conin$.wav" &&
+              portableFilename("CONOUT$.WAV", "x.bin") == "_CONOUT$.WAV" &&
+              portableFilename("Lpt1 .wav", "x.bin") == "_Lpt1 .wav",
+          "reserved stems stay portable with case changes and spaces");
+    const auto reserved = "CON.x" + longCjk + ".wav";
+    const auto escaped = portableFilename(reserved, "x.bin");
+    check(escaped.starts_with("_CON.") && escaped.ends_with(".wav") && escaped.size() <= 180,
+          "escaping a reserved name stays within the byte limit");
+    const auto songPath = temp.path() / media::pathFromUtf8(longCjk + ".adi");
+    StoreError error;
+    auto store = Store::createEmpty(songPath, error);
+    check(store != nullptr, "create song with >180 UTF-8 byte CJK filename");
+    if (!store)
+        return;
+    store->db().exec("INSERT INTO project(id,name) VALUES(1,'LongUnicode')");
+    const std::string sampleName = longCjk + ".wav";
+    const auto samplePath = temp.path() / media::pathFromUtf8(sampleName);
+    {
+        constexpr std::array<float, 4> samples{0.0f, 0.25f, -0.5f, 0.0f};
+        audio::WavWriter writer(samplePath, 48000, 1, audio::WavFormat::Float32);
+        writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+    }
+    const auto payload = read(samplePath);
+    const auto imported = media::importMedia(*store, samplePath, 1, 123);
+    if (!imported.ok) std::printf("long sample import: %s\n", imported.error.c_str());
+    check(imported.ok, "import sample with >180 UTF-8 byte CJK filename");
+
+    const auto zip = temp.path() / "exported.zip";
+    const auto res = media::collectExport(songPath, zip);
+    check(res.ok, "collectExport succeeds for >180 UTF-8 byte CJK song and sample names");
+    const auto truncatedSample = media::detail::portableFilename(sampleName, "media-1.wav");
+    check(truncatedSample == prefix + ".wav",
+          "portableFilename truncates >180-byte CJK sample cleanly while preserving .wav");
+    ZipReader archive(zip);
+    const auto extracted = temp.path() / "out";
+    const bool unpacked = archive.ready && archive.extract(extracted);
+    check(unpacked, "extract archive with long CJK names");
+    if (!unpacked) return;
+    fs::path foundAdi, foundWav;
+    bool sawBin = false;
+    for (const auto& entry : fs::recursive_directory_iterator(extracted)) {
+        if (!entry.is_regular_file())
+            continue;
+        const auto name = media::pathUtf8(entry.path().filename());
+        if (name.ends_with(".adi"))
+            foundAdi = entry.path();
+        if (name.ends_with(".wav"))
+            foundWav = entry.path();
+        if (name.ends_with(".bin"))
+            sawBin = true;
+    }
+    check(!foundAdi.empty() && !foundWav.empty() && !sawBin &&
+              media::pathUtf8(foundAdi.filename()) == prefix + ".adi" &&
+              media::pathUtf8(foundWav.filename()) == prefix + ".wav" && read(foundWav) == payload,
+          "archive keeps the longest whole CJK prefix, both extensions and the original sample bytes");
+    if (!foundAdi.empty()) {
+        auto reopened = Store::open(foundAdi, error, true);
+        check(reopened != nullptr && checkProject(*reopened, true).clean(),
+              "extracted long-CJK .adi song opens and passes project integrity check");
+    }
+}
 }
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -1030,6 +1101,7 @@ int main() {
         inodeReuseDuringCollectRollback();
 #endif
         swapAfterRenameIsRefused();
+        longNonAsciiCollectExport();
 #if !defined(_WIN32)
         collectUnderLowFdLimit();
         digestRemovalAndFifo();

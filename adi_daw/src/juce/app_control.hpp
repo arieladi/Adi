@@ -5,6 +5,7 @@
 #include "adi/control/methods.hpp"
 #include "adi/control/session_discovery.hpp"
 
+#include <chrono>
 #include <memory>
 #include <optional>
 #include <span>
@@ -29,6 +30,7 @@ struct AppControlOptions {
     Tier tier = Tier::Propose;
     agent::Limits limits;
     std::size_t maxOpsPerMinute = 6000;
+    std::chrono::milliseconds agentToolTimeout{10000};
 };
 
 struct AgentStopReport {
@@ -43,13 +45,15 @@ struct AgentStopReport {
 /// The seams for token display, consent and proposal review are owner-only.
 class AppControl {
 public:
-    AppControl(Executor, AppControlOptions);
+    AppControl(Executor, AppControlOptions, ServiceOptions = {});
     ~AppControl();
     AppControl(const AppControl&) = delete;
     AppControl& operator=(const AppControl&) = delete;
 
     [[nodiscard]] bool start(std::string& error);
     void stop();
+    /// Apply the enabled setting and return any startup notice for the owner.
+    [[nodiscard]] std::string syncListener(bool enabled);
     void configure(AppControlOptions);
     [[nodiscard]] std::optional<SessionDiscovery> session() const;
     void attach(ui::ProjectDocument*);

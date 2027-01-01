@@ -356,6 +356,33 @@ void testLevel2(const rows::Model& m) {
     else
         check(false, "clip 12's note 1 is listed");
 
+    // Fill level 1 exactly with one of two clips. A long remark makes the
+    // final trim necessary, after the first pass has admitted both clips.
+    auto wide = m;
+    for (auto& remark : wide.remarks)
+        if (remark.id == 8) remark.text = std::string(512, '"');
+    const auto wireSize = [](const Json& value) {
+        const auto raw = dumpJson(value);
+        return raw.size() + dumpJson(Json(raw)).size();
+    };
+    auto limited = tracksScope({2});
+    auto prefix = projectLevel(wide, 1, limited, std::nullopt, "song");
+    prefix.at("clips").erase(1);
+    prefix["clipsTruncated"] = true;
+    limited.maxBytes = wireSize(prefix);
+    check(projectLevel(wide, 1, limited, std::nullopt, "song") == prefix,
+          "one clip and the escaped remark fill the level 1 budget");
+    for (const bool hasNotes : {true, false}) {
+        if (!hasNotes) wide.notes.clear();
+        const auto bounded = projectLevel(wide, 2, limited, std::nullopt, "song");
+        check(wireSize(bounded) <= limited.maxBytes && bounded.at("clips").empty() &&
+                  bounded.value("clipsTruncated", false) && bounded.at("notes").empty() &&
+                  bounded.value("notesTruncated", false) == hasNotes &&
+                  bounded.at("remarks") == prefix.at("remarks"),
+              hasNotes ? "make room for the notes truncation flag after level 1 fills the budget"
+                       : "make room for the empty notes array after level 1 fills the budget");
+    }
+
     auto bars = tracksScope({2});
     bars.fromBar = 3;
     bars.toBar = 5;

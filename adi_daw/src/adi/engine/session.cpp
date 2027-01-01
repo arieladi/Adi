@@ -32,6 +32,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <map>
 #include <numbers>
 #include <limits>
@@ -234,9 +235,10 @@ struct Session::InputMonitors {
     public:
         Source(const InputMonitors& owner, const Transport& transport,
                const std::span<const std::int64_t>& recordingTracks, std::int64_t track,
-               std::optional<std::array<std::int32_t, 2>> sourceChannels, std::vector<ClipPlayback::SampleRange> ranges)
+               std::optional<std::array<std::int32_t, 2>> sourceChannels, std::vector<ClipPlayback::SampleRange> ranges,
+               const LaunchAudioRuntime* launchAudio = nullptr)
             : owner_(owner), transport_(transport), recordingTracks_(recordingTracks), track_(track),
-              channels_(sourceChannels), ranges_(std::move(ranges)) {
+              channels_(sourceChannels), ranges_(std::move(ranges)), launchAudio_(launchAudio) {
             std::sort(ranges_.begin(), ranges_.end());
             std::size_t count = 0;
             for (const auto& range : ranges_) {
@@ -261,6 +263,7 @@ struct Session::InputMonitors {
         std::int64_t track_;
         std::optional<std::array<std::int32_t, 2>> channels_;
         std::vector<ClipPlayback::SampleRange> ranges_;
+        const LaunchAudioRuntime* launchAudio_ = nullptr;
 
         template <class Sample>
         void copy(const NodeIo& io, const Sample* const* tapped, Sample* const* out) noexcept {
@@ -281,7 +284,7 @@ struct Session::InputMonitors {
                     std::fill_n(output, io.frames, Sample{});
                 }
             }
-            if (ranges_.empty() || !transport_.playing())
+            if ((ranges_.empty() && !launchAudio_) || !transport_.playing())
                 return;
             if (!recordingTracks_.empty()) {
                 const auto* first = recordingTracks_.data();
@@ -289,12 +292,20 @@ struct Session::InputMonitors {
                     return;
             }
             const auto* begin = ranges_.data();
-            const auto* end = begin + ranges_.size();
+            const auto* end = ranges_.empty() ? begin : begin + ranges_.size();
+            LaunchAudioRuntime::MonitorSpan span;
             for (std::int32_t i = io.blockOffset; i < io.blockOffset + io.frames; ++i) {
-                const auto sample = transport_.sampleAt(i);
-                const auto* after = std::upper_bound(begin, end, sample,
-                    [](std::int64_t at, const ClipPlayback::SampleRange& range) { return at < range.first; });
-                if (after != begin && sample < (after-1)->second)
+                if (launchAudio_ && i >= span.endOffset)
+                    span = launchAudio_->monitorSpan(track_, i);
+                if (span.state == LaunchAudioRuntime::AudioState::Silence) continue;
+                bool muted = span.state == LaunchAudioRuntime::AudioState::Clip;
+                if (!muted && begin != end) {
+                    const auto sample = transport_.sampleAt(i);
+                    const auto* after = std::upper_bound(begin, end, sample,
+                        [](std::int64_t at, const ClipPlayback::SampleRange& range) { return at < range.first; });
+                    muted = after != begin && sample < (after-1)->second;
+                }
+                if (muted)
                     for (std::int32_t c = 0; c < io.channels; ++c)
                         if (out[c]) out[c][i] = Sample{};
             }
@@ -1486,7 +1497,6 @@ void Session::attach(std::shared_ptr<const TimingView> timing) {
     rs.devicesFor = [this, timing](std::int64_t trackId) { return graphTrackChain(trackId, *timing, *deviceLayout_); };
     rs.rackFor = [this](const Node& stage) { return rackPlacement(stage, *deviceLayout_); };
     rs.keyTapFor = [this](std::int64_t track,Tap tap)->std::optional<Node*> {
-        if(tap==Tap::PreFx && frozenSources_.contains(track))return std::nullopt;
         return tapFor(track,tap);
     };
     rs.keyDeviceFor = [this](std::int64_t device)->Node* {
@@ -1544,7 +1554,6 @@ bool Session::validateRouting(const rows::Model& candidate,std::string& error, b
     options.devicesFor=[this,&layout](std::int64_t track){return trackChain(track,layout);};
     options.rackFor=[this,&layout](const Node& node){return rackPlacement(node,layout);};
     options.keyTapFor=[this,&layout](std::int64_t track,Tap tap)->std::optional<Node*> {
-        if(tap==Tap::PreFx && frozenSources_.contains(track))return std::nullopt;
         return tapFor(track,tap,layout);
     };
     options.keyDeviceFor=[this](std::int64_t device)->Node* {
@@ -1898,6 +1907,7 @@ void Session::prepareInputMonitors(TimingView& timing, const rows::Model& model,
         if (armedAuto || armedOff)
             clips.muteWhileRecording(track.id, recordingAudioTracks_);
         if (!inputOnly && !armedAuto) continue;
+        if (inputOnly) clips.useMonitoredInput(track.id);
         const auto binding = monitorInputs_.find(track.id);
         if (!track.audioInput && binding == monitorInputs_.end()) continue;
         const auto channels = track.audioInput ? std::nullopt
@@ -1905,8 +1915,8 @@ void Session::prepareInputMonitors(TimingView& timing, const rows::Model& model,
         if (!timing.inputMonitors) timing.inputMonitors = std::make_shared<InputMonitors>();
         auto ranges = armedAuto ? clips.arrangementRanges(track.id) : std::vector<ClipPlayback::SampleRange>{};
         timing.inputMonitors->tracks.emplace(track.id, std::make_unique<InputMonitors::Source>(
-            *timing.inputMonitors, transport_, recordingAudioTracks_, track.id, channels, std::move(ranges)));
-        if (inputOnly) clips.useMonitoredInput(track.id);
+            *timing.inputMonitors, transport_, recordingAudioTracks_, track.id, channels, std::move(ranges),
+            armedAuto ? timing.launchAudio.get() : nullptr));
     }
 }
 
@@ -2014,7 +2024,7 @@ std::optional<OfflineOutput> Session::offlineTapOutput(std::int64_t trackId, Tap
     auto &graph = realized->graph();
     Node *node = tapFor(trackId, point);
     const NodeId id = node ? graph.find(*node) : realized->inputFor(trackId);
-    const auto latency = graph.outputLatencyOf(id);
+    const auto latency = graph.offlineOutputLatencyOf(id);
     if (!latency)
         return std::nullopt;
     return OfflineOutput{id, *latency};
@@ -2255,6 +2265,21 @@ void Session::prepareMidiInput(TimingView& timing, const rows::Model& model, Mid
         const auto chain = chainFor(track);
         return !chain.empty() && chain.front()->eventFlow() == EventFlow::Through ? chain.front() : output;
     };
+    // A retained route still has the raw keys and note IDs. Send the final
+    // releases through the same note processors even after monitoring ends.
+    const auto inputFor = [&](std::int64_t deviceId, Node* fallback, const Target* target) -> Node* {
+        if (target) return target->effect ? target->effect : fallback;
+        const auto track = layout.trackOf(deviceId).value_or(0);
+        if (track <= 0) return fallback;
+        for (const auto* row : trackDevices(track, layout)) {
+            auto* stage = deviceStage(*row, layout);
+            if (!stage) continue;
+            if (stage->eventFlow() == EventFlow::Consume) break;
+            const auto* deviceNode = dynamic_cast<const device::DeviceNode*>(stage);
+            if (deviceNode && deviceNode->instance().producesNotes()) return stage;
+        }
+        return fallback;
+    };
     decltype(midiHistories_) histories;
     const bool validPlayRate = std::isfinite(timing.sampleRate) && timing.sampleRate >= 1 &&
                                timing.sampleRate <= std::numeric_limits<std::uint32_t>::max();
@@ -2340,7 +2365,7 @@ void Session::prepareMidiInput(TimingView& timing, const rows::Model& model, Mid
         if (voices == midiInputVoices_.end())
             voices = midiInputVoices_.emplace(entry.hostIndex, std::make_shared<LiveMidiInput::Voices>()).first;
         LiveMidiInput::Route route;
-        route.node = target != monitored.end() && target->second.effect ? target->second.effect : &node;
+        route.node = inputFor(entry.deviceId, &node, target == monitored.end() ? nullptr : &target->second);
         route.voices = voices->second;
         route.processes = node.eventFlow() == EventFlow::Consume;
         if (target != monitored.end()) setTarget(route, target->second);
@@ -2351,7 +2376,7 @@ void Session::prepareMidiInput(TimingView& timing, const rows::Model& model, Mid
         if (target == monitored.end() && !rack->liveVoices) continue;
         if (!rack->liveVoices) rack->liveVoices = std::make_shared<LiveMidiInput::Voices>();
         LiveMidiInput::Route route;
-        route.node = target != monitored.end() && target->second.effect ? target->second.effect : &rack->notes;
+        route.node = inputFor(id, &rack->notes, target == monitored.end() ? nullptr : &target->second);
         route.voices = rack->liveVoices;
         route.processes = true;
         if (target != monitored.end()) setTarget(route, target->second);
@@ -2546,8 +2571,7 @@ std::shared_ptr<ClipPlayback> Session::pollExternalSources(const std::shared_ptr
         // The same tracks prepareInputMonitors will serve on this candidate.
         if (timing->spec.performanceState && !timing->spec.exporting) {
             for (const auto& track : model_.tracks) {
-                if (inputMonitorEligible(track) && track.monitorMode == 1 &&
-                    (track.audioInput || monitorInputs_.contains(track.id)))
+                if (inputMonitorEligible(track) && track.monitorMode == 1)
                     monitored.push_back(track.id);
             }
         }
@@ -2630,8 +2654,8 @@ bool Session::rebuild() {
                 spec_.channels, spec_.maxFrames, spec_.progressiveDecoder, spec_.synchronousClipReads,
                 ClipPlayback::WarpPlayback::Streaming, true); // Auto Fades in playback and every render
         }
-        prepareInputMonitors(*timing, model_, *nextClips);
         prepareLaunchAudio(*timing, model_, *nextClips);
+        prepareInputMonitors(*timing, model_, *nextClips);
     } catch (const std::exception& e) { error_ = e.what(); return false; }
     // ADR-0164: the automation this graph plays, bound to strips, less every
     // lane the user overrode. An override of a lane that is gone goes with it.
@@ -2752,8 +2776,13 @@ bool Session::rebuild() {
         error_ = sourceFailure ? sourceFailure : devices_.lastRebuildError();
         return false;
     }
-    if (!ok) error_ = devices_.lastRebuildError();
-    else {
+    if (!ok) {
+        error_ = devices_.lastRebuildError();
+        try {
+            attachTaps();
+            refreshProblems();
+        } catch (const std::exception&) { return false; }
+    } else {
         live_ = true; // durable audio publication; later auxiliary work cannot undo it
         if (driverFormatMatchesSpec_)
             formatPlayable_ = true;
@@ -2769,19 +2798,32 @@ bool Session::rebuild() {
             }
         }
         gestureAudio_->publishedGeneration(gestureGeneration);
-        presentationPending_=!cueMonitor_.publish(cueSettings_,spec_.sampleRate,spec_.maxFrames,spec_.channels,spec_.performanceState,graph_.currentGraph());
-    }
-    try {
-    attachTaps();   // ADR-0175: the new graph's latencies
-
-    refreshProblems();
-    } catch(const std::exception&) {
-        // The graph may already be audible. Preserve that fact and let the
-        // presentation owner retry; never report an untouched failed preview.
-        if(!ok)return false;
-        presentationPending_=true;
+        syncGraphPresentation();
     }
     return ok;
+}
+
+void Session::syncGraphPresentation() {
+    // The graph may already be audible. Retry on the owner tick if the
+    // presentation fails or the audio callback adopts a plan mid-refresh.
+    const Graph* current = graph_.currentGraph();
+    const auto sequence = current ? current->appliedLatencySequence() : 0;
+    presentationPending_ = true;
+    try {
+        if ((sequence & 1u) != 0) {
+            refreshProblems();
+            return;
+        }
+        const bool published = cueMonitor_.publish(cueSettings_, spec_.sampleRate, spec_.maxFrames,
+                                                   spec_.channels, spec_.performanceState, current);
+        attachTaps();
+        refreshProblems();
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (!published || (current && current->appliedLatencySequence() != sequence)) return;
+        presentedGeneration_ = graph_.currentGeneration();
+        presentedLatencySequence_ = sequence;
+        presentationPending_ = false;
+    } catch (const std::exception&) { /* retry on tick */ }
 }
 
 void Session::refreshProblems() {
@@ -2838,6 +2880,8 @@ std::vector<std::string> Session::collectProblems(bool includeUnavailable) {
     append(deviceSourceProblems_);
     if (includeUnavailable) append(placeholderAutomationProblems_);
     append(graph_.problems());
+    if (!devices_.lastRebuildError().empty())
+        problems.push_back("graph rebuild failed: " + devices_.lastRebuildError());
     return problems;
 }
 
@@ -3204,14 +3248,7 @@ std::optional<bool> Session::refreshDeviceKeys(const Store& store, const std::sh
             model_.routing.swap(next.routing);
             playbackModel_.routing.swap(playbackRoutes);
             ++stats_.rebuilds;
-            try {
-                presentationPending_ = !cueMonitor_.publish(cueSettings_, spec_.sampleRate, spec_.maxFrames,
-                                                            spec_.channels, spec_.performanceState, graph_.currentGraph());
-                attachTaps();
-                refreshProblems();
-            } catch (const std::exception&) {
-                presentationPending_ = true;
-            }
+            syncGraphPresentation();
         }
     } catch (const std::exception& failure) {
         rollback();
@@ -3323,7 +3360,11 @@ bool Session::prepareLoad(const Store& store, DeviceLoader loader, SessionSpec s
             return false;
         }
         launchAudioDriver_ = std::make_unique<LaunchAudioDriver>(spec.launchAudio->view().tracks.size());
-    } else if (spec.performanceState && !spec.exporting && store.db().tableExists("clip_slots")) {
+    } else if (spec.performanceState && !spec.exporting &&
+               (store.db().tableExists("clip_slots") ||
+                (store.readOnly() && store.schemaMajor() == kSchemaMajor && store.schemaMinor() <= kSchemaMinor))) {
+        // Save As can upgrade a read-only song in place. Reserve the driver
+        // before playback starts even if only the upgraded copy has slots.
         launchAudioDriver_ = std::make_unique<LaunchAudioDriver>(kMaximumStoredLaunchTracks);
         storedLaunchIncarnation_ = nextLaunchIncarnation.fetch_add(1, std::memory_order_relaxed);
     }
@@ -3617,12 +3658,7 @@ std::optional<bool> Session::refreshLocalEdit(const Store& store, const ProjectV
         ++stats_.rebuilds;
         error_.clear();
     } catch (const std::exception&) { return {}; }
-    try {
-        presentationPending_ = !cueMonitor_.publish(cueSettings_, spec_.sampleRate, spec_.maxFrames, spec_.channels,
-                                                    spec_.performanceState, graph_.currentGraph());
-        attachTaps();
-        refreshProblems();
-    } catch (const std::exception&) { presentationPending_ = true; }
+    syncGraphPresentation();
     return true;
 }
 
@@ -3642,6 +3678,9 @@ bool Session::refresh(const Store& store) {
     // switch kept its stamp and has landed in the old file first (PD06-SAVEAS-GUARD).
     if (replaced) recordingProject_ = recordingIdentity(store);
     if (replaced && !store.readOnly()) observeEngineEdits();
+    // A pending scene can defer the rebuild. The connection has already
+    // changed, so the next refresh will no longer see a replacement.
+    if (replaced) observeLaunchAudits(store.readOnly());
     // The Session is already registered on this connection. A committed
     // scene audit may rebuild its clock during read-only observer delivery.
     const bool sceneAuditRefresh = !replaced && externalPublishGuard_ && adi::detail::appliedDispatchActive(store);
@@ -3709,8 +3748,6 @@ bool Session::refresh(const Store& store) {
     const bool rebuilt = rebuild();
     if (rebuilt) {
         appliedSequence_ = appliedSource_.sequence();
-        if (replaced)
-            observeLaunchAudits(store.readOnly());
         rackControlBasis_ = std::move(rackBasis);
     }
     return rebuilt;
@@ -4423,16 +4460,26 @@ void Session::attachTaps() {
             identity = entry->runtimeIdentity;
             output = source.point == ScopePoint::DeviceOutput;
         } else if (source.point == ScopePoint::ChainInput) {
-            const auto chain = chainFor(source.track);
-            std::size_t first = 0;
-            for (std::size_t i = 0; i < chain.size(); ++i)
-                if (chain[i]->eventFlow() == EventFlow::Consume) first = i + 1;
-            if (first < chain.size()) node = chain[first];
-            const auto gain = inputGains_.find(source.track);
-            if (gain != inputGains_.end()) node = gain->second.get();
             if (frozenSources_.contains(source.track)) {
                 const auto cached = trackChain(source.track);
                 if (!cached.empty()) node = cached.front();
+            } else if (const auto gain = inputGains_.find(source.track); gain != inputGains_.end()) {
+                node = gain->second.get();
+            } else if (deviceLayout_) {
+                // The first audio effect follows the last instrument. A rack's
+                // stage is its sum, so tap its router before the branches.
+                Node* first = nullptr;
+                for (const auto* row : trackDevices(source.track, *deviceLayout_)) {
+                    auto* stage = deviceStage(*row, *deviceLayout_);
+                    if (!stage) continue;
+                    if (stage->eventFlow() == EventFlow::Consume) first = nullptr;
+                    else if (!first) first = stage;
+                }
+                if (first) {
+                    node = first;
+                    if (const auto rack = rackIds_.find(first); rack != rackIds_.end())
+                        node = &racks_.at(rack->second)->router;
+                }
             }
         }
         const auto nodeId = graph->find(*node);
@@ -4720,10 +4767,7 @@ bool Session::overrideDeviceAutomation(std::int64_t deviceId, const std::string&
 
 bool Session::tick(std::int64_t nowMs) {
     retryReaderSwap();
-    if(presentationPending_ && cueMonitor_.publish(cueSettings_,spec_.sampleRate,spec_.maxFrames,spec_.channels,spec_.performanceState,graph_.currentGraph())) {
-        presentationPending_=false;error_.clear();
-    }
-    collectScopeTaps();
+    if (!presentationPending_) collectScopeTaps();
     if (launchAudioDriver_) launchAudioDriver_->collectSourceEdit();
     (void)applyLaunchedClipAutomationOverrides(true);
     if(gestureAudio_)gestureAudio_->collect();
@@ -4736,7 +4780,22 @@ bool Session::tick(std::int64_t nowMs) {
     pumpGestureCoordinator(*this,nowMs);
     if (auto* playback = clips(); playback && playback->pollDecodeProblems())
         refreshProblems();
-    return devices_.tick(nowMs);
+    const auto failures = devices_.stats().rebuildsFailed;
+    const bool retapped = devices_.tick(nowMs);
+    // A retap request can precede adoption by several callbacks. Compare
+    // against the active plan even on ticks that saw no device report.
+    const Graph* current = graph_.currentGraph();
+    const auto sequence = current ? current->appliedLatencySequence() : 0;
+    const bool retry = presentationPending_;
+    if (retry || graph_.currentGeneration() != presentedGeneration_ ||
+        ((sequence & 1u) == 0 && sequence != presentedLatencySequence_)) {
+        syncGraphPresentation();
+        if (retry && !presentationPending_) error_.clear();
+    } else if (devices_.stats().rebuildsFailed != failures) {
+        try { refreshProblems(); }
+        catch (const std::exception&) { presentationPending_ = true; }
+    }
+    return retapped;
 }
 
 // ---------------------------------------------------------------------------
@@ -5088,8 +5147,11 @@ void Session::TimingView::collectRetiredSources() const noexcept {
 bool Session::TimingView::readyToAdopt(const GraphTransportState* before) const noexcept {
     const auto* previous = dynamic_cast<const TimingView*>(before);
     if (!previous || previous->session != session) return true;
-    if (readerSwap && readerSwap->awaitingPrime()) return false;
     const auto playing = session->transport_.playing();
+    // A queued read for the previous transport position cannot establish
+    // readiness after a jump. Ordinary edits still wait on the active reader.
+    const bool relocated = playing && primedPlaying && session->transport_.revision() != primedRevision;
+    if (!relocated && readerSwap && readerSwap->awaitingPrime()) return false;
     const auto position = session->transport_.position();
     const auto protectExternal = playing && protectExternalSessionAudio;
     // Compare with the graph that actually played. The owner's prior publication
@@ -5104,8 +5166,9 @@ bool Session::TimingView::readyToAdopt(const GraphTransportState* before) const 
             position,protectExternal,protectPinned);
     if (dropped && (playing || preparedPinnedRestart || samePausedTempo(*previous))) return false;
     // The playhead may have moved since the owner's last prime. Ask the
-    // worker for the actual next block before relinquishing the old graph.
-    if (playing && checkReplacement && compatibleFormat && previous->spec.precision == spec.precision) {
+    // worker for the actual next block before relinquishing the old graph,
+    // unless an explicit Locate/Play jump invalidated the pre-jump prime.
+    if (playing && checkReplacement && !relocated && compatibleFormat && previous->spec.precision == spec.precision) {
         auto requested = session->transport_;
         (void)projectLoop(requested);
         if (!sourceReadiness(requested, spec.maxFrames, true)) return false;
@@ -5199,6 +5262,8 @@ void Session::primeWhilePlaying(const std::shared_ptr<ClipPlayback>& clips, Timi
         !timing.spec.synchronousClipReads;
     DriverClock clock;
     if (readDriverClock(clock)) {
+        timing.primedPlaying = clock.playing;
+        timing.primedRevision = clock.revision;
         const bool primed = primePlayingPages(*clips, timing, clock, 100ms, false);
         if (!clock.playing || !timing.checkReplacement ||
             (primed && primePlayingPages(*clips, timing, clock, 0ms, true))) return;
@@ -5662,17 +5727,19 @@ bool Session::postLaunchGesture(std::span<const LaunchRequest> requests) noexcep
     for (const auto& request : requests)
         if (request.kind == LaunchRequestKind::ScenePress && request.scene && timing->launchAudio->sceneClock(*request.scene))
             return false;
-    const auto stops = [](const LaunchRequest& request) {
-        return request.kind == LaunchRequestKind::StopTrack || request.kind == LaunchRequestKind::StopAll;
+    const auto cancelsPrepared = [](const LaunchRequest& request) {
+        return request.kind == LaunchRequestKind::StopTrack || request.kind == LaunchRequestKind::StopAll ||
+            request.kind == LaunchRequestKind::BackToArrangement;
     };
-    if (timing->preparedScene && timing->preparedScene->token > launchAudioDriver_->performedSceneToken() &&
-        std::ranges::any_of(requests, stops)) {
+    const auto preparedToken = timing->preparedScene ? timing->preparedScene->token : preparedSceneToken_;
+    if (preparedToken > launchAudioDriver_->performedSceneToken() &&
+        std::ranges::any_of(requests, cancelsPrepared)) {
         std::array<LaunchRequest, LaunchGestureQueue::capacity> stamped;
         if (requests.size() > stamped.size()) return false;
         const auto gesture = std::span(stamped).first(requests.size());
         std::ranges::copy(requests, gesture.begin());
         for (auto& request : gesture)
-            if (stops(request)) request.preparedSceneToken = timing->preparedScene->token;
+            if (cancelsPrepared(request)) request.preparedSceneToken = preparedToken;
         return launchAudioDriver_->post(gesture);
     }
     return launchAudioDriver_->post(requests);
@@ -5683,10 +5750,13 @@ bool Session::submitLaunchGesture(std::span<const LaunchRequest> requests) {
     const auto* timing = dynamic_cast<const TimingView*>(graph_.currentTransportState());
     if (!launchAudioDriver_ || !timing || !timing->launchAudio) return false;
     const auto* store = adi::detail::appliedSourceStore(appliedSource_);
-    if (requests.size() == 1 && requests.front().kind == LaunchRequestKind::StopAll && sceneClockPending()) {
+    const bool cancelAllPrepared = requests.size() == 1 &&
+        (requests.front().kind == LaunchRequestKind::StopAll ||
+         (requests.front().kind == LaunchRequestKind::BackToArrangement && !requests.front().track));
+    if (cancelAllPrepared && sceneClockPending()) {
         if (requests.front().incarnation != timing->launchAudio->incarnation() ||
             !postLaunchGesture(requests)) return false;
-        // Keep the stop queued even when the clock has reached its publish deadline.
+        // Keep the stop or hand-back queued even when the clock has reached its publish deadline.
         if (store) (void)cancelPreparedScene(*store, preparedScene_->scene);
         return true;
     }
@@ -5769,8 +5839,8 @@ bool Session::readLaunchStatus(std::span<LaunchTrackStatus> tracks, LaunchStatus
 }
 
 bool Session::enqueueMidiInput(std::int64_t sample, const Event& event, std::int64_t inputSample,
-                               std::uint64_t port) noexcept {
-    return midiInput_->push(sample, event, inputSample < 0 ? sample : inputSample, port);
+                               std::uint64_t port, std::int64_t lateFrames) noexcept {
+    return midiInput_->push(sample, event, inputSample < 0 ? sample : inputSample, port, lateFrames);
 }
 void Session::resetMidiInput() noexcept {
     midiInput_->reset();

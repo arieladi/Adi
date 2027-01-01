@@ -52,6 +52,11 @@ std::string scopeKey(const ConsentRequest& request) {
         request.capability == ConsentCapability::PluginHosting ? request.fileBinding : std::string{}}));
 }
 
+std::string onceScopeKey(const std::string& base, const ConsentRequest& request) {
+    if (base.empty() || request.destination.connectionInstance == 0) return base;
+    return fingerprint(Json::array({"ADI DAW", "once", base, request.destination.connectionInstance}));
+}
+
 std::string onceKey(const ConsentRequest& request) {
     if (request.disclosureFingerprint.size() > 128) return {};
     auto sorted = request.data;
@@ -60,7 +65,10 @@ std::string onceKey(const ConsentRequest& request) {
     });
     Json data = Json::array();
     for (const auto& item : sorted) data.push_back({static_cast<int>(item.kind), item.bytes});
-    return fingerprint(Json::array({request.disclosureFingerprint, std::move(data)}));
+    auto key = Json::array({request.disclosureFingerprint, std::move(data)});
+    if (request.destination.connectionInstance != 0)
+        key.push_back(request.destination.connectionInstance);
+    return fingerprint(key);
 }
 
 bool isKey(const Json& value) {
@@ -144,27 +152,32 @@ ConsentDecision ConsentLedger::authorize(const ConsentRequest& request, std::int
     if (audio::onAudioThread || !validItems(request.data)) return ConsentDecision::Unavailable;
     if (local(request)) return ConsentDecision::Allowed;
     const auto scope = scopeKey(request);
+    const auto onceScope = onceScopeKey(scope, request);
     const auto once = onceKey(request);
-    if (scope.empty() || once.empty() || now < 0) return ConsentDecision::Unavailable;
+    if (scope.empty() || onceScope.empty() || once.empty() || now < 0) return ConsentDecision::Unavailable;
     auto decision = ConsentDecision::Unavailable;
     const auto checked = detail::withConsentFileLock(file_, [&] {
         auto rows = load(file_);
         if (!rows) return;
         bool consume = false;
         for (const auto& item : request.data) {
-            const auto row = std::find_if(rows->begin(), rows->end(), [&](const Json& entry) {
-                return matches(entry, scope, item.kind) && !expired(entry, now) &&
-                       (entry.at("once").is_null() || entry.at("once") == once);
+            const auto standing = std::find_if(rows->begin(), rows->end(), [&](const Json& entry) {
+                return matches(entry, scope, item.kind) && !expired(entry, now) && entry.at("once").is_null();
             });
-            if (row == rows->end()) {
+            if (standing != rows->end()) continue;
+            const auto single = std::find_if(rows->begin(), rows->end(), [&](const Json& entry) {
+                return matches(entry, onceScope, item.kind) && !expired(entry, now) &&
+                       entry.at("once") == once;
+            });
+            if (single == rows->end()) {
                 decision = ConsentDecision::ConsentRequired;
                 return;
             }
-            consume |= !row->at("once").is_null();
+            consume = true;
         }
         if (consume) {
             for (auto row = rows->begin(); row != rows->end();) {
-                const bool used = row->at("scope") == scope && row->at("once") == once;
+                const bool used = row->at("scope") == onceScope && row->at("once") == once;
                 row = used ? rows->erase(row) : std::next(row);
             }
             if (!save(file_, std::move(*rows))) return;
@@ -178,8 +191,11 @@ bool ConsentLedger::grant(const ConsentRequest& request, ConsentTerm term, std::
     if (audio::onAudioThread || !validItems(request.data)) return false;
     if (local(request)) return true;
     const auto scope = scopeKey(request);
+    const auto onceScope = onceScopeKey(scope, request);
     const auto once = term == ConsentTerm::ThisTime ? onceKey(request) : std::string{};
-    if (scope.empty() || now < 0 || now > std::numeric_limits<std::int64_t>::max() - 86400) return false;
+    if (scope.empty() || onceScope.empty() || now < 0 ||
+        now > std::numeric_limits<std::int64_t>::max() - 86400)
+        return false;
     if (term == ConsentTerm::ThisTime && once.empty()) return false;
     Json expires = nullptr;
     switch (term) {
@@ -189,6 +205,7 @@ bool ConsentLedger::grant(const ConsentRequest& request, ConsentTerm term, std::
         case ConsentTerm::OneDay: expires = now + 86400; break;
         default: return false;
     }
+    const auto& targetScope = term == ConsentTerm::ThisTime ? onceScope : scope;
     bool saved = false;
     const auto checked = detail::withConsentFileLock(file_, [&] {
         auto rows = load(file_);
@@ -197,16 +214,17 @@ bool ConsentLedger::grant(const ConsentRequest& request, ConsentTerm term, std::
             const bool preserveStanding = term == ConsentTerm::ThisTime && row->at("once").is_null();
             const bool replace = expired(*row, now) ||
                 (!preserveStanding && std::any_of(request.data.begin(), request.data.end(), [&](const ConsentItem& item) {
-                    return matches(*row, scope, item.kind);
+                    return matches(*row, targetScope, item.kind) ||
+                           (term != ConsentTerm::ThisTime && matches(*row, onceScope, item.kind));
                 }));
             row = replace ? rows->erase(row) : std::next(row);
         }
         for (const auto& item : request.data) {
             if (term == ConsentTerm::ThisTime &&
                 std::any_of(rows->begin(), rows->end(), [&](const Json& row) {
-                    return matches(row, scope, item.kind);
+                    return matches(row, scope, item.kind) && row.at("once").is_null();
                 })) continue;
-            rows->push_back({{"scope", scope}, {"kind", static_cast<int>(item.kind)}, {"expires", expires},
+            rows->push_back({{"scope", targetScope}, {"kind", static_cast<int>(item.kind)}, {"expires", expires},
                              {"once", once.empty() ? Json(nullptr) : Json(once)}});
         }
         saved = save(file_, std::move(*rows));
@@ -217,14 +235,16 @@ bool ConsentLedger::grant(const ConsentRequest& request, ConsentTerm term, std::
 bool ConsentLedger::revoke(const ConsentRequest& request) {
     if (audio::onAudioThread) return false;
     const auto scope = scopeKey(request);
-    if (scope.empty()) return false;
+    const auto onceScope = onceScopeKey(scope, request);
+    if (scope.empty() || onceScope.empty()) return false;
     bool saved = false;
     const auto checked = detail::withConsentFileLock(file_, [&] {
         auto rows = load(file_);
         if (!rows) return;
         const auto before = rows->size();
         for (auto row = rows->begin(); row != rows->end();) {
-            row = row->at("scope") == scope ? rows->erase(row) : std::next(row);
+            const bool match = row->at("scope") == scope || row->at("scope") == onceScope;
+            row = match ? rows->erase(row) : std::next(row);
         }
         saved = rows->size() == before || save(file_, std::move(*rows));
     });

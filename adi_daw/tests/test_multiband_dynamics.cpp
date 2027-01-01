@@ -945,6 +945,58 @@ void sidechainFader() {
         check(same, c.what);
     }
 }
+
+void extremeRates() {
+    // At 768 kHz with 50 Hz Low-Mid crossover, float32 cos(w) rounds to 1.0f and silences the Low band.
+    {
+        MD m;
+        neutral(m);
+        m.set(MD::LowMidCrossover, 50);
+        m.set(MD::SoloLow, 1);
+        m.prepare(768000);
+        const auto out = render(m, mono(dc(65536, -6))).l;
+        check(std::isfinite(out.back()) && std::abs(db(out.back()) + 6.0) < 0.1,
+              "768 kHz 50 Hz Low band passes DC near unity instead of collapsing to silence");
+    }
+    // At 384 kHz with 50 Hz Low-Mid crossover, float32 denominator cancellation boosted DC by +12.04 dB.
+    {
+        MD m;
+        neutral(m);
+        m.set(MD::LowMidCrossover, 50);
+        m.set(MD::SoloLow, 1);
+        m.prepare(384000);
+        const auto out = render(m, mono(dc(65536, -6))).l;
+        check(std::isfinite(out.back()) && std::abs(db(out.back()) + 6.0) < 0.1,
+              "384 kHz 50 Hz Low band passes DC near unity instead of +12 dB error");
+    }
+    for (const double rate : {192000., 384000., 768000.}) {
+        MD m;
+        neutral(m);
+        m.set(MD::LowMidCrossover, 30);
+        m.set(MD::SoloLow, 1);
+        m.prepare(rate);
+        std::vector<float> impulse(static_cast<std::size_t>(rate / 5));
+        impulse[0] = .5f;
+        const auto out = render(m, mono(impulse)).l;
+        // magnitude() uses the normalized frequency at 48 kHz. Each LR4
+        // section passes half the input amplitude at the crossover.
+        const auto gain = magnitude(out, 0, 30. * 48000. / rate) / .5;
+        check(std::isfinite(gain) && std::abs(db(gain) - db(.5)) < .1,
+              "low band is 6 dB down at 30 Hz at 192, 384 and 768 kHz");
+    }
+    // A requested split at or above the oversampled Nyquist must stay bounded.
+    for (const double rate : {8000., 12000.}) {
+        MD m;
+        neutral(m);
+        m.set(MD::MidHighCrossover, 12000);
+        m.prepare(rate);
+        std::vector<float> imp(1024);
+        imp[0] = 0.5f;
+        const auto out = render(m, mono(imp)).l;
+        check(std::all_of(out.begin(), out.end(), [](float v) { return std::isfinite(v) && std::abs(v) < 4.f; }),
+              "8 and 12 kHz with 12 kHz Mid-High crossover stay finite and bounded");
+    }
+}
 } // namespace
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);  // a crash must not lose the lines before it
@@ -965,6 +1017,7 @@ int main() {
     gainComputerBits();
     silenceAndDenormals();
     sidechainFader();
+    extremeRates();
     std::printf("%s -- %d checks, %d failure(s)\n", failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;
 }
