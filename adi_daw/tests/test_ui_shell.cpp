@@ -41345,6 +41345,23 @@ void fadeEditorCrossfades(AppCommands &commands, const std::filesystem::path &di
                                            fadeHandles(node(later), true).peakTicks == q; }),
               "the earlier fades out as the later fades in over the overlap, equal power, one step of Undo");
     }
+    // The same x is in both clip bodies. The rising line belongs to Later, the falling one to Earlier.
+    {
+        auto &canvas = root.arrangement.canvas;
+        const auto &geometry = root.arrangement.geometry;
+        const int top = laneTop(root, 4);
+        const float bottom = static_cast<float>(top + geometry.heightFor(4) - 3);
+        const float height = bottom - static_cast<float>(top + 1 + ArrangementCanvas::kClipBarHeight);
+        const auto opensHalfSecond = [&](bool in) {
+            const float level = std::sqrt(in ? .75f : .25f);
+            const juce::Point<float> at{static_cast<float>(geometry.x(7 * q / 4)), bottom - height * level};
+            canvas.mouseDoubleClick(pressAt(canvas, at, left));
+            const auto *panel = root.arrangement.fadeEditorPanel();
+            return panel && panel->fadeIn() == in && !panel->onCrossfade() && panel->lengthBox.getText() == "500 ms";
+        };
+        check(opensHalfSecond(true), "double-clicking the rising crossfade opens the later clip's 500 ms fade in");
+        check(opensHalfSecond(false), "double-clicking the falling crossfade opens the earlier clip's 500 ms fade out");
+    }
     // Shorter, linked, and slid: the cut moves inside the overlap; Escape puts a slide back.
     const auto made = head();
     root.arrangement.showFadeEditor({earlier, later}, true);
