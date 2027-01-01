@@ -9650,6 +9650,7 @@ bool ArrangementCanvas::beginCurveGesture(const juce::MouseEvent &e) {
             }
             drag.index = *hit;
             curveDrag_ = std::move(drag);
+            view.followPaused = true;
             repaint();
             return true;
         }
@@ -9660,6 +9661,7 @@ bool ArrangementCanvas::beginCurveGesture(const juce::MouseEvent &e) {
             drag.kind = CurveDrag::Kind::Draw;
             drag.pressMods = e.mods;
             curveDrag_ = std::move(drag);
+            view.followPaused = true;
             return true;
         }
         if (!frame || std::abs(e.position.y - shown->y(clip_volume::decibels(drag.points, *frame))) > 4.f)
@@ -9681,6 +9683,7 @@ bool ArrangementCanvas::beginCurveGesture(const juce::MouseEvent &e) {
             const double bent = clip_volume::decibels(probe, *frame);
             drag.bendSign = (bent - plain) * step >= 0. ? 1. : -1.;
             curveDrag_ = std::move(drag);
+            view.followPaused = true;
             return true;
         }
         // Several audio clips selected with this one (sheet fades-3, 3): a drag from the line moves the line of
@@ -9739,6 +9742,7 @@ bool ArrangementCanvas::beginCurveGesture(const juce::MouseEvent &e) {
         drag.index = static_cast<std::size_t>(at - drag.points.begin());
         drag.added = drag.changed = at != drag.points.end() && drag.points.size() != drag.before.size();
         curveDrag_ = std::move(drag);
+        view.followPaused = true;
         repaint();
         return true;
     }
@@ -9758,7 +9762,9 @@ void ArrangementCanvas::dragCurve(const juce::MouseEvent &e) {
     const auto shown = curveView(*body->clip, body->left, body->right, body->top, body->bottom);
     if (!shown)
         return;
-    const float x = std::clamp(e.position.x, std::max(body->left, 0.f), std::max(body->left, body->right - 1.f));
+    const float minX = std::max(body->left, 0.f);
+    const float maxX = std::max(minX, body->right - 1.f);
+    const float x = std::clamp(e.position.x, minX, maxX);
     const double db = shown->db(std::clamp(e.position.y, body->top, body->bottom));
     // Several clips held from the line: the drag moves their lines, and the point the press added goes.
     if (d.kind == CurveDrag::Kind::Point && !d.lineMates.empty() && movedPastSlop(e)) {
@@ -9817,8 +9823,7 @@ void ArrangementCanvas::dragCurve(const juce::MouseEvent &e) {
                 return;
             d.drawing = true;
             // The stroke starts where the press was.
-            const float pressX = std::clamp(e.mouseDownPosition.x, std::max(body->left, 0.f),
-                                            std::max(body->left, body->right - 1.f));
+            const float pressX = std::clamp(e.mouseDownPosition.x, minX, maxX);
             if (const auto pressed = shown->frameAt(pressX)) {
                 d.drawn.emplace_back(*pressed, shown->db(std::clamp(e.mouseDownPosition.y, body->top, body->bottom)));
                 d.drawnX = pressX;
