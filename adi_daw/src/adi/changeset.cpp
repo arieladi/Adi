@@ -384,7 +384,9 @@ bool agentMayEmit(std::string_view opType) {
     if (!d || !d->apply) return false;
     // Project edits only: transport is performance and hardware is the user's
     // desk, and neither belongs in a changeset the user reviews as a diff.
-    if (d->scope != Scope::Edit || d->ephemeral) return false;
+    // A time edit captures Song Start for Undo, but a standalone transport
+    // request still belongs to the user.
+    if (d->scope != Scope::Edit || d->ephemeral || opType.starts_with("transport.")) return false;
     if (opType == "marker.setPrompt") return false;  // ADR-0261 d8
     // §6.4: the agent may change a REFERENCE, never a file. `media.unlink`
     // removes a row and leaves the disk alone, `media.relink` repoints one.

@@ -118,6 +118,8 @@ void testGuardrails() {
           "project edits are allowed");
     check(!agentMayEmit("transport.play") && !agentMayEmit("transport.seek"),
           "transport is performance, not an edit: refused");
+    check(!agentMayEmit("transport.editSongStart"),
+          "SC-1364: the captured Song Start operation belongs to the Arrangement edit only");
     check(agentMayEmit("media.unlink") && agentMayEmit("media.relink"),
           "changing a media REFERENCE is allowed");
     check(!agentMayEmit("media.import"), "asserting what is on disk is not");
