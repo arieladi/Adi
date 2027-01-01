@@ -920,7 +920,7 @@ std::int64_t NoteEditor::otherClipAt(juce::Point<int> at, std::uint64_t *note) c
     for (std::size_t i = 0; i < others.size(); ++i)
         if (loopBar(i + 1).contains(at))
             return others[i].details.id;
-    if (!notesArea().contains(at))
+    if (panel.focus() || !notesArea().contains(at))
         return 0;
     for (auto layer = others.rbegin(); layer != others.rend(); ++layer)
         for (auto n = layer->details.notes.rbegin(); n != layer->details.notes.rend(); ++n)
