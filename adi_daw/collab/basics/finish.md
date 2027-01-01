@@ -4322,3 +4322,28 @@ CLAIMED SC-1670, core-1, 31 December 2026. Plan 200 lines on codex/files-and-exp
 CLAIMED SC-1671, core-1, 31 December 2026. Plan 110 lines on codex/files-and-exports.
 CLAIMED SC-1672, core-1, 31 December 2026. Plan 40 lines on codex/files-and-exports.
 CLAIMED SC-1673, core-1, 31 December 2026. Plan 160 lines on codex/files-and-exports.
+
+## Song lifecycle and Mix View keyboard navigation · core-4 · 1 January 2027
+
+CLAIMED SC-1700, core-4, 1 January 2027 · planned +1/-1
+CLAIMED SC-1701, core-4, 1 January 2027 · planned +5/-2
+CLAIMED SC-1702, core-4, 1 January 2027 · planned +13/-0
+CLAIMED SC-1703, core-4, 1 January 2027 · planned +34/-26
+CLAIMED SC-1704, core-4, 1 January 2027 · planned +22/-4
+CLAIMED SC-1705, core-4, 1 January 2027 · planned +7/-5
+CLAIMED SC-1706, core-4, 1 January 2027 · planned +3/-0
+CLAIMED SC-1707, core-4, 1 January 2027 · planned +6/-1
+CLAIMED SC-1708, core-4, 1 January 2027 · planned +19/-9
+CLAIMED SC-1709, core-4, 1 January 2027 · planned +57/-19
+CLAIMED SC-1710, core-4, 1 January 2027 · planned +1/-0
+CLAIMED SC-1711, core-4, 1 January 2027 · planned +35/-17
+CLAIMED SC-1712, core-4, 1 January 2027 · planned +19/-0
+CLAIMED SC-1713, core-4, 1 January 2027 · planned +71/-5
+CLAIMED SC-1714, core-4, 1 January 2027 · planned +29/-19
+CLAIMED SC-1715, core-4, 1 January 2027 · planned +56/-12
+CLAIMED SC-1716, core-4, 1 January 2027 · planned +7/-1
+CLAIMED SC-1717, core-4, 1 January 2027 · planned +20/-3
+CLAIMED SC-1718, core-4, 1 January 2027 · planned +7/-1
+CLAIMED SC-1719, core-4, 1 January 2027 · planned +4/-1
+
+Shared test batch planned +988 lines.
