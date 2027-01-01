@@ -757,11 +757,11 @@ void fadeTailAtCaptureBoundary() {
 
 int main() {
     try {
+        captureFollowClock();
         proof(false);
         proof(true);
         proof(false, true);
         followThroughGraph();
-        captureFollowClock();
         fractionalRawLoop();
         authoredWarpLoopWithPcmTape();
         liveRawRegion();

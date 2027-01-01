@@ -1217,6 +1217,56 @@ void followEdit(bool undo) {
             live.bpm == (undo ? 180 : 90), "SC-2055: use the final order at the originally scheduled deadline");
 }
 
+
+void followTargets(int action) {
+    // Put the source in the middle, so both ends have a distinct clock.
+    FollowRender live(48000, 64, "UPDATE scenes SET ord=3 WHERE id=10;"
+        "UPDATE scenes SET ord=1 WHERE id=30;UPDATE scenes SET ord=0,follow_enabled=0 WHERE id=10;"
+        "UPDATE scenes SET follow_a=" + std::to_string(action) + " WHERE id=30;");
+    for (int i = 0; i < 12 && live.count < 2; ++i) live.render();
+    require(live.count >= 2, "SC-2053: valid clock-bearing destination performed");
+    const auto& target = live.edges[1];
+    require(target.sample == 200 && target.fromFollow &&
+            (action != 5 || target.scene == 10) && (action != 6 || target.scene == 20) &&
+            (action == 7 || target.scene != 30) &&
+            target.tempoBpm == (target.scene == 10 ? 180 : target.scene == 20 ? 90 : 0),
+            "SC-2053: First, Last, Any and Other resolve the selected target's clock");
+}
+
+void followChanged() {
+    FollowRender live(48000, 64);
+    live.render();
+    live.store->db().exec(
+        "UPDATE scenes SET follow_a=6,follow_duration_ticks=36036 WHERE id=30;"
+        "UPDATE scenes SET tempo_bpm=160,signature_numerator=5,signature_denominator=8 WHERE id=20;");
+    live.refresh();
+    live.render();
+    live.render();
+    require(live.count == 2 && live.edges[1].scene == 20 && live.edges[1].sample == 150 &&
+            live.edges[1].tempoBpm == 160 && live.edges[1].signatureNumerator == 5 &&
+            live.edges[1].signatureDenominator == 8 && live.bpm == 160,
+            "SC-2055: changed duration, target, tempo and meter replace a pending choice");
+}
+
+void followStopped(bool stopTransport) {
+    FollowRender live(48000, 64);
+    for (int i = 0; i < 4; ++i) live.render();
+    require(live.count == 2 && live.bpm == 180., "SC-2057: the first clock sounds before Stop");
+    if (stopTransport) {
+        live.session.transport().play(false);
+        live.render();
+        live.session.transport().play();
+    } else {
+        LaunchRequest stop;
+        stop.kind = LaunchRequestKind::StopAll;
+        stop.incarnation = live.session.launchIncarnation();
+        require(live.session.postLaunchGesture(std::array{stop}), "post Stop All");
+    }
+    for (int i = 0; i < 4; ++i) live.render();
+    require(live.count == 2 && live.bpm == (stopTransport ? 120 : 180),
+            "SC-2057: a stopped Follow never fires, only transport Stop retires the performed clock");
+}
+
 void followHandBack() {
     FollowRender live(48000, 64);
     for (int i = 0; i < 4; ++i) live.render();
@@ -1281,6 +1331,11 @@ int main() {
     run("followSelection", followSelection);
     run("followEdit", [] { followEdit(false); });
     run("followUndo", [] { followEdit(true); });
+    for (int choice : {5, 6, 7, 8})
+        run("followTargets", [&] { followTargets(choice); });
+    run("followChanged", followChanged);
+    run("followStopTransport", [] { followStopped(true); });
+    run("followStopAll", [] { followStopped(false); });
     run("followHandBack", followHandBack);
     run("followLate", followLate);
     run("exercise", [] {
