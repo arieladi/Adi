@@ -894,8 +894,10 @@ std::vector<ArrangementCrop> arrangementCrops(AdiRootComponent &root) {
     if (!snapshot)
         return {};
     const auto canCrop = [](const engine::TrackNode &track, const engine::ClipNode &clip) {
+        if (track.frozen || track.frozenByGroup != 0)
+            return false;
         if (clip.audio)
-            return track.kind == "audio" && !track.frozen && track.frozenByGroup == 0;
+            return track.kind == "audio";
         return isMidiTrack(track);
     };
     std::vector<ArrangementCrop> result;
@@ -4371,7 +4373,7 @@ ReverseTargets reverseTargets(const engine::Snapshot &current, const Arrangement
                                              : geometry.clipSelected(clip->id);
             if (!chosen)
                 continue;
-            if (!clip->audio)
+            if (!clip->audio || track->frozen || track->frozenByGroup != 0)
                 return {};
             result.clips.push_back(clip->id);
         }
@@ -5947,6 +5949,10 @@ bool AdiRootComponent::dropMidiFiles(const std::vector<std::pair<std::string, st
     const auto current = view_.current();
     if (!current || files.empty())
         return fail("Choose a MIDI file to import.");
+    if (const auto *target = track != 0 ? current->findTrack(track) : nullptr;
+        target && (target->frozen || target->frozenByGroup != 0))
+        return fail(target->frozenByGroup != 0 ? "Unfreeze the group before importing MIDI."
+                                               : "Unfreeze the track before importing MIDI.");
     const char *label = "Import MIDI File";
     // SC-567: an empty audio track becomes a MIDI track in the import's own batch.
     auto kindChange = track != 0 ? kindChangeFor(submitter_.store(), *current, track, true, label)
@@ -5973,9 +5979,12 @@ bool AdiRootComponent::dropMidiFiles(const std::vector<std::pair<std::string, st
             order.build(snapshot, rows);
             const auto &places = order.places();
             auto first = std::ranges::find(places, existingTrack, &TrackPlace::id);
-            for (; first != places.end(); ++first)
-                if (first->id == existingTrack || isMidiTrack(*current->tracks[first->at]))
+            for (; first != places.end(); ++first) {
+                const auto &candidate = *current->tracks[first->at];
+                if (first->id == existingTrack ||
+                    (isMidiTrack(candidate) && !candidate.frozen && candidate.frozenByGroup == 0))
                     destinations.push_back(first->id);
+            }
         }
         auto existingDestinations = destinations.size();
         std::int64_t clearUntil = 0;
@@ -6138,13 +6147,14 @@ bool AdiRootComponent::canQuantizeArrangement() const noexcept {
         return clip && !clip->audio && arrangement.geometry.clipSelected(clip->id);
     };
     return std::ranges::any_of(snapshot->tracks, [&](const auto &track) {
-        return track && isMidiTrack(*track) &&
+        return track && isMidiTrack(*track) && !track->frozen && track->frozenByGroup == 0 &&
                (std::ranges::any_of(track->clips, selectedMidi) || std::ranges::any_of(track->takeClips, selectedMidi));
     });
 }
 bool AdiRootComponent::quantizeArrangement(QuantizeSettings settings) {
     if (!canQuantizeArrangement())
         return fail("Select a MIDI clip or its notes to use Quantize.");
+    const auto snapshot = view_.current();
     const auto grid = clipView.quantizeGrid(true);
     std::vector<OpRequest> batch;
     for (const auto id : arrangement.geometry.selectedClips()) {
@@ -6155,6 +6165,9 @@ bool AdiRootComponent::quantizeArrangement(QuantizeSettings settings) {
             continue;
         }
         if (read.clip->kind != "midi")
+            continue;
+        if (const auto *track = snapshot ? snapshot->findTrack(read.clip->trackId) : nullptr;
+            !track || !isMidiTrack(*track) || track->frozen || track->frozenByGroup != 0)
             continue;
         auto edit = withOverlaps(*read.clip, quantizeNotes(*read.clip, {}, grid, ClipWindow::of(*read.clip).toSource(0), settings));
         if (!edit.refusal.empty())
@@ -6236,6 +6249,10 @@ bool AdiRootComponent::dropAudioFiles(const std::vector<std::pair<std::string, s
     const auto current = view_.current();
     if (!current)
         return fail("Dropping audio needs an open project.");
+    if (const auto *target = track != 0 ? current->findTrack(track) : nullptr;
+        target && (target->frozen || target->frozenByGroup != 0))
+        return fail(target->frozenByGroup != 0 ? "Unfreeze the group before dropping audio."
+                                               : "Unfreeze the track before dropping audio.");
     // ADR-0283 d2: on an Arrangement lane an empty MIDI track becomes an audio track (SC-567); a
     // MIDI track holding anything, or one dropped on elsewhere, makes an instrument (SC-283).
     if (const auto *target = current->findTrack(track);
@@ -10037,6 +10054,9 @@ bool AdiRootComponent::command(int id) {
         const auto *track = reader().findTrack(selection.track);
         if (track == nullptr || track->kind != "audio")
             return fail("Select an audio track to import a file.");
+        if (track->frozen || track->frozenByGroup != 0)
+            return fail(track->frozenByGroup != 0 ? "Unfreeze the group before importing audio."
+                                                  : "Unfreeze the track before importing audio.");
         if (importPrompt_)
             return fail("Answer the import prompt first.");
         if (importing_ || capturing_)

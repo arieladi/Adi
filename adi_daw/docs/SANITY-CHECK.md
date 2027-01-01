@@ -1367,3 +1367,4 @@ Faults and small gaps found by checking ADI against the Live 12 public manual (c
 | SC-1775 | Reversing a freehand volume stroke replaces crossed samples. Vertical movements keep earlier samples. | B | **Done on branch** | `src/juce/ui_arrangement.cpp` | clips | 1 | `test_ui_shell.cpp` |
 | SC-1776 | Stretching Song Tempo keeps the outgoing ramp and its boundary value, including when scaling or moving later points. | B | **Done on branch** | `src/juce/ui_shell.cpp` | automation | 1 | `test_ui_shell.cpp` |
 | SC-1777 | Replacing or pasting part of a Song Tempo ramp keeps its end value before the destination resumes. | B | **Done on branch** | `src/juce/ui_shell.cpp` | automation | 1 | `test_ui_shell.cpp` |
+| SC-1778 | Frozen tracks refuse audio and MIDI imports, Crop, Reverse and Quantize. Multi-track imports skip frozen destinations. | B | **Done on branch** | `src/juce/ui_shell.cpp` | edit | 1 | `test_ui_shell.cpp` |
