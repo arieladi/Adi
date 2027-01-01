@@ -9,6 +9,7 @@
 #include "adi/audio/decode.hpp"
 #include "adi/audio/warp_source_analysis.hpp"
 #include "adi/clip_image.hpp"
+#include "adi/clip_modulation.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/engine/warp_projection.hpp"
 #include "adi/media/blake3.hpp"
@@ -72,6 +73,29 @@ void moveBeatOrigin(SQLite::Database& db,edit::RowEdits& plan,std::int64_t clipI
     if(!row)return;
     (*row)["origin_ticks"]=position(integer(*row,"origin_ticks"));
     plan.set("clip_beat_origins",clipId,std::move(row));
+}
+// Linked clip envelopes use source ticks too. Keep their breakpoints on the same sound.
+template<class Position>
+void moveLinkedModulation(SQLite::Database& db,edit::RowEdits& plan,std::int64_t clipId,Position position) {
+    auto lanes=clip_mod::read(db,clipId);
+    if(lanes.empty())return;
+    for(auto& lane:lanes.at(clipId)) {
+        if(!lane.linked || lane.points.empty())continue;
+        bool changed=false;
+        for(auto& point:lane.points) {
+            const auto mapped=position(point.time);
+            if(mapped!=point.time) {
+                point.time=mapped;
+                changed=true;
+            }
+        }
+        if(!changed)continue;
+        auto row=plan.current("clip_modulation",lane.id).value();
+        const auto bytes=writeStream<AutomationPoint>(FourCC::Automation,lane.points);
+        const auto* data=reinterpret_cast<const std::uint8_t*>(bytes.data());
+        row["data"]=Payload::binary(std::vector<std::uint8_t>(data,data+bytes.size()));
+        plan.set("clip_modulation",lane.id,std::move(row));
+    }
 }
 Payload capturedWarpMap(std::span<const WarpMarker> markers,std::uint64_t frames) {
     const auto blob=audio::writeWarpMap(markers,frames);
@@ -348,6 +372,7 @@ PreparedEdit prepareWarpChange(Store& store,std::int64_t clipId,const WarpOption
             plan.set("clip_warp_fade_domains",clipId,domain);
         }
         moveBeatOrigin(store.db(),plan,clipId,[&](std::int64_t tick){return scaleWarpTicks(tick,ratio);});
+        if(ratio!=1)moveLinkedModulation(store.db(),plan,clipId,[&](std::int64_t tick){return scaleWarpTicks(tick,ratio);});
         capture(plan,stretch?"Stretch Clip":retiming?"Change Source Tempo":options.enabled?"Enable Warp":"Disable Warp");
         if(!stretch)
             result.options.beforeCommit=[file,expected=std::move(expectedHash),stop=options.stop](SQLite::Database&,std::int64_t,std::string& error) {
@@ -913,6 +938,7 @@ PreparedEdit prepareWarpAsLoop(Store& store,std::int64_t clipId,std::optional<Wa
             };
             for(auto& marker:markers)marker.tick=moved(marker.tick);
             moveBeatOrigin(store.db(),plan,clipId,moved);
+            moveLinkedModulation(store.db(),plan,clipId,moved);
 
             auto& root=image.at("row");
             const auto oldOffset=integer(root,"content_offset_ticks");
