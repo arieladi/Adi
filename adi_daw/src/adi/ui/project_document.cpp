@@ -359,8 +359,10 @@ struct ProjectDocument::MidiRecording {
                                           : playedSample;
             const auto tick = monitored ? tickAt(sample) : played;
             const auto at = std::clamp(tick, capturedStart, capturedEnd - 1);
+            const bool beforeStart =
+                (monitored ? packet.streamSample - packet.lateFrames : packet.inputSample) < firstStreamSample;
             if (control) {
-                if (!monitored && packet.inputSample < firstStreamSample)
+                if (beforeStart)
                     continue;
                 auto &lane = track.capture.controllerPoints[{event.channel, static_cast<int>(address)}];
                 lane.push_back({lane.size() + 1, at - take.start, controlValue});
@@ -389,8 +391,7 @@ struct ProjectDocument::MidiRecording {
                                 std::max(1, velocity), 0, event.channel, pitch.cents};
                     pendingJournal.push_back(std::move(rec));
                 }
-            } else if (event.type == engine::EventType::NoteOff && held != track.held.end() && !monitored &&
-                       packet.inputSample < firstStreamSample) {
+            } else if (event.type == engine::EventType::NoteOff && held != track.held.end() && beforeStart) {
                 dropNote(i, track, take, held);
             } else if (held != track.held.end()) {
                 auto &material = owner(track, held->second);
