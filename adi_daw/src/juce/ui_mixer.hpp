@@ -231,6 +231,7 @@ class MixerStrip final : public juce::Component,
     // `mixer.setSoloInPlace` outside undo. What a right-click on Solo shows.
     juce::PopupMenu soloMenu();
     bool dropPreviewShown() const noexcept { return dropPreview_; }
+    bool cancelDrags(bool lostTarget = false);
 
   private:
     friend class MixerPanel;
@@ -380,7 +381,6 @@ class MixerStrip final : public juce::Component,
     // A drag heard while it moves (MX-23): begun on the control's drag start, ended on its release.
     bool live_ = false, cancelled_ = false; // cancelled: Esc came before the release, which commits nothing
     std::optional<std::int64_t> draggedSendReturn_;
-    void abortDrag();
     void beginLive(const ValueSlider &, gesture::ScalarKind, std::int64_t id, gesture::ScalarControlDomain,
                    const std::string &label);
     bool endLive();
@@ -436,6 +436,7 @@ class RackMixerStrip final : public juce::Component, public juce::DragAndDropTar
     void mouseDrag(const juce::MouseEvent &) override;
     juce::var dragDescription() const;
     bool keyPressed(const juce::KeyPress &) override;
+    bool cancelDrags(bool lostTarget = false);
     void bind(std::int64_t track, const engine::RackChainNode &, int number, bool foldable, bool showDrumIO = false,
               const DevicePanelData *routing = nullptr);
     void frame(MixerPeakFrame * = nullptr);
@@ -451,7 +452,6 @@ class RackMixerStrip final : public juce::Component, public juce::DragAndDropTar
     MixerPanel &panel_;
     friend class MixerPanel;
     bool compact_, dragging_ = false, live_ = false, cancelled_ = false;
-    void abortDrag();
     double origin_ = 0;
     std::int64_t track_ = 0, rack_ = 0, chain_ = 0;
     struct DrumIO;
@@ -493,6 +493,7 @@ class MixerPanel final : public juce::Component, public juce::DragAndDropTarget 
     void paintOverChildren(juce::Graphics &) override;
     void mouseDown(const juce::MouseEvent &) override;
     bool keyPressed(const juce::KeyPress &) override;
+    void cancelDrags();
     void mouseWheelMove(const juce::MouseEvent &, const juce::MouseWheelDetails &) override;
     void contextMenu(juce::Point<int>);
     void showContextMenu(juce::PopupMenu, juce::Point<int>);

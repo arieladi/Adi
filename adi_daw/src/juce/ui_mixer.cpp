@@ -744,7 +744,8 @@ void MixerStrip::frame(bool changed, MixerPeakFrame *peaks) noexcept {
         arm.setToggleState(record.armed, juce::dontSendNotification);
         monitor_.repaint();
     }
-    keepLatency.setEnabled(record_.monitor != Monitor::Off); // SC-610: keep the stored toggle while greyed.
+    // Keep the stored toggle visible while monitoring is off or the source is frozen.
+    keepLatency.setEnabled(t && !t->frozen && t->frozenByGroup == 0 && record_.monitor != Monitor::Off);
     // The selected tracks' controls are lighter, as Live's, a selection across tracks lighting each.
     const bool selected = track_ != 0 && panel_.root.arrangement.geometry.inSelection(panel_.root.reader(), track_);
     if (selected != selected_) {
@@ -2024,7 +2025,7 @@ juce::PopupMenu MixerStrip::monitorMenu() {
     if (t == nullptr)
         return menu;
     const bool on = t->recording.keepMonitoringLatency;
-    menu.addItem("Keep Monitoring Latency in Recorded Audio", true, on,
+    menu.addItem("Keep Monitoring Latency in Recorded Audio", !t->frozen && t->frozenByGroup == 0, on,
                  [safe = SafePointer<MixerStrip>(this), id = track_, on] {
                      if (safe && safe->track_ == id)
                          safe->panel_.root.setKeepMonitoringLatency(id, !on);
@@ -2553,7 +2554,7 @@ bool MixerStrip::syncSends(const std::vector<DevicePanelData> *devices) {
     inGroup_ = grouped;
     if (lostAudioMixer || lostDraggedSend) {
         const juce::Component::SafePointer<MixerStrip> alive(this);
-        abortDrag();
+        cancelDrags(true);
         if (!alive) return false;
     }
     returns_ = order_;
@@ -2750,32 +2751,50 @@ bool MixerStrip::cancelTitleDrag() {
     panel_.previewTrackDrop(std::nullopt);
     return true;
 }
-void MixerStrip::abortDrag() {
+bool MixerStrip::cancelDrags(bool lostTarget) {
     const juce::Component::SafePointer<MixerStrip> alive(this);
+    bool cancelled = cancelTitleDrag();
+    if (resizeFrom_ >= 0) {
+        resizeFrom_ = -1;
+        resizeDelta_ = 0;
+        resizeMoved_ = false;
+        dragging_ = false;
+        cancelled = true;
+    }
     const bool wasLive = std::exchange(live_, false);
-    cancelled_ = false;
-    draggedSendReturn_.reset();
-    resizeFrom_ = -1;
-    cancelTitleDrag();
-    if (wasLive && panel_.root.cancelMixerDrag)
-        panel_.root.cancelMixerDrag();
-    if (!alive)
-        return;
-    (void)volume.cancelValueDrag();
-    if (!alive) return;
-    (void)pan.cancelValueDrag();
-    if (!alive) return;
-    (void)delay.cancelValueDrag();
-    if (!alive) return;
-    (void)cueVolume.cancelValueDrag();
-    if (!alive) return;
-    for (auto &send : sends_)
-        if (auto *knob = dynamic_cast<ValueSlider *>(send.get())) {
-            (void)knob->cancelValueDrag();
-            if (!alive) return;
-        }
-    dragging_ = false;
-    cueDragging_ = false;
+    if (wasLive) {
+        cancelled_ = false;
+        if (panel_.root.cancelMixerDrag)
+            panel_.root.cancelMixerDrag();
+        if (!alive)
+            return true;
+    }
+    bool stopped = false;
+    for (auto *control : {&volume, &pan, static_cast<ValueSlider *>(&delay), &cueVolume}) {
+        if (!alive)
+            return true;
+        stopped = control->cancelValueDrag() || stopped;
+    }
+    for (std::size_t i = 0; alive && i < sends_.size(); ++i)
+        if (auto *knob = dynamic_cast<ValueSlider *>(sends_[i].get()))
+            stopped = knob->cancelValueDrag() || stopped;
+    if (stopped && alive) {
+        cancelled_ = false;
+        dragging_ = false;
+    }
+    if (wasLive && !stopped && alive)
+        cancelled_ = true;
+    // A removed target cannot receive a release. The caller is already rebuilding
+    // this strip, so avoid re-entering frame() with the old send layout.
+    if (lostTarget && alive) {
+        draggedSendReturn_.reset();
+        cancelled_ = false;
+        dragging_ = false;
+        cueDragging_ = false;
+    } else if (wasLive && alive) {
+        frame(true);
+    }
+    return cancelled || wasLive || stopped;
 }
 bool MixerStrip::keyPressed(const juce::KeyPress &key) {
     if (key == juce::KeyPress::escapeKey && cancelTitleDrag())
@@ -3211,6 +3230,13 @@ bool MixerPanel::keyPressed(const juce::KeyPress &key) {
         return false;
     return std::any_of(strips_.begin(), strips_.end(), [](const auto &strip) { return strip->cancelTitleDrag(); });
 }
+void MixerPanel::cancelDrags() {
+    const juce::Component::SafePointer<MixerPanel> alive(this);
+    for (std::size_t i = 0; alive && i < strips_.size(); ++i)
+        strips_[i]->cancelDrags();
+    for (std::size_t i = 0; alive && i < chains_.size(); ++i)
+        chains_[i]->cancelDrags();
+}
 bool MixerPanel::submit(const std::string &op, Payload payload, const char *label) {
     return root.submitEdit(op, std::move(payload), label);
 }
@@ -3636,6 +3662,38 @@ void RackMixerStrip::mouseDrag(const juce::MouseEvent &e) {
         container->startDragging(std::exchange(titleDrag_, juce::var{}), this, juce::ScaledImage{}, false, nullptr,
                                  &e.source);
 }
+bool RackMixerStrip::cancelDrags(bool lostTarget) {
+    const juce::Component::SafePointer<RackMixerStrip> alive(this);
+    const bool hadTitle = !titleDrag_.isVoid();
+    titleDrag_ = juce::var{};
+    const bool wasLive = std::exchange(live_, false);
+    if (wasLive) {
+        cancelled_ = false;
+        if (panel_.root.cancelMixerDrag)
+            panel_.root.cancelMixerDrag();
+        if (!alive)
+            return true;
+    }
+    bool stopped = volume.cancelValueDrag();
+    if (alive)
+        stopped = pan.cancelValueDrag() || stopped;
+    if (alive && drumIO_)
+        stopped = drumIO_->play.cancelValueDrag() || stopped;
+    if (alive && drumRoutes_)
+        for (std::size_t i = 0; alive && drumRoutes_ && i < drumRoutes_->controls.size(); ++i)
+            stopped = drumRoutes_->controls[i]->level.cancelValueDrag() || stopped;
+    if (stopped && alive)
+        dragging_ = false;
+    if (wasLive && !stopped && alive)
+        cancelled_ = true;
+    if (lostTarget && alive) {
+        cancelled_ = false;
+        dragging_ = false;
+    } else if (wasLive && alive) {
+        frame();
+    }
+    return hadTitle || wasLive || stopped;
+}
 bool RackMixerStrip::keyPressed(const juce::KeyPress &key) {
     if (key != juce::KeyPress::escapeKey) return false;
     const juce::Component::SafePointer<RackMixerStrip> alive(this);
@@ -3651,21 +3709,6 @@ bool RackMixerStrip::keyPressed(const juce::KeyPress &key) {
     if (wasLive && !stopped)
         cancelled_ = true;
     return wasLive || stopped;
-}
-void RackMixerStrip::abortDrag() {
-    titleDrag_ = juce::var{};
-    const juce::Component::SafePointer<RackMixerStrip> alive(this);
-    const bool wasLive = std::exchange(live_, false);
-    cancelled_ = false;
-    if (wasLive && panel_.root.cancelMixerDrag)
-        panel_.root.cancelMixerDrag();
-    if (!alive)
-        return;
-    (void)volume.cancelValueDrag();
-    if (!alive) return;
-    (void)pan.cancelValueDrag();
-    if (!alive) return;
-    dragging_ = false;
 }
 void RackMixerStrip::bind(std::int64_t track, const engine::RackChainNode &node, int number, bool foldable,
                           bool showDrumIO, const DevicePanelData *routing) {
@@ -4150,14 +4193,14 @@ void MixerPanel::frame(bool changed, MixerPeakFrame *peaks) noexcept {
         // Cancel any active drag whose track or rack chain was deleted before recycling strips.
         for (auto &s : strips_)
             if (s->dragging() && root.reader().findTrack(s->track()) == nullptr)
-                s->abortDrag();
+                s->cancelDrags(true);
         for (auto &c : chains_) {
             if (!c->dragging())
                 continue;
             const auto *owner = root.reader().findTrack(c->track_);
             if (!owner || std::none_of(owner->rackChains.begin(), owner->rackChains.end(),
                                        [id = c->chain()](const auto &node) { return node.id == id; }))
-                c->abortDrag();
+                c->cancelDrags(true);
         }
         place();
     }

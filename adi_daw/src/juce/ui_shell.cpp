@@ -53,8 +53,73 @@
 #include <sqlite3.h>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
+// Keep Windows macros (including near, far and small) out of the shared key header.
+#if JUCE_WINDOWS
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <algorithm>
+#include <array>
+#endif
 namespace adi::ui {
+#if JUCE_WINDOWS
+// Standard PC scan codes for the physical A–Z positions on a US keyboard.
+constexpr std::array<UINT, 26> computerMidiScans{
+    0x1e, 0x30, 0x2e, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32,
+    0x31, 0x18, 0x19, 0x10, 0x13, 0x1f, 0x14, 0x16, 0x2f, 0x11, 0x2d, 0x15, 0x2c,
+};
+bool windowsMidiLetterDown(int letter) noexcept {
+    const auto scan = computerMidiScans[static_cast<std::size_t>(letter - 'a')];
+    const auto virtualKey = MapVirtualKeyExW(scan, MAPVK_VSC_TO_VK_EX, GetKeyboardLayout(0));
+    return (GetAsyncKeyState(static_cast<int>(virtualKey)) & 0x8000) != 0;
+}
+
+bool activeLayoutIsNonLatin() noexcept {
+    const auto layout = GetKeyboardLayout(0);
+    const auto mapped = MapVirtualKeyExW('A', MAPVK_VK_TO_CHAR, layout) & 0xffffu;
+    return nonLatinPhysicalLetter(static_cast<juce::juce_wchar>(mapped)) != 0;
+}
+#endif
+
+int computerMidiKeyCode(const juce::KeyPress &key) noexcept {
+    const auto text = key.getTextCharacter();
+    const auto code = key.getKeyCode();
+    const auto sample = text >= juce::juce_wchar{32}
+                            ? text
+                            : (code >= 32 && code <= 0xffff ? static_cast<juce::juce_wchar>(code) : text);
+#if JUCE_WINDOWS
+    if (sample > juce::juce_wchar{0} && sample <= juce::juce_wchar{0xffff}) {
+        const auto layout = GetKeyboardLayout(0);
+        const auto translated = VkKeyScanExW(static_cast<wchar_t>(sample), layout);
+        if (translated != -1) {
+            const auto scan = MapVirtualKeyExW(static_cast<UINT>(translated) & 0xffu, MAPVK_VK_TO_VSC, layout);
+            const auto physical = std::find(computerMidiScans.begin(), computerMidiScans.end(), scan);
+            if (physical != computerMidiScans.end())
+                return 'a' + static_cast<int>(physical - computerMidiScans.begin());
+        }
+    }
+#endif
+    if (const int mapped = nonLatinPhysicalLetter(sample); mapped != 0)
+        return mapped;
+    return code;
+}
+
+// True when the active keyboard layout requires Shift (without Ctrl/Alt) to type top-row digit '0'..'9'
+// (for example French/Belgian AZERTY, Czech, or Slovak). Used when Ctrl/Alt suppresses WM_CHAR on Windows.
+bool digitNeedsShiftOnActiveLayout(int code) noexcept {
+    if (code < '0' || code > '9')
+        return false;
+#if JUCE_WINDOWS
+    const auto translated = VkKeyScanExW(static_cast<wchar_t>(code), GetKeyboardLayout(0));
+    return translated != -1 && (translated & 0xff) == code && (translated & 0x0100) != 0 && (translated & 0x0600) == 0;
+#else
+    return false;
+#endif
+}
+
 namespace {
 bool hasSeparateCueOutput(const engine::OutputChannelMap &outputs, const Store &store) {
     // As in the choosers, older songs can only store conventional stereo pairs.
@@ -1792,14 +1857,34 @@ bool AppCommands::key(const juce::KeyPress &pressed, AdiRootComponent &root, boo
     activate(root);
     const auto *mappings = manager.getKeyMappings();
     if (root.browser.list.hasKeyboardFocus(true)) {
-        const auto direct = mappings->findCommandForKeyPress(pressed);
+        auto direct = mappings->findCommandForKeyPress(pressed);
+        if (direct == 0 && isShiftedDigitKey(pressed))
+            direct = mappings->findCommandForKeyPress(stripShiftForDigit(pressed));
         if (direct >= ToggleFavorite && direct <= ToggleCollectionGray)
             return root.command(direct);
     }
+    if (root.arrangement.canvas.hasKeyboardFocus(false) && root.arrangement.canvas.automationShortcut(pressed))
+        return true;
     if (allowComputerMidi && root.playComputerMidiKey(pressed))
         return true;
-    const auto key = allowComputerMidi ? root.computerMidiShortcut(pressed) : pressed;
+    auto key = allowComputerMidi ? root.computerMidiShortcut(pressed) : pressed;
     auto id = mappings->findCommandForKeyPress(key);
+    if (id == 0) {
+        const auto latin = nonLatinShortcutFallback(key);
+        if (latin != key) {
+            if (const auto mapped = mappings->findCommandForKeyPress(latin); mapped != 0) {
+                key = latin;
+                id = mapped;
+            }
+        }
+    }
+    if (id == 0 && isShiftedDigitKey(key)) {
+        const auto unshifted = stripShiftForDigit(key);
+        if (const auto mapped = mappings->findCommandForKeyPress(unshifted); mapped != 0) {
+            key = unshifted;
+            id = mapped;
+        }
+    }
     const int physical = computerMidiKeyCode(pressed);
     if (allowComputerMidi && id == 0 && (physical == 'm' || physical == 'M') &&
         mappings->findCommandForKeyPress(juce::KeyPress('m', pressed.getModifiers(), 0)) == ComputerMidiKeyboard)
@@ -1808,9 +1893,9 @@ bool AppCommands::key(const juce::KeyPress &pressed, AdiRootComponent &root, boo
         return allowComputerMidi && root.pressComputerMidiToggle(computerMidiToggleKey(physical, pressed.getKeyCode()));
     // SC-368: a user-assigned key taps once per press, even if the keyboard repeats.
     if (id == TapTempo) {
-        if (root.tapKey_ == key.getKeyCode() && root.input.down(key.getKeyCode()))
+        if (root.tapKey_ == pressed.getKeyCode() && shortcutKeyDown(root.input, pressed.getKeyCode()))
             return true;
-        root.tapKey_ = key.getKeyCode();
+        root.tapKey_ = pressed.getKeyCode();
     }
     if (id == PreviewSelected)
         return root.browser.list.hasKeyboardFocus(true) && root.browser.previewKey(key);
@@ -1850,7 +1935,7 @@ bool AppCommands::key(const juce::KeyPress &pressed, AdiRootComponent &root, boo
         if (focus && root.isParentOf(focus) && dynamic_cast<const juce::TextEditor *>(focus))
             return false;
         if (root.transport.keyboard.getToggleState() &&
-            pressed == juce::KeyPress(id == DrawMode ? 'b' : 'c'))
+            nonLatinShortcutFallback(pressed) == juce::KeyPress(id == DrawMode ? 'b' : 'c'))
             return false;
     }
     // A with the Note Editor's keyboard stays the editor's: Automation Mode is the Arrangement's.
@@ -1859,9 +1944,9 @@ bool AppCommands::key(const juce::KeyPress &pressed, AdiRootComponent &root, boo
     // A latching key runs its command once while it is held (Live 42.25): the root times it. One let
     // go where the window could not see it (the focus elsewhere) goes down anew, and nothing goes back.
     if (AdiRootComponent::latches(id)) {
-        if (root.latch().held() && !root.input.down(root.latch().key()))
+        if (root.latch().held() && !shortcutKeyDown(root.input, root.latch().key()))
             root.letGoUnseen();
-        return root.latchKey(id, key.getKeyCode(), true, root.input.ms());
+        return root.latchKey(id, pressed.getKeyCode(), true, root.input.ms());
     }
     return manager.getKeyMappings()->keyPressed(key, &root);
 }
@@ -2377,6 +2462,8 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
     undoHistory.restoreOpening = [this] { return restoreHistoryHead(undoHistory.openingHead); };
     if (!submitter_.store().readOnly()) {
         undoHistory.dropBranch = [this](std::int64_t id) {
+            if (recordingHoldsHistory())
+                return fail(kRecordingHistoryMessage);
             const auto result = History(submitter_.store()).dropBranch(id);
             if (!result.ok)
                 return fail(result.error);
@@ -2386,7 +2473,7 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
         };
         undoHistory.restoreKeptRedo = [this](std::int64_t id) {
             return restoreHistory([this, id] {
-                return History(submitter_.store()).restoreKeptRedo(id);
+                return submitter_.restoreKeptRedo(id);
             }, [this, id] {
                 return restoreStoredHistory && restoreStoredHistory(HistoryKeptRedoTarget{id});
             });
@@ -2399,10 +2486,14 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
             });
         };
         undoHistory.renameSnapshot = [this](std::int64_t id, const std::string &name) {
+            if (recordingHoldsHistory())
+                return fail(kRecordingHistoryMessage);
             const auto result = History(submitter_.store()).renameSnapshot(id, name);
             return result.ok || fail(result.error);
         };
         undoHistory.removeSnapshot = [this](std::int64_t id) {
+            if (recordingHoldsHistory())
+                return fail(kRecordingHistoryMessage);
             const auto result = History(submitter_.store()).removeSnapshot(id);
             return result.ok || fail(result.error);
         };
@@ -2447,8 +2538,8 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
     namesBar.returns.onClick = [this] { command(AppCommands::ToggleReturnTracks); };
     namesBar.mixer.onClick = [this] { command(AppCommands::ToggleTrackMixer); };
     namesBar.delay.onClick = [this] { command(AppCommands::ToggleTrackOptions); };
-    namesBar.height.onClick = [this] { command(AppCommands::OptimizeHeight); };
-    namesBar.width.onClick = [this] { command(AppCommands::OptimizeWidth); };
+    namesBar.height.onClick = [this] { if (isEnabled()) arrangement.command(AppCommands::OptimizeHeight); };
+    namesBar.width.onClick = [this] { if (isEnabled()) arrangement.command(AppCommands::OptimizeWidth); };
     namesBar.automation.onClick = [this] { setAutomationMode(!automationMode_); };
     namesBar.lock.onClick = [this] { command(AppCommands::LockEnvelopes); };
     namesBar.lock.setToggleState(commands_.envelopesLocked(), juce::dontSendNotification);
@@ -2799,7 +2890,8 @@ void AdiRootComponent::frame() noexcept {
     if (automationMode_)
         refreshAdditionalAutomationLanes();
     const auto generation = view_.generation();
-    if (generation_ != generation) {
+    const bool generationChanged = generation_ != generation;
+    if (generationChanged) {
         generation_ = generation;
         // The project view's tree follows the project: tracks come and go, groups with them.
         arrangement.applyView();
@@ -2843,11 +2935,14 @@ void AdiRootComponent::frame() noexcept {
     }
     // Selection is the session's (ADR-0021): present it again when it changed, from
     // this window or any other.
-    if (selectionGeneration_ != session_.generation()) {
+    const bool selectionChanged = selectionGeneration_ != session_.generation();
+    if (selectionChanged) {
         selectionGeneration_ = session_.generation();
         arrangement.geometry.selection = session_.selection();
         dirty_.mark(DirtySet::Layout);
     }
+    if (generationChanged || selectionChanged)
+        reconcileSelection(false);
     const bool envelopesLocked = commands_.envelopesLocked();
     if (namesBar.lock.getToggleState() != envelopesLocked)
         namesBar.lock.setToggleState(envelopesLocked, juce::dontSendNotification);
@@ -3264,14 +3359,29 @@ void AdiRootComponent::resized() {
     // (ADR-0203 d7), leaving the ruler and a row when there is room.
     // Live 12's Clip View stacks above the Device View (manual 8); the Device View leaves it its
     // floor, and it takes what it asks for while the arrangement keeps its ruler and a row.
-    const int clipFloor = state_.clipView ? kClipViewFloor + gap : 0;
-    const int dock = state_.docked ? std::min(body, std::max(state_.deviceFloor,
-                                                             std::min(state_.deviceHeight, body - 100 - clipFloor)))
-                                   : 0;
-    const int clipRoom = std::max(0, body - dock - (dock > 0 ? gap : 0));
-    const int clip = state_.clipView
-                         ? std::min(clipRoom, std::max(kClipViewFloor, std::min(state_.clipViewHeight, clipRoom - 100)))
-                         : 0;
+    // On short / 300%-scaled windows, keep at least a minimal Arrangement strip above the detail row.
+    // A single Device View keeps its usual floor when the ruler fits above it.
+    const int arrangementFloor = state_.docked && !state_.clipView
+                                     ? std::clamp(body - gap - state_.deviceFloor, 20, 64)
+                                     : std::min(body, 64);
+    const int detailBudget = std::max(0, body - arrangementFloor - (arrangementFloor > 0 && (state_.docked || state_.clipView) ? gap : 0));
+    int dock = 0, clip = 0;
+    if (state_.docked && state_.clipView && state_.deviceFloor + kClipViewFloor + gap > detailBudget) {
+        const int usable = std::max(0, detailBudget - gap);
+        const int floorSum = state_.deviceFloor + kClipViewFloor;
+        dock = floorSum > 0 ? usable * state_.deviceFloor / floorSum : 0;
+        clip = usable - dock;
+    } else {
+        const int clipFloor = state_.clipView ? kClipViewFloor + gap : 0;
+        dock = state_.docked ? std::min(detailBudget, std::max(state_.deviceFloor,
+                                                               std::min(state_.deviceHeight, body - 100 - clipFloor)))
+                             : 0;
+        const int clipMax = std::max(0, detailBudget - dock - (dock > 0 ? gap : 0));
+        const int clipRoom = std::max(0, body - dock - (dock > 0 ? gap : 0));
+        clip = state_.clipView
+                   ? std::min(clipMax, std::max(kClipViewFloor, std::min(state_.clipViewHeight, clipRoom - 100)))
+                   : 0;
+    }
     const int detail = dock + clip + (dock > 0 && clip > 0 ? gap : 0);
     const int rowY = bottom - detail;
     // Each panel has Live's dark 4 pt edge, which the root draws; the strip sits inside.
@@ -3289,13 +3399,20 @@ void AdiRootComponent::resized() {
     const int rightMin = sideMinimum(slots[1]);
     const int available = std::max(0, w - state_.panels.arrangementMinWidth());
     if (left + right > available) {
-        const int extra = std::max(0, available - leftMin - rightMin);
-        const int wanted = left + right - leftMin - rightMin;
-        const int leftExtra =
-            wanted > 0 ? static_cast<int>(static_cast<double>(extra) * (left - leftMin) / wanted)
-                       : 0;
-        left = leftMin + leftExtra;
-        right = rightMin + extra - leftExtra;
+        const int sideBudget = std::max(0, w - 2 * gap);
+        if (leftMin + rightMin > sideBudget) {
+            const int minSum = leftMin + rightMin;
+            left = minSum > 0 ? static_cast<int>(static_cast<double>(sideBudget) * leftMin / minSum) : 0;
+            right = sideBudget - left;
+        } else {
+            const int extra = std::max(0, available - leftMin - rightMin);
+            const int wanted = left + right - leftMin - rightMin;
+            const int leftExtra =
+                wanted > 0 ? static_cast<int>(static_cast<double>(extra) * (left - leftMin) / wanted)
+                           : 0;
+            left = leftMin + leftExtra;
+            right = rightMin + extra - leftExtra;
+        }
     }
     const int mid = std::max(0, rowY - gap - top);
     const int bw = browserLeft ? left : right;
@@ -3342,12 +3459,16 @@ void AdiRootComponent::resized() {
     // then the track controls, then the clips, as Bitwig and Cubase have them (the
     // director's ruling of 28 October 2026 on ADR-0080): the controls sit in a gap the
     // arrangement leaves between its names and its lanes.
-    const int mw = browserLeft ? right : left;
+    const int rawMw = browserLeft ? right : left;
     // The track controls take the panel's whole width: the strip that ran down its outer edge, empty
     // but for Auto-zoom, is gone, and Auto-zoom stands beside H and W on the bar over the track
     // names (the director's Mac test of 4 December).
     const int namesW =
-        browserLeft ? 0 : ArrangementView::headerWidth(std::max(0, w - right - gap - gap - mw));
+        browserLeft ? 0 : ArrangementView::headerWidth(std::max(0, w - right - gap - gap - rawMw));
+    const int maxSwappedMw =
+        browserLeft ? rawMw
+                    : std::max(0, (browserArea_.isEmpty() ? w - gap : browserArea_.getX() - gap) - (gap + namesW));
+    const int mw = std::min(rawMw, maxSwappedMw);
     mixerArea_ = mw > 0 ? juce::Rectangle<int>(browserLeft ? w - right - gap : gap + namesW, top, mw, mid)
                         : juce::Rectangle<int>();
     mixer.setVisible(!mixerArea_.isEmpty());
@@ -3649,7 +3770,7 @@ bool AdiRootComponent::playComputerMidiKey(const juce::KeyPress &key) {
     if (!computerMidi_.press(physical, [this](const engine::Event &event) {
             if (sendComputerMidi)
                 sendComputerMidi(event);
-        }))
+        }, key.getKeyCode()))
         return false;
     switch (std::tolower(static_cast<unsigned char>(physical))) {
     case 'z':
@@ -3665,15 +3786,20 @@ bool AdiRootComponent::playComputerMidiKey(const juce::KeyPress &key) {
     return true;
 }
 juce::KeyPress AdiRootComponent::computerMidiShortcut(const juce::KeyPress &key) const {
-    if (!computerMidiEnabled_ || key.getModifiers().getRawFlags() != juce::ModifierKeys::shiftModifier ||
-        commands_.manager.getKeyMappings()->findCommandForKeyPress(key) != 0 || !canUseComputerMidiKeys())
-        return key;
-    return computerMidiShiftedKey(key, computerMidiKeyCode(key));
+    if (computerMidiEnabled_ && key.getModifiers().getRawFlags() == juce::ModifierKeys::shiftModifier &&
+        canUseComputerMidiKeys()) {
+        const auto *mappings = commands_.manager.getKeyMappings();
+        const auto resolved = nonLatinShortcutFallback(key);
+        if (mappings->findCommandForKeyPress(key) == 0 &&
+            (resolved == key || mappings->findCommandForKeyPress(resolved) == 0))
+            return computerMidiShiftedKey(key, computerMidiKeyCode(key));
+    }
+    return key;
 }
 bool AdiRootComponent::pressComputerMidiToggle(int key) {
     if (!canUseComputerMidiKeys())
         return false;
-    if (computerMidiToggleKey_ && computerMidiKeyDown(input, *computerMidiToggleKey_))
+    if (computerMidiToggleKey_ && shortcutKeyDown(input, *computerMidiToggleKey_))
         return true;
     computerMidiToggleKey_ = key;
     return command(AppCommands::ComputerMidiKeyboard);
@@ -3862,16 +3988,18 @@ std::int64_t AdiRootComponent::referenceTrack(const SnapshotReader &snapshot) co
 }
 bool AdiRootComponent::keyStateChanged(bool isKeyDown) {
     const auto now = input.ms();
-    if (tapKey_ && !input.down(*tapKey_))
+    if (tapKey_ && !shortcutKeyDown(input, *tapKey_))
         tapKey_.reset();
-    if (computerMidiToggleKey_ && !computerMidiKeyDown(input, *computerMidiToggleKey_))
+    if (computerMidiToggleKey_ && !shortcutKeyDown(input, *computerMidiToggleKey_))
         computerMidiToggleKey_.reset();
     const bool releasedMidi = computerMidiEnabled_ && computerMidi_.releaseUp(
-        [this](int key) { return computerMidiKeyDown(input, key); },
+        [this](int letter, int keyCode) {
+            return computerMidiKeyDown(input, letter) || (keyCode != letter && shortcutKeyDown(input, keyCode));
+        },
         [this](const engine::Event &event) { if (sendComputerMidi) sendComputerMidi(event); });
     // A latching key let go: after a hold, the window goes back (Live 42.25).
     bool handled = releasedMidi;
-    if (latch_.held() && !input.down(latch_.key()))
+    if (latch_.held() && !shortcutKeyDown(input, latch_.key()))
         handled = latchKey(0, latch_.key(), false, now) || handled;
     return handled || juce::Component::keyStateChanged(isKeyDown);
 }
@@ -3923,14 +4051,19 @@ bool AdiRootComponent::latchKey(int id, int keyCode, bool down, std::int64_t now
     const auto last = submitter_.nextUndo();
     if (back->step == 0 || !last || last->txnId != back->step)
         return false;
-    return takeBackOwnStep();
+    return takeBackOwnStep(back->step);
 }
-bool AdiRootComponent::takeBackOwnStep() {
-    const juce::ScopedValueSetter<bool> own(takingBackOwnStep_, true);
-    const bool paused = arrangement.followPaused;
-    const bool done = command(AppCommands::Undo);
-    arrangement.followPaused = paused;
-    return done;
+bool AdiRootComponent::takeBackOwnStep(std::int64_t expectedTxn) {
+    if (!isEnabled() || expectedTxn == 0)
+        return false;
+    const auto result = submitter_.takeBackStep(expectedTxn);
+    if (!result.ok)
+        return false;
+    if (afterEdit)
+        afterEdit();
+    commands_.manager.commandStatusChanged();
+    dirty_.mark(DirtySet::All);
+    return true;
 }
 std::int64_t AdiRootComponent::analysisTrack(bool selected) const noexcept {
     return analysisTrack(reader(), selected);
@@ -4040,6 +4173,92 @@ void AdiRootComponent::refreshSelectionArming() {
                           ((mode == AppCommands::SelectionArm::All && armable(*track)) ||
                            (mode == AppCommands::SelectionArm::Midi && isMidiTrack(*track)));
     changeSelectionArming(eligible ? track->id : 0);
+}
+void AdiRootComponent::reconcileSelection(bool persist) noexcept {
+    try {
+        const auto current = view_.current();
+        const auto *snapshot = current.get();
+        if (snapshot == nullptr)
+            return;
+        if (arrangement.selectedMeter >= 0 && markerAt(snapshot->meters, arrangement.selectedMeter) == 0) {
+            arrangement.selectedMeter = -1;
+            arrangement.repaint();
+        }
+        if (arrangement.takeSelection) {
+            const auto *takeTrack = snapshot->findTrack(arrangement.takeSelection->track);
+            const bool laneExists = takeTrack != nullptr &&
+                std::ranges::any_of(takeTrack->takeLanes, [&](const auto &lane) {
+                    return lane.id == arrangement.takeSelection->lane;
+                });
+            if (!laneExists) {
+                arrangement.takeSelection.reset();
+                arrangement.repaint();
+            }
+        }
+        // A restored advisory selection is presented by frame(), just like an edit
+        // from another window. Don't overwrite it with this window's previous copy.
+        if (selectionGeneration_ != session_.generation())
+            return;
+        auto &sel = arrangement.geometry.selection;
+        // The normal generation change must not allocate. Check a single selection
+        // directly, before constructing any temporary sets for a multi-selection.
+        if (sel.picked.empty() && sel.pickedClips.empty() &&
+            (sel.track == 0 || snapshot->findTrack(sel.track)) &&
+            (sel.toTrack == 0 || snapshot->findTrack(sel.toTrack))) {
+            if (sel.clip == 0)
+                return;
+            for (const auto &songTrack : snapshot->tracks)
+                if (songTrack && std::ranges::any_of(songTrack->clips, [&](const auto &item) {
+                        return item && item->id == sel.clip;
+                    }))
+                    return;
+        }
+        const auto before = sel;
+        // Look for all missing IDs in one pass, including on large multi-clip selections.
+        std::unordered_set<std::int64_t> missingTracks(sel.picked.begin(), sel.picked.end());
+        if (sel.track != 0) missingTracks.insert(sel.track);
+        if (sel.toTrack != 0) missingTracks.insert(sel.toTrack);
+        std::unordered_set<std::int64_t> missingClips(sel.pickedClips.begin(), sel.pickedClips.end());
+        if (sel.clip != 0) missingClips.insert(sel.clip);
+        for (const auto &songTrack : snapshot->tracks) {
+            if (missingTracks.empty() && missingClips.empty()) break;
+            if (!songTrack) continue;
+            missingTracks.erase(songTrack->id);
+            if (!missingClips.empty())
+                for (const auto &item : songTrack->clips) {
+                    if (item) missingClips.erase(item->id);
+                    if (missingClips.empty()) break;
+                }
+        }
+        std::erase_if(sel.picked, [&](std::int64_t id) { return missingTracks.contains(id); });
+        if (missingTracks.contains(sel.toTrack)) sel.toTrack = 0;
+        if (missingTracks.contains(sel.track)) {
+            sel.track = sel.toTrack = 0;
+            sel.clearMaterial();
+            for (const auto &candidate : snapshot->tracks)
+                if (candidate && arrangement.geometry.shown(candidate->id)) {
+                    sel.track = candidate->id;
+                    break;
+                }
+        } else {
+            std::erase_if(sel.pickedClips, [&](std::int64_t id) { return missingClips.contains(id); });
+            if (missingClips.contains(sel.clip))
+                sel.clip = sel.pickedClips.empty() ? std::int64_t{0} : sel.pickedClips.front();
+        }
+        if (!(sel == before)) {
+            if (persist && !submitter_.store().exportInProgress()) {
+                std::string ignored;
+                (void)session_.select(sel, ignored);
+            } else {
+                session_.reconcile(sel);
+            }
+            selectionGeneration_ = session_.generation();
+            if (sel.track != before.track)
+                refreshSelectionArming();
+            dirty_.mark(DirtySet::Layout);
+        }
+    } catch (...) {
+    }
 }
 bool AdiRootComponent::submitEdit(const std::string &op, Payload payload, const char *label) {
     OpRequest request;
@@ -7448,7 +7667,8 @@ void AdiRootComponent::refreshAdditionalAutomationLanes() {
                 }))
                 continue;
             const auto height = lane->height == 0 ? 42 : static_cast<int>(std::clamp<std::int64_t>(lane->height, 24, 512));
-            trackLanes.push_back({std::move(entry->second), height});
+            const auto resized = laneViewHeights_.find(lane->id);
+            trackLanes.push_back({std::move(entry->second), resized == laneViewHeights_.end() ? height : resized->second});
         }
     layoutAdditionalAutomationLanes();
 }
@@ -7546,14 +7766,44 @@ bool AdiRootComponent::addAutomationLane(std::int64_t track, const AutomationTar
     return true;
 }
 
-bool AdiRootComponent::addAutomatedLanes(std::int64_t track) {
+void AdiRootComponent::resizeAutomationLane(std::int64_t track, const AutomationTarget &target, int height) {
+    const auto snapshot = current();
+    const auto found = additionalAutomationLanes_.find(track);
+    if (!snapshot || found == additionalAutomationLanes_.end())
+        return;
+    const auto *lane = envelopeOf(*snapshot, target).lane;
+    if (!lane || !lane->visible)
+        return;
+    for (auto &entry : found->second)
+        if (entry.target == target) {
+            entry.height = std::clamp(height, 24, 512);
+            laneViewHeights_[lane->id] = entry.height;
+            layoutAdditionalAutomationLanes();
+            return;
+        }
+}
+
+bool AdiRootComponent::addAutomatedLanes(std::int64_t track, bool includeSelection) {
     const auto snapshot = view_.current();
     if (!snapshot || !snapshot->findTrack(track))
         return fail("That track is gone.");
     const auto published = devices.publication ? devices.publication() : nullptr;
     std::vector<OpRequest> requests;
+    const auto selected = automationTarget(track);
+    const auto *promoted = includeSelection ? envelopeOf(*snapshot, selected).lane : nullptr;
+    if (includeSelection && !isSongTempo(selected) && (!promoted || !promoted->visible)) {
+        if (promoted) {
+            requests.push_back(automation::setLaneVisible(promoted->id, true));
+        } else {
+            RowIds rows(submitter_.store().db());
+            auto spec = automationLaneSpec(selected, automationCurrent(selected), rows.next("automation_lanes"), true);
+            spec.visible = true;
+            requests.push_back(automation::createLane(spec));
+        }
+        requests.back().label = "Add Automated Lanes";
+    }
     for (const auto &lane : snapshot->automationLanes) {
-        if (!lane || lane->visible || std::none_of(lane->envelopes.begin(), lane->envelopes.end(), [](const auto &data) {
+        if (!lane || lane.get() == promoted || lane->visible || std::none_of(lane->envelopes.begin(), lane->envelopes.end(), [](const auto &data) {
                 return data && !data->clipId && !data->points.empty();
             }))
             continue;
@@ -7580,17 +7830,23 @@ bool AdiRootComponent::addAutomatedLanes(std::int64_t track) {
     return true;
 }
 
-bool AdiRootComponent::removeAutomationLane(std::int64_t track, const AutomationTarget &target) {
+bool AdiRootComponent::removeAutomationLane(std::int64_t track, const AutomationTarget &target, bool following) {
     const auto snapshot = view_.current();
     const auto &lanes = additionalAutomationLanes(track);
-    if (!snapshot || std::none_of(lanes.begin(), lanes.end(), [&](const auto &lane) { return lane.target == target; }))
+    auto entry = std::find_if(lanes.begin(), lanes.end(), [&](const auto &lane) { return lane.target == target; });
+    if (!snapshot || entry == lanes.end())
         return fail("That automation lane is no longer visible.");
-    const auto envelope = envelopeOf(*snapshot, target);
-    if (!envelope.lane || !envelope.lane->visible)
-        return fail("That automation lane is no longer visible.");
-    auto request = automation::setLaneVisible(envelope.lane->id, false);
-    request.label = "Remove Automation Lane";
-    if (!submitEdits({std::move(request)}))
+    std::vector<OpRequest> requests;
+    for (; entry != lanes.end(); ++entry) {
+        const auto *lane = envelopeOf(*snapshot, entry->target).lane;
+        if (!lane || !lane->visible)
+            return fail("That automation lane is no longer visible.");
+        requests.push_back(automation::setLaneVisible(lane->id, false));
+        requests.back().label = "Remove Automation Lane";
+        if (!following)
+            break;
+    }
+    if (!submitEdits(std::move(requests)))
         return false;
     arrangement.canvas.clearAutomationSelection();
     arrangement.canvas.resetAutomationValueInput();
@@ -8478,6 +8734,17 @@ bool AdiRootComponent::restoreHistory(const std::function<History::Result()> &re
                                      const std::function<bool()> &reload) {
     if (recordingHoldsHistory())
         return fail(kRecordingHistoryMessage);
+    if (!commitInfoText())
+        return false;
+    clipView.cancelTool();
+    mixViewPanel.stack.cancelInteractions();
+    devices.cancelDrags();
+    transport.cancelDrags();
+    grooves.cancelDrags();
+    mixer.cancelDrags();
+    mixerView.cancelDrags();
+    arrangement.cancelDrags();
+    clipView.cancelDrags();
     if (!settleHeldEdits())
         return false;
     const auto result = restore();
@@ -8489,6 +8756,7 @@ bool AdiRootComponent::restoreHistory(const std::function<History::Result()> &re
     arrangement.followPaused = true; // as an undo pauses it
     if (afterEdit)
         afterEdit();
+    reconcileSelection(true);
     refreshHistoryControls();
     commands_.manager.commandStatusChanged();
     error_.clear();
@@ -8827,7 +9095,22 @@ bool AdiRootComponent::setKeepMonitoringLatency(std::int64_t track, bool on) {
     const auto *t = current ? current->findTrack(track) : nullptr;
     if (t == nullptr)
         return fail("That track is gone.");
+    if (t->frozen || t->frozenByGroup != 0)
+        return false; // The track may have frozen while the monitor menu was open.
+    // SC-766: the Track Options button and In/Auto menu share one undo step.
     auto edit = ::adi::ui::setKeepMonitoringLatency(*t, on);
+    const auto selected = arrangement.geometry.selectedTracks(reader());
+    if (selected.size() > 1 && std::find(selected.begin(), selected.end(), track) != selected.end()) {
+        for (const auto id : selected) {
+            if (id == track)
+                continue;
+            const auto *other = current->findTrack(id);
+            if (!other || !armable(*other) || other->frozen || other->frozenByGroup != 0)
+                continue;
+            auto change = ::adi::ui::setKeepMonitoringLatency(*other, on);
+            edit.ops.insert(edit.ops.end(), std::make_move_iterator(change.ops.begin()), std::make_move_iterator(change.ops.end()));
+        }
+    }
     return edit.ops.empty() || submitEdits(std::move(edit.ops));
 }
 bool AdiRootComponent::toggleSoloInPlace() {
@@ -8955,7 +9238,7 @@ bool AdiRootComponent::tapTempo(std::int64_t nowMs) {
     // knob edit still held commits first (DF-W29), so the check sees the step that is latest.
     (void)settleHeldEdits();
     if (const auto last = submitter_.nextUndo(); tapStep_ != 0 && last && last->txnId == tapStep_)
-        (void)takeBackOwnStep();
+        (void)takeBackOwnStep(tapStep_);
     const auto before = submitter_.nextUndo();
     if (!setTempoAtPlay(juce::String(value, 2).toStdString(), "Tap Tempo")) {
         tapPlayAtMs_.reset();
@@ -9239,20 +9522,26 @@ bool AdiRootComponent::command(int id) {
     if (id == AppCommands::Undo || id == AppCommands::Redo) {
         if (recordingHoldsHistory())
             return fail(kRecordingHistoryMessage);
-        if (!takingBackOwnStep_ && !commitInfoText())
+        if (!commitInfoText())
             return false;
         // Undo the uncommitted preview without touching the preceding step or the redo chain.
-        if (!takingBackOwnStep_ && clipView.hasMarkerDrag()) {
+        if (clipView.hasMarkerDrag()) {
             if (id == AppCommands::Redo) return false;
             return clipView.cancelMarkerDrag();
         }
-        if (!takingBackOwnStep_ && clipView.hasToolPreview()) {
+        if (clipView.hasToolPreview()) {
             if (id == AppCommands::Redo) return false;
             clipView.cancelTool();
             return true;
         }
         mixViewPanel.stack.cancelInteractions();
-        devices.cancelFunctionInteractions();
+        devices.cancelDrags();
+        transport.cancelDrags();
+        grooves.cancelDrags();
+        mixer.cancelDrags();
+        mixerView.cancelDrags();
+        arrangement.cancelDrags();
+        clipView.cancelDrags();
     }
     if (mixViewPanel.stack.hasDeviceContext()) {
         if (id == AppCommands::Cut || id == AppCommands::Copy || id == AppCommands::Paste ||
@@ -9661,6 +9950,7 @@ bool AdiRootComponent::command(int id) {
             commands_.manager.commandStatusChanged();
             return true;
         }
+        const auto beforeUndo = id == AppCommands::Undo && automationMode() ? current() : nullptr;
         const auto result = id == AppCommands::Undo ? submitter_.undo() : submitter_.redo();
         if (result.sessionReloadRequired && restoreStoredHistory) {
             const bool undo = id == AppCommands::Undo;
@@ -9673,6 +9963,8 @@ bool AdiRootComponent::command(int id) {
             return fail(result.error);
         commands_.manager.commandStatusChanged();
         arrangement.followPaused = true;
+        if (beforeUndo)
+            arrangement.canvas.pulseAutomationUndo(*beforeUndo);
         // Undo puts back what was selected before the undone step (ADR-0021).
         if (id == AppCommands::Undo && result.selBefore) {
             const auto priorTrack = session_.selection().track;
@@ -9680,6 +9972,7 @@ bool AdiRootComponent::command(int id) {
             if (priorTrack != session_.selection().track)
                 refreshSelectionArming();
         }
+        reconcileSelection(true);
         break;
     }
     case AppCommands::SwapPanels: {
@@ -10408,7 +10701,8 @@ juce::PopupMenu applicationMenu(AppCommands &commands) {
 int menuForKey(juce::MenuBarModel &bar, const juce::KeyPress &key) {
     if (key.getModifiers().withoutMouseButtons() != juce::ModifierKeys(juce::ModifierKeys::altModifier))
         return -1;
-    const auto letter = juce::CharacterFunctions::toLowerCase(static_cast<juce::juce_wchar>(key.getKeyCode()));
+    const auto resolved = nonLatinShortcutFallback(key);
+    const auto letter = juce::CharacterFunctions::toLowerCase(static_cast<juce::juce_wchar>(resolved.getKeyCode()));
     const auto names = bar.getMenuBarNames();
     for (int i = 0; i < names.size(); ++i)
         if (juce::CharacterFunctions::toLowerCase(names[i][0]) == letter)

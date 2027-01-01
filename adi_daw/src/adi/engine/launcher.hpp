@@ -194,6 +194,7 @@ struct LaunchSink {
 class Launcher {
 public:
     explicit Launcher(std::size_t maximumTracks);
+    [[nodiscard]] bool canPost(std::size_t count) const noexcept { return gestures_.canPush(count); }
     [[nodiscard]] bool post(std::span<const LaunchRequest> requests) noexcept {
         return gestures_.push(requests);
     }
@@ -216,6 +217,8 @@ public:
     /// Driver only. Mark the last completed render state as stopped when the
     /// caller can no longer provide a LaunchView and held transport position.
     void suspendStatus() noexcept;
+    /// Driver only. Cancel a queued clock-bearing scene after Stop before its boundary.
+    void dismissPreparedScene(std::uint64_t token) noexcept;
     /// Copy one coherent, completed frame from a non-driver thread. If storage
     /// is short, fills header with the required trackCount and leaves rows alone.
     /// Returns false before publication, on contention or on short storage.

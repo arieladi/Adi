@@ -84,6 +84,10 @@ class ValueSlider : public juce::Slider, private juce::Timer {
     bool isCancellingDrag() const noexcept { return cancellingDrag_; }
     bool isPointerDrag() const noexcept { return pressed_ && moved_; }
     static double fineScale(const juce::ModifierKeys &mods) noexcept { return mods.isShiftDown() ? .1 : 1.; }
+    // Never warp an absolute pen/stylus cursor even before Pen Tablet Mode is toggled in Settings.
+    static bool allowsUnboundedMouseDrag(bool penTabletMode, bool isPen, bool canDoUnbounded) noexcept {
+        return !penTabletMode && !isPen && canDoUnbounded;
+    }
 
     std::function<juce::Rectangle<int>()> valueEntryBounds;
     std::function<void(juce::juce_wchar)> onValueEntry;

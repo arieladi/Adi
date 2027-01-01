@@ -985,16 +985,17 @@ Payload captureUnwarpedTempoLengths(SQLite::Database& db, const Payload& p, bool
 
     engine::TempoMap before, after;
     const auto position = detail::signedInteger(p.at("pos"));
-    SQLite::Statement points(db, "SELECT pos_ticks,bpm,curve FROM tempo_map ORDER BY pos_ticks,id");
+    SQLite::Statement points(db, "SELECT pos_ticks,bpm,curve,tension FROM tempo_map ORDER BY pos_ticks,id");
     while (points.executeStep()) {
-        const engine::TempoEvent event{points.getColumn(0).getInt64(),points.getColumn(1).getDouble(),
-                                       points.getColumn(2).getInt()};
+        const engine::TempoEvent event{points.getColumn(0).getInt64(), points.getColumn(1).getDouble(),
+                                       points.getColumn(2).getInt(), points.getColumn(3).getDouble()};
         before.events.push_back(event);
         if (event.posTicks != position) after.events.push_back(event);
     }
     if (insert) {
         const auto at = std::ranges::lower_bound(after.events, position, {}, &engine::TempoEvent::posTicks);
-        after.events.insert(at, engine::TempoEvent{position, p.at("bpm").get<double>(), p.value("curve", 0)});
+        after.events.insert(at, engine::TempoEvent{position, p.at("bpm").get<double>(), p.value("curve", 0),
+                                                   p.value("tension", 0.)});
     }
     for (auto* map : {&before, &after})
         if (map->events.empty() || map->events.front().posTicks > 0)
@@ -3283,12 +3284,114 @@ bool deviceRemoveInverse(OpContext& c, const Payload& p, Payload& inv, std::stri
 
 // --- device.move ------------------------------------------------------------
 
+// A plug-in output belongs to a specific device, unlike ordinary track taps.
+// Record the receivers in the inverse so old moves replay without changing routes.
+Payload movedPluginOutputs(OpContext& c, std::int64_t device, std::int64_t chain) {
+    auto changes = Payload::array();
+    if (!hasTrackAudioInputStorage(c.store)) return changes;
+    SQLite::Statement routes(c.db,
+        "SELECT i.track_id,i.source_track_id,t.id,t.kind FROM track_inputs i "
+        "JOIN devices d ON d.id=i.source_device_id "
+        "JOIN device_chains dest ON dest.id=? LEFT JOIN tracks t ON t.id=dest.track_id "
+        "WHERE i.tap='plugin_output' AND i.source_device_id=? AND d.chain_id<>dest.id ORDER BY i.track_id");
+    routes.bind(1, chain);
+    routes.bind(2, device);
+    while (routes.executeStep()) {
+        const auto receiver = routes.getColumn(0).getInt64();
+        const auto from = routes.getColumn(1).getInt64();
+        if (routes.getColumn(2).isNull() || !supportsTrackAudioInputSource(routes.getColumn(3).getString()))
+            throw std::runtime_error("Disconnect the plug-in outputs before moving this device into a rack or non-source track.");
+        const auto to = routes.getColumn(2).getInt64();
+        if (receiver == to)
+            throw std::runtime_error("A device cannot move onto a track recording its own output.");
+        if (from != to) changes.push_back({{"receiver", receiver}, {"from", from}, {"to", to}});
+    }
+    return changes;
+}
+
+bool isUpstreamDeviceOnTrack(const rows::Model& model, const engine::DeviceLayout& layout,
+                             std::int64_t track, std::int64_t keyDevice, std::int64_t movedDevice) {
+    const auto* moved = layout.device(movedDevice);
+    const auto* current = layout.device(keyDevice);
+    if (!moved || !current) return false;
+    std::unordered_map<std::int64_t, const rows::DeviceChain*> chainById;
+    chainById.reserve(model.deviceChains.size());
+    for (const auto& chain : model.deviceChains) chainById.emplace(chain.id, &chain);
+    std::size_t hops = 0;
+    while (current && hops++ <= model.deviceChains.size()) {
+        const auto it = chainById.find(current->chainId);
+        if (it == chainById.end()) return false;
+        if (it->second->trackId && *it->second->trackId == track) break;
+        if (!it->second->parentDeviceId) return false;
+        current = layout.device(*it->second->parentDeviceId);
+    }
+    if (!current) return false;
+    if (current->id == moved->id) return true;
+    if (current->chainId == moved->chainId) return current->ord < moved->ord;
+    for (const auto* chain : layout.trackChains(track)) {
+        if (chain->id == current->chainId) return true;
+        if (chain->id == moved->chainId) return false;
+    }
+    return false;
+}
+
+void requireNoPluginOutputFeedback(const Store& store, std::int64_t device, const Payload& routes) {
+    const auto to = detail::signedInteger(routes.front().at("to"));
+    const auto model = rows::readModel(store);
+    const auto plan = engine::planGraph(model);
+    const engine::DeviceLayout layout(model);
+    std::unordered_map<std::int64_t, std::vector<std::int64_t>> outgoing;
+    for (const auto& edge : plan.edges) {
+        if (edge.feedback || edge.from >= plan.nodes.size() || edge.to >= plan.nodes.size()) continue;
+        const auto src = plan.nodes[edge.from].trackId;
+        const auto dst = plan.nodes[edge.to].trackId;
+        if (edge.keyDevice == 0 || dst != to ||
+            isUpstreamDeviceOnTrack(model, layout, to, edge.keyDevice, device))
+            outgoing[src].push_back(dst);
+    }
+    for (const auto& [receiver, input] : plan.trackInputs)
+        outgoing[input.sourceTrack].push_back(receiver);
+    for (const auto& track : model.tracks)
+        if (track.midiTrackOutput) outgoing[track.id].push_back(track.midiTrackOutput->destination);
+    for (const auto& chain : model.deviceChains) {
+        const auto owner = chain.trackId ? chain.trackId
+            : chain.parentDeviceId ? layout.trackOf(*chain.parentDeviceId) : std::nullopt;
+        if (!owner) continue;
+        for (const auto& send : chain.drumSends)
+            if (send.returnTrack) outgoing[*owner].push_back(*send.returnTrack);
+    }
+    std::vector<std::int64_t> stack;
+    std::set<std::int64_t> seen;
+    for (const auto& route : routes) {
+        const auto receiver = detail::signedInteger(route.at("receiver"));
+        if (seen.insert(receiver).second) stack.push_back(receiver);
+    }
+    while (!stack.empty()) {
+        const auto current = stack.back();
+        stack.pop_back();
+        if (current == to)
+            throw std::runtime_error("Moving this device here would close a feedback loop with its plug-in output.");
+        if (const auto it = outgoing.find(current); it != outgoing.end()) {
+            for (const auto next : it->second)
+                if (seen.insert(next).second) stack.push_back(next);
+        }
+    }
+}
+
 bool deviceMoveApply(OpContext& c, const Payload& p, std::string& err) {
     try {
         const auto id = deviceInteger(p, "id");
         const auto chain = deviceInteger(p, "chain");
         // Replay also covers old cyclic moves and the edits that repaired them.
         if (!c.replay) requireDeviceMoveDestination(c.db, id, chain);
+        const bool undo = c.replay && c.replay->asInverse;
+        Payload routes;
+        if (!c.replay) routes = movedPluginOutputs(c, id, chain);
+        else if (undo) routes = p.value("_pluginOutputs", Payload::array());
+        else if (c.replay->hasInverse && hasTrackAudioInputStorage(c.store)) {
+            if (const auto recorded = recordedRoutingInverse(c, "device.move"))
+                routes = recorded->value("_pluginOutputs", Payload::array());
+        }
         const ReturnDeviceName source(c.db, 0, id);
         const ReturnDeviceName destination(c.db, chain);
         SQLite::Statement st(c.db,
@@ -3297,6 +3400,16 @@ bool deviceMoveApply(OpContext& c, const Payload& p, std::string& err) {
         st.bind(2, p.at("ord").get<std::int64_t>());
         st.bind(3, id);
         if (st.exec() == 0) { err = "no such device"; return false; }
+        for (const auto& route : routes) {
+            SQLite::Statement update(c.db, "UPDATE track_inputs SET source_track_id=? WHERE track_id=? "
+                "AND tap='plugin_output' AND source_device_id=? AND source_track_id=?");
+            update.bind(1, detail::signedInteger(route.at(undo ? "from" : "to")));
+            update.bind(2, detail::signedInteger(route.at("receiver")));
+            update.bind(3, id);
+            update.bind(4, detail::signedInteger(route.at(undo ? "to" : "from")));
+            if (update.exec() != 1) throw std::runtime_error("The plug-in output route changed before the move.");
+        }
+        if (!c.replay && !routes.empty()) requireNoPluginOutputFeedback(c.store, id, routes);
         source.follow(c.db);
         if (source.track != destination.track) destination.follow(c.db);
         return true;
@@ -3313,6 +3426,8 @@ bool deviceMoveInverse(OpContext& c, const Payload& p, Payload& inv, std::string
         inv["id"]    = id;
         inv["chain"] = st.getColumn(0).getInt64();
         inv["ord"]   = st.getColumn(1).getInt64();
+        auto routes = movedPluginOutputs(c, id, deviceInteger(p, "chain"));
+        if (!routes.empty()) inv["_pluginOutputs"] = std::move(routes);
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
 }

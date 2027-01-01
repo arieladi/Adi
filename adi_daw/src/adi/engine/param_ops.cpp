@@ -1741,6 +1741,7 @@ bool ParamOps::Runtime::uiEventImpl(std::int64_t id, const std::string& param, P
         auto task=foundOpen==openGestures_.end()?std::shared_ptr<Gesture>{}:foundOpen->second.lock();
         if(task && (task->complete || task->terminal() || task->cancelRequested))task.reset();
         if(!task && kind==ParamEventKind::End) {(void)offerOne(out);return true;}
+        if(kind==ParamEventKind::Begin && task && (task->explicitUi || !task->ui)) return false;
         const bool newlyCreated=!task;
         if(!task) {
             auto image=a.committed;
@@ -1791,7 +1792,9 @@ bool ParamOps::Runtime::uiEventImpl(std::int64_t id, const std::string& param, P
     if (!std::isfinite(current) || current < 0.0 || current > 1.0) return false;
     value = std::clamp(value,0.0,1.0);
     if (kind == ParamEventKind::Begin) {
-        if (a.uiExplicit.insert(index).second) a.uiCapture->seed(id,index,current);
+        if (a.uiExplicit.contains(index) || (a.capture && a.capture->isOpen(id, index))) return false;
+        a.uiExplicit.insert(index);
+        a.uiCapture->seed(id,index,current);
         a.uiPending.insert(index);
     } else if (kind == ParamEventKind::Value) {
         if (!a.uiExplicit.contains(index)) a.uiCapture->seed(id,index,current);

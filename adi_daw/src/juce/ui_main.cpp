@@ -6489,6 +6489,10 @@ class AdiApplication final : public juce::JUCEApplication,
             root_->say("Wait for the take to finish before restoring a version.");
             return;
         }
+        if (document_->playbackHoldsFreeze()) {
+            root_->say("Stop playback first.");
+            return;
+        }
         const juce::ScopedValueSetter<bool> installing(installingDocument_, true);
         const juce::ScopedValueSetter<bool> reloading(reloadingHistory_, true);
         if (!document_->requirePluginState()) {
