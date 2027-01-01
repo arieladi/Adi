@@ -134,7 +134,7 @@ template<class Sample = float>
 std::array<Sample, static_cast<std::size_t>(frames)> render(Store& project, LaunchCaptureBuffer* capture = nullptr,
                std::int64_t* endTick = nullptr, bool firstSceneOnly = false, SceneReceipts* scenes = nullptr,
                std::int32_t width = blockFrames, const LiveAudioEdit* liveEdit = nullptr,
-               std::int64_t captureFrom = 0) {
+               std::int64_t captureFrom = 0, bool backAfterFollow = false) {
     Session session;
     session.graph().setFadeFrames(0);
     SessionSpec spec{1, sampleRate, width};
@@ -147,7 +147,7 @@ std::array<Sample, static_cast<std::size_t>(frames)> render(Store& project, Laun
     session.transport().play();
     std::array<Sample, static_cast<std::size_t>(frames)> result{};
     for (std::int64_t sample = 0; sample < frames; sample += width) {
-        if (capture && (!firstSceneOnly || sample == 100))
+        if (capture && (!firstSceneOnly || sample == 100 || (backAfterFollow && sample == 700)))
             performCommand(project, session, sample);
         if (liveEdit && sample == 200) {
             std::array<LaunchTrackStatus, 1> tracks{};
@@ -235,7 +235,7 @@ void warpedFollowClock() {
     std::puts("PASS -- SC-2059 Warp samples agree across the two clocks");
 }
 
-void captureFollowClock() {
+void captureFollowClock(bool handBack) {
     Project project;
     project.store->db().exec(
         "UPDATE scenes SET follow_enabled=1,follow_duration_ticks=48048,follow_a=4 WHERE id=20;"
@@ -248,12 +248,12 @@ void captureFollowClock() {
     LaunchCaptureBuffer buffer(events);
     SceneReceipts scenes;
     std::int64_t endTick = 0;
-    const auto heard = render(*project.store, &buffer, &endTick, true, &scenes);
+    const auto heard = render(*project.store, &buffer, &endTick, true, &scenes, blockFrames, nullptr, 0, handBack);
     require(scenes.size == 2 && scenes.edges[1].fromFollow && scenes.edges[1].sample == 300 &&
             scenes.edges[1].tempoBpm == 180 && scenes.edges[1].signatureNumerator == 7 &&
             scenes.edges[1].signatureDenominator == 8, "SC-2056: receive the clock on the performed Follow edge");
     for (std::size_t i = 0; i < heard.size(); ++i)
-        require(heard[i] == (i < 100 ? 0.125f : i < 300 ? 0.25f : -0.375f),
+        require(heard[i] == (i < 100 || (handBack && i >= 700) ? 0.125f : i < 300 ? 0.25f : -0.375f),
                 "SC-2056: no gap at the automatic clock change");
     const auto plan = planLaunchCapture(buffer, {0, 0}, {frames, endTick}, {});
     require(plan.error == LaunchCaptureError::None, "fold the automatic performance");
@@ -264,7 +264,14 @@ void captureFollowClock() {
     const auto committed = clip_edit::commitPrepared(*project.store, prepared);
     require(committed.ok, committed.error);
     require(render(*project.store) == heard, "SC-2056: offline Arrangement and live Follow samples agree");
+    if (handBack) {
+        const auto tick = project.store->db().execAndGet(
+            "SELECT pos_ticks FROM tempo_map WHERE bpm=120 AND pos_ticks>0 ORDER BY pos_ticks LIMIT 1").getInt64();
+        require(tick == 900 * textproj::kPPQ / 24000,
+                "SC-2056: restore the original tempo at sample 700 during the captured performance");
+    }
     require(callbackAllocations == 0 && audio::callbackFileIo == 0, "SC-2056: callback stays clean");
+    std::puts(handBack ? "PASS -- SC-2056 captured Follow and Back" : "PASS -- SC-2056 captured Follow");
 }
 
 void followThroughGraph() {
@@ -804,7 +811,8 @@ void fadeTailAtCaptureBoundary() {
 int main() {
     try {
         warpedFollowClock();
-        captureFollowClock();
+        captureFollowClock(false);
+        captureFollowClock(true);
         proof(false);
         proof(true);
         proof(false, true);

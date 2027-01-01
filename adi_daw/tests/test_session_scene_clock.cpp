@@ -1100,6 +1100,7 @@ struct FollowRender {
     std::array<float, 2048> output{};
     double bpm = 0;
     double position = 0;
+    std::int64_t tick = 0;
 
     explicit FollowRender(int rate, std::int32_t frames, const std::string& changes = {}, bool external = false)
         : width(frames) {
@@ -1138,7 +1139,8 @@ struct FollowRender {
             if (self.count < self.edges.size()) self.edges[self.count++] = edge;
         });
         if (!block.process(io)) return false;
-        bpm = block.bpmAtTick(block.tick());
+        tick = block.tick();
+        bpm = block.bpmAtTick(tick);
         position = block.beatAtSample(session.transport().position());
         return true;
     }
@@ -1175,6 +1177,8 @@ void followBoundaries(int rate, std::int32_t frames, bool external) {
     require(live.edges[1].tempoBpm == (external ? 0 : 180) && live.edges[2].tempoBpm == (external ? 0 : 90) &&
             live.edges[1].signatureNumerator == 7 && live.edges[2].signatureNumerator == 3,
             "receipt includes only clock fields actually performed");
+    require(live.session.tickAtSample(live.session.transport().position()) == live.tick,
+            "SC-2051: the owner observes the same performed playhead as the driver");
 }
 
 void followShort() {
@@ -1279,6 +1283,9 @@ void followHandBack() {
     live.render();
     require(live.count == 2 && live.bpm == 120. && live.probe.changes[2].numerator == 4,
             "Back restores the authored clock and cancels the next automatic launch");
+    require(live.session.tickAtSample(live.session.transport().position()) == live.tick &&
+            std::abs(live.position - (200. / 24000. + 56. / 16000. + 128. / 24000.)) < 1.e-6,
+            "SC-2057: both clocks keep the played beat on return");
 }
 
 void followLate() {
