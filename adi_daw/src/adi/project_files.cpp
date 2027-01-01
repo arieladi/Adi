@@ -291,13 +291,20 @@ struct UntitledMedia {
         }
     }
 };
+struct BackupRecoveryContext {
+    std::string sourceFolder;
+    fs::path projectFolder;
+};
 // Relocation changes path representation, not the media's hash/identity. Apply
 // the same transform to captured import/relink payloads on every history branch.
 // A file that is there with other content (another program changed it) keeps its
 // place and its stored hash, and goes into `changed`; the save names it (SC-678).
+using HashCache = std::map<fs::path, media::HashResult>;
 bool rebasePaths(Payload& paths,const fs::path& oldFolder,const fs::path& newFolder,
                  const std::string& original,const std::string& expectedHash,
-                 UntitledMedia* untitled=nullptr,std::set<std::string>* changed=nullptr) {
+                 UntitledMedia* untitled,std::set<std::string>* changed,
+                 const BackupRecoveryContext* recovery,HashCache& hashCache,
+                 bool verifyLocalHash, std::stop_token stop) {
     auto before=paths;
     // A copy beside the song moves nothing. It keeps its paths verbatim, and only gathers changed files.
     const bool sameFolder = oldFolder==newFolder;
@@ -308,8 +315,10 @@ bool rebasePaths(Payload& paths,const fs::path& oldFolder,const fs::path& newFol
     fs::path changedFile;
     std::error_code ec;
     const auto matchesHash = [&](const fs::path& file) {
-        const auto h = media::blake3File(file);
-        return h && h.hex == expectedHash;
+        auto [it, inserted] = hashCache.try_emplace(file);
+        if (inserted) it->second = media::blake3File(file, stop);
+        checkSaveCancellation(stop);
+        return it->second && it->second.hex == expectedHash;
     };
     // A path the song may not follow is never touched. It stops a move, and is passed over where nothing moves.
     const auto mayFollow = [&](const fs::path& file, const std::string& raw, bool valid, const char* invalid) {
@@ -333,6 +342,8 @@ bool rebasePaths(Payload& paths,const fs::path& oldFolder,const fs::path& newFol
             // Passed over: only a save beside the song comes here.
         } else if(!relIsExternal && !oldIsNetwork) {
             primary = relCand;
+            if (verifyLocalHash && changed && fs::is_regular_file(relCand, ec) && !matchesHash(relCand))
+                changed->insert(media::pathUtf8(relCand));
         } else if(fs::exists(relCand, ec) && !ec) {
             if(matchesHash(relCand)) primary = relCand;
             else { mismatched = true; changedFile = relCand; }
@@ -352,22 +363,43 @@ bool rebasePaths(Payload& paths,const fs::path& oldFolder,const fs::path& newFol
         if(!safeBasename.empty()) {
             const auto fallback=oldFolder/"audio"/safeBasename;
             if(fs::exists(fallback,ec) && !ec) {
-                if(!relIsExternal && !oldIsNetwork && !mismatched) primary=fallback;
+                if(!verifyLocalHash && !relIsExternal && !oldIsNetwork && !mismatched) primary=fallback;
                 else if(matchesHash(fallback)) primary=fallback;
+                else { mismatched = true; if(changedFile.empty()) changedFile = fallback; }
             }
         }
         if(!paths.at("abs_path_hint").is_null()) {
             const auto hintRaw=paths.at("abs_path_hint").get<std::string>();
-            const auto hint=media::pathFromUtf8(hintRaw);
-            const bool valid = !media::isDevicePath(hintRaw) && !media::isDriveRelativePath(hintRaw) &&
-                               media::isAbsolutePathText(hintRaw, hint);
-            if(mayFollow(hint, hintRaw, valid, "media abs_path_hint is invalid") &&
-               (primary.empty() || !fs::exists(primary,ec))) {
-                if(fs::exists(hint,ec) && !ec) {
-                    if(matchesHash(hint)) primary=hint;
-                    else { mismatched = true; if(changedFile.empty()) changedFile = hint; }
-                } else if(!ec && primary.empty() && !mismatched) {
-                    primary=hint;
+            if(recovery && !recovery->sourceFolder.empty() && (primary.empty() || !fs::exists(primary,ec))) {
+                std::string prefix = recovery->sourceFolder;
+                if(!prefix.empty() && prefix.back() != '/') prefix.push_back('/');
+                if(hintRaw.size() > prefix.size() && hintRaw.compare(0, prefix.size(), prefix) == 0) {
+                    const auto relText = hintRaw.substr(prefix.size());
+                    const auto relPath = media::pathFromUtf8(relText);
+                    if(localPath(relPath) && !media::isDevicePath(relText) &&
+                       !media::isDriveRelativePath(relText) && !media::isUncPath(relText) &&
+                       !media::hasParentComponent(relText)) {
+                        const auto relocated = (recovery->projectFolder / relPath).lexically_normal();
+                        std::string relocatedErr;
+                        if(media::pathAllowedFromProject(recovery->projectFolder, relocated, relText, relocatedErr) &&
+                           fs::is_regular_file(relocated, ec) && !ec) {
+                            if(matchesHash(relocated)) primary = relocated;
+                            else { mismatched = true; if(changedFile.empty()) changedFile = relocated; }
+                        }
+                    }
+                }
+            }
+            if(primary.empty() || !fs::exists(primary,ec)) {
+                const auto hint=media::pathFromUtf8(hintRaw);
+                const bool valid = !media::isDevicePath(hintRaw) && !media::isDriveRelativePath(hintRaw) &&
+                                   media::isAbsolutePathText(hintRaw, hint);
+                if(mayFollow(hint, hintRaw, valid, "media abs_path_hint is invalid")) {
+                    if(fs::exists(hint,ec) && !ec) {
+                        if(matchesHash(hint)) primary=hint;
+                        else { mismatched = true; if(changedFile.empty()) changedFile = hint; }
+                    } else if(!ec && primary.empty() && !mismatched) {
+                        primary=hint;
+                    }
                 }
             }
         }
@@ -423,6 +455,7 @@ bool rebasePaths(Payload& paths,const fs::path& oldFolder,const fs::path& newFol
         const auto relText=relative.empty()?std::string{}:media::pathUtf8(relative);
         if(!relText.empty() && !relative.is_absolute() && !media::hasParentComponent(relText)) {
             paths["rel_path"]=relText;
+            if(recovery) paths["abs_path_hint"]=nullptr;
         } else {
             paths["rel_path"]=nullptr;
             paths["abs_path_hint"]=media::pathUtf8(canonicalPrimary);
@@ -543,8 +576,10 @@ void noteInPlace(std::set<std::string>& files, const fs::path& folder, const Pay
 }
 // The changed files it kept, by path.
 std::set<std::string> rebaseHistory(SQLite::Database& db,const fs::path& oldFolder,const fs::path& newFolder,
-                                    UntitledMedia* untitled, std::stop_token stop, std::set<std::string>& outside) {
+                                    UntitledMedia* untitled, std::stop_token stop, std::set<std::string>& outside,
+                                    const BackupRecoveryContext* recovery=nullptr, bool verifyLocalHash=true) {
     std::set<std::string> changed;
+    HashCache hashCache;
     // One folder can have two spellings (another case, a short name). It is still the song's own.
     std::error_code ignored;
     const bool write = oldFolder != newFolder && !fs::equivalent(oldFolder,newFolder,ignored);
@@ -552,14 +587,16 @@ std::set<std::string> rebaseHistory(SQLite::Database& db,const fs::path& oldFold
     if (write) transaction.emplace(db);
     visitPaths(db,[&](Payload& paths,const std::string& original,const std::string& hash){
         if (write) {
-            const bool rebased = rebasePaths(paths,oldFolder,newFolder,original,hash,untitled,&changed);
+            const bool rebased = rebasePaths(paths,oldFolder,newFolder,original,hash,untitled,&changed,
+                                             recovery,hashCache,verifyLocalHash,stop);
             noteInPlace(outside, newFolder, paths, original, hash);
             return rebased;
         }
         // Nothing moves here, so a row that cannot be looked at must not stop the save.
         try {
             noteInPlace(outside, oldFolder, paths, original, hash);
-            (void)rebasePaths(paths,oldFolder,oldFolder,original,hash,nullptr,&changed);
+            (void)rebasePaths(paths,oldFolder,oldFolder,original,hash,nullptr,&changed,
+                              nullptr,hashCache,verifyLocalHash,stop);
         }
         catch(const std::exception&) {}
         return false;
@@ -841,6 +878,7 @@ struct BackupImageStamp {
     std::int64_t utcMicros = 0;
     std::optional<unsigned> collisionIndex;
     std::optional<std::int64_t> editSequence{};
+    std::string sourceFolder;
 };
 }
 
@@ -1189,6 +1227,13 @@ namespace {
 constexpr auto backupOrigin = "backup_origin";
 constexpr auto backupCreated = "backup_created_utc";
 constexpr auto backupEditCount = "backup_edit_count";
+constexpr auto backupSourceFolder = "backup_source_folder";
+
+std::string canonicalFolderUtf8(const fs::path& folder) {
+    std::error_code ec;
+    const auto physical = fs::weakly_canonical(folder, ec);
+    return media::pathUtf8(ec ? folder : physical);
+}
 
 std::string backupBaseName(const fs::path& project) {
     return media::detail::portableFilename(media::pathUtf8(project.stem()), "Project");
@@ -1242,7 +1287,7 @@ BackupGeneration sourceBackupGeneration(const fs::path& project) {
 void clearBackupMarkers(SQLite::Database& database) {
     database.exec("DELETE FROM main.adi_meta WHERE key IN "
                   "('backup_origin','backup_created_utc','backup_source','backup_utc','backup_collision',"
-                  "'backup_edit_count')");
+                  "'backup_edit_count','backup_source_folder')");
 }
 
 std::int64_t backupEditSequence(SQLite::Database& database) {
@@ -1283,6 +1328,12 @@ void stampBackupImage(SQLite::Database& database, const BackupImageStamp& metada
     stamp.bind(6, backupEditCount);
     stamp.bind(7, std::to_string(backupEditSequence(database)));
     stamp.exec();
+    if (!metadata.sourceFolder.empty()) {
+        SQLite::Statement origin(database, "INSERT OR REPLACE INTO main.adi_meta(key,value) VALUES(?,?)");
+        origin.bind(1, backupSourceFolder);
+        origin.bind(2, metadata.sourceFolder);
+        origin.exec();
+    }
     finish.commit();
 }
 
@@ -1512,7 +1563,8 @@ StoreFileResult Store::writeProjectBackup(const fs::path& project, std::int64_t 
                 StoreSaveKind::copy,
                 [&](SQLite::Database& destination) {
                     backUpDatabase(destination, source->db(), stop);
-                    stampBackupImage(destination, {media::pathUtf8(project.filename()), createdUtc, number - 1});
+                    stampBackupImage(destination, {media::pathUtf8(project.filename()), createdUtc, number - 1,
+                                                   std::nullopt, canonicalFolderUtf8(base)});
                 }, stop, {}, nullptr, StoreCopyPolicy::preserve, true);
             if (copied.ok) {
                 if (writtenPath) *writtenPath = std::move(target);
@@ -1667,7 +1719,8 @@ StoreFileResult prepare(Store& store, std::int64_t utcMicros, Job& job) {
             auto result = store.prepareFileSave(target, StoreSaveKind::copy, job.file, StoreFileCollision::Fail,
                                                 nullptr, StoreCopyPolicy::preserve);
             if (!result.ok) return result;
-            job.file.data_->backup = BackupImageStamp{media::pathUtf8(source.filename()), utcMicros, number - 1};
+            job.file.data_->backup = BackupImageStamp{media::pathUtf8(source.filename()), utcMicros, number - 1,
+                                                      std::nullopt, canonicalFolderUtf8(source.parent_path())};
             job.path = std::move(target);
             job.project = source;
             return result;
@@ -1841,8 +1894,19 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
             // /private/var) and ".." climbs physical parents, so a path made
             // relative to fs::absolute()'s spelling climbs the wrong distance.
             if (major == kSchemaMajor) {
+                std::optional<BackupRecoveryContext> recoveryContext;
+                if (recovering) {
+                    SQLite::Statement originFolder(destination, "SELECT value FROM main.adi_meta WHERE key=?");
+                    originFolder.bind(1, backupSourceFolder);
+                    if (originFolder.executeStep() && !originFolder.getColumn(0).isNull()) {
+                        const auto stored = originFolder.getColumn(0).getString();
+                        if (!stored.empty())
+                            recoveryContext = BackupRecoveryContext{stored, sourceFolder.parent_path()};
+                    }
+                }
                 changedMedia = rebaseHistory(destination, sourceFolder, media::projectFolder(destination).parent_path(),
-                                             mediaToMove ? &*mediaToMove : nullptr, stop, outsideMedia);
+                                             mediaToMove ? &*mediaToMove : nullptr, stop, outsideMedia,
+                                             recoveryContext ? &*recoveryContext : nullptr, !backupImage);
                 // Save As, a sharing copy and a session fork yield ordinary projects.
                 if (pending && pending->data_->backup)
                     stampBackupImage(destination, *pending->data_->backup);
