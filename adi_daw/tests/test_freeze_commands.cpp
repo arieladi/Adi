@@ -941,7 +941,24 @@ void mutedMidiDoesNotForward() {
     check(muted.ready() && prepared.ready(),
           "single-track Freeze accepts muted MIDI without an instrument");
 
+    render::Control background;
+    background.offlineAdmission = render::OfflineAdmission::Background;
+    std::uint64_t written = 0;
+    background.progress = [&](render::JobId, std::uint64_t frames, std::uint64_t) { written = frames; };
+    {
+        const auto quiet = render::captureFreezeAudio(*p.store, spec, p.loader(counts), background);
+        check(quiet.ready() && written > 0, "background Freeze still renders muted MIDI");
+    }
+
     db.exec("UPDATE clips SET muted=0 WHERE id=3");
+    written = 0;
+    const auto before = p.stages();
+    const auto blocked = render::captureFreezeAudio(*p.store, spec, p.loader(counts), background);
+    check(!blocked.ready() && blocked.error().find("forwarded MIDI stream") != std::string::npos &&
+              written == 0 && p.stages() == before,
+          "background Freeze refuses forwarded MIDI before writing audio or retaining a stage");
+    if (written) std::printf("forwarded MIDI rendered %llu frames\n", static_cast<unsigned long long>(written));
+
     const auto audible=render::captureFreezeAudio(*p.store,spec,p.loader(counts));
     const auto refused=freeze::prepareFreeze(*p.store,audible,0,100);
     check(audible.ready() && !refused.ready() &&
