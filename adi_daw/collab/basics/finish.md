@@ -4435,3 +4435,26 @@ CLAIMED SC-2058, inspector, 2027-01-01
 CLAIMED SC-2059, inspector, 2027-01-01
 
 Reserved for codex/follow-scene-clock. Plan 650 source and 650 test lines for precomputed clocks, trigger choices, edits, transport, late preparation, performance capture and playback.
+
+## Clip View and clip editing · core-2 · 1 January 2027
+
+CLAIMED SC-1790, core-2, 1 January 2027. codex/clips-and-notes clip_edit, planned +64/-0 plus register and shared tests.
+CLAIMED SC-1791, core-2, 1 January 2027. codex/clips-and-notes clip_edit, planned +76/-11 plus register and shared tests.
+CLAIMED SC-1792, core-2, 1 January 2027. codex/clips-and-notes warp_actions, planned +26/-0 plus register and shared tests.
+CLAIMED SC-1793, core-2, 1 January 2027. codex/clips-and-notes warp_actions, planned +12/-1 plus register and shared tests.
+CLAIMED SC-1794, core-2, 1 January 2027. codex/clips-and-notes clip_edit, planned +65/-0 plus register and shared tests.
+CLAIMED SC-1795, core-2, 1 January 2027. codex/clips-and-notes clip_edit, planned +9/-1 plus register and shared tests.
+CLAIMED SC-1796, core-2, 1 January 2027. codex/clips-and-notes material_commands, planned +9/-5 plus register and shared tests.
+CLAIMED SC-1797, core-2, 1 January 2027. codex/clips-and-notes note_diff, planned +36/-7 plus register and shared tests.
+CLAIMED SC-1798, core-2, 1 January 2027. codex/clips-and-notes ui_shell, planned +5/-3 plus register and shared tests.
+CLAIMED SC-1799, core-2, 1 January 2027. codex/clips-and-notes ui_shell, planned +51/-25 plus register and shared tests.
+CLAIMED SC-1800, core-2, 1 January 2027. codex/clips-and-notes ui_shell, planned +22/-9 plus register and shared tests.
+CLAIMED SC-1801, core-2, 1 January 2027. codex/clips-and-notes ui_shell, planned +1/-1 plus register and shared tests.
+CLAIMED SC-1802, core-2, 1 January 2027. codex/clips-and-notes ui_shell, planned +5/-12 plus register and shared tests.
+CLAIMED SC-1803, core-2, 1 January 2027. codex/clips-and-notes ui_shell, planned +2/-2 plus register and shared tests.
+CLAIMED SC-1804, core-2, 1 January 2027. codex/clips-and-notes ui_shell, planned +16/-2 plus register and shared tests.
+CLAIMED SC-1805, core-2, 1 January 2027. codex/clips-and-notes ui_shell, planned +7/-2 plus register and shared tests.
+CLAIMED SC-1806, core-2, 1 January 2027. codex/clips-and-notes ui_shell, planned +161/-31 plus register and shared tests.
+CLAIMED SC-1807, core-2, 1 January 2027. codex/clips-and-notes ui_shell, planned +20/-18 plus register and shared tests.
+CLAIMED SC-1808, core-2, 1 January 2027. codex/clips-and-notes ui_shell, planned +5/-5 plus register and shared tests.
+CLAIMED SC-1809, core-2, 1 January 2027. codex/clips-and-notes ui_shell, planned +8/-6 plus register and shared tests.
