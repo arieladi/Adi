@@ -3297,6 +3297,75 @@ Payload movedPluginOutputs(OpContext& c, std::int64_t device, std::int64_t chain
     return changes;
 }
 
+bool isUpstreamDeviceOnTrack(const rows::Model& model, const engine::DeviceLayout& layout,
+                             std::int64_t track, std::int64_t keyDevice, std::int64_t movedDevice) {
+    const auto* moved = layout.device(movedDevice);
+    const auto* current = layout.device(keyDevice);
+    if (!moved || !current) return false;
+    std::unordered_map<std::int64_t, const rows::DeviceChain*> chainById;
+    chainById.reserve(model.deviceChains.size());
+    for (const auto& chain : model.deviceChains) chainById.emplace(chain.id, &chain);
+    std::size_t hops = 0;
+    while (current && hops++ <= model.deviceChains.size()) {
+        const auto it = chainById.find(current->chainId);
+        if (it == chainById.end()) return false;
+        if (it->second->trackId && *it->second->trackId == track) break;
+        if (!it->second->parentDeviceId) return false;
+        current = layout.device(*it->second->parentDeviceId);
+    }
+    if (!current) return false;
+    if (current->id == moved->id) return true;
+    if (current->chainId == moved->chainId) return current->ord < moved->ord;
+    for (const auto* chain : layout.trackChains(track)) {
+        if (chain->id == current->chainId) return true;
+        if (chain->id == moved->chainId) return false;
+    }
+    return false;
+}
+
+void requireNoPluginOutputFeedback(const Store& store, std::int64_t device, const Payload& routes) {
+    const auto to = detail::signedInteger(routes.front().at("to"));
+    const auto model = rows::readModel(store);
+    const auto plan = engine::planGraph(model);
+    const engine::DeviceLayout layout(model);
+    std::unordered_map<std::int64_t, std::vector<std::int64_t>> outgoing;
+    for (const auto& edge : plan.edges) {
+        if (edge.feedback || edge.from >= plan.nodes.size() || edge.to >= plan.nodes.size()) continue;
+        const auto src = plan.nodes[edge.from].trackId;
+        const auto dst = plan.nodes[edge.to].trackId;
+        if (edge.keyDevice == 0 || dst != to ||
+            isUpstreamDeviceOnTrack(model, layout, to, edge.keyDevice, device))
+            outgoing[src].push_back(dst);
+    }
+    for (const auto& [receiver, input] : plan.trackInputs)
+        outgoing[input.sourceTrack].push_back(receiver);
+    for (const auto& track : model.tracks)
+        if (track.midiTrackOutput) outgoing[track.id].push_back(track.midiTrackOutput->destination);
+    for (const auto& chain : model.deviceChains) {
+        const auto owner = chain.trackId ? chain.trackId
+            : chain.parentDeviceId ? layout.trackOf(*chain.parentDeviceId) : std::nullopt;
+        if (!owner) continue;
+        for (const auto& send : chain.drumSends)
+            if (send.returnTrack) outgoing[*owner].push_back(*send.returnTrack);
+    }
+    std::vector<std::int64_t> stack;
+    std::set<std::int64_t> seen;
+    for (const auto& route : routes) {
+        const auto receiver = detail::signedInteger(route.at("receiver"));
+        if (seen.insert(receiver).second) stack.push_back(receiver);
+    }
+    while (!stack.empty()) {
+        const auto current = stack.back();
+        stack.pop_back();
+        if (current == to)
+            throw std::runtime_error("Moving this device here would close a feedback loop with its plug-in output.");
+        if (const auto it = outgoing.find(current); it != outgoing.end()) {
+            for (const auto next : it->second)
+                if (seen.insert(next).second) stack.push_back(next);
+        }
+    }
+}
+
 bool deviceMoveApply(OpContext& c, const Payload& p, std::string& err) {
     try {
         const auto id = deviceInteger(p, "id");
@@ -3328,6 +3397,7 @@ bool deviceMoveApply(OpContext& c, const Payload& p, std::string& err) {
             update.bind(4, detail::signedInteger(route.at(undo ? "to" : "from")));
             if (update.exec() != 1) throw std::runtime_error("The plug-in output route changed before the move.");
         }
+        if (!c.replay && !routes.empty()) requireNoPluginOutputFeedback(c.store, id, routes);
         source.follow(c.db);
         if (source.track != destination.track) destination.follow(c.db);
         return true;
