@@ -389,17 +389,16 @@ bool rebasePaths(Payload& paths,const fs::path& oldFolder,const fs::path& newFol
                     }
                 }
             }
-            if(primary.empty() || !fs::exists(primary,ec)) {
-                const auto hint=media::pathFromUtf8(hintRaw);
-                const bool valid = !media::isDevicePath(hintRaw) && !media::isDriveRelativePath(hintRaw) &&
-                                   media::isAbsolutePathText(hintRaw, hint);
-                if(mayFollow(hint, hintRaw, valid, "media abs_path_hint is invalid")) {
-                    if(fs::exists(hint,ec) && !ec) {
-                        if(matchesHash(hint)) primary=hint;
-                        else { mismatched = true; if(changedFile.empty()) changedFile = hint; }
-                    } else if(!ec && primary.empty() && !mismatched) {
-                        primary=hint;
-                    }
+            const auto hint=media::pathFromUtf8(hintRaw);
+            const bool valid = !media::isDevicePath(hintRaw) && !media::isDriveRelativePath(hintRaw) &&
+                               media::isAbsolutePathText(hintRaw, hint);
+            if(mayFollow(hint, hintRaw, valid, "media abs_path_hint is invalid") &&
+               (primary.empty() || !fs::exists(primary,ec))) {
+                if(fs::exists(hint,ec) && !ec) {
+                    if(matchesHash(hint)) primary=hint;
+                    else { mismatched = true; if(changedFile.empty()) changedFile = hint; }
+                } else if(!ec && primary.empty() && !mismatched) {
+                    primary=hint;
                 }
             }
         }
