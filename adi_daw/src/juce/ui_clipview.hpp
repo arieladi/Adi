@@ -529,7 +529,9 @@ class SampleEditor final : public juce::Component {
     friend class ClipViewPanel;
     enum class Drag { None, Ruler, Start, End, LoopStart, LoopEnd, Loop, WarpMarker, SourceRange };
     ClipViewPanel &panel;
-    bool fitPending_ = false;
+    bool fitPending_ = false, fitWaveHeight_ = false;
+    bool warpMarkerKey(bool right, bool select);
+    bool inWarpSelection(const WarpMarker &) const noexcept;
     std::int64_t sourceEnd_ = 0, downTick_ = 0, original_ = 0, preview_ = 0;
     std::uint64_t waveformsSeen_ = 0;
     std::int64_t gestureClip_ = 0;
@@ -545,6 +547,7 @@ class SampleEditor final : public juce::Component {
     bool markerRegionSelected_ = false, priorRegionSelected_ = false;
     bool markerPressed() const noexcept;
     juce::Rectangle<int> warpMarkerArea() const noexcept;
+    std::int64_t reflectWarpTick(std::int64_t tick) const noexcept;
     const WarpMarker *warpMarkerAt(int x) const noexcept;
     std::shared_ptr<const std::vector<std::uint64_t>> transients();
     double setTempo() const noexcept;

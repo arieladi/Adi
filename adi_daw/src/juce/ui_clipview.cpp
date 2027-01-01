@@ -4496,13 +4496,19 @@ juce::Rectangle<int> SampleEditor::scrubArea() const noexcept {
 juce::Rectangle<int> SampleEditor::warpMarkerArea() const noexcept {
     return markers_.empty() ? juce::Rectangle<int>{} : juce::Rectangle<int>{0, waveArea().getY() - kMarkerHeight, getWidth(), kMarkerHeight};
 }
+// SC-764: playback reflects time on the Warp map, not frames inside its segments.
+// The same reflection converts in both directions. Gestures stay in displayed ticks.
+std::int64_t SampleEditor::reflectWarpTick(std::int64_t tick) const noexcept {
+    const auto *node = panel.node();
+    return node && node->audio && node->audio->reverse && !markers_.empty() ? markers_.back().tick - tick : tick;
+}
 const WarpMarker *SampleEditor::warpMarkerAt(int x) const noexcept {
     if (markers_.size() < 3)
         return nullptr;
     const WarpMarker *nearest = nullptr;
     double distance = 5.;
     for (auto marker = markers_.begin() + 1; marker != markers_.end() - 1; ++marker) {
-        const auto at = std::abs(time.x(marker->tick) - x);
+        const auto at = std::abs(time.x(reflectWarpTick(marker->tick)) - x);
         if (at <= distance) {
             distance = at;
             nearest = &*marker;
@@ -4510,10 +4516,72 @@ const WarpMarker *SampleEditor::warpMarkerAt(int x) const noexcept {
     }
     return nearest;
 }
+bool SampleEditor::warpMarkerKey(bool right, bool select) {
+    const auto *node = panel.node();
+    if (!node || !node->audio || markers_.size() < 3 || (!select && !selectedWarpFrame_))
+        return false;
+    cancelMarkerDrag();
+    const bool reverse = node->audio->reverse;
+    const bool forward = right != reverse;
+    const auto first = markers_.begin() + 1, last = markers_.end() - 1;
+    auto marker = selectedWarpFrame_ ? std::find_if(first, last, [this](const auto &m) {
+        return m.sourceFrame == *selectedWarpFrame_;
+    }) : last;
+    if (select) {
+        const auto insertTick = insert_.value_or(right ? 0 : sourceEnd_);
+        const auto origin = marker != last ? marker->tick : (reverse ? sourceEnd_ - insertTick : insertTick);
+        if (forward) {
+            marker = std::upper_bound(first, last, origin, [](auto tick, const WarpMarker &m) { return tick < m.tick; });
+            if (marker == last)
+                return true;
+        } else {
+            marker = std::lower_bound(first, last, origin, [](const WarpMarker &m, auto tick) { return m.tick < tick; });
+            if (marker == first)
+                return true;
+            --marker;
+        }
+        selectedWarpFrame_ = marker->sourceFrame;
+        sourceRange_.reset();
+        panel.root.commands().manager.commandStatusChanged();
+        const auto x = time.x(reverse ? sourceEnd_ - marker->tick : marker->tick);
+        if (x < 0. || x >= getWidth())
+            time.pan(x - getWidth() * .5);
+        repaint();
+        return true;
+    }
+    if (marker == last)
+        return false;
+    const auto quarters = time.grid.snap ? time.gridQuarters() : 1. / time.scale;
+    const auto step = std::max<std::int64_t>(1, std::llround(quarters * textproj::kPPQ));
+    const auto space = forward ? (marker + 1)->tick - marker->tick : marker->tick - (marker - 1)->tick;
+    if (step < space)
+        panel.root.commitEdit(clip_edit::prepareWarpMarkerEdit(panel.root.editStore(), node->id,
+            clip_edit::WarpMarkerChange::Move, {marker->sourceFrame, marker->tick + (forward ? step : -step)}, panel.root.editRate()));
+    return true;
+}
+bool SampleEditor::inWarpSelection(const WarpMarker &marker) const noexcept {
+    const auto *node = panel.node();
+    if (!sourceRange_ || !node || !node->audio || marker.tick <= 0 || marker.tick >= sourceEnd_)
+        return false;
+    const auto tick = node->audio->reverse ? sourceEnd_ - marker.tick : marker.tick;
+    return tick >= sourceRange_->first && tick < sourceRange_->second;
+}
 bool SampleEditor::hasSelectedWarpMarker() const noexcept {
-    return selectedWarpFrame_.has_value() && !markers_.empty() && panel.node() != nullptr;
+    return !markers_.empty() && panel.node() &&
+           (selectedWarpFrame_ || (sourceRange_ && std::ranges::any_of(markers_, [this](const auto &m) { return inWarpSelection(m); })));
 }
 bool SampleEditor::deleteWarpMarker() {
+    if (!selectedWarpFrame_ && sourceRange_ && panel.node()) {
+        std::vector<std::int64_t> frames;
+        for (const auto &marker : markers_)
+            if (inWarpSelection(marker))
+                frames.push_back(marker.sourceFrame);
+        if (frames.empty())
+            return false;
+        panel.root.commitEdit(clip_edit::prepareDeleteWarpMarkers(panel.root.editStore(), panel.node()->id,
+                                                                  frames, panel.root.editRate()));
+        return true;
+    }
     if (!selectedWarpFrame_ || markers_.empty() || !panel.node())
         return false;
     if (drag_ == Drag::WarpMarker)
@@ -4539,7 +4607,7 @@ void SampleEditor::mouseDoubleClick(const juce::MouseEvent &e) {
             return;
         }
     }
-    const auto tick = std::clamp(time.tick(at.x), std::int64_t{0}, sourceEnd_);
+    const auto tick = reflectWarpTick(std::clamp(time.tick(at.x), std::int64_t{0}, sourceEnd_));
     const auto frame = std::llround(warpedWaveformFrame(markers_, static_cast<double>(tick), false));
     if (frame <= 0 || frame >= markers_.back().sourceFrame)
         return;
@@ -4552,6 +4620,7 @@ void SampleEditor::showClip() {
     if (!cancelMarkerDrag())
         drag_ = Drag::None;
     fitPending_ = true;
+    fitWaveHeight_ = false;
     insert_.reset();
     sourceRange_.reset();
     selectedWarpFrame_.reset();
@@ -4643,7 +4712,7 @@ void SampleEditor::mouseDown(const juce::MouseEvent &e) {
         if (!warpMarkerArea().contains(at) && !waveArea().contains(at))
             return;
         const auto *marker = warpMarkerArea().contains(at) ? warpMarkerAt(at.x) : nullptr;
-        warpContextTick_ = marker ? marker->tick : tickAt(at.x, e.mods);
+        warpContextTick_ = marker ? reflectWarpTick(marker->tick) : tickAt(at.x, e.mods);
         focusIfShowing(*this);
         if (onWarpContextMenu) {
             onWarpContextMenu(at);
@@ -4684,15 +4753,17 @@ void SampleEditor::mouseDown(const juce::MouseEvent &e) {
     priorRegionSelected_ = markerRegionSelected_;
     markerRegionSelected_ = false;
     if (warpMarkerArea().contains(last_)) {
+        sourceRange_.reset();
         if (const auto *marker = warpMarkerAt(last_.x)) {
             selectedWarpFrame_ = marker->sourceFrame;
             drag_ = Drag::WarpMarker;
             dragGeneration_ = panel.root.committedGeneration();
-            original_ = preview_ = marker->tick;
+            original_ = preview_ = reflectWarpTick(marker->tick);
             panel.root.refreshHistoryControls();
         } else {
             selectedWarpFrame_.reset();
         }
+        panel.root.commands().manager.commandStatusChanged();
         repaint();
         return;
     }
@@ -4771,8 +4842,10 @@ void SampleEditor::mouseDrag(const juce::MouseEvent &e) {
             const auto marker = std::ranges::find(markers_, *selectedWarpFrame_, &WarpMarker::sourceFrame);
             if (marker == markers_.begin() || marker >= markers_.end() - 1)
                 return;
-            low = (marker - 1)->tick + 1;
-            high = (marker + 1)->tick - 1;
+            const auto previous = reflectWarpTick((marker - 1)->tick);
+            const auto next = reflectWarpTick((marker + 1)->tick);
+            low = std::min(previous, next) + 1;
+            high = std::max(previous, next) - 1;
             break;
         }
         default: break;
@@ -4792,6 +4865,8 @@ void SampleEditor::mouseUp(const juce::MouseEvent &e) {
         return;
     }
     const auto drag = std::exchange(drag_, Drag::None);
+    if (drag == Drag::SourceRange)
+        panel.root.commands().manager.commandStatusChanged();
     if (wasMarker)
         panel.root.refreshHistoryControls();
     const auto *clip = panel.details();
@@ -4811,7 +4886,7 @@ void SampleEditor::mouseUp(const juce::MouseEvent &e) {
     case Drag::WarpMarker:
         if (selectedWarpFrame_)
             panel.root.commitEdit(clip_edit::prepareWarpMarkerEdit(panel.root.editStore(), clip->id,
-                clip_edit::WarpMarkerChange::Move, {*selectedWarpFrame_, preview_}, panel.root.editRate()));
+                clip_edit::WarpMarkerChange::Move, {*selectedWarpFrame_, reflectWarpTick(preview_)}, panel.root.editRate()));
         break;
     default: break;
     }
@@ -4830,10 +4905,17 @@ bool SampleEditor::command(int id) {
                                                      : 1. / ArrangementGeometry::kTimeZoomStep, anchor);
         break;
     }
+    case AppCommands::OptimizeHeight:
+        fitWaveHeight_ = true;
+        repaint();
+        return true;
+    case AppCommands::OptimizeWidth:
     case AppCommands::ZoomToSelection: {
-        const auto start = std::max<std::int64_t>(0, startMarker());
-        const auto end = std::max(start + 1, endMarker());
-        time.fit(start, end + std::max<std::int64_t>(1, (end - start) / 24), getWidth());
+        const bool whole = id == AppCommands::OptimizeWidth;
+        const auto start = whole ? 0 : sourceRange_ ? sourceRange_->first : std::max<std::int64_t>(0, startMarker());
+        const auto end = whole ? sourceEnd_ : sourceRange_ ? sourceRange_->second : std::max(start + 1, endMarker());
+        const auto margin = std::max<std::int64_t>(1, (end - start) / 24);
+        time.fit(start, end + margin, getWidth(), true, 1. / textproj::kPPQ);
         break;
     }
     case AppCommands::ZoomBack:
@@ -4885,9 +4967,9 @@ std::int64_t SampleEditor::suggestedLoopBars(bool selection) const noexcept {
     if (const auto *node = panel.node(); node && node->audio && node->audio->mediaInfo) {
         const auto rate = node->audio->mediaInfo->sampleRate.value_or(0);
         if (rate > 0) {
-            const auto first = warpedWaveformFrame(markers_, static_cast<double>(from), false);
-            const auto last = warpedWaveformFrame(markers_, static_cast<double>(to), false);
-            const auto seconds = (last - first) / static_cast<double>(rate);
+            const auto first = warpedWaveformFrame(markers_, static_cast<double>(from), node->audio->reverse);
+            const auto last = warpedWaveformFrame(markers_, static_cast<double>(to), node->audio->reverse);
+            const auto seconds = std::abs(last - first) / static_cast<double>(rate);
             const auto bars = seconds * setTempo() / 60. * static_cast<double>(textproj::kPPQ) / static_cast<double>(bar);
             if (std::isfinite(bars) && bars < static_cast<double>(std::numeric_limits<std::int64_t>::max()))
                 return std::max<std::int64_t>(1, std::llround(bars));
@@ -5038,28 +5120,30 @@ void SampleEditor::visibilityChanged() {
         drag_ = Drag::None;
 }
 bool SampleEditor::keyPressed(const juce::KeyPress &key) {
-    const auto code = key.getKeyCode();
-    if (code == juce::KeyPress::escapeKey && cancelMarkerDrag())
+    if (key.getKeyCode() == juce::KeyPress::escapeKey && cancelMarkerDrag())
         return true;
-    const bool erase =
-        panel.root.commands().manager.getKeyMappings()->findCommandForKeyPress(key) == AppCommands::DeleteTrack;
-    if ((erase || key == juce::KeyPress::deleteKey || key == juce::KeyPress::backspaceKey) && deleteWarpMarker())
+    if (panel.root.playComputerMidiKey(key))
+        return true;
+    const auto k = panel.root.computerMidiShortcut(key);
+    const auto mapped = panel.root.commands().manager.getKeyMappings()->findCommandForKeyPress(k);
+    if ((mapped == AppCommands::DeleteTrack || k == juce::KeyPress::deleteKey || k == juce::KeyPress::backspaceKey) &&
+        deleteWarpMarker())
         return true;
     // SC-682: Delete is the editor's while it has the keyboard, as in the Note Editor. With no Warp
     // marker chosen it does nothing, and never deletes the open clip.
-    if (erase)
+    if (mapped == AppCommands::DeleteTrack)
         return true;
-    const auto mods = key.getModifiers();
+    const auto code = k.getKeyCode();
+    const auto mods = k.getModifiers();
+    if ((code == juce::KeyPress::leftKey || code == juce::KeyPress::rightKey) &&
+        (!mods.isAnyModifierKeyDown() || mods.getRawFlags() == juce::ModifierKeys::commandModifier))
+        return warpMarkerKey(code == juce::KeyPress::rightKey, mods.isCommandDown());
+    if (mapped == AppCommands::OptimizeWidth || mapped == AppCommands::OptimizeHeight ||
+        mapped == AppCommands::ZoomToSelection || mapped == AppCommands::ZoomBack ||
+        mapped == AppCommands::InsertSilence || mapped == AppCommands::Quantize)
+        return command(mapped);
     if (!mods.isCommandDown() && !mods.isAltDown() && (code == '+' || code == '=' || code == '-'))
         return command(code == '-' ? AppCommands::TimeZoomOut : AppCommands::TimeZoomIn);
-    if (!mods.isAnyModifierKeyDown() && (code == 'z' || code == 'Z'))
-        return command(AppCommands::ZoomToSelection);
-    if (!mods.isAnyModifierKeyDown() && (code == 'x' || code == 'X'))
-        return command(AppCommands::ZoomBack);
-    if (key == juce::KeyPress('i', juce::ModifierKeys::commandModifier, 0))
-        return command(AppCommands::InsertSilence);
-    if (key == juce::KeyPress('u', juce::ModifierKeys::commandModifier, 0))
-        return command(AppCommands::Quantize);
     return false;
 }
 void SampleEditor::mouseWheelMove(const juce::MouseEvent &e, const juce::MouseWheelDetails &w) {
@@ -5164,26 +5248,26 @@ void SampleEditor::paint(juce::Graphics &g) {
                 const auto first = static_cast<std::uint64_t>(audio.sourceStartFrames);
                 const auto frames = static_cast<std::uint64_t>(audio.sourceLengthFrames);
                 for (auto onset = std::ranges::lower_bound(*onsets, first); onset != onsets->end() && *onset - first < frames; ++onset) {
-                    const auto local = *onset - first;
-                    const auto frame = static_cast<std::int64_t>(audio.reverse ? frames - 1 - local : local);
+                    const auto frame = static_cast<std::int64_t>(*onset - first);
                     const auto right = std::ranges::upper_bound(markers_, frame, {}, &WarpMarker::sourceFrame);
                     if (right == markers_.begin() || right == markers_.end())
                         continue;
                     const auto &left = *(right - 1);
                     const auto fraction = static_cast<double>(frame - left.sourceFrame) / static_cast<double>(right->sourceFrame - left.sourceFrame);
                     const auto tick = static_cast<double>(left.tick) + fraction * static_cast<double>(right->tick - left.tick);
-                    const auto x = static_cast<float>(time.x(std::llround(tick)));
+                    const auto displayed = audio.reverse ? static_cast<double>(markers_.back().tick) - tick : tick;
+                    const auto x = static_cast<float>(time.x(std::llround(displayed)));
                     g.fillRect(x, static_cast<float>(band.getY() + 3), 2.f, 4.f);
                 }
             }
         }
         for (const auto &marker : markers_) {
             const bool selected = selectedWarpFrame_ == marker.sourceFrame;
-            const auto at = drag_ == Drag::WarpMarker && selected ? preview_ : marker.tick;
+            const auto at = drag_ == Drag::WarpMarker && selected ? preview_ : reflectWarpTick(marker.tick);
             const auto x = static_cast<float>(time.x(at));
             if (x < -4.f || x > static_cast<float>(getWidth()) + 4.f)
                 continue;
-            g.setColour(selected ? look::textBright : look::accent);
+            g.setColour(selected || inWarpSelection(marker) ? look::textBright : look::accent);
             g.fillRect(x - 2.f, static_cast<float>(band.getY() + 1), 5.f, static_cast<float>(band.getHeight() - 2));
         }
     }
@@ -5208,6 +5292,16 @@ void SampleEditor::paint(juce::Graphics &g) {
                                         : adi::audio::pitchedSampleRate(finest.sampleRate, audio.transposeSemis);
     if (rate <= 0.)
         return;
+    // H fits all channels to the same scale, leaving their relative amplitudes and the clip gain alone.
+    float amplitude = 1.f;
+    if (fitWaveHeight_) {
+        float peak = 0.f;
+        for (std::uint32_t ch = 0; ch < finest.channels; ++ch)
+            if (const auto span = peakSpan(*peaks, origin, endFrame, ch))
+                peak = std::max({peak, std::abs(span->minimum), std::abs(span->maximum)});
+        if (peak > 0.f)
+            amplitude = peak;
+    }
     g.setColour(look::ink.withAlpha(node->muted ? 0.35f : 0.7f));
     for (int x = from; x < to; ++x) {
         const auto f0 = origin + frameAt(time.tick(x), rate, audio), f1 = origin + frameAt(time.tick(x + 1), rate, audio);
@@ -5218,8 +5312,8 @@ void SampleEditor::paint(juce::Graphics &g) {
             if (!span)
                 continue;
             const float mid = top + band * (static_cast<float>(ch) + .5f), half = band * .5f;
-            const float y0 = mid - std::clamp(span->maximum, -1.f, 1.f) * half,
-                        y1 = mid - std::clamp(span->minimum, -1.f, 1.f) * half;
+            const float y0 = mid - std::clamp(span->maximum / amplitude, -1.f, 1.f) * half,
+                        y1 = mid - std::clamp(span->minimum / amplitude, -1.f, 1.f) * half;
             g.fillRect(static_cast<float>(x), y0, 1.f, std::max(1.f, y1 - y0));
         }
     }
