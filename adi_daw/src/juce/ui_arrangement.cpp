@@ -6264,9 +6264,9 @@ bool TrackHeaderList::keyPressed(const juce::KeyPress &key) {
         (keyboardFocus_ || nothingElse)) {
         const bool fold = code == juce::KeyPress::leftKey;
         if (view.root.automationMode() && !view.geometry.foldedTracks.contains(selection.track) &&
-            selection.picked.empty() && selection.toTrack == 0 && !view.root.additionalAutomationLanes(selection.track).empty()) {
-            if (fold == view.root.automationLanesExpanded(selection.track))
-                view.root.toggleAutomationLanes(selection.track);
+            selection.picked.empty() && selection.toTrack == 0 && !view.root.additionalAutomationLanes(selection.track).empty() &&
+            fold == view.root.automationLanesExpanded(selection.track)) {
+            view.root.toggleAutomationLanes(selection.track);
             return true;
         }
         const auto &groups = view.root.state().foldedGroups;
@@ -7000,21 +7000,35 @@ void ArrangementCanvas::pulseAutomationUndo(const engine::Snapshot &before) {
     const auto current = view.root.current();
     if (!current)
         return;
-    for (const auto &body : laneBodies()) {
-        const auto prior = envelopeOf(before, body.target);
-        const auto after = envelopeOf(*current, body.target);
-        if (!after.data || after.data == prior.data)
-            continue;
-        for (const auto &p : after.data->points) {
-            if (prior.data) {
-                const auto &old = prior.data->points;
+    const auto arrangementData = [](const engine::AutomationLaneNode *lane) -> const engine::AutomationEnvelopeNode * {
+        if (!lane)
+            return nullptr;
+        for (const auto &data : lane->envelopes)
+            if (data && !data->clipId)
+                return data.get();
+        return nullptr;
+    };
+    const auto collect = [&](const engine::AutomationLaneNode *priorLane, const engine::AutomationLaneNode *afterLane) {
+        const auto *afterData = arrangementData(afterLane);
+        const auto *priorData = arrangementData(priorLane);
+        if (!afterData || afterData == priorData)
+            return;
+        for (const auto &p : afterData->points) {
+            if (priorData) {
+                const auto &old = priorData->points;
                 const auto range = std::ranges::equal_range(old, p.time, {}, &engine::AutomationPointNode::time);
                 if (std::ranges::find(range, p) != range.end())
                     continue;
             }
-            restoredPoints_.emplace(after.data->id, p.id);
+            restoredPoints_.emplace(afterData->id, p.id);
         }
-    }
+    };
+    for (const auto &lane : current->automationLanes)
+        if (lane)
+            collect(before.findAutomationLane(lane->id), lane.get());
+    collect(before.songTempo.get(), current->songTempo.get());
+    if (restoredPoints_.empty())
+        return;
     pulseUntil_ = juce::Time::getMillisecondCounterHiRes() + 360.;
     repaint();
 }
