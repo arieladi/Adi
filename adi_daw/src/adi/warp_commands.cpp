@@ -802,20 +802,27 @@ PreparedEdit prepareWarpFromHere(Store& store,std::int64_t clipId,std::int64_t s
             // Playback rounds both edges on the source clock. Even a
             // start several ticks before End can land on the same sample.
             auto& root=image.at("row");
+            const bool looping=integer(root,"loop_enabled")!=0;
             const auto fits=[&](std::int64_t offset,std::int64_t tick) {
                 return tick>=0 && tick<newEnd && samplesAt(offset,tick)<samplesAt(offset,newEnd);
             };
-            auto offset=integer(root,"content_offset_ticks");
+            const auto oldOffset=integer(root,"content_offset_ticks");
+            const auto oldLoopStart=integer(root,"loop_start_ticks");
+            const auto oldLoopLen=root.at("loop_len_ticks").is_null()?std::int64_t{0}:integer(root,"loop_len_ticks");
+            auto offset=oldOffset;
+            if(looping && oldLoopStart>=0 && oldLoopLen>0 &&
+               oldLoopStart<=oldEnd && oldLoopLen<=oldEnd-oldLoopStart && offset>=oldLoopStart)
+                offset=oldLoopStart+(offset-oldLoopStart)%oldLoopLen;
             if(offset>=newEnd)offset=remap(offset);
             if(!fits(offset,offset))offset=fits(startTick,startTick)?startTick:0;
             root["content_offset_ticks"]=offset;
-            auto loopStart=integer(root,"loop_start_ticks");
+            auto loopStart=oldLoopStart;
             if(loopStart>=newEnd)loopStart=remap(loopStart);
             if(!fits(offset,loopStart))loopStart=fits(offset,startTick)?startTick:0;
             root["loop_start_ticks"]=loopStart;
             if(!root.at("loop_len_ticks").is_null()) {
-                auto length=std::min(integer(root,"loop_len_ticks"),newEnd-loopStart);
-                if(length>0 && integer(root,"loop_enabled")!=0) {
+                auto length=std::min(oldLoopLen,newEnd-loopStart);
+                if(length>0 && looping) {
                     // A moved loop can now sit in faster music. Extend it
                     // only as far as the first distinct output sample.
                     const auto first=samplesAt(offset,loopStart);
@@ -843,19 +850,36 @@ PreparedEdit prepareWarpFromHere(Store& store,std::int64_t clipId,std::int64_t s
             if(!fades.empty()) {
                 struct FadePair {const char* begin;const char* end;const char* length;};
                 auto domain=fades.front();
+                bool changed=false;
                 for(const FadePair pair:{
                         FadePair{"in_begin_ticks","in_end_ticks","fade_in_ticks"},
                         FadePair{"out_begin_ticks","out_end_ticks","fade_out_ticks"}}) {
                     if(domain.at(pair.begin).is_null() && domain.at(pair.end).is_null())continue;
-                    if(integer(domain,pair.begin)>=newEnd) {
+                    if(looping) {
+                        if(offset==oldOffset)continue;
+                        const auto shift=offset-oldOffset;
+                        const auto beginTick=edit::addTime(integer(domain,pair.begin),shift);
+                        const auto endTick=edit::addTime(integer(domain,pair.end),shift);
+                        if(endTick<=offset) {
+                            domain[pair.begin]=nullptr;
+                            domain[pair.end]=nullptr;
+                            root[pair.length]=0;
+                        } else {
+                            domain[pair.begin]=std::max<std::int64_t>(0,beginTick);
+                            domain[pair.end]=endTick;
+                        }
+                        changed=true;
+                    } else if(integer(domain,pair.begin)>=newEnd) {
                         domain[pair.begin]=nullptr;
                         domain[pair.end]=nullptr;
                         root[pair.length]=0;
+                        changed=true;
                     } else if(integer(domain,pair.end)>newEnd) {
                         domain[pair.end]=newEnd;
+                        changed=true;
                     }
                 }
-                plan.set("clip_warp_fade_domains",clipId,std::move(domain));
+                if(changed)plan.set("clip_warp_fade_domains",clipId,std::move(domain));
             }
             plan.set("clips",clipId,root);
         });

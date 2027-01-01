@@ -1104,6 +1104,10 @@ class FadeEditorPanel final : public juce::Component {
     struct Pair {
         std::int64_t earlier = 0, later = 0;
         Ramp window;
+        std::int64_t track = 0;
+        std::optional<std::int64_t> lane;
+        std::int64_t earlierStart = 0, earlierEnd = 0, laterStart = 0, laterEnd = 0;
+        bool opened = false;
     };
     juce::Component::SafePointer<AdiRootComponent> root_;
     std::vector<std::int64_t> clips_;

@@ -2653,13 +2653,30 @@ double fadePresetValue(int index, double u) {
     default: return u;
     }
 }
-const engine::ClipNode *fadeEditorClip(const engine::Snapshot &snapshot, std::int64_t id) {
+std::pair<std::int64_t, const engine::ClipNode *> fadeEditorClipWithTrack(const engine::Snapshot &snapshot,
+                                                                           std::int64_t id) {
     for (const auto &t : snapshot.tracks)
         if (t)
             for (const auto &c : t->clips)
                 if (c && c->audio && c->id == id)
-                    return c.get();
-    return nullptr;
+                    return {t->id, c.get()};
+    return {0, nullptr};
+}
+const engine::ClipNode *fadeEditorClip(const engine::Snapshot &snapshot, std::int64_t id) {
+    return fadeEditorClipWithTrack(snapshot, id).second;
+}
+std::int64_t fadeEditorAudibleEnd(AdiRootComponent *r, const std::optional<edit::TimeMap> &songTime,
+                                  const engine::ClipNode &c) {
+    auto end = c.posTicks + c.lengthTicks;
+    if (!songTime || c.loopEnabled)
+        return end;
+    try {
+        if (const auto limit = clip_edit::audioResizeLimit(r->editStore(), c.id, *songTime, false))
+            end = std::min(end, limit->base == 0 ? limit->value : songTime->ticks(limit->value));
+    } catch (const std::exception &) {
+        // The edit itself judges the source when Done writes.
+    }
+    return end;
 }
 // "Shared across clips": the relations of the Arrangement's Set Fades, in its order.
 constexpr std::array<std::pair<clip_edit::FadeRelation, const char *>, 5> kFadeSharing{{
@@ -2920,16 +2937,7 @@ void FadeEditorPanel::findPairs() {
     } catch (const std::exception &) {
     }
     const auto audibleEndOf = [r, &songTime](const engine::ClipNode &c) {
-        auto end = c.posTicks + c.lengthTicks;
-        if (!songTime || c.loopEnabled)
-            return end;
-        try {
-            if (const auto limit = clip_edit::audioResizeLimit(r->editStore(), c.id, *songTime, false))
-                end = std::min(end, limit->base == 0 ? limit->value : songTime->ticks(limit->value));
-        } catch (const std::exception &) {
-            // The edit itself judges the source when Done writes.
-        }
-        return end;
+        return fadeEditorAudibleEnd(r, songTime, c);
     };
     for (const auto &t : now->tracks) {
         if (!t)
@@ -2941,6 +2949,21 @@ void FadeEditorPanel::findPairs() {
         std::ranges::sort(chosen, {}, [](const engine::ClipNode *c) {
             return std::tuple{c->laneId.value_or(-1), c->posTicks, c->posTicks + c->lengthTicks, c->id};
         });
+        std::optional<clip_edit::CrossfadePlan> joined;
+        const auto hasTouching = [&] {
+            for (std::size_t i = 1; i < chosen.size(); ++i)
+                if (chosen[i - 1]->laneId == chosen[i]->laneId &&
+                    chosen[i]->posTicks == chosen[i - 1]->posTicks + chosen[i - 1]->lengthTicks)
+                    return true;
+            return false;
+        }();
+        if (hasTouching) {
+            std::vector<std::int64_t> trackIds;
+            trackIds.reserve(chosen.size());
+            for (const auto *c : chosen)
+                trackIds.push_back(c->id);
+            joined = clip_edit::prepareCrossfade(r->editStore(), trackIds, {}, 1, {}, r->editRate());
+        }
         for (std::size_t i = 1; i < chosen.size(); ++i) {
             const auto &earlier = *chosen[i - 1];
             const auto &later = *chosen[i];
@@ -2950,11 +2973,17 @@ void FadeEditorPanel::findPairs() {
             if (later.posTicks > earlierEnd)
                 continue;
             if (later.posTicks == earlierEnd) {
-                const std::array ids{earlier.id, later.id};
-                const auto plan = clip_edit::prepareCrossfade(r->editStore(), ids, {}, 1, {}, r->editRate());
-                if (plan.ok && !plan.opened.empty()) {
-                    const auto &join = plan.opened.front();
-                    pairs_.push_back({earlier.id, later.id, {join.beginTicks, join.endTicks}});
+                const clip_edit::CrossfadePlan::Join *match = nullptr;
+                if (joined && joined->ok) {
+                    const auto found = std::ranges::find_if(joined->opened, [&](const auto &join) {
+                        return join.left == earlier.id && join.right == later.id;
+                    });
+                    if (found != joined->opened.end())
+                        match = &*found;
+                }
+                if (match) {
+                    pairs_.push_back({earlier.id, later.id, {match->beginTicks, match->endTicks},
+                                      t->id, earlier.laneId, earlier.posTicks, earlierEnd, later.posTicks, laterEnd, true});
                 } else touching_ = true;
                 continue;
             }
@@ -2964,7 +2993,8 @@ void FadeEditorPanel::findPairs() {
                               std::min({earlierEnd, laterEnd, later.posTicks + fadePeakLimit(later, true),
                                         audibleEndOf(earlier), audibleEndOf(later)})};
             if (window.end > window.begin)
-                pairs_.push_back({earlier.id, later.id, window});
+                pairs_.push_back({earlier.id, later.id, window,
+                                  t->id, earlier.laneId, earlier.posTicks, earlierEnd, later.posTicks, laterEnd, false});
         }
     }
     if (pairs_.empty())
@@ -3804,6 +3834,53 @@ bool FadeEditorPanel::crossfadeOps(std::vector<OpRequest> &ops, std::vector<std:
     const auto judged = clip_edit::prepareCrossfade(r->editStore(), paired, std::nullopt, power ? 3 : 1, {}, r->editRate());
     if (!judged.ok) {
         refusal = judged.error;
+        return false;
+    }
+    std::optional<edit::TimeMap> songTime;
+    try {
+        songTime.emplace(r->editStore().db());
+    } catch (const std::exception &) {
+    }
+    std::size_t openedCount = 0;
+    for (const auto &pair : pairs_) {
+        const auto [earlierTrack, earlier] = fadeEditorClipWithTrack(*now, pair.earlier);
+        const auto [laterTrack, later] = fadeEditorClipWithTrack(*now, pair.later);
+        if (earlier == nullptr || later == nullptr ||
+            earlierTrack != pair.track || laterTrack != pair.track ||
+            earlier->laneId != pair.lane || later->laneId != pair.lane) {
+            refusal = "The selected clips changed while the fade editor was open. Reopen it to crossfade them.";
+            return false;
+        }
+        const auto earlierNowEnd = earlier->posTicks + earlier->lengthTicks;
+        const auto laterNowEnd = later->posTicks + later->lengthTicks;
+        if (earlier->posTicks != pair.earlierStart || earlierNowEnd != pair.earlierEnd ||
+            later->posTicks != pair.laterStart || laterNowEnd != pair.laterEnd) {
+            refusal = "The selected clips changed while the fade editor was open. Reopen it to crossfade them.";
+            return false;
+        }
+        if (pair.opened) {
+            ++openedCount;
+            const bool sameJoin = std::ranges::any_of(judged.opened, [&pair](const auto &join) {
+                return join.left == pair.earlier && join.right == pair.later &&
+                       join.beginTicks == pair.window.begin && join.endTicks == pair.window.end;
+            });
+            if (!sameJoin) {
+                refusal = "The selected clips changed while the fade editor was open. Reopen it to crossfade them.";
+                return false;
+            }
+        } else {
+            const auto roomBegin = std::max(later->posTicks, earlierNowEnd - fadePeakLimit(*earlier, false));
+            const auto roomEnd = std::min({earlierNowEnd, laterNowEnd, later->posTicks + fadePeakLimit(*later, true),
+                                           fadeEditorAudibleEnd(r, songTime, *earlier),
+                                           fadeEditorAudibleEnd(r, songTime, *later)});
+            if (pair.window.begin < roomBegin || pair.window.end > roomEnd) {
+                refusal = "The selected clips changed while the fade editor was open. Reopen it to crossfade them.";
+                return false;
+            }
+        }
+    }
+    if (judged.opened.size() != openedCount) {
+        refusal = "The selected clips changed while the fade editor was open. Reopen it to crossfade them.";
         return false;
     }
     const auto law = crossfadeLaw(power);
