@@ -148,15 +148,20 @@ public:
     /// and two events at the same frame keep the order they were produced in.
     /// Insertion sort: the lists are short and nearly sorted already, and it
     /// allocates nothing, which `std::stable_sort` does not promise.
-    void sortByFrame() noexcept {
+    /// A graph slot passes its parallel source list so late MIDI effects
+    /// can still reject events invalidated by Stop or Seek.
+    void sortByFrame(class Node** origins = nullptr) noexcept {
         for (std::int32_t i = 1; i < size_; ++i) {
             const Event key = data_[i];
+            auto* origin = origins ? origins[i] : nullptr;
             std::int32_t j = i - 1;
             while (j >= 0 && data_[j].frame > key.frame) {
                 data_[j + 1] = data_[j];
+                if (origins) origins[j + 1] = origins[j];
                 --j;
             }
             data_[j + 1] = key;
+            if (origins) origins[j + 1] = origin;
         }
     }
 

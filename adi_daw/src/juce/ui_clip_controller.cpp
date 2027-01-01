@@ -156,7 +156,7 @@ bool AudioEnvelopeEditor::toggleLoop() {
     return commit();
 }
 void AudioEnvelopeEditor::changeRegion(std::size_t index) {
-    const auto value=decimal::parse(fields_[index].getText().trim().fromLastOccurrenceOf(" ",false,false).toStdString());
+    const auto value=decimal::parseEntry(fields_[index].getText().trim().fromLastOccurrenceOf(" ",false,false).toStdString());
     cancelDrag(); // Read the typed value first. Restoring the points also refreshes the fields.
     if(data_.linked || !value || !(*value>=0 && *value<=1.e9)){sync();return;}
     const std::array targets{&data_.start,&data_.end,&data_.loopStart,&data_.length};
@@ -720,6 +720,7 @@ void ClipControllerEditor::mouseUp(const juce::MouseEvent& e) {
                                     point, head);
 }
 void ClipControllerEditor::cancelGesture() {
+    pressMoved_ = false;
     if (gesture_) {
         gesture_.reset();
         repaint();

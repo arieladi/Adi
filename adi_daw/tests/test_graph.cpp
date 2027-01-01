@@ -2939,6 +2939,212 @@ void testLoopOffSplitsDelayedDeviceClock() {
           "SC-685: delayed plug-in clock splits at the prior loop end instead of running past it");
 }
 
+void testComputeSplitsPreservesEventOrigins() {
+    section("computeSplits keeps parallel eventOrigins aligned across sortByFrame");
+
+    struct RetainingSource final : Node {
+        bool valid = true;
+        bool emitRetained = false;
+        [[nodiscard]] bool retainsQueuedSourceEvents() const noexcept override { return true; }
+        [[nodiscard]] bool canRetainPendingEvent(const Event& e) const noexcept override { return e.noteId == 42; }
+        [[nodiscard]] bool retainedEventsStillValid(const Event&) const noexcept override { return valid; }
+        [[nodiscard]] std::int32_t latencySamples() const noexcept override { return 100; }
+        void sourceEvents(EventList& out, std::int32_t) noexcept override {
+            if (!emitRetained) return;
+            emitRetained = false;
+            out.push({60, EventType::NoteOn, 0, 60, 42, 0, 0.8});
+        }
+        void process(const NodeIo&) noexcept override {}
+    };
+
+    struct BypassedProducer final : Node {
+        BypassedProducer() { enableNoteOutput(); }
+        [[nodiscard]] bool hasBypass() const noexcept override { return true; }
+        [[nodiscard]] bool bypassed() const noexcept override { return true; }
+        [[nodiscard]] std::int32_t latencySamples() const noexcept override { return 200; }
+        void process(const NodeIo&) noexcept override {}
+    };
+
+    struct Collector final : Node {
+        std::array<Event, 8> received{};
+        std::size_t count = 0;
+        [[nodiscard]] EventFlow eventFlow() const noexcept override { return EventFlow::Consume; }
+        void process(const NodeIo& io) noexcept override {
+            for (const Event& e : io.events)
+                if (count < received.size()) received[count++] = e;
+        }
+    };
+
+    RetainingSource source;
+    BypassedProducer producer;
+    Collector instrument;
+
+    Graph first;
+    const NodeId s1 = first.addNode(source, std::nullopt, 1);
+    const NodeId p1 = first.addNode(producer, std::nullopt, 1);
+    const NodeId i1 = first.addNode(instrument, std::nullopt, 1);
+    first.connect(s1, p1);
+    first.connect(p1, i1);
+    first.setOutput(i1);
+    first.prepare(48000.0, 128);
+    check(first.ok(), "first graph prepares: " + first.error());
+
+    Out out(128);
+    AudioIo io = makeIo(out, 128);
+
+    // Block 1: retained NoteOn at frame 60 + latency 100 = due 160 -> queued in producer.pending.
+    source.emitRetained = true;
+    first.process(io);
+
+    // Rebuild so adoptNodeHistory attaches retainedSource = &source to producer.pending (due = 32).
+    Graph next;
+    const NodeId s2 = next.addNode(source, std::nullopt, 1);
+    const NodeId p2 = next.addNode(producer, std::nullopt, 1);
+    const NodeId i2 = next.addNode(instrument, std::nullopt, 1);
+    next.connect(s2, p2);
+    next.connect(p2, i2);
+    next.setOutput(i2);
+    next.prepare(48000.0, 128);
+    check(next.ok(), "rebuilt graph prepares: " + next.error());
+    eqi(next.adoptNodeHistory(first), 1, "retained event transfers across rebuild");
+
+    // Block 2: direct unowned live NoteOn at frame 100 precedes drained retained NoteOn at frame 32.
+    // computeSplits sorts producer.events -> [retained@32, live@100]; afterEffects_ then forwards
+    // both across producer's 200-sample latency into instrument.pending (due 232 and 300).
+    constexpr std::uint64_t liveId = kLiveNoteIdPrefix | 7u;
+    check(next.pushInputEvent(p2, {100, EventType::NoteOn, 0, 64, liveId, 0, 0.9}),
+          "push live note at later frame");
+    next.process(io);
+
+    // Invalidate retained source before Blocks 3 and 4 (simulating Stop/Seek).
+    source.valid = false;
+    next.process(io); // [128..256): retained@232 must be rejected
+    next.process(io); // [256..384): live@300 must be delivered at frame 44
+
+    const bool sawRetained = std::any_of(instrument.received.begin(), instrument.received.end(),
+        [](const Event& e) { return e.noteId == 42; });
+    const bool sawLive = std::any_of(instrument.received.begin(), instrument.received.end(),
+        [](const Event& e) { return e.noteId == liveId && e.frame == 44; });
+    check(!sawRetained, "invalidated retained note keeps its origin and is rejected");
+    check(sawLive, "unowned live note keeps null origin and is still delivered");
+}
+
+void testReleaseMissingClearsStaleEventOrigins() {
+    section("releaseMissing clears stale eventOrigins before forwarding");
+
+    struct RetainingSource final : Node {
+        bool valid = true;
+        bool emitRetained = false;
+        [[nodiscard]] bool retainsQueuedSourceEvents() const noexcept override { return true; }
+        [[nodiscard]] bool canRetainPendingEvent(const Event& e) const noexcept override { return e.noteId == 42; }
+        [[nodiscard]] bool retainedEventsStillValid(const Event&) const noexcept override { return valid; }
+        [[nodiscard]] std::int32_t latencySamples() const noexcept override { return 100; }
+        void sourceEvents(EventList& out, std::int32_t) noexcept override {
+            if (!emitRetained) return;
+            emitRetained = false;
+            out.push({60, EventType::Controller, 0, 0, 42, 74, 0.5});
+        }
+        void process(const NodeIo&) noexcept override {}
+    };
+
+    struct TransformProducer final : Node {
+        bool emitOn = false;
+        TransformProducer() { enableNoteOutput(true); }
+        [[nodiscard]] std::int32_t latencySamples() const noexcept override { return 100; }
+        void process(const NodeIo& io) noexcept override {
+            if (!emitOn || !io.noteOutput || io.blockOffset != 0) return;
+            emitOn = false;
+            (void)io.noteOutput->events.push(
+                {0, EventType::NoteOn, 0, 64, 99, io.noteOutput->owner, 0.8});
+        }
+    };
+
+    struct BypassedMidiEffect final : Node {
+        BypassedMidiEffect() { enableNoteOutput(false); }
+        [[nodiscard]] bool hasBypass() const noexcept override { return true; }
+        [[nodiscard]] bool bypassed() const noexcept override { return true; }
+        [[nodiscard]] std::int32_t latencySamples() const noexcept override { return 200; }
+        void process(const NodeIo&) noexcept override {}
+    };
+
+    struct Collector final : Node {
+        bool sawOff99 = false;
+        [[nodiscard]] EventFlow eventFlow() const noexcept override { return EventFlow::Consume; }
+        void process(const NodeIo& io) noexcept override {
+            for (const Event& e : io.events)
+                if (e.type == EventType::NoteOff && e.noteId == 99) sawOff99 = true;
+        }
+    };
+
+    RetainingSource source;
+    TransformProducer upstream;
+    BypassedMidiEffect bypassedEffect;
+    Collector instrument;
+
+    Graph first;
+    const NodeId s1 = first.addNode(source, std::nullopt, 1);
+    const NodeId u1 = first.addNode(upstream, std::nullopt, 1);
+    const NodeId b1 = first.addNode(bypassedEffect, std::nullopt, 1);
+    const NodeId i1 = first.addNode(instrument, std::nullopt, 1);
+    first.connect(s1, b1);
+    first.connect(u1, b1);
+    first.connect(b1, i1);
+    first.setOutput(i1);
+    first.prepare(48000.0, 128);
+    check(first.ok(), "stale-origin graph prepares: " + first.error());
+
+    Out out(128);
+    TransportInfo clock;
+    clock.playing = true;
+    clock.transportRevision = 1;
+    AudioIo io = makeIo(out, 128);
+    io.transport = &clock;
+
+    // Block 1: source queues retained note 42 into bypassedEffect (due 160).
+    source.emitRetained = true;
+    first.process(io);
+    clock.timelineSample += 128;
+
+    // Rebuild so adoptNodeHistory attaches retainedSource = &source to note 42 on bypassedEffect.
+    Graph next;
+    const NodeId s2 = next.addNode(source, std::nullopt, 1);
+    const NodeId u2 = next.addNode(upstream, std::nullopt, 1);
+    const NodeId b2 = next.addNode(bypassedEffect, std::nullopt, 1);
+    const NodeId i2 = next.addNode(instrument, std::nullopt, 1);
+    next.connect(s2, b2);
+    next.connect(u2, b2);
+    next.connect(b2, i2);
+    next.setOutput(i2);
+    next.prepare(48000.0, 128);
+    check(next.ok(), "rebuilt stale-origin graph prepares: " + next.error());
+    eqi(next.adoptNodeHistory(first), 1, "retained note transfers into bypassedEffect");
+
+    // Block 2: retained note 42 drains into bypassedEffect.events[0] (setting eventOrigins[0] = &source),
+    // while upstream starts note 99 at frame 60 (after frame 32, so eventOrigins[0] stays &source).
+    upstream.emitOn = true;
+    next.process(io);
+    clock.timelineSample += 128;
+    // Blocks 3 and 4: note 99 finishes traversing bypassedEffect's 200-sample latency into instrument.
+    next.process(io);
+    clock.timelineSample += 128;
+    next.process(io);
+    clock.timelineSample += 128;
+    check(instrument.heldNotes().any(), "instrument holds note 99 before seek");
+
+    // Block 5: seek and invalidate the retained clip source. bypassedEffect.events starts empty,
+    // releaseMissing pushes note 99's NoteOff at index 0, and it must not inherit stale &source.
+    source.valid = false;
+    clock.timelineSample = 5000;
+    clock.transportRevision = 2;
+    next.process(io);
+    clock.timelineSample += 128;
+    next.process(io);
+    clock.timelineSample += 128;
+    next.process(io);
+    check(instrument.sawOff99 && !instrument.heldNotes().any(),
+          "releaseMissing NoteOff through bypassed delayed MIDI effect survives seek without inheriting stale clip origin");
+}
+
 
 int main(int argc, char** argv) {
     // Unbuffered: a crash must not take its own diagnosis with it.
@@ -3003,6 +3209,8 @@ int main(int argc, char** argv) {
         testFanInOverflowIsCountedNotAllocated();
         testDeferredOverflowIsCounted();
         testLoopOffSplitsDelayedDeviceClock();
+        testComputeSplitsPreservesEventOrigins();
+        testReleaseMissingClearsStaleEventOrigins();
     } catch (const std::exception& e) {
         std::printf("\nFAILED -- exception escaped: %s\n", e.what());
         return 1;

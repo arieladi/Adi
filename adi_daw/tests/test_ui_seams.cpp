@@ -2792,6 +2792,7 @@ void tempoField() {
     section("the control bar's Tempo field: 20 to 999 BPM, at the play location (Live 12 manual 9.1.1)");
     for (const auto &[text, ok, bpm] :
          {std::tuple<const char *, bool, double>{"128", true, 128}, {"97.5", true, 97.5}, {" 97.55 ", true, 97.55},
+          {"97,5", true, 97.5}, {" 128,25 ", true, 128.25}, {"97,5,1", false, 0}, {"97.5,1", false, 0}, {",5", false, 0},
           {"20", true, 20}, {"999", true, 999}, {"97.555", false, 0}, {"19.99", false, 0}, {"1000", false, 0},
           {"12a", false, 0}, {".5", false, 0}, {"", false, 0}, {"-120", false, 0}}) {
         const auto value = ui::parseTempo(text);
@@ -2816,6 +2817,18 @@ void tempoField() {
     check(later.ops.size() == 2 && later.ops[1].payload.at("pos").get<std::int64_t>() == 8 * q &&
               later.ops[1].payload.at("curve").get<int>() == 1,
           "past a tempo change: that change takes the value, its curve kept");
+    const std::vector<engine::TempoEvent> curved{{0, 90., 2, -.75}, {4 * q, 210., 0}};
+    const auto anchor = ui::setTempoAt(curved, 0, "110", true);
+    check(anchor.ops.size() == 2 && anchor.ops.back().payload.value("tension", 0.) == -.75,
+          "SC-734: editing a Bezier anchor keeps its outgoing tension");
+    const auto inside = ui::setTempoAt(curved, 2 * q, "90", true);
+    check(inside.ops.size() == 1 && inside.ops.front().opType == "project.insertTempoEvent" &&
+              inside.ops.front().payload.at("pos") == 2 * q && inside.ops.front().payload.at("curve") == 2 &&
+              inside.ops.front().payload.value("tension", 0.) == -.75,
+          "SC-734: setting the start BPM midway through a ramp edits the playhead, leaving both anchors");
+    const std::vector<engine::TempoEvent> linear{{0, 90., 1}, {4 * q, 210., 0}};
+    check(ui::setTempoAt(linear, 2 * q, "150", true).ops.empty(),
+          "SC-734: typing the current interpolated tempo creates no history entry");
 }
 
 void meterMarkers() {

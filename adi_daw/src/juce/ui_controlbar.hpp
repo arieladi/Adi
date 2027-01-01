@@ -63,9 +63,11 @@ class BarItem : public juce::Button {
     // show one "when the Arrangement contains time signature changes").
     bool automationLed = false;
     bool overloadLed = false;
+    void setCpuLevels(int average, int current);
     void setCountInPulse(bool counting, bool downbeat);
 
   private:
+    int averageLevel_ = -1, currentLevel_ = -1;
     bool ring_ = false;
     bool countIn_ = false, pulse_ = false;
     bool dropdownPress_ = false;
@@ -98,6 +100,8 @@ class BarValue final : public ValueSlider {
     char separator_;
     int parts_, part_ = 0;
     double fineRemainder_ = 0.;
+    double smoothWheel_ = 0.;
+    int smoothWheelPart_ = -1;
     bool focusRing_ = false;
     engine::CountInPosition countIn_;
 };
@@ -128,6 +132,7 @@ class TransportBar final : public juce::Component {
     std::function<void(juce::PopupMenu)> onCpuMenu;
     // Navigate's Control Bar (§41.4.1.1): the focus returns to the control that last had it.
     void focus();
+    void cancelDrags();
     // Live's Tempo and Time Signature fields (manual 9.1.1, 6.5): a click opens a field over one,
     // holding the value shown; Enter sets it at the play location (a value refused keeps the field
     // open, the Status Bar saying why), Esc or a click elsewhere closes it.
@@ -205,8 +210,7 @@ class TransportBar final : public juce::Component {
     juce::String adjustTime(TimeField, int part, double steps, bool commit);
     BarValue *editing_ = nullptr;
     std::function<bool(const std::string &)> commit_;
-    enum class CpuMode { Average, Current, Off };
-    CpuMode cpuMode_ = CpuMode::Average;
+    bool showAverage_ = true, showCurrent_ = false, textCurrent_ = false;
     std::optional<CpuLoad> cpuLoad_;
     std::int64_t diskUntil_ = 0;
     int shownCpuPercent_ = -1;

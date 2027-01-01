@@ -138,6 +138,10 @@ const char* describe(LaunchDataError error) noexcept {
 
 } // namespace
 
+std::vector<Scene> readLaunchScenes(const Store& store) {
+    return readScenes(store.db());
+}
+
 LaunchData readLaunchData(const Store& store, const rows::Model& model) {
     auto& db = const_cast<SQLite::Database&>(store.db());
     std::optional<SQLite::Transaction> read;
