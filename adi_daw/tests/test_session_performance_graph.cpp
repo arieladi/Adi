@@ -222,9 +222,17 @@ void followThroughGraph() {
 
 void proof(bool captureClock, bool clipVolume = false, bool ramp = false, bool twoClocks = false) {
     Project project;
-    if (ramp)
-        project.store->db().exec("INSERT INTO tempo_map(id,pos_ticks,bpm,curve,tension) VALUES"
-                                 "(2,240240,120,2,0.5),(3,480480,150,0,0)");
+    if (ramp) {
+        // Unwarped one-shots on a varying clock need physical source bounds.
+        // 40 ms fits in each source and extends past the entire performance.
+        project.store->db().exec(
+            "UPDATE clips SET time_base=1,pos_ticks=NULL,pos_ns=0,length_ticks=NULL,length_ns=40000000 "
+            "WHERE id IN(11,12);"
+            "INSERT INTO clip_playback_details(clip_id,content_offset_ns,source_end_ns) VALUES"
+            "(11,0,40000000),(12,0,40000000);"
+            "INSERT INTO tempo_map(id,pos_ticks,bpm,curve,tension) VALUES"
+            "(2,240240,120,2,0.5),(3,480480,150,0,0)");
+    }
     if (twoClocks)
         project.store->db().exec("UPDATE scenes SET tempo_bpm=150,tempo_enabled=1 WHERE id=20;");
     if (captureClock) {
