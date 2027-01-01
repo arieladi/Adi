@@ -4529,3 +4529,26 @@ SC-744 · adi_collect_export_tests (exportRackSwitches) · planned +65 / -5, fin
 SC-750 · adi_ui_document_tests_presets (trackRackDefaults, rackChainPresets) · planned +350 / -20, final +177 / -2. Restore Rack mixer and selector state, Drum Rack pads and sends. Match return tracks by ordinal or refuse an unrepresentable restore. Individual Drum chain Save Preset stays off per ADR-0314.
 Tests first on 940800499 showed both defects on Mac. Final d002bbb1b over b9c064597 passed 4/4 focused groups on Windows and Mac, all 27 GUI targets in 44/44 Mac entries, GCC 13.4 and 15.2 on all six changed C++ files, Linux whole 446 passed and optional FFmpeg skipped. Windows 5 whole passed 6 validators, 18 window, 4 export and 4 plug-in entries. Of 444 core entries, optional FFmpeg skipped and two failed. adi_app_control_tests missed the reply for request 5 and adi_progressive_decode_tests failed on concurrent publication. Each passed three times in isolation on the same commit with timeout 1200 (6/6).
 For win: codex/rack-defaults-and-export at d002bbb1bfc9e72d8cbd3f1261c66d5814833f11 is ready.
+
+## Mixer, clip launching and Browser · Codex Pro recorder · 1 January 2027
+CLAIMED SC-1830, recorder, 2027-01-01 · Stop transport with a prepared clock scene, check overlap with SC-2034. Plan +18 / -6.
+CLAIMED SC-1831, recorder, 2027-01-01 · Capture unwarped Session PCM across tempo changes. Plan +18 / -7.
+CLAIMED SC-1832, recorder, 2027-01-01 · Protect library entries when a scan root disappears. Plan +45 / -10.
+CLAIMED SC-1833, recorder, 2027-01-01 · Preserve distinct names and skip malformed file names during scans. Plan +106 / -25.
+CLAIMED SC-1834, recorder, 2027-01-01 · Restore Scene Follow after Stop All or Stop Track. Plan +19 / -6.
+CLAIMED SC-1835, recorder, 2027-01-01 · Keep quantized Legato handover at a scene boundary. Plan +6 / -4.
+CLAIMED SC-1836, recorder, 2027-01-01 · Cancel Follow and Repeat on a deleted clip. Plan +17 / -8.
+CLAIMED SC-1837, recorder, 2027-01-01 · Capture held controllers on instrument tracks. Plan +5 / -2.
+CLAIMED SC-1838, recorder, 2027-01-01 · Keep pending clip region edits after Capture and Insert Scene. Plan +7 / -2.
+CLAIMED SC-1839, recorder, 2027-01-01 · Honor input monitoring and arm state during solo. Plan +110 / -18.
+CLAIMED SC-1840, recorder, 2027-01-01 · Verify Browser publication path hashing on the supported compilers. Plan +10 / -1.
+CLAIMED SC-1841, recorder, 2027-01-01 · End invalid Mixer drags, preserve surviving sends. Plan +109 / -12.
+CLAIMED SC-1842, recorder, 2027-01-01 · Keep dragged Mixer strips and sliders stable during layout changes. Plan +87 / -39.
+CLAIMED SC-1843, recorder, 2027-01-01 · Stop hidden or obsolete Browser auditions. Plan +35 / -7.
+CLAIMED SC-1844, recorder, 2027-01-01 · Preserve shell and UTF-8 plug-in identity during Browser drags. Plan +32 / -9.
+CLAIMED SC-1845, recorder, 2027-01-01 · Respect grouped return boundaries for Drum returns. Plan +85 / -21.
+CLAIMED SC-1846, recorder, 2027-01-01 · Initialize mixer sends on asynchronous instrument load. Plan +23 / -12.
+CLAIMED SC-1847, recorder, 2027-01-01 · Prepare silent sends for new tracks and groups. Plan +70 / -8.
+CLAIMED SC-1848, recorder, 2027-01-01 · Locate restored Places by configured root. Plan +14 / -7.
+CLAIMED SC-1849, recorder, 2027-01-01 · Preserve search and refresh scan notices. Plan +18 / -7.
+Shared regression tests planned +1250 / -35. Only proven defects need a repair.
