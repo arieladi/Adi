@@ -50,12 +50,15 @@ FadeTarget target(OpContext& context,const Payload& payload,bool needSpan) {
             const auto position=points.getColumn(0).getInt64();const auto bpm=points.getColumn(1).getDouble();
             if(position<0 || !std::isfinite(bpm) || bpm<=0)throw std::runtime_error("fade tempo map is invalid");
             fastest=std::max(fastest,bpm);
-            tempo.events.push_back({position,bpm,points.getColumn(2).getInt(),points.getColumn(3).getDouble()});
+            const int curve=points.getColumn(2).getInt();
+            const double tension=points.getColumn(3).getDouble();
+            tempo.events.push_back({position,bpm,curve>=0 && curve<=2 ? curve : 0,std::isfinite(tension) ? tension : 0.0});
         }
         const long double bound=static_cast<long double>(begin+length)/1e9L*fastest*textproj::kPPQ/60;
         if(!std::isfinite(bound) || bound>static_cast<long double>(std::numeric_limits<std::int64_t>::max())-4096)
             throw std::runtime_error("linear fade exceeds supported tick range");
-        if(tempo.events.empty() || tempo.events.front().posTicks!=0)tempo.events.insert(tempo.events.begin(),{0,120,0});
+        if(tempo.events.empty() || tempo.events.front().posTicks!=0)
+            tempo.events.insert(tempo.events.begin(),{0,tempo.events.empty()?120.0:tempo.events.front().bpm,0});
         result.span=tempo.storedNanosecondsToTicks(begin+length)-tempo.storedNanosecondsToTicks(begin);
     }
     if(result.span<0)throw std::runtime_error("fade needs a nonnegative clip length");
@@ -86,7 +89,7 @@ void pinFadeDomain(OpContext& context,std::int64_t id,std::size_t side,std::int6
         "LEFT JOIN audio_clips a ON a.clip_id=c.id LEFT JOIN clip_playback_details p ON p.clip_id=c.id WHERE c.id=?");
     clip.bind(1,id);
     if(!clip.executeStep())throw std::runtime_error("fade target is missing");
-    const edit::TimeMap time(context.db);
+    const edit::TimeMap time(context.db,edit::TimeMap::Prelude::Playback);
     const bool musical=clip.getColumn(0).getInt()==0;
     const auto beginNs=musical?time.nanos(clip.getColumn(1).getInt64()):clip.getColumn(3).getInt64();
     const auto origin=musical?clip.getColumn(1).getInt64():time.ticks(beginNs);
@@ -156,12 +159,13 @@ bool fadeApply(OpContext& context,const Payload& payload,std::string& error) {
             for(auto it=edit.begin();it!=edit.end();++it)
                 if(it.key()!="ticks" && it.key()!="startTicks" && it.key()!="curve" && it.key()!="tension" &&
                    it.key()!="source" && it.key()!="shape")throw std::runtime_error("unknown fade field");
-            const auto ticks=edit.contains("ticks")?detail::signedInteger(edit.at("ticks")):clip.ticks[side];
+            const auto ticks=edit.contains("ticks")?detail::signedInteger(edit.at("ticks")):std::min(clip.ticks[side],clip.span);
             const auto start=edit.contains("startTicks")?detail::signedInteger(edit.at("startTicks")):0;
-            const auto curve=edit.contains("curve")?detail::signedInteger(edit.at("curve")):clip.curves[side];
+            const bool clearing=!restoring && removesFade(edit);
+            const auto curve=edit.contains("curve")?detail::signedInteger(edit.at("curve")):(clearing?std::int64_t{1}:clip.curves[side]);
             if(!restoring && (ticks<0 || ticks>clip.span || curve<0 || curve>5))throw std::runtime_error("fade length or curve is outside range");
             if(start<0 || (start>0 && start>=ticks))throw std::runtime_error("fade start must be before the fade peak");
-            if(hasShape || (!restoring && removesFade(edit))) {
+            if(hasShape || clearing) {
                 if(!updatedShapes)updatedShapes=clip_fade_shapes::read(context.db,clip.id);
                 auto& current=(*updatedShapes)[side];
                 auto next=hasShape?clip_fade_shapes::parse(*authoredShape):engine::FadeShape{};
@@ -197,6 +201,9 @@ bool fadeApply(OpContext& context,const Payload& payload,std::string& error) {
                 SQLite::Statement shape(context.db,std::string("UPDATE clip_playback_details SET ")+tensionColumns[side]+"=? WHERE clip_id=?");
                 if(edit.at("tension").is_null())shape.bind(1);else shape.bind(1,edit.at("tension").get<double>());
                 shape.bind(2,clip.id);shape.exec();
+            } else if(clearing) {
+                SQLite::Statement clearTension(context.db,std::string("UPDATE clip_playback_details SET ")+tensionColumns[side]+"=NULL WHERE clip_id=?");
+                clearTension.bind(1,clip.id);clearTension.exec();
             }
             any=true;
         }
