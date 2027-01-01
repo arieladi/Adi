@@ -1361,3 +1361,4 @@ Faults and small gaps found by checking ADI against the Live 12 public manual (c
 | SC-1769 | Arrow navigation in the Arrangement releases locator, meter and loop selections. | A | **Done on branch** | `src/juce/ui_arrangement.cpp` | edit | 1 | `test_ui_shell.cpp` |
 | SC-1770 | Folding groups and changing Project View keep visible selections and release hidden tracks and clips. | A | **Done on branch** | `src/juce/ui_arrangement.cpp` | edit | 1 | `test_ui_shell.cpp` |
 | SC-1771 | Controls on the Mix View Focus page own the keyboard while they have focus. | A | **Done on branch** | `src/juce/ui_mixview.hpp`, `src/juce/ui_shell.cpp` | window | 1 | `test_ui_shell.cpp` |
+| SC-1772 | Typing in a text field in either window leaves the song untouched. | A | **Done on branch** | `src/juce/ui_shell.cpp` | window | 1 | `test_ui_shell.cpp` |

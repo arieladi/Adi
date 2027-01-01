@@ -100,6 +100,27 @@ bool deviceOrTrackEditCommand(int id) noexcept {
 bool toolWindowFocused(const AdiRootComponent &root) {
     return root.pluginHost && root.pluginHost->blocksSongEditFocused();
 }
+bool textInputFocused(const AdiRootComponent &root) {
+    auto *focused = juce::Component::getCurrentlyFocusedComponent();
+    const auto *target = dynamic_cast<const juce::TextInputTarget *>(focused);
+    if (!target || !target->isTextInputActive())
+        return false;
+    return root.isParentOf(focused) || root.mixViewPanel.isParentOf(focused);
+}
+bool blocksKeyWhileTyping(int id) noexcept {
+    using C = AppCommands;
+    if (id == C::SearchBrowser || id == C::FocusMixer || id == C::BrowserBack || id == C::BrowserForward)
+        return false;
+    const std::string_view cat = C::category(id);
+    if (cat == "Edit" || cat == "Create" || cat == "Transport" ||
+        cat == "Arrangement" || cat == "Mixer" || cat == "Browser")
+        return true;
+    return id == C::DrawMode || id == C::AutomationMode || id == C::MidiMap ||
+           id == C::ZoomToSelection || id == C::ZoomBack ||
+           id == C::OptimizeWidth || id == C::OptimizeHeight || id == C::AutoZoom ||
+           (id >= C::NarrowGrid && id <= C::FixedGrid) ||
+           (id >= C::FoldToNotes && id <= C::HighlightScales);
+}
 // SC-681: these panels handle their own edits. A shortcut they pass on must leave the song alone.
 bool blocksSongClipboard(const AdiRootComponent &root, int id) {
     // A Stack tile owns device edits, but never the Arrangement's time selection.
@@ -113,7 +134,7 @@ bool blocksSongClipboard(const AdiRootComponent &root, int id) {
             (root.clipView.sample.isShowing() && root.clipView.sample.hasKeyboardFocus(true)) ||
             (root.clipView.audioEnvelopes.isShowing() && root.clipView.audioEnvelopes.hasKeyboardFocus(true)) ||
             (root.clipView.envelopes.isShowing() && root.clipView.envelopes.hasKeyboardFocus(true)) ||
-            toolWindowFocused(root));
+            toolWindowFocused(root) || textInputFocused(root));
 }
 // SC-258 provisional policy pending a Live 12 reading of Undo during Arrangement Record.
 constexpr bool kHoldHistoryUntilArrangementTakeLands = true;
@@ -1793,6 +1814,10 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         info.setActive(false);
         info.description = kNewerProjectReason;
     }
+    if (active_ && id == DeleteTrack && textInputFocused(*active_)) {
+        info.shortName = "Delete";
+        info.setActive(false);
+    }
     if (active_ && (!active_->isEnabled() || blocksSongClipboard(*active_, id)))
         info.setActive(false);
 }
@@ -1800,6 +1825,7 @@ bool AppCommands::key(const juce::KeyPress &pressed, AdiRootComponent &root, boo
     if (!root.isEnabled())
         return true;
     activate(root);
+    const bool typing = textInputFocused(root);
     const auto *mappings = manager.getKeyMappings();
     if (root.browser.list.hasKeyboardFocus(true)) {
         const auto direct = mappings->findCommandForKeyPress(pressed);
@@ -1816,6 +1842,8 @@ bool AppCommands::key(const juce::KeyPress &pressed, AdiRootComponent &root, boo
         id = ComputerMidiKeyboard;
     if (id == ComputerMidiKeyboard)
         return allowComputerMidi && root.pressComputerMidiToggle(computerMidiToggleKey(physical, pressed.getKeyCode()));
+    if (typing && id != 0 && blocksKeyWhileTyping(id))
+        return false;
     // SC-368: a user-assigned key taps once per press, even if the keyboard repeats.
     if (id == TapTempo) {
         if (root.tapKey_ == key.getKeyCode() && root.input.down(key.getKeyCode()))
@@ -1825,9 +1853,6 @@ bool AppCommands::key(const juce::KeyPress &pressed, AdiRootComponent &root, boo
     if (id == PreviewSelected)
         return root.browser.list.hasKeyboardFocus(true) && root.browser.previewKey(key);
     if (id == Quantize || id == QuantizeSettings) {
-        const auto *focus = juce::Component::getCurrentlyFocusedComponent();
-        if (focus && root.isParentOf(focus) && dynamic_cast<const juce::TextEditor *>(focus))
-            return false;
         if (!root.noteEditorHasContext() && !root.canQuantizeArrangement())
             return root.command(id);
     }
@@ -1856,9 +1881,6 @@ bool AppCommands::key(const juce::KeyPress &pressed, AdiRootComponent &root, boo
     if ((id == GroupTracks || id == UngroupTracks) && !root.trackGroupingContext())
         return false;
     if (id == DrawMode || id == ArmSelected) {
-        const auto *focus = juce::Component::getCurrentlyFocusedComponent();
-        if (focus && root.isParentOf(focus) && dynamic_cast<const juce::TextEditor *>(focus))
-            return false;
         if (root.transport.keyboard.getToggleState() &&
             pressed == juce::KeyPress(id == DrawMode ? 'b' : 'c'))
             return false;
@@ -9226,7 +9248,7 @@ bool AdiRootComponent::command(int id) {
     if (newerProjectEdit(*this, id))
         return fail(kNewerProjectReason);
     // SC-243: menu and remapped Delete bypass the tool controls' own reset keys.
-    if (id == AppCommands::DeleteTrack && (midiToolsFocused(clipView) || toolWindowFocused(*this)))
+    if (id == AppCommands::DeleteTrack && (midiToolsFocused(clipView) || toolWindowFocused(*this) || textInputFocused(*this)))
         return false;
     if (id == AppCommands::DeleteTrack && grooves.isShowing() && grooves.hasKeyboardFocus(true))
         return grooves.removeSelected();
