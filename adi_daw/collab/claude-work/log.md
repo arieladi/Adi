@@ -4,6 +4,74 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2027-01-01 00:46 UTC · win's answers of 29 December that need code
+
+**Branch:** `claude-work/answers-29-December` at `7eefc9683`, from main `8492db653`, with main `1d85573d6` (landing 39, `e059eec5d`) and main `ab05b07d4` (landing 40, `7eefc9683`) merged in.
+
+Commits:
+- `183dbcd67`: Session View ops refused for agents.
+- `6cf4f7e11`: a test that scenes stay out of the text projection.
+- `3970ce058`: Auto-arm after unfreeze.
+- `97be91ffe`: parked devices read at the playhead.
+- `cee83aef0`: `armShown` in the agent's view of a track.
+- Repair round 1: `52c1edcf2` (no slot rows in captured track images), `ad5c4056d` (`armShown` in the consent question), `8c9d6b9bf` (Auto-arm after every unfreeze path), `81d36c4d5` (a tolerance in the parked-device test).
+- `285b19acb`: repair round 2, the selection watch.
+- `e059eec5d` and `7eefc9683`: the two merges.
+
+**1. "Session ops for agents: refuse all of them with a clear sentence as long as ADI has no Session View."**
+- The catalogue has 22 Session View ops, not 14: the 14 edits, six launch ops, `capture.sessionPerformance` and `session.setFollowActionsEnabled`.
+- `changeset.cpp` `isSessionViewOp()` refuses them in `agentMayEmit()` and `screen()`. That covers agent preview, apply, propose, live and headless. `control/methods.cpp` `screenProposal` refuses them too.
+- The sentence: "'scene.create' is a Session View op. ADI has no Session View yet, so an agent may not use it."
+- The window and built-in commands that send Session ops (drum chain extraction, capture, recording to slots) go through the user's path and keep working.
+- The first check found that an agent could still put a clip into a slot through `track.create` with captured contents. A captured track image now carries no slot rows (`52c1edcf2`).
+- Test: `agentsRefuseSessionView` (`adi_session_ops_tests`, 114 checks). After the refusals, agent Session ops already in the journal go through Undo ×4, Redo ×4, a history move, Save a Copy, Save As, reopen, Collect All and Save, and a track copy, all working. `testRefusals` (`adi_control_mcp_tests`) also covers it.
+- With the check disabled: "FAIL after 60 checks: an agent may not emit scene.create" (seen).
+
+**2. "Scenes in the text projection: keep them out until Session View comes."**
+- Already so on main: `textproj_store.cpp:258-260` marks scenes, clip_slots and clip_launch Excluded.
+- No test pinned it, so `testSessionViewStaysOut` (`adi_textproj_store_tests`) was added: a scene, its tempo, a Stop button and a slotted clip leave the text byte-identical.
+- It fails (2 checks) if slotted clips are put into the Arrangement's list (seen).
+
+**3. "Unfreezing a selected track: Auto-arm may arm it again, as it does for any selected track."**
+- Main armed a track that was selected and armed before Freeze again on Unfreeze. A track selected while frozen stayed unarmed after Unfreeze, so I changed that.
+- `ui_shell.cpp`: `refreshSelectionArming()` runs after every unfreeze. That is the Unfreeze command, Flatten (Bounce Track in Place of a frozen track), Undo of Freeze and Redo of Unfreeze.
+- The watch records the selection at the moment of the unfreeze (`watchSelectedFreeze`). Round 2's checker found it had kept the selection from the last view change.
+- Test: `unfreezeSelectedTrackArms` (`adi_ui_shell_tests`, 38 checks), with Auto-arm "All", through the title menu, Undo and Redo, after a view change on another track. Without the watch, 3 checks fail (seen).
+- Not tested: a jump to an older step in the Undo History panel. The checker says the fix covers it through the same path.
+
+**4. "A parked device: built-in devices and hosted plug-ins shall agree. While the song stands still both read their lanes at the playhead."**
+- `param_automation.cpp`: a parked device's lanes and its Device Activator read at the playhead; playing is unchanged.
+- Landing 40's SC-828 changed the same lines in `graph.cpp`. The merge takes main's code, and both now say the same thing.
+- Test: `testParkedDevicesReadAtThePlayhead` (`adi_param_automation_tests`, 264 checks). It uses a slow Recorder double (1024 samples of delay) and covers a built-in and a hosted plug-in, with and without an Activator, parked and playing.
+- Reverted to main, 5 checks fail (seen).
+
+**5. "The agent's view of a track: report the arm that the button shows, as its own item."**
+- `control/projection.cpp`: a new item `armShown` beside `armed`. Headless, it is the Arm switch over the stored arm, never on a frozen track. Live, it is `Session::recordArmed` with Auto-arm.
+- It is counted in the project-read consent question.
+- Documented in `CONTROL-MCP.md` §6.1.
+- Tested in `testAppControl` (`adi_app_control_tests`), where the button and the stored arm differ.
+
+**Merges:**
+- Landing 39 touched only `test_ui_shell.cpp`'s test list.
+- Landing 40 conflicted in `graph.cpp` (joined as above) and SANITY-CHECK (SC-700 keeps this branch's note; SC-711 and SC-712 take main's rows).
+
+**Checks:** a separate checker after each round: round 1 found two gaps, round 2 one, and the check after landing 40 passed with nits only. Its nit: landing 40's own SC-828 check no longer guards main's `graph.cpp` line alone, because this branch's `param_automation.cpp` change reads at the playhead as well.
+
+**Register:** dated notes on SC-700 and SC-702; `TEXT-PROJECTION.md` and `CONTROL-MCP.md` §6.1.
+
+**Ran** after the last merge (ctest -j2, fresh ADI_HOME, no DISPLAY), 79 tests, all passing:
+- param_automation, slow_device, ui_shell (9 parts), ui_document, session_ops, changeset, control_mcp, app_control, textproj_store and the freeze suites;
+- the suites landing 40 touched;
+- the six validators.
+
+**Not run:** the full ctest set, macOS, Windows, and builds with Pure Data off.
+
+QUESTION FOR WIN: while ADI has no Session View, may an agent edit or delete a clip that already sits in a Session slot through generic clip ops (clip.delete, clip.setName, note.*, arranger.splice)? Such clips are not in the text projection, so the review diff shows nothing. Refusing any agent op whose clip is in clip_slots would close it. Today it is allowed.
+
+QUESTION FOR WIN: while the song stands still, should a hosted plug-in also be told the playhead as its song position? Today it is told the playhead less its own arrival (`graph.cpp`), while its lanes now read at the playhead.
+
+For win: ready: claude-work/answers-29-December at 7eefc9683 (main ab05b07d4 merged in).
+
 ## 2027-01-01 00:46 UTC · default-clip-warp takes in landings 39 and 40
 
 **Branch:** `claude-work/default-clip-warp` at `78f9ffb20`, a merge of main `ab05b07d4` (landing 40) into `eeb917612` (entry of 31 December, 13:08).
