@@ -25097,6 +25097,50 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
         tools->mouseUp(pressAt(*tools, centre));
         check(tools->reset.isEnabled() && tools->image() && head() == before, "the envelope can be edited in place");
         tools->automatic.onClick();
+        const auto mouseReset = [](ValueSlider &field, double start, double expected) {
+            const auto where = field.getLocalBounds().getCentre().toFloat();
+            const auto primary = juce::ModifierKeys::leftButtonModifier;
+            const auto modified = primary | juce::ModifierKeys::commandModifier;
+            field.setValue(start, juce::sendNotificationSync);
+            field.mouseDoubleClick(pressAt(field, where, primary));
+            const bool twice = field.getValue() == expected;
+            field.setValue(start, juce::sendNotificationSync);
+            field.mouseDown(pressAt(field, where, modified));
+            field.mouseUp(pressAt(field, where, modified));
+            return twice && field.getValue() == expected;
+        };
+        const auto enterDigits = [](ValueSlider &field) {
+            if (!field.keyPressed(juce::KeyPress('6', 0, '6'))) return false;
+            for (auto *child : field.getChildren()) {
+                auto *input = dynamic_cast<juce::TextEditor *>(child);
+                if (!input || !input->isVisible()) continue;
+                const bool first = input->getText() == "6";
+                input->keyPressed(juce::KeyPress('7', 0, '7'));
+                input->keyPressed(juce::KeyPress(juce::KeyPress::returnKey));
+                return first && field.getValue() == 67.;
+            }
+            return false;
+        };
+        check(enterDigits(tools->high) && commands.velocityShaper.high == 67,
+              "SC-782: typing 67 directly on the Shaper maximum commits both digits");
+        check(mouseReset(tools->low, 25., 1.) && mouseReset(tools->high, 70., 127.) &&
+                  mouseReset(tools->amount, 3., 1.) && mouseReset(tools->offset, 42., 0.),
+              "SC-782: double-click and Ctrl/Cmd-click reset each Shaper control");
+        const auto dragMaximum = [&](bool fine) {
+            auto &field = tools->high;
+            field.setValue(64., juce::sendNotificationSync);
+            const auto origin = field.getLocalBounds().getCentre().toFloat();
+            const auto end = origin.translated(static_cast<float>(field.getWidth()) * .35f, 0.f);
+            const int mods = juce::ModifierKeys::leftButtonModifier | (fine ? juce::ModifierKeys::shiftModifier : 0);
+            field.mouseDown(pressAt(field, origin, mods));
+            field.mouseDrag(dragAt(field, origin, end, mods));
+            field.mouseUp(dragAt(field, origin, end, mods));
+            return field.getValue();
+        };
+        const auto coarseValue = dragMaximum(false);
+        const auto fineValue = dragMaximum(true);
+        check(fineValue > 64. && fineValue < coarseValue && head() == before && !tools->image(),
+              "SC-782: Shift makes a smaller change for the same drag without applying notes");
         const juce::KeyPress clearParameter(juce::KeyPress::deleteKey);
         tools->amount.setValue(16, juce::sendNotificationSync);
         tools->offset.setValue(255, juce::sendNotificationSync);
@@ -25117,6 +25161,10 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
         for (auto &turn : tools->rotation)
             test::escapeSliders(*store, nullptr, check, {{"Euclidean rotation", &turn, &turn}});
         check(!tools->image(), "cancelled pattern fields leave no pending generated notes");
+        check(mouseReset(tools->amount, 5., 16.) && mouseReset(tools->offset, 3., 8.) &&
+                  mouseReset(tools->rotation[0], 5., 0.),
+              "SC-782: changing tabs changes the shared controls' defaults to Steps and Density");
+        tools->reset.onClick();
         tools->amount.setValue(6, juce::sendNotificationSync);
         tools->offset.setValue(16, juce::sendNotificationSync);
         check(tools->offset.isEnabled() && tools->offset.getValue() == 16. &&
@@ -25200,6 +25248,9 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
                       tools->pitch[i].keyPressed(eraseValue) && tools->pitch[i].getValue() == 36.,
                   "SC-243: each opening pitch resets to C1 on Delete");
         }
+        check(enterDigits(tools->pitch[0]) && mouseReset(tools->pitch[0], 55., 36.) &&
+                  mouseReset(tools->velocity[0], 82., 100.),
+              "SC-782: typed pitches accept numbers and both voice controls reset independently");
         tools->reset.onClick();
         for (std::size_t i = 1; i < 4; ++i) tools->enabled[i].onClick();
         tools->up.onClick();

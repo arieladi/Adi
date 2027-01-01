@@ -11,12 +11,13 @@ namespace {
 constexpr double kPointSpacing = .0001;
 const std::array voiceColours{look::meterLevel, look::record, look::value, look::lock};
 
-void valueBox(juce::Slider& slider, const juce::String& title, int minimum, int maximum) {
+void valueBox(MidiToolPanel::Parameter& slider, const juce::String& title, int minimum, int maximum) {
     slider.setTitle(title);
     slider.setTooltip(title);
     slider.setSliderStyle(juce::Slider::LinearBar);
-    slider.setTextBoxStyle(juce::Slider::TextBoxLeft, false, 48, 16);
+    slider.setTextBoxStyle(juce::Slider::TextBoxLeft, true, 48, 16);
     setSliderRange(slider, minimum, maximum, 1.);
+    slider.enableValueEdits(slider.resetSetting);
 }
 int integer(const juce::Slider& slider) {
     return static_cast<int>(std::lround(slider.getValue()));
@@ -53,14 +54,6 @@ void MidiToolPanel::DiagramButton::paintButton(juce::Graphics& g, bool highlight
         arrow.addTriangle(centre.x - 4.f, centre.y - dy, centre.x, centre.y + dy, centre.x + 4.f, centre.y - dy);
         g.fillPath(arrow);
     }
-}
-
-bool MidiToolPanel::Parameter::keyPressed(const juce::KeyPress& key) {
-    if (resetKey(key)) {
-        setValue(resetSetting, juce::sendNotificationSync);
-        return true;
-    }
-    return ValueSlider::keyPressed(key);
 }
 
 MidiToolPanel::MidiToolPanel(ClipViewPanel& owner)

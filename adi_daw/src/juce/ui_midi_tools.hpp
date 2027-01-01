@@ -35,7 +35,6 @@ class MidiToolPanel final : public juce::Component {
     juce::ComboBox division;
     struct Parameter final : ValueSlider {
         int resetSetting = 0;
-        bool keyPressed(const juce::KeyPress&) override;
     };
     Parameter low, high, amount, offset;
     std::array<DiagramButton, 4> enabled;
