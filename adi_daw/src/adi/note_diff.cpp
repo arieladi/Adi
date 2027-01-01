@@ -131,7 +131,13 @@ std::vector<Payload> expressions(SQLite::Database& db,std::int64_t clip) {
 }
 detail::CapturedNotes capture(SQLite::Database& db,std::int64_t clip) {
     detail::CapturedNotes result;result.clipRow=clipRow(db,clip);result.streamRow=canonicalRow(db,clip);
-    result.expressionRows=expressions(db,clip);return result;
+    result.expressionRows=expressions(db,clip);
+    if(db.tableExists("note_variations")) {
+        SQLite::Statement query(db,"SELECT note_id FROM note_variations WHERE clip_id=?");
+        query.bind(1,clip);
+        while(query.executeStep())result.variationNoteIds.insert(detail::expressionNoteId(query.getColumn(0).getInt64()));
+    }
+    return result;
 }
 Payload captureCreationRow(SQLite::Database& db, std::int64_t clip, std::int64_t id) {
     if (adi::detail::captureRow(db, "event_streams", "id", id))
@@ -264,20 +270,31 @@ std::optional<Payload> atVelocity(Payload row, int velocity) {
     if (row.at("deviation") == 0 && row.at("group_id").is_null()) return {};
     return row;
 }
-void planVariations(SQLite::Database& db, Plan& plan, const Diff& effects) {
+void planVariations(SQLite::Database& db, Plan& plan, const Diff& effects,
+                    const std::set<std::uint64_t>* deletedBefore = nullptr) {
     if (!db.tableExists("note_variations")) return;
     // Use the gesture's final velocity for both scalar edits and composed note diffs.
     for (const auto& change : effects.changed) {
         const auto next = recordValues(change.newRecord);
+        if (deletedBefore && deletedBefore->contains(next.id)) continue;
         if (next.velocity == recordValues(change.oldRecord).velocity) continue;
         auto prior = variationRow(db,plan.clip,next.id);
         if (!prior) continue;
         auto adjusted = atVelocity(*prior,next.velocity);
         if (prior != adjusted) plan.variations.push_back({std::move(prior),std::move(adjusted)});
     }
-    for (const auto& record : effects.removed)
-        if (auto row = variationRow(db, plan.clip, recordValues(record).id))
+    std::set<std::uint64_t> erased;
+    for (const auto& record : effects.removed) {
+        const auto id = recordValues(record).id;
+        erased.insert(id);
+        if (auto row = variationRow(db, plan.clip, id))
             plan.variations.push_back({std::move(row), std::nullopt});
+    }
+    if (deletedBefore)
+        for (const auto id : *deletedBefore)
+            if (!erased.contains(id))
+                if (auto row = variationRow(db, plan.clip, id))
+                    plan.variations.push_back({std::move(row), std::nullopt});
     for (const auto& record : effects.added)
         if (variationRow(db, plan.clip, recordValues(record).id))
             throw std::runtime_error("new note identity already owns an orphan variation");
@@ -489,7 +506,10 @@ Plan restorePlan(OpContext& context,const Payload& packet) {
             const auto id = detail::expressionNoteId(integer(row.at("note_id")));
             const bool retained = beforeIds.contains(id) && afterIds.contains(id);
             bool edit = retained && context.replay->opType == "note.setVariation";
-            if (retained && velocityDiff && beforeVelocity.at(id) != afterVelocity.at(id)) {
+            if (retained && result.batchIds && result.batchIds->contains(id) &&
+                (context.replay->asInverse ? (!pair.before && pair.after) : (pair.before && !pair.after)))
+                edit = true;
+            if (!edit && retained && velocityDiff && beforeVelocity.at(id) != afterVelocity.at(id)) {
                 // A retained note in a diff can change only by the exact forward clamp.
                 const bool undo = context.replay->asInverse;
                 const auto& oldRow = undo ? pair.after : pair.before;
@@ -742,6 +762,7 @@ private:
 struct SequenceResult {
     Plan rows;
     Diff effects;
+    std::set<std::uint64_t> deletedBeforeIds;
 };
 SequenceResult planSequence(const detail::SnapshotData& data,const Payload& steps) {
     if (!steps.is_array()) throw std::runtime_error("note batch steps must be an array");
@@ -753,6 +774,8 @@ SequenceResult planSequence(const detail::SnapshotData& data,const Payload& step
     plan.stream.after=plan.stream.before;
     plan.batchIds.emplace();
     const auto existingExpressions=indexExpressions(data.captured.expressionRows);
+    std::set<std::uint64_t> initialIds;
+    for (const auto& record:data.baseline.records) initialIds.insert(recordValues(record).id);
     std::set<std::uint64_t> erasedExpressions;
     bool createdStream=false;
     for (const auto& step:steps) {
@@ -777,6 +800,7 @@ SequenceResult planSequence(const detail::SnapshotData& data,const Payload& step
             records.remove(id);
             plan.batchIds->insert(id);
             erasedExpressions.insert(id);
+            if (initialIds.contains(id)) result.deletedBeforeIds.insert(id);
         } else {
             const auto& original=records.at(id);
             records.replace(id,editLegacyRecord(original,recordValues(original),packet,*action));
@@ -844,7 +868,7 @@ Plan forwardSequence(OpContext& context,const detail::SnapshotData& data,const P
     auto result=planSequence(data,sequence.at("steps"));
     checkSequenceExpressionGuards(sequence.at("expression_guards"),result.rows,
                                   data.captured.expressionRows);
-    planVariations(context.db,result.rows,result.effects);
+    planVariations(context.db,result.rows,result.effects,&result.deletedBeforeIds);
     validatePlan(context,result.rows);
     return std::move(result.rows);
 }
@@ -1120,7 +1144,9 @@ PreparedDiff prepareBatch(const Snapshot& snapshot,std::span<const OpRequest> op
                 steps.push_back({{"op",request.opType},{"payload",request.payload}});
             }
             auto planned=planSequence(*data,steps);
-            if (planned.rows.stream.before!=planned.rows.stream.after || !planned.rows.expressions.empty()) {
+            const bool erasesVariation=std::any_of(planned.deletedBeforeIds.begin(),planned.deletedBeforeIds.end(),
+                [&](std::uint64_t id){return data->captured.variationNoteIds.contains(id);});
+            if (planned.rows.stream.before!=planned.rows.stream.after || !planned.rows.expressions.empty() || erasesVariation) {
                 const auto indexed=indexExpressions(data->captured.expressionRows);
                 auto guards=Payload::array();
                 for(const auto id:*planned.rows.batchIds)

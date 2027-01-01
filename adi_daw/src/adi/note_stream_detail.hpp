@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <vector>
@@ -70,6 +71,8 @@ struct CapturedNotes {
     /// All note_expression rows for this clip, ordered by signed SQL row ID.
     /// Orphan/unrelated identities stay captured but are never repaired/edited.
     std::vector<Payload> expressionRows;
+    /// Note IDs carrying a note_variations row at capture time (if table exists).
+    std::set<std::uint64_t> variationNoteIds;
     /// Present only for absent canonical stream plus explicit caller ID.
     /// Complete owner-captured default row with native empty ANOT data.
     std::optional<Payload> creationRow;
