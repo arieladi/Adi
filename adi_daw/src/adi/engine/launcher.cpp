@@ -408,6 +408,7 @@ void Launcher::queueStop(Track& track, const Pending& stop, std::uint64_t prepar
     track.dueScene.reset();
     track.stoppedPreparedThrough = std::max(track.stoppedPreparedThrough,preparedThrough);
     track.stopSuppressesFollow = true;
+    track.stoppedSinceUserScene = true;
 }
 
 bool Launcher::preparedFollowersCanceled(const Track& track, std::uint64_t token) const noexcept {
@@ -524,7 +525,10 @@ void Launcher::applyUser(const LaunchRequest& request, const LaunchBlock& block,
     const Pending pending{action,tick,slot.scene,slot.clip,request.velocity,grid,
                           decision.repeat == LaunchRepeat::Hold,0,false,admission_};
     if (edge == LaunchEdge::Release && slot.mode == LaunchMode::Gate) track.gateStop = pending;
-    else track.user = pending;
+    else {
+        if (action == Action::Start) track.stoppedSinceUserScene = false;
+        track.user = pending;
+    }
 }
 
 void Launcher::armUserScene(ScenePending scene, float velocity, const LaunchBlock& block,
@@ -536,6 +540,7 @@ void Launcher::armUserScene(ScenePending scene, float velocity, const LaunchBloc
         if (displaced && track.user && track.user->sceneGesture && track.user->scene == displaced->scene)
             track.user.reset();
         if (preparedFollowersCanceled(track,scene.preparedToken)) continue;
+        track.stoppedSinceUserScene = false;
         const auto* slot = findSlot(view,track.id,scene.scene);
         if (occupied(slot)) {
             const auto grid = scene.preparedToken || scenesUseGlobalLaunchQuantization
@@ -641,6 +646,10 @@ void Launcher::settleScene(const ScenePending& pending, bool fromFollow, bool ro
     if (!fromFollow && !clockOnly) {
         cancelSceneFollow();
         stopAllSuppressesSceneFollow_ = false;
+        for (auto& track : std::span(activeTracks_,trackCount_)) {
+            if (!preparedFollowersCanceled(track,pending.preparedToken) && !track.stoppedSinceUserScene)
+                track.stopSuppressesFollow = false;
+        }
     }
     const LaunchSceneTransition edge{pending.scene,sample,tick,offset,++sceneOrdinal_,fromFollow,pending.preparedToken};
     if (sink.scenePerformed) sink.scenePerformed(sink.context,edge);
@@ -909,7 +918,7 @@ void Launcher::render(Track& track, const LaunchBlock& block, const LaunchView& 
             if (atSourceEdge) track.run.sourceTick = sourceEnd(*slot);
             const auto run = track.run.serial;
             const auto quantizedHandoff = pending.grid != LaunchQuantization::None &&
-                ((next == &track.user && !pending.sceneGesture && !pending.repeat) ||
+                ((next == &track.user && !pending.repeat) ||
                  (next == &track.follow && pending.linkedPhysical));
             if (transition(track,block,view,sink,pending,cursor,edgeTick,quantizedHandoff)) {
                 if (track.dueScene && track.dueScene->earliestSample <= block.sample + cursor)
@@ -920,7 +929,7 @@ void Launcher::render(Track& track, const LaunchBlock& block, const LaunchView& 
                             offsetAt(block,(*other)->tick) <= cursor) other->reset();
                     }
                 }
-            } else if (next == &track.user && pending.action == Action::Start && !pending.sceneGesture) {
+            } else if (next == &track.user && pending.action == Action::Start) {
                 const auto* requested = findSlot(view,track.id,pending.scene);
                 refusedUserStartAtCursor = occupied(requested) && requested->clip == pending.clip;
             }
@@ -965,12 +974,16 @@ void Launcher::render(Track& track, const LaunchBlock& block, const LaunchView& 
             ++track.run.completedLoops;
             phaseChangedAtCursor = true;
         } else {
-            // A follow action can be due after a one-shot has stopped sounding.
+            // A follow action can be due after a one-shot has stopped sounding,
+            // but deleting a playing clip cancels its follow and repeat timers.
+            const bool naturalEnd = occupied(slot);
             const auto follow = track.follow;
             const auto repeat = track.repeat;
             transition(track,block,view,sink,Pending{Action::Stop,nextTick},cursor,nextTick);
-            track.follow = follow;
-            track.repeat = repeat;
+            if (naturalEnd) {
+                track.follow = follow;
+                track.repeat = repeat;
+            }
         }
         tick = nextTick;
     }
@@ -1025,6 +1038,9 @@ Launcher::RetargetResult Launcher::retarget(std::span<const LaunchRequest> reque
         rebindRunRequest(track.gateStop);
         if (track.user && track.user->action == Action::Stop && !track.user->sceneGesture)
             rebindRunRequest(track.user);
+        if (track.regionEdit && track.regionEdit->edit.clip == *request.expectedClip &&
+            track.regionEdit->edit.run == track.run.serial)
+            track.regionEdit->edit.clip = *request.clip;
         // No new run edge, chase, gain ramp or Follow Action draw. The new
         // clip section names the copy and the old run's exact clock and age.
         if (sink.retargeted) {

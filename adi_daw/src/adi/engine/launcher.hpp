@@ -273,7 +273,7 @@ private:
         std::uint64_t followOrdinal = 0;
         std::optional<RegionPending> regionEdit{};
         std::uint64_t stoppedPreparedThrough = 0;
-        bool stopSuppressesFollow = false;
+        bool stopSuppressesFollow = false, stoppedSinceUserScene = false;
     };
     struct ScenePending {
         std::int64_t scene, tick, earliestSample = 0;
