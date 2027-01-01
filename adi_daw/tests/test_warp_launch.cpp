@@ -57,6 +57,41 @@ struct Source {
     }
 };
 
+void fasterFollowReadAhead() {
+    const std::array<rows::TempoEvent, 1> events{{{0, 120, 0, 0}}};
+    const WarpArrangementClock clock(events, rate);
+    audio::WarpRenderPlan plan;
+    plan.outputRate = rate;
+    plan.sourceFrames = sourceFrames;
+    plan.mode = audio::WarpMode::RePitch;
+    WarpClipPlayer voice(clock, std::move(plan), {{0, 0}, {sourceFrames, 2 * beat}},
+                         rate, 1, 0, 2 * beat, 0, 0);
+    require(voice.ready(), "prepare Re-Pitch for a scene faster than the Arrangement");
+    struct Window {
+        audio::WarpSourceRange range;
+        bool missed = false;
+        int reads = 0;
+    } window;
+    const audio::WarpStreamInput reader{&window, [](void* ptr, std::int64_t frame, std::uint16_t) noexcept {
+        auto& page = *static_cast<Window*>(ptr);
+        page.missed |= frame < page.range.first || frame >= page.range.last;
+        ++page.reads;
+        return 0.25f;
+    }};
+    bool rendered = true;
+    {
+        audio::CallbackScope callback;
+        const auto place = voice.launchAt(beat, 0, 16000. / beat, 24000.);
+        voice.sourceRanges(place, 26000, 26511, [&](auto span) noexcept { window.range = span; });
+        for (int frame = 26000; frame <= 26511; ++frame) {
+            std::array<float, 1> out{};
+            rendered &= voice.renderFrame(place, frame, reader, out);
+        }
+    }
+    require(rendered && window.reads > 0, "read a full block at 180 BPM");
+    require(!window.missed, "SC-2059: Follow read-ahead includes every Re-Pitch filter tap at the faster tempo");
+}
+
 void sceneTempoHandover() {
     constexpr int start = rate / 2, handover = 2 * rate;
     const std::array<rows::TempoEvent, 2> events{{{0, 120, 0, 0}, {4 * beat, 140, 0, 0}}};
@@ -138,4 +173,5 @@ void sharedTempoIndex() {
 int main() {
     sharedTempoIndex();
     sceneTempoHandover();
+    fasterFollowReadAhead();
 }
