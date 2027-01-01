@@ -44048,6 +44048,18 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
         const auto afterRemappedKey = document->ops().nextUndo();
         check(editorConsumedRemapping && afterRemappedKey && undoStep->txnId == afterRemappedKey->txnId,
               "ADR-0269 d8: remapping project Undo still keeps its shortcut out of the hosted editor");
+        const juce::KeyPress digitUndo('5', juce::ModifierKeys::commandModifier, 0);
+        const juce::KeyPress shiftedDigitUndo('5', juce::ModifierKeys::commandModifier | juce::ModifierKeys::shiftModifier, '5');
+        mappings->addKeyPress(AppCommands::Undo, digitUndo);
+        const bool editorConsumedShiftedDigit = editorKeys->keyPressed(shiftedDigitUndo, editorWindow);
+        mappings->removeKeyPress(digitUndo);
+        const auto afterShiftedDigitKey = document->ops().nextUndo();
+        const bool shiftedDigitKeptLocal =
+            editorConsumedShiftedDigit && afterShiftedDigitKey && undoStep->txnId == afterShiftedDigitKey->txnId;
+        check(shiftedDigitKeptLocal,
+              "SC-2042: shifted-digit Undo stays local to the hosted plug-in window");
+        if (!shiftedDigitKeptLocal)
+            root.command(AppCommands::Redo);
         check(root.keyPressed(undo), "ADR-0269 d8: Ctrl/Cmd+Z in the project still invokes Undo");
         const auto afterProjectKey = document->ops().nextRedo();
         check(afterProjectKey && undoStep->txnId == afterProjectKey->txnId,
@@ -48950,7 +48962,160 @@ void computerMidiKeyboard(AppCommands &commands, const std::filesystem::path &di
               events.back().type == engine::EventType::NoteOn,
           "Computer MIDI Keyboard plays notes under Russian Cyrillic layout");
     up('a');
+    // SC-2044: with Computer MIDI Keyboard on, non-Latin B stays suppressed and Shift+Z invokes Auto-Zoom.
+    const bool drawWithMidi = root.drawMode();
+    check(!root.keyPressed(juce::KeyPress(0x05e0, 0, 0x05e0)) && root.drawMode() == drawWithMidi,
+          "SC-2044: Hebrew Nun (physical B) does not toggle Draw Mode while Computer MIDI Keyboard is on");
+    if (root.drawMode() != drawWithMidi) {
+        root.letGoUnseen();
+        root.command(AppCommands::DrawMode);
+    }
+    const bool autoZoomBefore = root.state().autoZoom;
+    check(root.keyPressed(juce::KeyPress(0x05d6, juce::ModifierKeys::shiftModifier, 0x05d6)) &&
+              root.state().autoZoom != autoZoomBefore,
+          "SC-2044: Shift + Hebrew Zayin (physical Z) toggles Auto-Zoom while Computer MIDI Keyboard is on");
+    const bool autoZoomAfterHebrew = root.state().autoZoom;
+    check(root.keyPressed(juce::KeyPress(0x042f, juce::ModifierKeys::shiftModifier, 0x042f)) &&
+              root.state().autoZoom != autoZoomAfterHebrew,
+          "SC-2044: Shift + Russian Ya (physical Z) toggles Auto-Zoom back while Computer MIDI Keyboard is on");
+    if (root.state().autoZoom != autoZoomBefore)
+        root.command(AppCommands::AutoZoom);
     root.transport.keyboard.onClick();
+    // SC-2043: held non-Latin keys stay tracked across keyStateChanged, repeats, and case changes.
+    {
+        std::int64_t nowMs = 1000;
+        int heldNonLatin = 0;
+        auto prevNow = std::move(root.input.now);
+        auto prevDown = std::move(root.input.keyDown);
+        root.input.now = [&] { return nowMs; };
+        root.input.keyDown = [&](int code) { return heldNonLatin != 0 && code == heldNonLatin; };
+        root.arrangement.geometry.selection.track = 2;
+        root.arrangement.geometry.selection.toTrack = 0;
+        root.arrangement.geometry.selection.picked.clear();
+        heldNonLatin = 0x05d3; // Hebrew Dalet (physical S = SoloSelected)
+        check(canvas.keyPressed(juce::KeyPress(0x05d3, 0, 0x05d3)) && root.latch().held(),
+              "SC-2043: Hebrew Dalet in the Arrangement starts a Solo momentary latch");
+        document->synchronise();
+        root.frame();
+        root.keyStateChanged(true);
+        check(root.latch().held() && canvas.keyPressed(juce::KeyPress(0x05d3, 0, 0x05d3)) &&
+                  root.reader().findTrack(2) && root.reader().findTrack(2)->soloed,
+              "SC-2043: holding Hebrew Dalet stays latched across keyStateChanged and repeats");
+        nowMs += 600;
+        heldNonLatin = 0;
+        root.keyStateChanged(false);
+        document->synchronise();
+        root.frame();
+        check(!root.latch().held() && root.reader().findTrack(2) && !root.reader().findTrack(2)->soloed,
+              "SC-2043: releasing held Hebrew Dalet ends the momentary latch and restores solo");
+        if (root.reader().findTrack(2) && root.reader().findTrack(2)->soloed) {
+            root.letGoUnseen();
+            root.command(AppCommands::SoloSelected);
+            document->synchronise();
+            root.frame();
+        }
+        heldNonLatin = 0x044b; // Russian lowercase Yeru (physical S = SoloSelected)
+        check(root.keyPressed(juce::KeyPress(0x044b, 0, 0x044b)) && root.latch().held(),
+              "SC-2043: Russian Yeru starts a Solo momentary latch");
+        document->synchronise();
+        root.frame();
+        heldNonLatin = 0x042b; // Shift pressed while holding -> uppercase Yeru
+        root.keyStateChanged(true);
+        check(root.latch().held() && root.reader().findTrack(2) && root.reader().findTrack(2)->soloed,
+              "SC-2043: Cyrillic case change while held keeps the momentary latch active");
+        nowMs += 600;
+        heldNonLatin = 0;
+        root.keyStateChanged(false);
+        document->synchronise();
+        root.frame();
+        check(!root.latch().held() && root.reader().findTrack(2) && !root.reader().findTrack(2)->soloed,
+              "SC-2043: releasing held Russian Yeru ends the momentary latch and restores solo");
+        if (root.reader().findTrack(2) && root.reader().findTrack(2)->soloed) {
+            root.letGoUnseen();
+            root.command(AppCommands::SoloSelected);
+            document->synchronise();
+            root.frame();
+        }
+        heldNonLatin = 0x05db; // Hebrew Kaf (physical F = showFades)
+        check(canvas.keyPressed(juce::KeyPress(0x05db, 0, 0x05db)) && canvas.showFades,
+              "SC-2043: Hebrew Kaf turns on Arrangement fade handles");
+        canvas.keyStateChanged(true);
+        check(canvas.showFades, "SC-2043: held Hebrew Kaf keeps fade handles visible across keyStateChanged");
+        heldNonLatin = 0;
+        canvas.keyStateChanged(false);
+        check(!canvas.showFades, "SC-2043: releasing Hebrew Kaf hides fade handles");
+        auto *mappings = commands.manager.getKeyMappings();
+        const juce::KeyPress tapBinding('t');
+        mappings->addKeyPress(AppCommands::TapTempo, tapBinding);
+        const double bpmBeforeTap = root.bpm();
+        nowMs = 10000;
+        heldNonLatin = 0x05d0; // Hebrew Alef (physical T = TapTempo)
+        check(root.keyPressed(juce::KeyPress(0x05d0, 0, 0x05d0)), "SC-2043: Hebrew Alef triggers first Tap Tempo");
+        root.keyStateChanged(true);
+        nowMs = 10600;
+        root.keyPressed(juce::KeyPress(0x05d0, 0, 0x05d0));
+        document->synchronise();
+        root.frame();
+        check(std::abs(root.bpm() - bpmBeforeTap) < 1e-9,
+              "SC-2043: holding Hebrew Alef does not repeat-tap tempo across keyStateChanged");
+        heldNonLatin = 0;
+        root.keyStateChanged(false);
+        mappings->removeKeyPress(tapBinding);
+        if (root.submitEdit("clip.create", {{"id", 90}, {"track", 2}, {"kind", "midi"},
+                                            {"pos", 0}, {"length", textproj::kWhole}}, "Add MIDI Clip")) {
+            document->synchronise();
+            root.arrangement.geometry.selection.track = 2;
+            root.arrangement.geometry.selection.clip = 90;
+            if (!root.state().clipView)
+                root.command(AppCommands::ToggleClipView);
+            root.frame();
+            if (root.clipView.details() != nullptr) {
+                const bool drawBeforeNote = root.drawMode();
+                heldNonLatin = 0x05e0; // Hebrew Nun (physical B = DrawMode)
+                check(root.clipView.notes.keyPressed(juce::KeyPress(0x05e0, 0, 0x05e0)) &&
+                          root.latch().held() && root.drawMode() != drawBeforeNote,
+                      "SC-2043: Hebrew Nun in the Note Editor starts a Draw Mode momentary latch");
+                root.keyStateChanged(true);
+                check(root.latch().held() && root.drawMode() != drawBeforeNote,
+                      "SC-2043: holding Hebrew Nun in the Note Editor stays latched across keyStateChanged");
+                nowMs += 600;
+                heldNonLatin = 0;
+                root.keyStateChanged(false);
+                check(!root.latch().held() && root.drawMode() == drawBeforeNote,
+                      "SC-2043: releasing held Hebrew Nun in the Note Editor restores Draw Mode");
+                if (root.drawMode() != drawBeforeNote) {
+                    root.letGoUnseen();
+                    root.command(AppCommands::DrawMode);
+                }
+            }
+        }
+        heldNonLatin = 0x05e6; // Hebrew Tsadi (physical M = ComputerMidiKeyboard)
+        check(root.keyPressed(juce::KeyPress(0x05e6, 0, 0x05e6)) && root.computerMidiEnabled(),
+              "SC-2043: Hebrew Tsadi turns on Computer MIDI Keyboard");
+        root.keyStateChanged(true);
+        check(root.keyPressed(juce::KeyPress(0x05e6, 0, 0x05e6)) && root.computerMidiEnabled(),
+              "SC-2043: holding Hebrew Tsadi does not flicker Computer MIDI Keyboard off on repeat");
+        heldNonLatin = 0;
+        root.keyStateChanged(false);
+        if (!root.computerMidiEnabled())
+            root.transport.keyboard.onClick();
+        const auto beforeHebrewNote = events.size();
+        heldNonLatin = 0x05e9; // Hebrew Shin (physical A = C3)
+        check(root.keyPressed(juce::KeyPress(0x05e9, 0, 0x05e9)) && events.size() == beforeHebrewNote + 1 &&
+                  events.back().type == engine::EventType::NoteOn,
+              "SC-2043: Hebrew Shin sounds a Computer MIDI note when InputClock tracks the Hebrew code");
+        root.keyStateChanged(true);
+        check(events.size() == beforeHebrewNote + 1,
+              "SC-2043: holding Hebrew Shin keeps its Computer MIDI note sounding across keyStateChanged");
+        heldNonLatin = 0;
+        root.keyStateChanged(false);
+        check(events.size() == beforeHebrewNote + 2 && events.back().type == engine::EventType::NoteOff,
+              "SC-2043: releasing Hebrew Shin sends NoteOff for the held Computer MIDI note");
+        if (root.computerMidiEnabled())
+            root.transport.keyboard.onClick();
+        root.input.now = std::move(prevNow);
+        root.input.keyDown = std::move(prevDown);
+    }
     const juce::KeyPress latinA('a', 0, 'a'), latinQ('q', 0, 'q');
     check(nonLatinShortcutFallback(latinA) == latinA && nonLatinShortcutFallback(latinQ) == latinQ,
           "Latin ASCII keys (QWERTY/AZERTY/QWERTZ) are never remapped by the non-Latin fallback");
@@ -58046,6 +58211,21 @@ void independentAnalysers(AppCommands &commands, const std::filesystem::path &di
         check(detachMixView(host, root, true) && host.shown("Mix View") && host.count() == 2 &&
                   host.content("Mix View") == &root.mixViewPanel && host.content(key) != &root.mixViewPanel.analysis,
               "SC-466: the detached mixer and analysers can coexist");
+        if (auto *mixWindow = host.window("Mix View")) {
+            auto *mixKeys = dynamic_cast<juce::KeyListener *>(mixWindow);
+            (void)root.state().panels.setCollapsed(Panel::Browser, true, 1440);
+            root.resized();
+            check(root.chooseMixViewTab(static_cast<int>(MixViewPanel::Tab::Analysis)),
+                  "SC-2042: switch detached Mix View off Stack before Alt+Shift+5");
+            const juce::KeyPress shiftedAlt5('5', juce::ModifierKeys::altModifier | juce::ModifierKeys::shiftModifier, '5');
+            check(mixKeys != nullptr && mixKeys->keyPressed(shiftedAlt5, mixWindow) &&
+                      root.mixViewPanel.tab() == MixViewPanel::Tab::Stack &&
+                      root.state().panels.find(Panel::Browser)->collapsed,
+                  "SC-2042: Alt+Shift+5 in detached Mix View focuses channel search instead of opening main Browser");
+            (void)root.state().panels.setCollapsed(Panel::Browser, false, 1440);
+            root.resized();
+            root.chooseMixViewTab(static_cast<int>(originalTab));
+        }
         panels->setPage(Page::Phase);
         host.requestClose(key);
         open();
@@ -61292,6 +61472,7 @@ void midDragUndoCancelsDrag(AppCommands &commands, const std::filesystem::path &
     auto document = ProjectDocument::open(dir / "mid-drag-undo.adi", true, {}, error);
     check(document != nullptr, "mid-drag Undo: open project");
     if (!document) return;
+    test::applyGrooves(document->store().db());
     auto windowRoot = std::make_unique<AdiRootComponent>(document->view(), document->ops(), document->mailbox(),
                                                           commands, document->views(), document->sessionState(), "mid-drag-undo");
     auto &root = *windowRoot;
@@ -61340,8 +61521,236 @@ void midDragUndoCancelsDrag(AppCommands &commands, const std::filesystem::path &
     headers.mouseUp(dragAt(headers, hFrom, hTo));
     root.frame();
     check(order() == beforeHeaderDrag, "mid-drag Undo: mouseUp after cancelled header drag does not reorder tracks");
+    // SC-2039: Control Bar BarValue drag must cancel on Undo so mouseUp does not commit tempo or wipe Redo.
+    {
+        auto &tempo = root.transport.tempo;
+        const double bpmBefore = root.bpm();
+        const juce::Point<float> tFrom = tempo.getLocalBounds().toFloat().getCentre();
+        const juce::Point<float> tTo{tFrom.x, tFrom.y - 36.f};
+        tempo.mouseDown(pressAt(tempo, tFrom, left));
+        tempo.mouseDrag(dragAt(tempo, tFrom, tTo, left));
+        check(tempo.isValueDragging(), "SC-2039: transport tempo drag is active");
+        check(root.command(AppCommands::Undo), "SC-2039: Undo runs during active tempo drag");
+        root.frame();
+        check(!tempo.isValueDragging(), "SC-2039: Undo cancels active tempo drag");
+        tempo.mouseUp(dragAt(tempo, tFrom, tTo));
+        root.frame();
+        check(std::abs(root.bpm() - bpmBefore) < 1e-9 && document->ops().canRedo(),
+              "SC-2039: mouseUp after cancelled tempo drag does not change tempo or wipe Redo");
+    }
+    // SC-2039: Groove Pool Global Amount and pattern percentage cell drags must cancel on Undo.
+    {
+        root.command(AppCommands::ToggleGroovePool);
+        root.frame();
+        auto pat = groove::swings().at(-1);
+        pat.quantize = 35.;
+        check(root.grooves.write(1, pat) &&
+                  root.submitEdit("track.rename", {{"id", 2}, {"name", "GrooveAmountStep"}}, "Rename Track"),
+              "SC-2039: seed groove pattern and undoable step before Groove Pool drag");
+        root.frame();
+        auto &amount = root.grooves.amount;
+        const double amountBefore = root.grooves.pool().amount;
+        const juce::Point<float> aFrom = amount.getLocalBounds().toFloat().getCentre();
+        const juce::Point<float> aTo{aFrom.x - 24.f, aFrom.y};
+        amount.mouseDown(pressAt(amount, aFrom, left));
+        amount.mouseDrag(dragAt(amount, aFrom, aTo, left));
+        check(amount.isValueDragging(), "SC-2039: Groove Pool Global Amount drag is active");
+        check(root.command(AppCommands::Undo), "SC-2039: Undo runs during active Groove Pool amount drag");
+        root.frame();
+        check(!amount.isValueDragging(), "SC-2039: Undo cancels active Groove Pool amount drag");
+        amount.mouseUp(dragAt(amount, aFrom, aTo));
+        root.frame();
+        check(std::abs(root.grooves.pool().amount - amountBefore) < 1e-9 && document->ops().canRedo(),
+              "SC-2039: mouseUp after cancelled Groove Pool amount drag does not change amount or wipe Redo");
+        juce::Component *table = nullptr;
+        for (auto *child : root.grooves.getChildren())
+            if (auto *viewport = dynamic_cast<juce::Viewport *>(child))
+                table = viewport->getViewedComponent();
+        check(table != nullptr && root.grooves.pool().patterns.contains(1),
+              "SC-2039: locate Groove Pool table and pattern");
+        if (table != nullptr && root.grooves.pool().patterns.contains(1)) {
+            check(root.submitEdit("track.rename", {{"id", 2}, {"name", "GrooveTableStep"}}, "Rename Track"),
+                  "SC-2039: add undoable step before Groove Pool table drag");
+            root.frame();
+            const double quantBefore = root.grooves.pool().patterns.at(1).quantize;
+            const juce::Point<float> qFrom{132.f + 1.5f * 62.f, 31.f};
+            const juce::Point<float> qTo{qFrom.x, qFrom.y - 16.f};
+            table->mouseDown(pressAt(*table, qFrom, left));
+            table->mouseDrag(dragAt(*table, qFrom, qTo, left));
+            check(root.command(AppCommands::Undo), "SC-2039: Undo runs during active Groove Pool table cell drag");
+            root.frame();
+            table->mouseUp(dragAt(*table, qFrom, qTo));
+            root.frame();
+            check(root.grooves.pool().patterns.contains(1) &&
+                      std::abs(root.grooves.pool().patterns.at(1).quantize - quantBefore) < 1e-9 &&
+                      document->ops().canRedo(),
+                  "SC-2039: mouseUp after cancelled Groove Pool table drag does not overwrite quantize or wipe Redo");
+        }
+        root.command(AppCommands::ToggleGroovePool);
+        root.frame();
+    }
+    // SC-2040: MixerStrip fader drag (live and non-live) must cancel on Redo/Undo.
+    {
+        check(root.submitEdit("track.rename", {{"id", 2}, {"name", "MixerRedoStep"}}, "Rename Track") &&
+                  root.command(AppCommands::Undo),
+              "SC-2040: prepare a Redo step before live mixer fader drag");
+        root.frame();
+        root.beginMixerDrag = [&](const gesture::RelativeScalarSelection &selection, std::optional<double> value,
+                                  const std::string &label) {
+            return document->beginMixerDrag(selection, value, label);
+        };
+        root.mixerDrag = [&](double value) { return document->mixerDrag(value); };
+        root.endMixerDrag = [&] { return document->endMixerDrag(); };
+        root.cancelMixerDrag = [&] { document->cancelMixerDrag(); };
+        MixerStrip *audioStrip = nullptr;
+        for (const auto &strip : root.mixer.strips())
+            if (strip->track() == 4)
+                audioStrip = strip.get();
+        check(audioStrip != nullptr, "SC-2040: locate audio track mixer strip");
+        if (audioStrip != nullptr) {
+            const double dbBefore = root.reader().findTrack(4)->volumeDb;
+            const juce::Point<float> vFrom = audioStrip->volume.getLocalBounds().toFloat().getCentre();
+            const juce::Point<float> vTo{vFrom.x, vFrom.y - 30.f};
+            audioStrip->volume.mouseDown(pressAt(audioStrip->volume, vFrom, left));
+            audioStrip->volume.mouseDrag(dragAt(audioStrip->volume, vFrom, vTo, left));
+            check(audioStrip->volume.isValueDragging(), "SC-2040: live mixer volume drag is active");
+            check(root.command(AppCommands::Redo), "SC-2040: Redo cancels live mixer drag instead of refusing");
+            root.frame();
+            check(!audioStrip->volume.isValueDragging(), "SC-2040: Redo cancels active live mixer volume drag");
+            audioStrip->volume.mouseUp(dragAt(audioStrip->volume, vFrom, vTo));
+            root.frame();
+            check(std::abs(root.reader().findTrack(4)->volumeDb - dbBefore) < 1e-6,
+                  "SC-2040: mouseUp after cancelled live mixer volume drag does not commit a volume edit");
+            root.beginMixerDrag = {};
+            root.mixerDrag = {};
+            root.endMixerDrag = {};
+            root.cancelMixerDrag = {};
+            check(root.submitEdit("track.rename", {{"id", 2}, {"name", "MixerUndoStep"}}, "Rename Track"),
+                  "SC-2040: add undoable step before non-live mixer drag");
+            root.frame();
+            const double dbNonLiveBefore = root.reader().findTrack(4)->volumeDb;
+            audioStrip->volume.mouseDown(pressAt(audioStrip->volume, vFrom, left));
+            audioStrip->volume.mouseDrag(dragAt(audioStrip->volume, vFrom, vTo, left));
+            check(audioStrip->volume.isValueDragging(), "SC-2040: non-live mixer volume drag is active");
+            check(root.command(AppCommands::Undo), "SC-2040: Undo runs during active non-live mixer drag");
+            root.frame();
+            audioStrip->volume.mouseUp(dragAt(audioStrip->volume, vFrom, vTo));
+            root.frame();
+            check(std::abs(root.reader().findTrack(4)->volumeDb - dbNonLiveBefore) < 1e-6 &&
+                      document->ops().canRedo(),
+                  "SC-2040: mouseUp after cancelled non-live mixer drag does not overwrite volume or wipe Redo");
+        }
+    }
     commands.detach(root);
     document->release();
+    // SC-2041: DevicePanelView non-function parameter slider drag and Configure parameter reorder must cancel on Undo.
+    {
+        auto devDoc = ProjectDocument::open(dir / "mid-drag-device.adi", true, test::knobsLoader(), error);
+        check(devDoc != nullptr, "SC-2041: open project with test plug-in loader");
+        if (devDoc) {
+            devDoc->store().db().exec(std::string("INSERT INTO plugin_refs(id,format,uid,name) VALUES(3,'clap','") +
+                                      test::kKnobsUid + "','UI knobs')");
+            std::vector<OpRequest> make(2);
+            make[0].opType = "chain.create";
+            make[0].payload = {{"id", 3}, {"track", 2}, {"ord", 0}, {"name", "Devices"}};
+            make[1].opType = "device.insert";
+            make[1].payload = {{"id", 3}, {"chain", 3}, {"ord", 0}, {"ref", 3}, {"name", "UI knobs"}, {"latency", 0}};
+            check(devDoc->ops().submit(std::move(make)).ok && devDoc->synchronise(),
+                  "SC-2041: insert non-function plug-in device on track 2");
+            AdiRootComponent devRoot(devDoc->view(), devDoc->ops(), devDoc->mailbox(), commands, devDoc->views(),
+                                     devDoc->sessionState(), "mid-drag-device");
+            UiPeerRoot devSurface;
+            devSurface.setSize(1440, 900);
+            devSurface.addAndMakeVisible(devRoot);
+            devRoot.setBounds(devSurface.getLocalBounds());
+            devSurface.setVisible(true);
+            devSurface.addToDesktop(0);
+            devRoot.afterEdit = [&] { devDoc->synchronise(); };
+            devRoot.devices.publication = [&] { return devDoc->parameterFeed().current(); };
+            devRoot.devices.parameterDemand = [&](const void *owner, const std::vector<std::int64_t> &ids) {
+                devDoc->setParameterDemand(owner, ids);
+            };
+            devRoot.devices.gesture = [&](std::int64_t id, const std::string &param, engine::ParamEventKind kind,
+                                          double value) {
+                return devDoc->parameterGesture(id, param, kind, value);
+            };
+            devRoot.devices.submit = [&](const std::string &op, Payload payload) {
+                return devDoc->deviceAction(op, std::move(payload));
+            };
+            std::int64_t tickNow = 0;
+            const auto devFrame = [&] {
+                devDoc->tick(tickNow++);
+                devRoot.frame();
+            };
+            devRoot.arrangement.geometry.selection.track = 2;
+            devFrame();
+            devFrame();
+            const bool devReady = devRoot.devices.panels.size() == 1 &&
+                                  devRoot.devices.panels[0]->controls.size() >= 2 &&
+                                  devRoot.devices.panels[0]->controls[0]->slider.isVisible();
+            check(devReady, "SC-2041: DeviceChainStrip shows the non-function plug-in controls");
+            if (devReady) {
+                auto &panel = *devRoot.devices.panels[0];
+                auto &firstControl = *panel.controls[0];
+                auto &slider = firstControl.slider;
+                const auto firstParam = firstControl.parameter;
+                auto *knobs = dynamic_cast<test::Knobs *>(devDoc->session().instanceFor(3));
+                check(knobs != nullptr, "SC-2041: locate runtime plug-in instance");
+                if (knobs != nullptr) {
+                    check(devRoot.submitEdit("track.rename", {{"id", 2}, {"name", "DeviceSliderStep"}}, "Rename Track"),
+                          "SC-2041: add undoable step before device parameter slider drag");
+                    devFrame();
+                    const double paramBefore = knobs->getParam(firstParam).normalized;
+                    const juce::Point<float> pFrom = slider.getLocalBounds().toFloat().getCentre();
+                    const juce::Point<float> pTo{pFrom.x, pFrom.y - 30.f};
+                    slider.mouseDown(pressAt(slider, pFrom, left));
+                    slider.mouseDrag(dragAt(slider, pFrom, pTo, left));
+                    check(slider.isValueDragging(), "SC-2041: device parameter slider drag is active");
+                    check(devRoot.command(AppCommands::Undo),
+                          "SC-2041: Undo cancels active device parameter slider drag instead of refusing");
+                    devFrame();
+                    check(!slider.isValueDragging(), "SC-2041: Undo cancels active device parameter slider drag");
+                    slider.mouseUp(dragAt(slider, pFrom, pTo));
+                    devFrame();
+                    check(std::abs(knobs->getParam(firstParam).normalized - paramBefore) < 1e-6 &&
+                              devDoc->ops().canRedo(),
+                          "SC-2041: mouseUp after cancelled device slider drag leaves parameter unchanged and keeps Redo");
+                    check(devRoot.submitEdit("track.rename", {{"id", 2}, {"name", "DeviceReorderStep"}}, "Rename Track"),
+                          "SC-2041: add undoable step before Configure parameter reorder drag");
+                    devFrame();
+                    panel.configureButton.onClick();
+                    devFrame();
+                    check(panel.configuring && panel.controls.size() >= 2,
+                          "SC-2041: enter Configure mode on the plug-in panel");
+                    if (panel.configuring && panel.controls.size() >= 2) {
+                        auto &c0 = *panel.controls[0];
+                        auto &c1 = *panel.controls[1];
+                        const auto orderBefore0 = c0.parameter;
+                        const auto orderBefore1 = c1.parameter;
+                        const juce::Point<float> rFrom{static_cast<float>(c0.getWidth()) * .5f, 5.f};
+                        const juce::Point<float> rTo =
+                            c0.getLocalPoint(&c1, juce::Point<int>{c1.getWidth() / 2, c1.getHeight() - 4}).toFloat();
+                        c0.mouseDown(pressAt(c0, rFrom, left));
+                        c0.mouseDrag(dragAt(c0, rFrom, rTo, left));
+                        check(devRoot.command(AppCommands::Undo),
+                              "SC-2041: Undo runs during active Configure parameter reorder drag");
+                        devFrame();
+                        check(panel.configuring,
+                              "SC-2041: Undo during Configure parameter reorder keeps Configure mode open");
+                        c0.mouseUp(dragAt(c0, rFrom, rTo));
+                        devFrame();
+                        check(panel.controls.size() >= 2 && panel.controls[0]->parameter == orderBefore0 &&
+                                  panel.controls[1]->parameter == orderBefore1 && devDoc->ops().canRedo(),
+                              "SC-2041: mouseUp after cancelled Configure reorder leaves parameter order unchanged and keeps Redo");
+                        if (panel.configuring)
+                            panel.configureButton.onClick();
+                    }
+                }
+            }
+            commands.detach(devRoot);
+            devDoc->release();
+        }
+    }
 }
 
 void redoShortcut(const std::filesystem::path &dir) {
