@@ -460,6 +460,13 @@ FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engi
                 if (forwarded[id])
                     throw std::runtime_error(
                         "Freeze Group cannot discard a forwarded MIDI stream; include its instrument");
+            } else if (background && stream.source.prefixDevices.empty() &&
+                       std::ranges::any_of(engine::timelineClips(model), [id](const auto &clip) {
+                           return clip.trackId == id && clip.kind == "midi" && !clip.muted;
+                       })) {
+                // The document would reject this stream in prepareFreeze after rendering both taps.
+                throw std::runtime_error(
+                    "freeze cannot discard a forwarded MIDI stream; add its instrument to the track");
             }
             stream.fingerprint = freeze::fingerprint(*snapshot, fingerprintSpec).hash;
             stream.preFx = data->directory / ("pre-" + std::to_string(i) + ".wav");
