@@ -116,6 +116,13 @@ std::string identity(Store& store) {
     while(query.executeStep())if(query.getColumn(1).getString()=="main")return query.getColumn(2).getString();
     throw std::runtime_error("recording needs a project connection");
 }
+// One file can have several spellings: a short folder name, a mapped drive, a link.
+bool sameProjectFile(const std::string& planned,const std::string& opened) {
+    if(planned==opened)return true;
+    std::error_code ignored;
+    const auto first=media::readFileIdentity(media::pathFromUtf8(planned),ignored);
+    return first && first==media::readFileIdentity(media::pathFromUtf8(opened),ignored);
+}
 std::string projectUuid(const SQLite::Database& db) {
     SQLite::Statement query(db,"SELECT value FROM adi_meta WHERE key='project_uuid'");
     return query.executeStep()?query.getColumn(0).getString():std::string{};
@@ -1078,7 +1085,7 @@ RecoveryTake prepareInterrupted(Store& store,const fs::path& recordingRoot,const
         if (!expectedRecording.empty() && owned.plan.recordingId != expectedRecording)
             throw std::runtime_error("the interrupted take changed after launch");
         const auto source=identity(store);
-        if(owned.plan.projectUuid!=projectUuid(store.db()) || owned.plan.sourceProject!=source)
+        if(owned.plan.projectUuid!=projectUuid(store.db()) || !sameProjectFile(owned.plan.sourceProject,source))
             throw std::runtime_error("recording belongs to a different project");
         if(hasReceipt(store.db(),owned.plan.recordingId)) {
             result.status=RecoveryStatus::AlreadyPlaced;
