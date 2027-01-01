@@ -10,9 +10,12 @@
 
 #include "temp_directory.hpp"
 
+#include "adi/engine/plan.hpp"
+#include "adi/engine/snapshot.hpp"
 #include "adi/history.hpp"
 #include "adi/ops.hpp"
 #include "adi/store.hpp"
+#include "adi/store_rows.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
 
@@ -846,6 +849,58 @@ void testSetParentRefusesACycle() {
     check(!j.commit(self).ok, "a track cannot be its own parent either");
 }
 
+void testSetParentClearsGroupedReturnUserMainRoute() {
+    section("ADR-0247 -- moving a return into a group clears its user main route and Undo restores it");
+    Scratch s("setparent_return_main");
+    auto st = freshProject(s / "p.adi");
+    if (!st) return;
+    OpJournal j(*st);
+
+    for (auto [id, kind, name] : {std::tuple<std::int64_t, const char*, const char*>
+             {1, "master", "Main"}, {2, "group", "Drums"}, {3, "audio", "Print"}, {4, "return", "A Reverb"}}) {
+        OpRequest r;
+        r.opType = "track.create";
+        r.payload = {{"id", id}, {"kind", kind}, {"name", name}};
+        check(j.commit(r).ok, std::string("create ") + name);
+    }
+
+    OpRequest connect;
+    connect.opType = "routing.connect";
+    connect.payload = {{"id", 20}, {"srcKind", "track"}, {"src", 4},
+                       {"dstKind", "track"}, {"dst", 3}, {"kind", "main"}};
+    check(j.commit(connect).ok, "route return A to Print track");
+
+    OpRequest group;
+    group.opType = "track.setParent";
+    group.payload = {{"id", 4}, {"parent", 2}};
+    const auto moved = j.commit(group);
+    check(moved.ok, "move return A into group: " + moved.error);
+    check(st->db().execAndGet("SELECT parent_id FROM tracks WHERE id = 4").getInt64() == 2,
+          "return A is inside the group");
+    check(st->db().execAndGet("SELECT COUNT(*) FROM routing WHERE id = 20").getInt() == 0,
+          "stale user main route to Print track is removed");
+    const auto plan = engine::planGraph(rows::readModel(*st));
+    check(plan.problems.empty(), "engine graph plan reports no grouped-return routing problem");
+    const auto snap = engine::SnapshotBuilder::fromStore(*st);
+    const auto* ret = snap ? snap->findTrack(4) : nullptr;
+    check(ret != nullptr && !ret->audioOutput.has_value(),
+          "snapshot clears audioOutput so the Mixer displays the owning group");
+
+    History h(*st);
+    check(h.undo().ok, "undo moving return A into group");
+    check(st->db().execAndGet("SELECT parent_id FROM tracks WHERE id = 4").isNull(),
+          "return A is back at top level");
+    check(st->db().execAndGet("SELECT dst_id FROM routing WHERE id = 20").getInt64() == 3 &&
+          st->db().execAndGet("SELECT origin FROM routing WHERE id = 20").getString() == "user",
+          "undo restores the return's original user main route");
+    const auto restored = engine::SnapshotBuilder::fromStore(*st);
+    check(restored && restored->findTrack(4) && restored->findTrack(4)->audioOutput == 3,
+          "snapshot shows Print track again after undo");
+    check(h.redo().ok &&
+          st->db().execAndGet("SELECT COUNT(*) FROM routing WHERE id = 20").getInt() == 0,
+          "redo removes the incompatible main route again");
+}
+
 // SC-567 (ADR-0283 d2): an empty audio track becomes a MIDI track and an empty MIDI one an audio
 // track, as Live; one that holds anything keeps its kind, and Undo restores the kind exactly.
 void testSetKind() {
@@ -951,6 +1006,7 @@ int runAll() {
     testSetParentLeavesUserRouting();
     testSetParentUndoRestoresBoth();
     testSetParentRefusesACycle();
+    testSetParentClearsGroupedReturnUserMainRoute();
     testSetKind();
     std::printf("\n%s -- %d checks, %d failure(s)\n", g_failures ? "FAILED" : "PASS", g_checks,
                 g_failures);

@@ -201,6 +201,64 @@ void authoredManualFadeShapes() {
               !bendFixture.clip(*SnapshotBuilder::fromStore(bstore)).fadeInTension,
               "undoing the bend restores prior tension while keeping the pinned source clock");
     }
+    // A recorded linear clip whose fade_in_ticks was authored at a faster tempo must still accept
+    // curve/tension/shape edits after tempo slows down (while explicit out-of-range ticks stays refused).
+    {
+        Project slowFixture;
+        auto& sstore=*slowFixture.store;
+        auto& sdb=sstore.db();
+        sdb.exec("DELETE FROM tempo_map;INSERT INTO tempo_map(id,pos_ticks,bpm,curve) VALUES(1,0,120,0);"
+                 "INSERT INTO media_files(id,hash_blake3,sample_rate,frames) VALUES(72,'slow-pin',48000,96000);"
+                 "INSERT INTO audio_clips(clip_id,media_id,src_len_frames) VALUES(7,72,96000);"
+                 "UPDATE clips SET time_base=1,pos_ticks=NULL,length_ticks=NULL,pos_ns=0,length_ns=2000000000 WHERE id=7");
+        check(slowFixture.fade({{"id",7},{"in",{{"ticks",3*quarter},{"source",{{"base",1},{"begin",0},{"end",1500000000}}}}}}),
+              "pin a 1.5 s fade-in on a 2.0 s linear clip at 120 BPM");
+        sdb.exec("UPDATE tempo_map SET bpm=80 WHERE pos_ticks=0");
+        const bool bentOk=slowFixture.fade({{"id",7},{"in",{{"curve",5},{"tension",0.4}}}});
+        check(bentOk,"curve/tension bend succeeds on a linear clip after tempo slows down");
+        const auto bentSlow=SnapshotBuilder::fromStore(sstore);
+        const bool bendStateOk=bentOk &&
+              sdb.execAndGet("SELECT count(*) FROM clip_playback_details WHERE clip_id=7 AND in_begin_ns=0 AND in_end_ns=1500000000").getInt()==1 &&
+              slowFixture.clip(*bentSlow).fadeInTension==0.4;
+        const bool bendUndone=!bentOk || (History(sstore).undo().ok &&
+              sdb.execAndGet("SELECT fade_in_ticks FROM clips WHERE id=7").getInt64()==3*quarter &&
+              !slowFixture.clip(*SnapshotBuilder::fromStore(sstore)).fadeInTension);
+        check(bendStateOk && bendUndone,
+              "slowdown bend preserves pinned nanoseconds and Undo restores original fade_in_ticks");
+        const std::array<std::int64_t,1> one{7};
+        clip_edit::FadeChange editorBend;
+        editorBend.in.emplace().shape=authored;
+        const auto preparedSlow=clip_edit::prepareSetFades(sstore,one,editorBend);
+        check(preparedSlow.ok && clip_edit::commitPrepared(sstore,preparedSlow).ok &&
+              sdb.execAndGet("SELECT count(*) FROM clip_playback_details WHERE clip_id=7 AND in_begin_ns=0 AND in_end_ns=1500000000").getInt()==1 &&
+              clip_fade_shapes::read(sdb,7)[0]==authored &&
+              !slowFixture.fade({{"id",7},{"in",{{"ticks",3*quarter}}}}),
+              "prepareSetFades shape edit succeeds after tempo slowdown while explicit out-of-range ticks is still refused");
+    }
+    // A recorded linear clip before a non-zero first tempo row must follow playback lead-in tempo
+    // (TempoMap::fromRows) rather than hardcoded 120 BPM for fade span validation and fade commands.
+    {
+        Project leadFixture;
+        auto& lstore=*leadFixture.store;
+        auto& ldb=lstore.db();
+        ldb.exec("DELETE FROM tempo_map;INSERT INTO tempo_map(id,pos_ticks,bpm,curve) VALUES(1," +
+                 std::to_string(16*quarter) + ",180,0);"
+                 "INSERT INTO media_files(id,hash_blake3,sample_rate,frames) VALUES(73,'lead-pin',48000,96000);"
+                 "INSERT INTO audio_clips(clip_id,media_id,src_len_frames) VALUES(7,73,96000);"
+                 "UPDATE clips SET time_base=1,pos_ticks=NULL,length_ticks=NULL,pos_ns=0,length_ns=2000000000 WHERE id=7");
+        const std::array<std::int64_t,1> one{7};
+        clip_edit::FadeChange wide;
+        wide.in.emplace().length=clip_edit::TimePoint{1,1500000000};
+        const auto preparedLead=clip_edit::prepareSetFades(lstore,one,wide);
+        check(preparedLead.ok && clip_edit::commitPrepared(lstore,preparedLead).ok &&
+              ldb.execAndGet("SELECT fade_in_ticks FROM clips WHERE id=7").getInt64()==9*quarter/2 &&
+              !leadFixture.fade({{"id",7},{"in",{{"ticks",6*quarter+1}}}}),
+              "linear clip fades before a 180 BPM first tempo row use playback lead-in span rather than 120 BPM");
+        check(leadFixture.fade({{"id",7},{"in",{{"startTicks",3*quarter/2},{"ticks",9*quarter/2}}}}) &&
+              ldb.execAndGet("SELECT in_begin_ns FROM clip_playback_details WHERE clip_id=7").getInt64()==500000000 &&
+              ldb.execAndGet("SELECT in_end_ns FROM clip_playback_details WHERE clip_id=7").getInt64()==1500000000,
+              "pinFadeDomain before a 180 BPM first tempo row pins nanoseconds with playback lead-in tempo");
+    }
     auto bent=authored;
     bent[1].tension=0.9;
     const std::array<std::int64_t,1> selected{7};
@@ -786,9 +844,35 @@ void manualFadeCommands() {
               db.execAndGet("SELECT in_tension FROM clip_playback_details WHERE clip_id=41").getDouble() == 0.3 &&
               db.execAndGet("SELECT in_begin_ns FROM clip_playback_details WHERE clip_id=42").getInt64() == 125000000,
           "copy/paste keeps both fades, independent handles, and the curve and tension");
-    check(command(prepareRemoveFades(store, tied, FadeEdge::In)) && fade(41, true) == 0 && fade(41, false) == q / 2 &&
-              history.undo().ok && fade(41, true) == q,
-          "Remove Fade In leaves Fade Out intact and the whole removal is one step");
+    {
+        const bool removedIn = command(prepareRemoveFades(store, tied, FadeEdge::In));
+        const bool clearedIn = removedIn && fade(41, true) == 0 && fade(41, false) == q / 2 &&
+            db.execAndGet("SELECT fade_in_curve FROM clips WHERE id=41").getInt() == 1 &&
+            db.execAndGet("SELECT count(*) FROM clip_playback_details WHERE clip_id=41 AND in_tension IS NULL").getInt() == 1;
+        const bool undoneIn = removedIn && history.undo().ok && fade(41, true) == q &&
+            db.execAndGet("SELECT fade_in_curve FROM clips WHERE id=41").getInt() == 5 &&
+            db.execAndGet("SELECT in_tension FROM clip_playback_details WHERE clip_id=41").getDouble() == 0.3;
+        check(clearedIn && undoneIn,
+              "Remove Fade In clears curve and tension while leaving Fade Out intact, and Undo restores both");
+    }
+    {
+        const bool zeroed = p.fade({{"id", 41}, {"in", {{"ticks", 0}}}});
+        const bool clearedDirect = zeroed && fade(41, true) == 0 &&
+            db.execAndGet("SELECT fade_in_curve FROM clips WHERE id=41").getInt() == 1 &&
+            db.execAndGet("SELECT count(*) FROM clip_playback_details WHERE clip_id=41 AND in_tension IS NULL").getInt() == 1;
+        const bool redrawn = zeroed && p.fade({{"id", 41}, {"in", {{"ticks", q}}}});
+        const bool startedClean = redrawn &&
+            db.execAndGet("SELECT fade_in_curve FROM clips WHERE id=41").getInt() == 1 &&
+            db.execAndGet("SELECT count(*) FROM clip_playback_details WHERE clip_id=41 AND in_tension IS NULL").getInt() == 1;
+        bool undoneDirect = true;
+        if (redrawn) undoneDirect = history.undo().ok && undoneDirect;
+        if (zeroed) undoneDirect = history.undo().ok && undoneDirect;
+        undoneDirect = undoneDirect && fade(41, true) == q &&
+            db.execAndGet("SELECT fade_in_curve FROM clips WHERE id=41").getInt() == 5 &&
+            db.execAndGet("SELECT in_tension FROM clip_playback_details WHERE clip_id=41").getDouble() == 0.3;
+        check(clearedDirect && startedClean && undoneDirect,
+              "direct Delete Fades clears curve and tension so a subsequent fade starts clean, and Undo restores them");
+    }
     check(command(prepareRepeatFade(store, last, change)) && fade(43, true) == q && fade(43, false) == q / 2,
           "Repeat Fade applies the saved change to a different selection");
     change.onlyWithoutFades = true;
@@ -806,6 +890,26 @@ void manualFadeCommands() {
               fade(40, true) + fade(40, false) <= 8 * q &&
               std::abs((fade(40, true) - q / 4) - fade(40, false)) <= 1,
           "linked ramp widths are jointly clamped inside the clip");
+
+    // With Create Fades on Clip Edges on, deleting a fade when the opposite fade fills the clip
+    // leaves zero room for a 4 ms ramp and must still clear the deleted fade instead of no-oping.
+    {
+        check(p.fade({{"id", 41}, {"in", {{"ticks", q}, {"curve", 5}, {"tension", 0.6}}},
+                      {"out", {{"ticks", 4 * q}}}}),
+              "prepare overlapping opposite fade filling the clip");
+        const auto reset = prepareDefaultFade(store, 41, true);
+        const bool resetCommitted = reset.ok && !reset.requests.empty() && command(reset);
+        check(resetCommitted && fade(41, true) == 0 && fade(41, false) == 4 * q &&
+                  db.execAndGet("SELECT fade_in_curve FROM clips WHERE id=41").getInt() == 1 &&
+                  db.execAndGet("SELECT count(*) FROM clip_playback_details WHERE clip_id=41 AND in_tension IS NULL").getInt() == 1,
+              "prepareDefaultFade clears Fade In when Fade Out leaves no room for a 4 ms edge fade");
+        const auto second = prepareDefaultFade(store, 41, true);
+        const bool secondNoop = second.ok && second.requests.empty();
+        const bool undoneReset = resetCommitted && history.undo().ok && fade(41, true) == q &&
+            db.execAndGet("SELECT in_tension FROM clip_playback_details WHERE clip_id=41").getDouble() == 0.6;
+        check(secondNoop && undoneReset,
+              "a second default-fade delete is a no-op once cleared, and Undo restores the deleted fade");
+    }
 }
 
 void manualCrossfades() {

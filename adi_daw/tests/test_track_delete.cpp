@@ -1277,11 +1277,28 @@ void slotsStayInTheirSong() {
                 if (drop.moveEnvelopes)
                     ops.push_back(*drop.moveEnvelopes);
                 const auto result = OpJournal(*from).commit(ops);
+                const auto newTrack = std::to_string(drop.id);
+                const auto movedClip = std::to_string(drop.clip);
                 check(result.ok && onlyPlacedClip(db, drop.id, 960) &&
                           db.execAndGet("SELECT count(*) FROM clips WHERE track_id=1").getInt() == (copy ? 2 : 1) &&
                           db.execAndGet("SELECT count(*) FROM clip_slots WHERE track_id=1").getInt() == 2 &&
-                          db.execAndGet("SELECT count(*) FROM clip_launch").getInt() == (launch ? 1 : 0),
+                          db.execAndGet("SELECT count(*) FROM clip_launch").getInt() == (launch ? 1 : 0) &&
+                          db.execAndGet("SELECT count(*) FROM automation_lanes WHERE owner_kind='track' AND owner_id=" + newTrack).getInt() == 1 &&
+                          db.execAndGet("SELECT count(*) FROM automation_data d JOIN automation_lanes l ON l.id=d.lane_id "
+                                        "WHERE d.clip_id=" + movedClip + " AND l.owner_kind='track' AND l.owner_id=" + newTrack +
+                                        " AND l.param_ref='volume'").getInt() == 1 &&
+                          db.execAndGet("SELECT count(*) FROM automation_data WHERE clip_id IS NULL").getInt() == 1,
                       (copy ? "copy" : "move") + std::string(" the Arrangement clip to a new track") + with + ": " + result.error);
+                if (result.ok && !copy) {
+                    const auto deleted = OpJournal(*from).commit(op("track.delete", {{"id", 1}}));
+                    const bool keptEnvelope = deleted.ok &&
+                        db.execAndGet("SELECT count(*) FROM automation_data d JOIN automation_lanes l ON l.id=d.lane_id "
+                                      "WHERE d.clip_id=11 AND l.owner_kind='track' AND l.owner_id=" + newTrack +
+                                      " AND l.param_ref='volume'").getInt() == 1;
+                    const bool restoredSource = deleted.ok && History(*from).undo().ok;
+                    check(keptEnvelope && restoredSource,
+                          "deleting the source track keeps the moved clip's track envelope" + with);
+                }
                 check(result.ok && undone(*from, source), "Undo of the new track gives the song back exactly" + with);
             });
 
