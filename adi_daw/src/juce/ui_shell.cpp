@@ -5725,6 +5725,7 @@ bool AdiRootComponent::insertTrack(bool midi, std::optional<std::int64_t> after)
         return fail(std::move(edit.refusal));
     // Its own colour in the same step (ADR-0211 d2): the others keep theirs.
     colourNewTrack(submitter_.store().db(), edit.ops, [this](std::int64_t t) { return arrangement.colourIndex(t); });
+    appendNewTrackSends(*current, edit);
     edit.ops.front().selBefore = session_.advisory();
     const auto result = submitNewTrack ? submitNewTrack(std::move(edit.ops)) : submitter_.submit(std::move(edit.ops));
     if (!result)
@@ -6506,6 +6507,8 @@ bool AdiRootComponent::groupTracks(bool ungroup, std::int64_t group) {
     }
     // A new group's own colour in the same step (ADR-0211 d2); ungrouping creates none.
     colourNewTrack(submitter_.store().db(), edit.ops, [this](std::int64_t t) { return arrangement.colourIndex(t); });
+    if (!ungroup)
+        appendNewTrackSends(*current, edit);
     if (!submitRoutingEdits(std::move(edit.ops)))
         return false;
     arrangement.geometry.selection.track = edit.select;

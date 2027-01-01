@@ -54,21 +54,25 @@ inline void returnsInOrder(const SnapshotTracks &tracks, std::vector<std::int64_
 // then the returns of every group that holds it, at any depth, the outermost first. A group's return
 // takes sends only from inside its group, so a track outside it has no knob for it; nor has a group's
 // return a knob for itself, as the agreed sheet draws it (a top-level return keeps Live's, greyed).
-inline void returnsFor(const SnapshotTracks &tracks, std::int64_t track, std::vector<std::int64_t> &out) {
+inline void returnsForParent(const SnapshotTracks &tracks, std::int64_t parent, std::vector<std::int64_t> &out) {
     out.clear();
     appendReturnsOf(tracks, 0, out);
-    // The groups that hold `track`, innermost first, then walked outermost first. A loop of parents,
+    // The groups starting at the parent, innermost first, then walked outermost first. A loop of parents,
     // which a project never holds, stops at the snapshot's size.
     std::array<std::int64_t, 32> holders{};
     std::size_t held = 0;
-    const auto *t = track_edits_detail::find(tracks, track);
-    for (std::size_t steps = 0; t != nullptr && t->parent != 0 && held < holders.size() && steps < tracks.size(); ++steps) {
-        holders[held++] = t->parent;
-        t = track_edits_detail::find(tracks, t->parent);
+    while (parent != 0 && held < holders.size() && held < tracks.size()) {
+        holders[held++] = parent;
+        const auto *group = track_edits_detail::find(tracks, parent);
+        parent = group ? group->parent : 0;
     }
     while (held > 0)
         appendReturnsOf(tracks, holders[--held], out);
-    if (const auto *self = track_edits_detail::find(tracks, track); self != nullptr && self->kind == "return" && self->parent != 0)
+}
+inline void returnsFor(const SnapshotTracks &tracks, std::int64_t track, std::vector<std::int64_t> &out) {
+    const auto *self = track_edits_detail::find(tracks, track);
+    returnsForParent(tracks, self ? self->parent : 0, out);
+    if (self && self->kind == "return" && self->parent != 0)
         out.erase(std::remove(out.begin(), out.end(), track), out.end());
 }
 // A return's letter, as its knobs, its activator and its column show it (ADR-0247 d2): a top-level
@@ -406,5 +410,25 @@ inline std::vector<OpRequest> newReturnSends(const engine::Snapshot &snapshot, s
             ++id;
     }
     return ops;
+}
+// A new track or group already has silent send rows when its first live drag begins.
+// Use the same destinations as its knobs, in the track's own undo step.
+inline void appendNewTrackSends(const engine::Snapshot &snapshot, TrackEdit &edit) {
+    using namespace send_edits_detail;
+    const auto &create = edit.ops.front();
+    const auto &parent = create.payload.at("parent");
+    std::vector<std::int64_t> destinations;
+    returnsForParent(snapshot.tracks, parent.is_null() ? 0 : parent.get<std::int64_t>(), destinations);
+    if (destinations.empty()) return;
+    auto count = static_cast<std::int64_t>(destinations.size());
+    auto id = newIds(snapshot, count);
+    if (!id) return; // As with a new return, leave the knobs without rows if ids are exhausted.
+    const std::string label = create.label;
+    for (const auto destination : destinations) {
+        edit.ops.push_back(connect(id, edit.select, destination, label.c_str()));
+        follow(edit, snapshot.findTrack(destination), id, label.c_str());
+        edit.ops.push_back(track_edits_detail::op("routing.setGain", {{"id", id}, {"db", kSendSilenceDb}}, label.c_str()));
+        if (--count > 0) ++id;
+    }
 }
 } // namespace adi::ui
