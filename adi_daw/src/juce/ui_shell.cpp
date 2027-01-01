@@ -3301,7 +3301,7 @@ void AdiRootComponent::resized() {
         status.mixerToggle.setToggleState(false, juce::dontSendNotification);
         status.clipToggle.setToggleState(false, juce::dontSendNotification);
         for (auto *child : std::initializer_list<juce::Component*>{
-                 &arrangement, &arrangement.overview, &namesBar, &mixer, &browser, &browserResizer,
+                 &arrangement, &arrangement.overview, &namesBar, &mixer, &browser, &grooves, &browserResizer,
                  &browserShow, &mixerView, &mixerViewResizer, &clipView, &clipResizer, &devices, &dockResizer, &infoSpectrum})
             child->setVisible(false);
         browserArea_ = mixerArea_ = mixerViewArea_ = {};
@@ -9602,7 +9602,13 @@ bool AdiRootComponent::command(int id) {
         const juce::Component *pane = nullptr;
         switch (id) {
         case AppCommands::ToggleBrowser: pane = &browser; break;
+        case AppCommands::ToggleGroovePool:
+            if (!grooves.available)
+                return false;
+            pane = &grooves;
+            break;
         case AppCommands::ToggleOverview: pane = &arrangement.overview; break;
+        case AppCommands::ToggleMixer: pane = &mixer; break;
         case AppCommands::ToggleMixerView: pane = &mixerView; break;
         case AppCommands::ToggleClipView: pane = &clipView; break;
         case AppCommands::ToggleDeviceView: pane = &devices; break;
