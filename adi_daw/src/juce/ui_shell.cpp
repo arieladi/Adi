@@ -5415,7 +5415,8 @@ bool AdiRootComponent::timeCommand(int id) {
             // The engine takes a Time copy only at the rate it was copied at.
             if (time->referenceRate != rate)
                 return fail("The sample rate changed since the time was copied: copy it again (Ctrl/Cmd+Shift+C).");
-            if (!commitEdit(clip_edit::preparePasteTime(store, *time, at, rate, edgeFades)))
+            if (!commitEdit(clip_edit::preparePasteTime(store, *time, at, rate, edgeFades,
+                                                        commands_.envelopesLocked())))
                 return false;
             select(at, at + time->ticks);
             return done();

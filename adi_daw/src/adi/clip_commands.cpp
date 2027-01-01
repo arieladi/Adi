@@ -2578,7 +2578,7 @@ TimeCut prepareCutTime(Store& store,std::int64_t beginTicks,std::int64_t endTick
     } catch(const std::exception& exception){result.edit.ok=false;result.edit.error=exception.what();}
     return result;
 }
-PreparedEdit preparePasteTime(Store& store,const TimeCopy& copy,std::int64_t atTicks,double referenceRate,bool edgeFades) {
+PreparedEdit preparePasteTime(Store& store,const TimeCopy& copy,std::int64_t atTicks,double referenceRate,bool edgeFades,bool lockEnvelopes) {
     PreparedEdit result;
     try {
         if(!copy.ok)throw std::runtime_error(copy.error);
@@ -2712,7 +2712,8 @@ PreparedEdit preparePasteTime(Store& store,const TimeCopy& copy,std::int64_t atT
             row["start_ticks"]=edit::addTime(atTicks,detail::signedInteger(row.at("start_ticks")));
             row["end_ticks"]=edit::addTime(atTicks,detail::signedInteger(row.at("end_ticks")));plan.set("arranger_sections",id,row);
         }
-        edit::pasteAutomationTime(store,plan,ids,copy.timeline.at("automation"),atTicks,copy.ticks,atNs,copy.nanos,referenceRate);
+        if(!lockEnvelopes)
+            edit::pasteAutomationTime(store,plan,ids,copy.timeline.at("automation"),atTicks,copy.ticks,atNs,copy.nanos,referenceRate);
         for (const auto& image : filterClips) edit::stageFilterClip(store,plan,ids,image,true);
         if(auto project=plan.current("project",1);project && detail::signedInteger(project->at("length_ticks"))>0 &&
            detail::signedInteger(project->at("length_ticks"))<endTicks) {
@@ -2729,8 +2730,7 @@ PreparedEdit prepareDuplicateTime(Store& store,std::int64_t beginTicks,std::int6
         Read read(store.db());auto copy=copyTime(store,beginTicks,endTicks,referenceRate);
         // SC-556: insertion already shifts global envelopes and holds the value at the cut.
         // Leave that hold intact while duplicating the clips and their own envelopes.
-        if(copy.ok && lockEnvelopes)copy.timeline.at("automation").clear();
-        auto result=preparePasteTime(store,copy,endTicks,referenceRate,edgeFades);
+        auto result=preparePasteTime(store,copy,endTicks,referenceRate,edgeFades,lockEnvelopes);
         for(auto& request:result.requests)request.label="Duplicate Time";
         return result;
     } catch(const std::exception& exception){PreparedEdit result;result.error=exception.what();return result;}
