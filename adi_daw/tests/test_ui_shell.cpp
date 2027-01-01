@@ -7601,6 +7601,18 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
         check(document->ops().submit(std::move(moveIn)).ok && document->synchronise(),
               "move Drum Rack host track inside the group that owns the private return");
         refresh();
+        if (!output() || output()->getNumItems() != itemsBefore + 1 || !hasOutputItem(utf8Name)) {
+            const auto *hostTrack = root.reader().findTrack(2);
+            const auto *privateReturn = root.reader().findTrack(51);
+            std::printf("SC-1845: host parent %lld, return parent %lld, name %s, expected %d entries, got %d\n",
+                        static_cast<long long>(hostTrack ? hostTrack->parent : -1),
+                        static_cast<long long>(privateReturn ? privateReturn->parent : -1),
+                        privateReturn ? privateReturn->name.c_str() : "missing", itemsBefore + 1,
+                        output() ? output()->getNumItems() : -1);
+            if (output())
+                for (int i = 0; i < output()->getNumItems(); ++i)
+                    std::printf("SC-1845 entry %d: %s\n", i, output()->getItemText(i).toRawUTF8());
+        }
         check(output() && output()->getNumItems() == itemsBefore + 1 && hasOutputItem(utf8Name),
               "Drum Rack return Audio To lists its enclosing group's return with decoded UTF-8 text");
         check(document->ops().undo().ok && document->ops().undo().ok && document->synchronise(),
@@ -7965,6 +7977,11 @@ void rackMixer(AppCommands &commands, const std::filesystem::path &dir, bool sta
         const auto nextLocal = startLocal + juce::Point<float>{7.f, 0.f} + (originBefore - originAfter);
         draggedPanTrack->pan.mouseDrag(dragAt(draggedPanTrack->pan, startLocal, nextLocal, left));
         const double panAfterScroll = draggedPanTrack->pan.getValue();
+        if (!draggedPanTrack->dragging() || originAfter.x >= originBefore.x || std::abs(panAfterScroll - panBeforeScroll) >= 0.05)
+            std::printf("SC-1842: track %lld, dragging %d, origin %g to %g, pan %g to %g, width %d\n",
+                        static_cast<long long>(draggedPanTrack->track()), static_cast<int>(draggedPanTrack->dragging()),
+                        static_cast<double>(originBefore.x), static_cast<double>(originAfter.x),
+                        panBeforeScroll, panAfterScroll, root.mixerView.getWidth());
         check(draggedPanTrack->dragging() && originAfter.x < originBefore.x &&
                   std::abs(panAfterScroll - panBeforeScroll) < 0.05,
               "moving a dragged strip off-screen during a pan drag does not inject a horizontal value jump");
