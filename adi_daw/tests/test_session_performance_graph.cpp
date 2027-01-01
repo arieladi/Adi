@@ -189,6 +189,40 @@ std::array<Sample, static_cast<std::size_t>(frames)> render(Store& project, Laun
     return result;
 }
 
+void warpedFollowClock() {
+    Project project;
+    std::array<float, 2048> wave{};
+    for (std::size_t i = 0; i < wave.size(); ++i)
+        wave[i] = static_cast<float>(i % 61) / 128.f - 0.25f;
+    project.media("follow.wav", 4, wave);
+    const auto map = audio::writeWarpMap(std::array<WarpMarker, 2>{{{0, 0}, {2048, 600600}}}, 2048);
+    require(static_cast<bool>(map), "encode the destination's Warp map");
+    auto& db = project.store->db();
+    db.exec("UPDATE scenes SET follow_enabled=1,follow_duration_ticks=48048,follow_a=4 WHERE id=20;"
+            "UPDATE scenes SET tempo_bpm=180,tempo_enabled=1 WHERE id=21;"
+            "UPDATE clips SET length_ticks=600600 WHERE id=12;"
+            "INSERT INTO clip_launch(clip_id,ram_mode) VALUES(12,1);");
+    {
+        SQLite::Statement row(db, "UPDATE audio_clips SET media_id=4,warp_enabled=1,"
+                                  "warp_mode='re-pitch',warp_markers=? WHERE clip_id=12");
+        row.bind(1, map.bytes.data(), static_cast<int>(map.bytes.size()));
+        row.exec();
+    }
+    std::array<LaunchTransition, 8> edges{};
+    LaunchCaptureBuffer actual(edges);
+    const auto heard = render(*project.store, &actual, nullptr, true);
+    require(actual.transitions().size() == 2 && actual.transitions()[1].sample == 300,
+            "SC-2059: automatic scene launches the warped clip at frame 300");
+    db.exec("UPDATE scenes SET tempo_enabled=0 WHERE id=21;"
+            "INSERT INTO tempo_map(id,pos_ticks,bpm) VALUES(2,72072,180);");
+    LaunchCaptureBuffer comparison(edges);
+    const auto reference = render(*project.store, &comparison, nullptr, true);
+    require(comparison.transitions().size() == 2 && comparison.transitions()[1].sample == 300 &&
+            *std::min_element(reference.begin() + 300, reference.end()) < -0.1f,
+            "SC-2059: the authored change produces a real Warp reference at the same sample");
+    require(heard == reference, "SC-2059: Warp reads the same source frames at a Follow and authored tempo change");
+}
+
 void captureFollowClock() {
     Project project;
     project.store->db().exec(
@@ -757,6 +791,7 @@ void fadeTailAtCaptureBoundary() {
 
 int main() {
     try {
+        warpedFollowClock();
         captureFollowClock();
         proof(false);
         proof(true);
