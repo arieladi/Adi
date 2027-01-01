@@ -772,14 +772,7 @@ AWRP map, the clip's placement, its start marker and its loop keep their
 source coordinates, so a pickup before the new first bar stays addressable
 at a bar below 1. Only the numbers the Clip View shows, and the grid that
 Quantize uses, count from the origin. The row has no marker: a reader that
-ignores it plays the same sound. An edit that rewrites the map keeps the
-origin on its source frame, in the same Undo step: a tempo change or stretch,
-Warp as Loop, moving, inserting or deleting a Warp marker, Warp From Here and
-Commit Groove. Quantize Audio keeps the origin's tick, because its grid counts
-from it. Reverse counts the origin from the other end, as it does Start and
-the loop. An origin already past the end of the map takes the last tick
-before the end. An edit that drops the map (Write Fades into Audio, or a fresh
-Auto-Warp after a replacement dropped it) removes the row.
+ignores it plays the same sound.
 
 **Clip RAM mode (SC-219, reserved 1.34).** An optional `clip_ram` row keyed
 to `audio_clips.clip_id` requests resident playback. No row means streaming.

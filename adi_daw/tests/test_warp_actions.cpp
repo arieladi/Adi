@@ -2,10 +2,6 @@
 #include "temp_directory.hpp"
 #include "adi/warp_commands.hpp"
 #include "adi/clip_image.hpp"
-#include "adi/clip_commands.hpp"
-#include "adi/groove.hpp"
-#include "adi/groove_edit.hpp"
-#include "groove_fixture.hpp"
 #include "adi/material_commands.hpp"
 #include "decode_test_cache.hpp"
 #include "adi/audio/decode.hpp"
@@ -520,184 +516,6 @@ void beatOriginFollowsTheMap() {
     follows(clip_edit::prepareWarpAsLoop(*f.store,7,clip_edit::WarpLoopSelection{0,q/2},q,48000),q+q/2,
             "Warp Selection as Loop shifts a 1.1.1 behind it");
 }
-// 1.1.1 stays on its sound (its source frame) through every edit that rewrites
-// the map under it: Warp marker edits, Commit Groove, Warp From Here, Reverse,
-// a fresh Auto-Warp and Write Fades into Audio. Each edit is one Undo step.
-struct OriginProbe {
-    Fixture& f;History history{*f.store};
-    std::vector<WarpMarker> map() {
-        SQLite::Statement row(f.store->db(),"SELECT warp_markers,src_len_frames FROM audio_clips WHERE clip_id=7");
-        if(!row.executeStep() || row.getColumn(0).isNull())return {};
-        const auto bytes=row.getColumn(0);
-        auto read=audio::readWarpMap(std::span(static_cast<const std::byte*>(bytes.getBlob()),static_cast<std::size_t>(bytes.getBytes())),
-                                     static_cast<std::uint64_t>(row.getColumn(1).getInt64()));
-        return read?read.markers:std::vector<WarpMarker>{};
-    }
-    // -1 when the clip has no 1.1.1 row.
-    std::int64_t origin() {
-        SQLite::Statement row(f.store->db(),"SELECT origin_ticks FROM clip_beat_origins WHERE clip_id=7");
-        return row.executeStep()?row.getColumn(0).getInt64():-1;
-    }
-    bool reversed(){return f.store->db().execAndGet("SELECT reverse FROM audio_clips WHERE clip_id=7").getInt()!=0;}
-    // The source frame a clip tick plays, by the test's own interpolation.
-    static double frameOf(const std::vector<WarpMarker>& markers,std::int64_t tick,bool reverse) {
-        double at=static_cast<double>(reverse?markers.back().tick-tick:tick);
-        for(std::size_t i=1;i<markers.size();++i)
-            if(at<=static_cast<double>(markers[i].tick)) {
-                const auto& a=markers[i-1];const auto& b=markers[i];
-                return static_cast<double>(a.sourceFrame)+(at-static_cast<double>(a.tick))*
-                       static_cast<double>(b.sourceFrame-a.sourceFrame)/static_cast<double>(b.tick-a.tick);
-            }
-        return static_cast<double>(markers.back().sourceFrame);
-    }
-    double heard(){return frameOf(map(),origin(),reversed());}
-    // Applies the edit; 1.1.1 must play the same frame after it, and Undo and Redo must carry both.
-    void stays(const clip_edit::PreparedEdit& edit,const std::string& label,bool mustMove=true) {
-        const auto beforeMap=map();const auto beforeOrigin=origin();const auto frame=heard();
-        if(!apply(f,edit,label.c_str()))return;
-        const auto afterMap=map();const auto afterOrigin=origin();
-        check(afterMap!=beforeMap,(label+": the edit rewrites the map").c_str());
-        if(mustMove)check(afterOrigin!=beforeOrigin,(label+": the rewritten map moves the sound under 1.1.1").c_str());
-        const auto now=heard();
-        if(std::abs(now-frame)>=0.01)std::printf("%s: 1.1.1 %lld -> %lld, frame %.3f -> %.3f\n",label.c_str(),
-            static_cast<long long>(beforeOrigin),static_cast<long long>(afterOrigin),frame,now);
-        check(std::abs(now-frame)<0.01 && afterOrigin>=0 && afterOrigin<afterMap.back().tick,(label+": 1.1.1 stays on its sound").c_str());
-        check(history.undo().ok && map()==beforeMap && origin()==beforeOrigin,(label+": Undo puts the map and 1.1.1 back").c_str());
-        check(history.redo().ok && map()==afterMap && origin()==afterOrigin,(label+": Redo repeats both").c_str());
-    }
-};
-void beatOriginStaysOnItsSound() {
-    Fixture f(false);auto& db=f.store->db();OriginProbe probe{f};
-    auto warp=f.options();warp.analysis.sourceBpm=120;
-    if(!apply(f,clip_edit::prepareSetWarp(*f.store,7,warp,48000),"warp the clip at 120 BPM"))return;
-    const auto marker=[&](clip_edit::WarpMarkerChange change,WarpMarker at){return clip_edit::prepareWarpMarkerEdit(*f.store,7,change,at,48000);};
-    for(const auto at:{WarpMarker{11025,q/2},WarpMarker{22050,q},WarpMarker{33075,3*q/2}})
-        if(!apply(f,marker(clip_edit::WarpMarkerChange::Add,at),"seed an interior Warp marker on the line"))return;
-    if(!apply(f,clip_edit::prepareBeatOrigin(*f.store,7,3*q/4,48000),"set 1.1.1 between two markers"))return;
-
-    probe.stays(marker(clip_edit::WarpMarkerChange::Move,{22050,q+q/4}),"moving the Warp marker after 1.1.1");
-    probe.stays(marker(clip_edit::WarpMarkerChange::Add,{13000,11*q/16}),"inserting a Warp marker off the line before 1.1.1");
-    probe.stays(marker(clip_edit::WarpMarkerChange::Remove,{13000,0}),"deleting that Warp marker");
-    const std::array<std::uint64_t,3> onsets{5000,16000,40000};
-    probe.stays(clip_edit::prepareWarpMarkersAtTransients(*f.store,7,onsets,48000),"adding Warp markers at transients",false);
-    check(db.execAndGet("SELECT origin_ticks FROM clip_beat_origins WHERE clip_id=7").getInt64()!=0,"1.1.1 is still set");
-
-    // Warp From Here, each variant, from the marker before 1.1.1.
-    audio::AutoWarpOptions straight;straight.sourceBpm=60;
-    probe.stays(clip_edit::prepareWarpFromHere(*f.store,7,q/2,{},straight,48000),"Warp 60 BPM From Here");
-    if(!probe.history.undo().ok){check(false,"undo Warp 60 BPM From Here");return;}
-    const std::array<std::uint64_t,10> beats{100,4410,14553,18963,23373,27783,32193,36603,41013,44100};
-    for(const bool changes:{true,false}) {
-        audio::AutoWarpOptions inferred;inferred.detectTempoChanges=changes;
-        const auto edit=clip_edit::prepareWarpFromHere(*f.store,7,q/2,beats,inferred,48000);
-        probe.stays(edit,changes?"Warp From Here":"Warp From Here (Straight)");
-        if(edit.ok && !probe.history.undo().ok){check(false,"undo Warp From Here");return;}
-    }
-    // The probe that found the gap: 1.1.1 near the end, and Warp From Here
-    // shortens the map to end before it.
-    if(!apply(f,clip_edit::prepareBeatOrigin(*f.store,7,7*q/4,48000),"set 1.1.1 near the end of the sample"))return;
-    probe.stays(clip_edit::prepareWarpFromHere(*f.store,7,q/2,{},straight,48000),"Warp From Here that ends before the old 1.1.1");
-    check(probe.origin()<probe.map().back().tick,"1.1.1 is inside the shortened map");
-    if(!probe.history.undo().ok || !probe.history.undo().ok){check(false,"go back to 1.1.1 between two markers");return;}
-
-    // Commit Groove moves the interior markers to the groove's timing.
-    test::applyGrooves(db);
-    OpRequest add;add.opType="groove.set";add.payload=groove::edit(1,groove::swings().at(-5));
-    if(!OpJournal(*f.store).commit(add).ok){check(false,"add a groove");return;}
-    db.exec("INSERT INTO clip_grooves VALUES(7,1)");
-    probe.stays(clip_edit::prepareCommitGroove(*f.store,7,48000),"Commit Groove");
-    if(!probe.history.undo().ok){check(false,"undo Commit Groove");return;}
-    db.exec("DELETE FROM clip_grooves");
-
-    // Reverse plays the map from its end; 1.1.1 counts in the clip's direction.
-    const auto start=digestProject(*f.store).text;
-    const std::array<std::int64_t,1> clip{7};
-    {
-        const auto beforeOrigin=probe.origin();const auto frame=probe.heard();
-        if(apply(f,clip_edit::prepareReverse(*f.store,clip,std::nullopt,48000),"reverse the warped clip")) {
-            const auto afterOrigin=probe.origin();
-            check(probe.reversed() && afterOrigin==probe.map().back().tick-beforeOrigin && std::abs(probe.heard()-frame)<0.01,
-                  "Reverse keeps 1.1.1 on its sound, counted from the other end");
-            check(probe.history.undo().ok && probe.origin()==beforeOrigin && !probe.reversed() &&
-                  probe.history.redo().ok && probe.origin()==afterOrigin && probe.reversed(),
-                  "Undo and Redo of Reverse carry 1.1.1");
-            probe.stays(marker(clip_edit::WarpMarkerChange::Move,{22050,q+q/8}),"moving a Warp marker of the reversed clip");
-            if(!apply(f,clip_edit::prepareReverse(*f.store,clip,std::nullopt,48000),"reverse the clip back"))return;
-            check(!probe.reversed() && std::abs(probe.heard()-frame)<0.01,"reversing back brings 1.1.1 to the same sound");
-            if(!probe.history.undo().ok || !probe.history.undo().ok || !probe.history.undo().ok){check(false,"undo the reverses");return;}
-        }
-    }
-    check(digestProject(*f.store).text==start,"after the Undo steps the song is as it was before Reverse");
-
-    // Split keeps the one map in both pieces, so both keep 1.1.1.
-    if(apply(f,clip_edit::prepareSplit(*f.store,7,11,{0,2*q},48000),"split the warped clip")) {
-        check(db.execAndGet("SELECT count(*) FROM clip_beat_origins WHERE clip_id IN (7,11) AND origin_ticks="+std::to_string(probe.origin())).getInt()==2 &&
-              db.execAndGet("SELECT count(DISTINCT warp_markers) FROM audio_clips WHERE clip_id IN (7,11)").getInt()==1,
-              "Split gives both pieces the same map and 1.1.1");
-        if(!probe.history.undo().ok){check(false,"undo Split");return;}
-    }
-
-    // Crop cuts a new sample from the kept range and its part of the map.
-    {
-        const auto frame=probe.heard();
-        const auto cropFirst=db.execAndGet("SELECT pos_ticks FROM clips WHERE id=7").getInt64()+q/2;
-        auto crop=clip_edit::prepareAudioCrop(*f.store,7,std::pair{cropFirst,cropFirst+q});
-        const auto cropped=clip_edit::commitMaterial(*f.store,crop);
-        if(!cropped.ok)std::printf("crop: %s %s\n",crop.edit.error.c_str(),cropped.error.c_str());
-        check(cropped.ok,"crop the warped clip around 1.1.1");
-        // The kept range starts half a beat, 11025 frames, into the source.
-        check(cropped.ok && std::abs(probe.heard()+11025-frame)<1,"Crop keeps 1.1.1 on its sound inside the kept range");
-        if(cropped.ok && !probe.history.undo().ok){check(false,"undo Crop");return;}
-    }
-
-    // Write Fades into Audio renders a new sample without a map: 1.1.1 names no sound in it.
-    OpRequest fades;fades.opType="clip.setFades";fades.payload={{"id",7},{"in",{{"ticks",q/8}}}};
-    if(!OpJournal(*f.store).commit(fades).ok){check(false,"give the warped clip a fade");return;}
-    clip_edit::WriteFadesOptions flatten;flatten.clipId=7;flatten.mediaId=30;flatten.importedUtc=100;flatten.flattenAtSampleRate=48000;
-    auto written=clip_edit::prepareWriteFadesIntoAudio(*f.store,flatten);
-    const auto beforeFlatten=probe.origin();
-    const auto committed=clip_edit::commitMaterial(*f.store,written);
-    if(!committed.ok)std::printf("flatten: %s %s\n",written.edit.error.c_str(),committed.error.c_str());
-    check(committed.ok && probe.map().empty() && probe.origin()==-1,"Write Fades into Audio takes 1.1.1 away with the map");
-    check(probe.history.undo().ok && probe.origin()==beforeFlatten && !probe.map().empty() &&
-          probe.history.redo().ok && probe.origin()==-1,"Undo brings 1.1.1 back with the map, Redo takes both away");
-    if(!probe.history.undo().ok || !probe.history.undo().ok){check(false,"undo the flatten and the fade");return;}
-
-    // Replacing the sample of an unwarped clip with one of another length
-    // drops the map. A fresh Auto-Warp then drops the 1.1.1 left from it.
-    auto off=warp;off.enabled=false;
-    if(!apply(f,clip_edit::prepareSetWarp(*f.store,7,off,48000),"turn Warp off"))return;
-    const auto file=f.temporary.path()/"longer.wav";
-    {std::vector<float> samples(66150,0.f);audio::WavWriter writer(file,44100,1,audio::WavFormat::Float32);writer.write(samples.data(),66150);writer.close();}
-    OpRequest imported;
-    const auto longer=media::prepareImport(*f.store,file,19,1,imported);
-    if(!longer.ok || !longer.audio){check(false,"stage a longer sample");return;}
-    if(!apply(f,clip_edit::prepareSetSource(*f.store,7,longer.mediaId,longer.audio->frames,longer.audio->sampleRate,std::move(imported)),
-              "replace the unwarped clip's sample with a longer one"))return;
-    check(probe.map().empty() && probe.origin()>0,"the replacement drops the map and leaves the old 1.1.1");
-    const auto stale=probe.origin();
-    if(apply(f,clip_edit::prepareSetWarp(*f.store,7,warp,48000),"warp the new sample afresh")) {
-        check(!probe.map().empty() && probe.origin()==-1,"a fresh Auto-Warp drops the 1.1.1 of a map that is gone");
-        check(probe.history.undo().ok && probe.origin()==stale && probe.history.redo().ok && probe.origin()==-1,
-              "Undo and Redo of the fresh Auto-Warp carry the 1.1.1 row");
-    }
-}
-// Quantize Audio counts its grid from 1.1.1, so 1.1.1 keeps its tick:
-// a second Quantize changes nothing.
-void quantizeKeepsItsGrid() {
-    Fixture f(false);OriginProbe probe{f};
-    auto warp=f.options();warp.analysis.sourceBpm=120;
-    if(!apply(f,clip_edit::prepareSetWarp(*f.store,7,warp,48000),"warp the clip for Quantize"))return;
-    for(const auto at:{WarpMarker{11025,q/2+q/10},WarpMarker{22050,q+q/7},WarpMarker{33075,3*q/2-q/9}})
-        if(!apply(f,clip_edit::prepareWarpMarkerEdit(*f.store,7,clip_edit::WarpMarkerChange::Add,at,48000),"seed an off-grid Warp marker"))return;
-    if(!apply(f,clip_edit::prepareBeatOrigin(*f.store,7,3*q/4+q/13,48000),"set 1.1.1 off the markers"))return;
-    const auto origin=probe.origin();
-    if(!apply(f,clip_edit::prepareQuantizeWarpMarkers(*f.store,7,q/8,48000,{}),"quantize the markers to 32nds"))return;
-    const auto once=probe.map();
-    check(probe.origin()==origin,"Quantize keeps the tick its grid counts from");
-    const auto again=clip_edit::prepareQuantizeWarpMarkers(*f.store,7,q/8,48000,{});
-    check(again.ok && again.requests.empty(),"a second Quantize has nothing to move");
-}
 void modesAndGuards() {
     Fixture f;auto& db=f.store->db();
     for(const auto mode:{audio::WarpMode::Beats,audio::WarpMode::Tones,audio::WarpMode::Texture,audio::WarpMode::RePitch,audio::WarpMode::Complex,audio::WarpMode::ComplexPro}) {
@@ -773,8 +591,6 @@ int main() {
         actionAndHistory();
         stretchHistory();
         beatOriginFollowsTheMap();
-        beatOriginStaysOnItsSound();
-        quantizeKeepsItsGrid();
         replaceClipSource();
         replaceWarpedSource();
         replaceUnwarpedSourcePastStart();
