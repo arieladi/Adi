@@ -3481,16 +3481,20 @@ struct RackMixerStrip::DrumRoutes {
             output.clear(juce::dontSendNotification);
             output.addItem("Rack Output",1);
             destinations = {0};
-            for (const auto &track : root.reader().tracks()) {
-                if (!track || track->kind!="return") continue;
+            std::vector<std::int64_t> eligible;
+            returnsFor(root.reader().tracks(), owner.track_, eligible);
+            for (const auto id : eligible) {
+                const auto *track = root.reader().findTrack(id);
+                if (!track) continue;
                 destinations.push_back(track->id);
-                output.addItem(track->name.empty() ? juce::String("Return") : juce::String(track->name),
+                output.addItem(track->name.empty() ? juce::String("Return") : juce::String::fromUTF8(track->name.c_str()),
                                static_cast<int>(destinations.size()));
             }
             route = source->sends.empty() ? 0 : source->sends.front().id;
             const auto target = route ? source->sends.front().returnTrack.value_or(0) : 0;
             const auto selected = std::ranges::find(destinations, target);
-            output.setSelectedItemIndex(static_cast<int>(selected-destinations.begin()), juce::dontSendNotification);
+            output.setSelectedItemIndex(selected == destinations.end() ? 0 : static_cast<int>(selected - destinations.begin()),
+                                        juce::dontSendNotification);
             output.setEnabled(editable);
             return;
         }

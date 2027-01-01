@@ -516,8 +516,7 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
     for (const auto& route : drumOutputs) {
         const auto destination = *route.send.returnTrack;
         const auto target = r->inputFor(destination);
-        const auto index = plan.indexOf(destination);
-        if (index && plan.nodes[*index].kind == PlannedKind::Return && target != kInvalidNode &&
+        if (sendReturnIndex(plan, route.track, destination) && target != kInvalidNode &&
             !r->graph_.wouldCycle(route.gain, target) && r->graph_.connect(route.gain, target)) {
             r->chainEdges_.push_back({{destination, RealizedGraph::ChainKey::Leg::DrumReturn, route.source,
                 static_cast<std::uint64_t>(route.send.id)}, route.gain, target, Bus::Main});

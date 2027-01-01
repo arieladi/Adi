@@ -533,8 +533,8 @@ Hearing hearing(const rows::Model& model, const GraphPlan& plan, const HearingFl
                     if (!rackActive || !isDrum || !child->drum || !child->drum->isReturn) continue;
                     for (const rows::DrumSend& send : child->drumSends) {
                         if (!send.returnTrack) continue;
-                        const auto toIndex = srcPlan.indexOf(*send.returnTrack);
-                        if (!toIndex || *toIndex >= count || srcPlan.nodes[*toIndex].kind != PlannedKind::Return) continue;
+                        const auto toIndex = sendReturnIndex(srcPlan, trackId, *send.returnTrack);
+                        if (!toIndex) continue;
                         routes.push_back({send.id, trackId, fromIndex, *toIndex, send.gainDb});
                     }
                 }
@@ -1105,8 +1105,8 @@ void MixerStrips::sync(const rows::Model& model, const Transport* transport,
                     if (!rackActive || !isDrum || !child->drum || !child->drum->isReturn) continue;
                     for (const rows::DrumSend& ds : child->drumSends) {
                         if (!ds.returnTrack) continue;
-                        const auto toIndex = plan.indexOf(*ds.returnTrack);
-                        if (!toIndex || plan.nodes[*toIndex].kind != PlannedKind::Return) continue;
+                        const auto toIndex = sendReturnIndex(plan, trackId, *ds.returnTrack);
+                        if (!toIndex) continue;
                         auto& drumSend = drumSends_[ds.id];
                         if (!drumSend) drumSend = std::make_unique<SendNode>();
                         else if (!liveDrumSends_.count(ds.id)) drumSend->restart();

@@ -2677,12 +2677,24 @@ bool drumSendApply(OpContext& c, const Payload& p, std::string& err) {
             throw std::runtime_error("Choose one destination for this drum send.");
         const auto target = detail::signedInteger(p.at(source.isReturn ? "returnTrack" : "returnChain"));
         if (source.isReturn) {
+            SQLite::Statement host(c.db,
+                "WITH RECURSIVE ancestry(id) AS ("
+                "SELECT id FROM device_chains WHERE id=? "
+                "UNION SELECT parent.chain_id FROM ancestry a "
+                "JOIN device_chains c ON c.id=a.id JOIN devices parent ON parent.id=c.parent_device_id AND parent.is_rack=1"
+                ") SELECT c.track_id FROM ancestry a JOIN device_chains c ON c.id=a.id WHERE c.track_id IS NOT NULL LIMIT 1");
+            host.bind(1, chain);
+            if (!host.executeStep())
+                throw std::runtime_error("A drum return requires a host track.");
+            const auto hostTrack = host.getColumn(0).getInt64();
             SQLite::Statement valid(c.db, "SELECT 1 FROM tracks WHERE id=? AND kind='return' AND "
                                           "NOT EXISTS(SELECT 1 FROM rack_chain_sends WHERE chain_id=? AND id<>?)");
             valid.bind(1, target);
             valid.bind(2, chain);
             valid.bind(3, id);
             if (!valid.executeStep()) throw std::runtime_error("A drum return has one song return destination.");
+            if (!allowedSendToGroupedReturn(c.db, hostTrack, target))
+                throw std::runtime_error("the source must be inside the group that owns this return");
         } else {
             const auto destination = drumBranch(c.db, target);
             if (!destination.isReturn || source.rack != destination.rack)

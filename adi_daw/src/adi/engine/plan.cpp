@@ -142,6 +142,7 @@ GraphPlan planGraph(const rows::Model& m) {
         n.trackId = t->id;
         n.kind = kindOf(t->kind);
         n.name = t->name;
+        n.parentId = t->parentId;
         if (t->audioOutputMode == rows::TrackAudioOutputMode::ExtOut && rows::validOutputRef(t->outputRef)) {
             n.externalMono = t->outputRef.starts_with("ext:mono:");
             const auto channel = std::string_view(t->outputRef).substr(n.externalMono ? 9u : 11u);
@@ -472,6 +473,26 @@ GraphPlan planGraph(const rows::Model& m) {
     }
 
     return plan;
+}
+
+std::optional<std::size_t> sendReturnIndex(const GraphPlan& plan, std::int64_t sourceTrack,
+                                           std::int64_t destinationTrack) noexcept {
+    const auto to = plan.indexOf(destinationTrack);
+    if (!to || plan.nodes[*to].kind != PlannedKind::Return) return std::nullopt;
+    const auto groupId = plan.nodes[*to].parentId;
+    if (!groupId) return to;
+    const auto group = plan.indexOf(*groupId);
+    if (!group || plan.nodes[*group].kind != PlannedKind::Group) return to;
+    const auto from = plan.indexOf(sourceTrack);
+    if (!from) return std::nullopt;
+    auto ancestor = plan.nodes[*from].parentId;
+    for (std::size_t depth = 0; ancestor && depth < plan.nodes.size(); ++depth) {
+        if (*ancestor == *groupId) return to;
+        const auto parent = plan.indexOf(*ancestor);
+        if (!parent) break;
+        ancestor = plan.nodes[*parent].parentId;
+    }
+    return std::nullopt;
 }
 
 }  // namespace adi::engine

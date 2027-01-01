@@ -54,6 +54,7 @@ struct PlannedNode {
     Route route = Route::None;
     int externalFirst = -1; // first physical channel, zero based, -1 if unaddressable
     bool externalMono = false;
+    std::optional<std::int64_t> parentId{};
 };
 
 /// Where on its source track an edge leaves (ADR-0203 d3). A main or default
@@ -145,5 +146,11 @@ private:
 /// because ADR-0021's oracle compares bytes and a plan that depended on row
 /// order would make the graph depend on how SQLite happened to return rows.
 [[nodiscard]] GraphPlan planGraph(const rows::Model&);
+
+/// Index of `destinationTrack` if it is a return that `sourceTrack` is allowed to
+/// send to: any top-level return, or a grouped return whose owning group holds
+/// `sourceTrack`.
+[[nodiscard]] std::optional<std::size_t> sendReturnIndex(const GraphPlan& plan, std::int64_t sourceTrack,
+                                                         std::int64_t destinationTrack) noexcept;
 
 }  // namespace adi::engine
