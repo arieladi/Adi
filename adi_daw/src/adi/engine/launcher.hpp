@@ -12,6 +12,7 @@ namespace adi::engine {
 
 struct MidiNotePosition;
 struct LaunchSceneTransition;
+struct LaunchWarpPosition;
 
 /// Owner-prepared launch metadata. Source boundaries use clip-local ADI ticks.
 /// An empty slot can override the default Stop button with hasStop = false.
@@ -72,6 +73,7 @@ struct LaunchBlock {
     std::uint64_t sceneGeneration = 0;
     void (*followClock)(const void*, LaunchSceneTransition&, std::span<const rows::TimeSignature>&) noexcept = nullptr;
     void (*returnClock)(const void*, std::int64_t) noexcept = nullptr;
+    void (*warpClock)(const void*, std::int64_t, LaunchWarpPosition&) noexcept = nullptr;
 };
 
 struct LaunchSection {

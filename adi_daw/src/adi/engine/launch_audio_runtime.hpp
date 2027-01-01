@@ -335,7 +335,8 @@ private:
     [[nodiscard]] TrackRanges* trackRanges(std::int64_t track) noexcept;
     [[nodiscard]] bool addTail(LaunchAudioDriver::Tail&, std::int32_t offset,
                                std::int32_t frames, LaunchCaptureBuffer*) noexcept;
-    void fadeOut(LaunchAudioDriver&, const LaunchAudioProject&, const LaunchTransition&, std::int32_t offset,
+    void fadeOut(LaunchAudioDriver&, const LaunchAudioProject&, const LaunchTransition&, const LaunchBlock&,
+                 std::int32_t offset,
                  std::int32_t blockFrames, LaunchCaptureBuffer*) noexcept;
     void add(LaunchAudioDriver&, const LaunchAudioProject&, const LaunchSection&, const LaunchBlock&,
              std::int32_t blockOffset, LaunchCaptureBuffer*) noexcept;

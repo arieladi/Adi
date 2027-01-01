@@ -23,6 +23,8 @@ struct LaunchWarpPosition {
     std::int64_t frame = 0;
     std::int64_t anchorTick = 0;
     std::int64_t anchorSourceTick = 0;
+    // The current constant scene segment, also carried by outgoing tails.
+    double framesPerTick = 0, anchorFrame = 0;
 };
 
 struct LaunchWarpMedia {

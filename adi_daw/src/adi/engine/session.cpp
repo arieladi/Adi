@@ -5261,6 +5261,14 @@ LaunchBlock Session::TimingView::launchBlock(std::int32_t frames) const noexcept
         timing.performFollow(edge);
         meters = timing.metersAt(edge.sample);
     };
+    block.warpClock = [](const void* state, std::int64_t sample, LaunchWarpPosition& position) noexcept {
+        const auto& timing = *static_cast<const TimingView*>(state);
+        const auto* cut = timing.renderClock().atSample(sample);
+        if (!cut || cut->bpm <= 0) return;
+        position.framesPerTick = timing.sampleRate * 60. / (cut->bpm * ScenePlaybackClock::ppq);
+        position.anchorFrame = cut->seconds * timing.sampleRate +
+            (static_cast<double>(position.anchorTick) - static_cast<double>(cut->tick)) * position.framesPerTick;
+    };
     block.returnClock = [](const void* state, std::int64_t sample) noexcept {
         const auto& timing = *static_cast<const TimingView*>(state);
         timing.followClock->late.reset();

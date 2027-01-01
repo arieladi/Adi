@@ -220,7 +220,14 @@ void warpedFollowClock() {
     require(comparison.transitions().size() == 2 && comparison.transitions()[1].sample == 300 &&
             *std::min_element(reference.begin() + 300, reference.end()) < -0.1f,
             "SC-2059: the authored change produces a real Warp reference at the same sample");
+    if (heard != reference) {
+        const auto mismatch = std::mismatch(heard.begin(), heard.end(), reference.begin());
+        std::fprintf(stderr, "SC-2059 first different sample %lld, played %.9g, authored %.9g\n",
+                     static_cast<long long>(mismatch.first - heard.begin()),
+                     static_cast<double>(*mismatch.first), static_cast<double>(*mismatch.second));
+    }
     require(heard == reference, "SC-2059: Warp reads the same source frames at a Follow and authored tempo change");
+    std::puts("PASS -- SC-2059 Warp samples agree across the two clocks");
 }
 
 void captureFollowClock() {

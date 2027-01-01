@@ -264,7 +264,8 @@ bool LaunchAudioClip::renderWarp(const AudioIo& io, std::int32_t offset, std::in
     const auto volume = pages ? pages->volumeEnvelope() : std::span<const clip_volume::Point>(warp_->volumeEnvelope);
     const auto volumeSourceStart = pages ? pages->volumeSourceStart() : warp_->volumeSourceStart;
     auto placement = player.launchAt(static_cast<double>(position.anchorTick),
-                                     static_cast<double>(position.anchorSourceTick));
+                                     static_cast<double>(position.anchorSourceTick),
+                                     position.framesPerTick, position.anchorFrame);
     LaunchGroove::Cursor cursor{groove_.get()};
     if (groove_) placement.groove = &cursor;
     struct Input { const float* data; std::uint64_t frames; std::uint16_t channels; } input{

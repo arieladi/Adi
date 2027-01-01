@@ -45,6 +45,7 @@ public:
         double sourceOrigin = 0;
         std::int64_t firstFrame = 0, endFrame = 0;
         LaunchGroove::Cursor* groove = nullptr;
+        double sceneFramesPerTick = 0, sceneOriginFrame = 0;
         [[nodiscard]] explicit operator bool() const noexcept { return firstFrame < endFrame; }
     };
 
@@ -98,9 +99,19 @@ public:
 
     // Driver seam for reusing a prepared voice at any quantized launch.
     // Recompute from the same launch tick and legato phase for a new tempo map.
-    [[nodiscard]] Placement launchAt(double projectTick, double sourceTick = 0) const noexcept {
+    [[nodiscard]] Placement launchAt(double projectTick, double sourceTick = 0,
+                                     double sceneFramesPerTick = 0, double anchorFrame = 0) const noexcept {
         if (!std::isfinite(projectTick) || !std::isfinite(sourceTick) || projectTick < 0 || sourceTick < 0)
             return {};
+        if (sceneFramesPerTick > 0) {
+            // A Follow launch selects a prepared rate at its actual sample.
+            // Keep the same fractional origin for every lap and callback.
+            const auto origin = anchorFrame - sourceTick * sceneFramesPerTick;
+            if (!std::isfinite(origin) || !std::isfinite(anchorFrame) || std::abs(anchorFrame) >= 0x1p50) return {};
+            const auto end = loopLength_ > 0 ? std::numeric_limits<std::int64_t>::max() :
+                static_cast<std::int64_t>(std::llround(std::clamp(origin + endTick_ * sceneFramesPerTick, -0x1p50, 0x1p50)));
+            return {projectTick - sourceTick, std::llround(anchorFrame), end, nullptr, sceneFramesPerTick, origin};
+        }
         const auto frame = tempo_.frameAtTick(projectTick);
         if (!std::isfinite(frame) || frame < 0 || frame >= 0x1p50) return {};
         const auto origin = projectTick - sourceTick;
@@ -296,12 +307,16 @@ private:
     }
 
     [[nodiscard]] std::int64_t lapBoundary(Placement placement, double lap) const noexcept {
+        if (placement.sceneFramesPerTick > 0)
+            return std::llround(placement.sceneOriginFrame + (loopStart_ + lap*loopLength_) * placement.sceneFramesPerTick);
         return std::llround(tempo_.frameAtTick(placement.sourceOrigin + loopStart_ + lap*loopLength_));
     }
 
     [[nodiscard]] double lapAt(Placement placement, std::int64_t frame) const noexcept {
         if (loopLength_ <= 0) return 0;
-        const auto tick = tempo_.tickAtFrame(static_cast<double>(frame) + 0.5) - placement.sourceOrigin;
+        const auto tick = placement.sceneFramesPerTick > 0
+            ? (static_cast<double>(frame) + 0.5 - placement.sceneOriginFrame) / placement.sceneFramesPerTick
+            : tempo_.tickAtFrame(static_cast<double>(frame) + 0.5) - placement.sourceOrigin;
         const auto lap = std::max(0.0, std::floor((tick-loopStart_)/loopLength_));
         // At a half-frame tie the rounded boundary, rather than a floating
         // point comparison in tick space, owns the first sample of a lap.
@@ -313,16 +328,18 @@ private:
         // Session placements start at the launch tick. Their envelopes stay
         // on the clip-local clock even when launch is several bars later.
         const auto modulationOrigin = arrangement_.sourceOrigin + lap*loopLength_;
-        const auto frame = tempo_.frameAtTick(tick);
+        const auto speed = placement.sceneFramesPerTick > 0 ? placement.sceneFramesPerTick : framesPerTick_;
+        const auto frame = placement.sceneFramesPerTick > 0
+            ? placement.sceneOriginFrame + lap * loopLength_ * speed : tempo_.frameAtTick(tick);
         const auto rounded = std::llround(frame);
         if (reverseEndTick_ == 0)
-            return {&tempo_, tick, static_cast<double>(rounded), rounded, framesPerTick_, 0, 0, 0, false, modulation_, modulationOrigin, placement.groove};
+            return {&tempo_, tick, static_cast<double>(rounded), rounded, speed, 0, 0, 0, false, modulation_, modulationOrigin, placement.groove};
         // Keep the forward slice boundaries and envelopes. Reflect the
         // playback clock and the requested frame together.
-        const auto duration = framesPerTick_ != 0 ? reverseEndTick_*framesPerTick_ :
+        const auto duration = speed != 0 ? reverseEndTick_*speed :
             tempo_.frameAtTick(tick+reverseEndTick_)-frame;
         const auto reverseFrames = std::llround(std::clamp(duration,0.0,0x1p50));
-        const bool causalTextureCenters = reverseTexture_ && framesPerTick_ == 0;
+        const bool causalTextureCenters = reverseTexture_ && speed == 0;
         auto textureGridShift = std::int64_t{0};
         if (causalTextureCenters) {
             // A future tempo edit can move the end of the virtual forward
@@ -331,7 +348,7 @@ private:
             const auto phaseFrames = std::llround(std::clamp(reverseEndTick_ * headRate, 0.0, 0x1p50));
             textureGridShift = reverseFrames - phaseFrames;
         }
-        return {&tempo_, tick, frame, rounded, framesPerTick_, reverseEndTick_,
+        return {&tempo_, tick, frame, rounded, speed, reverseEndTick_,
             reverseFrames, textureGridShift, causalTextureCenters, modulation_, modulationOrigin, placement.groove};
     }
 

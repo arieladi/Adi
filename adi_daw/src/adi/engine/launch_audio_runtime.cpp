@@ -735,7 +735,7 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
             outgoing = call.previousMedia;
         else if (edge.sample > 0)
             outgoing = call.runtime.mediaAt(edge.sample - 1).get();
-        call.runtime.fadeOut(call.driver, *outgoing, edge, call.offset + edge.offset, call.frames, call.capture);
+        call.runtime.fadeOut(call.driver, *outgoing, edge, call.block, call.offset + edge.offset, call.frames, call.capture);
         call.driver.retireRun(edge.track,edge.oldRun);
         if (call.capture || call.observer) {
             auto logicalEdge = edge;
@@ -917,6 +917,7 @@ bool LaunchAudioRuntime::addTail(LaunchAudioDriver::Tail& tail, std::int32_t off
 }
 
 void LaunchAudioRuntime::fadeOut(LaunchAudioDriver& driver, const LaunchAudioProject& media, const LaunchTransition& edge,
+                                 const LaunchBlock& block,
                                  std::int32_t offset, std::int32_t frames, LaunchCaptureBuffer* capture) noexcept {
     if (!edge.oldFade || offset < 0 || offset >= frames) return;
     const auto* retained = driver.retainedFor(edge.track,edge.oldClip,edge.oldRun);
@@ -931,6 +932,8 @@ void LaunchAudioRuntime::fadeOut(LaunchAudioDriver& driver, const LaunchAudioPro
     LaunchAudioDriver::Tail tail{edge.track, edge.oldClip, source, 0,
         edge.oldFramesSinceStart, edge.oldVelocity * driver.gains_.currentMultiplier(edge.track, edge.oldRun),
         media.pcmRevision(), {edge.sample,edge.oldClockAnchorTick,edge.oldClockAnchorSourceTick}, pinned};
+    if (block.warpClock && pcm->followsTempo() && edge.sample > 0)
+        block.warpClock(block.clock, edge.sample - 1, tail.warp);
     if (addTail(tail, offset, frames - offset, capture) && driver.tailCount_ < driver.tails_.size()) {
         if (pinned) pinned->leases.fetch_add(1,std::memory_order_relaxed);
         driver.tails_.data()[driver.tailCount_++] = tail;
@@ -981,7 +984,8 @@ void LaunchAudioRuntime::add(LaunchAudioDriver& driver, const LaunchAudioProject
         const auto elapsed = fade < 0 ? -1 : fade + std::min<std::int64_t>(skip,
             std::numeric_limits<std::int64_t>::max() - fade);
         const auto first = block.sample + section.offset + skip;
-        const LaunchWarpPosition warp{first,section.clockAnchorTick,section.clockAnchorSourceTick};
+        LaunchWarpPosition warp{first,section.clockAnchorTick,section.clockAnchorSourceTick};
+        if (block.warpClock && current && current->followsTempo()) block.warpClock(block.clock, first, warp);
         ranges.items.data()[ranges.size++] = {base + section.offset + skip, rangeEnd - skip, current, advanced,
             section.velocity * multiplier, !section.regionIsLiveEdit, elapsed, warp};
         if (tapePcm && beforeReplacement) {
