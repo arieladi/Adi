@@ -12,6 +12,7 @@ bool installRedoState(OpContext& context, const Payload& payload, std::string& e
     try {
         history_detail::installCheckpoint(context.store,
             history_detail::readCheckpointContent(context.db, payload.at("state_hash").get<std::string>()), true);
+        (void)history_detail::upgradeBuiltinRangesForCheckpoint(context.store);
         return true;
     } catch (const std::exception& exception) {
         error = exception.what();

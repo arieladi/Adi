@@ -85,7 +85,7 @@ const std::array<double, Overdrive::kTaps> &Overdrive::resamplingFilter() noexce
     return kMinimumPhase;
 }
 void Overdrive::prepare(double rate) noexcept {
-    rate_ = std::isfinite(rate) ? std::clamp(rate, 8000., 384000.) : 48000.;
+    rate_ = std::isfinite(rate) ? std::clamp(rate, 8000., 768000.) : 48000.;
     lane_ = {};
     p_ = target_;
     bandFade_ = 0;

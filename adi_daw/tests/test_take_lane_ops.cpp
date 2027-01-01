@@ -186,6 +186,45 @@ void refusal() {
     check(!p.op("clip.setLane",{{"id",30},{"lane",nullptr}}).ok&&p.material()==malformed,"detach refuses a corrupt before-image that could not be restored");
     check(!p.op("clip.move",{{"id",30},{"track",21},{"to",0}}).ok&&p.material()==malformed&&p.count()==count,"move refuses an implicit repair with an invalid inverse");
 }
+void clipOwnedLaneAndMapDeletion() {
+    Project p;
+    auto& db=p.store->db();
+    db.exec("INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref) VALUES(401,'clip',30,'gain'),(402,'track',21,'gain');"
+            "INSERT INTO automation_data(id,lane_id,clip_id,data) VALUES(411,401,30,X'BB00');"
+            "INSERT INTO automation_segment_ranges(id,data_id,clip_id,record_index,progress_begin,progress_end,source_first,source_last)"
+            " VALUES(421,411,30,0,0.0,1.0,0.0,1.0);"
+            "INSERT INTO controller_maps(id,device_name,protocol,channel,msg_type,msg_num,target_kind,target_id,target_param)"
+            " VALUES(431,'Port','midi',1,'cc',20,'clip',30,'gain'),(432,'Port','midi',1,'cc',21,'track',21,'gain');");
+    const auto before=p.material();
+    const auto beforeMaps=db.execAndGet("SELECT count(*) FROM controller_maps").getInt();
+    const auto removed=p.op("lane.delete",{{"id",10}});
+    check(removed.ok,"deleting a take lane whose clip has a clip-owned lane and clip MIDI mapping succeeds");
+    if(!removed.ok)std::printf("clip-owned take-lane delete detail: %s\n",removed.error.c_str());
+    check(db.execAndGet("SELECT count(*) FROM automation_lanes WHERE id=401").getInt()==0 &&
+          db.execAndGet("SELECT count(*) FROM automation_lanes WHERE id=402").getInt()==1 &&
+          db.execAndGet("SELECT count(*) FROM automation_data WHERE id=411").getInt()==0 &&
+          db.execAndGet("SELECT count(*) FROM automation_segment_ranges WHERE id=421").getInt()==0 &&
+          db.execAndGet("SELECT count(*) FROM controller_maps WHERE id=431").getInt()==0 &&
+          db.execAndGet("SELECT count(*) FROM controller_maps WHERE id=432").getInt()==1 &&
+          db.execAndGet("SELECT count(*) FROM pragma_foreign_key_check").getInt()==0,
+          "take-lane deletion removes only the clip's own lane, stream, range and mapping");
+    History history(*p.store);
+    check(history.undo().ok && p.material()==before &&
+          db.execAndGet("SELECT count(*) FROM controller_maps").getInt()==beforeMaps,
+          "Undo of take-lane deletion restores clip-owned automation lane and clip MIDI mapping");
+    check(history.redo().ok &&
+          db.execAndGet("SELECT count(*) FROM automation_lanes WHERE id=401").getInt()==0 &&
+          db.execAndGet("SELECT count(*) FROM controller_maps WHERE id=431").getInt()==0,
+          "Redo of take-lane deletion removes the clip-owned automation lane and clip MIDI mapping again");
+    check(history.undo().ok,"restore before forged lane.restore checks");
+    const auto trackLane=*detail::captureRow(db,"automation_lanes","id",402);
+    const auto trackMap=*detail::captureRow(db,"controller_maps","id",432);
+    check(!p.op("lane.restore",{{"changes",Payload::array({{{"table","automation_lanes"},{"id",402},{"before",trackLane},{"after",nullptr}}})}}).ok &&
+          !p.op("lane.restore",{{"changes",Payload::array({{{"table","controller_maps"},{"id",432},{"before",trackMap},{"after",nullptr}}})}}).ok &&
+          db.execAndGet("SELECT count(*) FROM automation_lanes WHERE id=402").getInt()==1 &&
+          db.execAndGet("SELECT count(*) FROM controller_maps WHERE id=432").getInt()==1,
+          "lane.restore still refuses track-owned automation lanes and track-targeted MIDI mappings");
 }
-int main(){try{structure();attachment();selection();capturedDeletion();refusal();}catch(const std::exception& error){++failures;std::printf("EXCEPTION %s\n",error.what());}
+}
+int main(){try{structure();attachment();selection();capturedDeletion();refusal();clipOwnedLaneAndMapDeletion();}catch(const std::exception& error){++failures;std::printf("EXCEPTION %s\n",error.what());}
     std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

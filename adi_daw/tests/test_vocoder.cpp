@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/dsp/vocoder.hpp"
+#include "high_rate_tone.hpp"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -377,6 +378,20 @@ int main() {
     routing();
     partitions();
     upstream();
+    {
+        V v400, v800;
+        for (V *v : {&v400, &v800}) {
+            v->set(V::Bands, 0); // 4 bands spanning 400..3200 Hz
+            v->set(V::Low, 400);
+            v->set(V::High, 3200);
+            v->set(V::Bandwidth, 30);
+            v->prepare(768000);
+        }
+        (void)render(v400, adi::test::tone768(400, 0.4));
+        (void)render(v800, adi::test::tone768(800, 0.4));
+        check(v400.envelope(0) > v800.envelope(0) * 2.0,
+              "Vocoder band 0 at 768 kHz peaks at 400 Hz instead of an octave high at 800 Hz");
+    }
     std::printf("%s -- %d checks, %d failure(s)\n", failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;
 }

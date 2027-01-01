@@ -26,5 +26,5 @@ void detachPitchExtraction(Payload&);
 /// Remap row ids and clip links, keeping note identities and blob bytes exact.
 /// Split pieces inherit extraction ownership. A new clipboard copy is independent.
 [[nodiscard]] Payload cloneImage(const Payload&,std::int64_t,CopyIds&,
-                                 ClonePurpose=ClonePurpose::Independent);
+                                 ClonePurpose=ClonePurpose::Independent,bool keepClipTargets=false);
 } // namespace adi::clip_edit

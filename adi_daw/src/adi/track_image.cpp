@@ -379,6 +379,51 @@ void restoreImage(SQLite::Database& db, const std::string& rootTable, std::int64
 Payload captureTrack(SQLite::Database& db,std::int64_t root) {
     const Catalog catalog(db);Image image(db,catalog);image.collect("tracks",root);return image.encode(root);
 }
+Payload captureTrackForAudioConversion(SQLite::Database& db,std::int64_t root) {
+    const Catalog catalog(db);
+    Image image(db,catalog);
+    image.collect("tracks",root);
+    std::set<std::int64_t> slottedClips;
+    for(const auto& [identity,row]:image.rows) {
+        (void)identity;
+        if(row.table=="clip_slots" && row.after.is_null() && !row.before.at("clip_id").is_null())
+            slottedClips.insert(signedInteger(row.before.at("clip_id")));
+    }
+    // Collect native delete effects once for the unwanted clips. A lane
+    // with audio or an unrelated empty lane must survive the conversion.
+    Image dropped(db,catalog);
+    std::set<std::int64_t> midiLanes, keptLanes;
+    for(const auto& [identity,row]:image.rows) {
+        (void)identity;
+        if(row.table!="clips" || !row.after.is_null() || signedInteger(row.before.at("track_id"))!=root)continue;
+        const auto id=signedInteger(row.before.at("id"));
+        const bool midi=row.before.at("kind")=="midi";
+        const auto& lane=row.before.at("lane_id");
+        if(!lane.is_null())(midi?midiLanes:keptLanes).insert(signedInteger(lane));
+        if(midi && (!lane.is_null() || slottedClips.contains(id)))dropped.collect("clips",id);
+    }
+    for(const auto& [identity,row]:image.rows) {
+        (void)identity;
+        if(row.table!="lanes" || row.before.at("kind")!="take")continue;
+        const auto id=signedInteger(row.before.at("id"));
+        if(midiLanes.contains(id) && !keptLanes.contains(id))dropped.collect("lanes",id);
+    }
+    // Keep surviving SET NULL rows, including the slot and its Stop button.
+    // The original delete inverse still holds the complete image for Undo.
+    for(const auto& [id,row]:dropped.rows) {
+        const auto found=image.rows.find(id);
+        if(found==image.rows.end())continue;
+        if(row.after.is_null()) {
+            image.rows.erase(found);
+        } else {
+            for(auto it=row.after.begin();it!=row.after.end();++it)
+                if(it.value().is_null() && !row.before.at(it.key()).is_null())
+                    found->second.before[it.key()]=nullptr;
+            if(found->second.before==found->second.after)image.rows.erase(found);
+        }
+    }
+    return image.encode(root);
+}
 namespace {
 Identity identityOf(const std::string &table, const Payload &id) {
     return {table, Payload{{"id", id}}.dump()};
@@ -445,7 +490,7 @@ std::optional<Identity> referencedRow(const ForeignKey &foreign, const Payload &
 class TrackCopyImage {
   public:
     TrackCopyImage(SQLite::Database &db, const Catalog &catalog, const Payload &capture, std::int64_t retainedDeviceId,
-                   bool foreignProject = false, RowIds *sharedIds = nullptr)
+                   bool foreignProject = false, RowIds *sharedIds = nullptr, std::int64_t destinationParent = 0)
         : originalRoot_(signedInteger(capture.at("root"))), foreignProject_(foreignProject) {
         for (const auto &entry : capture.at("rows")) {
             if (!entry.at("after").is_null())
@@ -477,6 +522,18 @@ class TrackCopyImage {
         const auto owned = [&](const std::string &table, const Payload &id) {
             return !table.empty() && rows_.contains(identityOf(table, id));
         };
+        // A copied source has no live row yet. Only its new parent and that
+        // parent's ancestors can own a return outside the copied subtree.
+        const auto permitsSend = [&](std::int64_t destination) {
+            SQLite::Statement blocked(db,
+                "WITH RECURSIVE parents(id) AS (SELECT ? UNION SELECT t.parent_id FROM tracks t "
+                "JOIN parents p ON t.id=p.id WHERE t.parent_id IS NOT NULL) "
+                "SELECT 1 FROM tracks r JOIN tracks g ON g.id=r.parent_id "
+                "WHERE r.id=? AND r.kind='return' AND g.kind='group' AND g.id NOT IN (SELECT id FROM parents)");
+            blocked.bind(1, destinationParent);
+            blocked.bind(2, destination);
+            return !blocked.executeStep();
+        };
         const auto endpointExists = [&](const std::string &table, const Payload &id) {
             return table.empty() || owned(table, id) ||
                    (!foreignProject_ && !current(db, catalog.get(table), Payload{{"id", id}}).is_null());
@@ -492,7 +549,9 @@ class TrackCopyImage {
                 const bool sidechain = values.at("kind") == "sidechain";
                 const bool copyRoute = sidechain ? ownDestination : ownSource;
                 if (!copyRoute ||
-                    !endpointExists(source, values.at("src_id")) || !endpointExists(destination, values.at("dst_id")))
+                    !endpointExists(source, values.at("src_id")) || !endpointExists(destination, values.at("dst_id")) ||
+                    (!ownDestination && values.at("kind") == "send" && source == "tracks" && destination == "tracks" &&
+                     !permitsSend(signedInteger(values.at("dst_id")))))
                     omitted.insert(identity);
             } else if (row.table == "midi_track_outputs") {
                 if (!owned("tracks", values.at("track_id")) ||
@@ -512,6 +571,22 @@ class TrackCopyImage {
                 omitted.insert(identity);
             } else if (row.table == "macro_mappings" &&
                        (!owned("macros", values.at("macro_id")) || !owned("devices", values.at("target_device_id")))) {
+                omitted.insert(identity);
+            } else if (row.table == "clip_slots" &&
+                       (!owned("tracks", values.at("track_id")) || !endpointExists("scenes", values.at("scene_id")))) {
+                omitted.insert(identity);
+                if (!values.at("clip_id").is_null())
+                    omitted.insert(identityOf("clips", values.at("clip_id")));
+            } else if (row.table == "clip_grooves" &&
+                       (!owned("clips", values.at("clip_id")) || !endpointExists("groove_pool", values.at("groove_id")))) {
+                omitted.insert(identity);
+            } else if (row.table == "rack_chain_sends" &&
+                       (!owned("device_chains", values.at("chain_id")) ||
+                        (!values.at("return_chain_id").is_null() && !owned("device_chains", values.at("return_chain_id"))) ||
+                        (!values.at("return_track_id").is_null() &&
+                         (!endpointExists("tracks", values.at("return_track_id")) ||
+                          (!owned("tracks", values.at("return_track_id")) &&
+                           !permitsSend(signedInteger(values.at("return_track_id")))))))) {
                 omitted.insert(identity);
             }
         }
@@ -570,15 +645,30 @@ class TrackCopyImage {
                 }
             }
 
-            if (foreignProject_) {
-                // A matching id in another song is never evidence of a relationship.
-                if (row.table == "clips" && !row.before.at("alias_of").is_null() &&
-                    !keys_.contains(identityOf("clips", row.before.at("alias_of"))))
-                    values["alias_of"] = nullptr;
-                if (row.table == "mixer_strip" && !row.before.at("vca_group_id").is_null() &&
-                    !keys_.contains(identityOf("tracks", row.before.at("vca_group_id"))))
-                    values["vca_group_id"] = nullptr;
+            if (row.table == "clip_launch") {
+                const std::pair<const char *, const char *> jumps[] = {
+                    {"follow_a", "follow_a_scene_id"},
+                    {"follow_b", "follow_b_scene_id"}
+                };
+                for (const auto &[action, scene] : jumps) {
+                    if (!values.at(scene).is_null() &&
+                        (foreignProject_ || current(db, catalog.get("scenes"), Payload{{"id", values.at(scene)}}).is_null())) {
+                        values[action] = 0;
+                        values[scene] = nullptr;
+                    }
+                }
             }
+            if (row.table == "clips" && !row.before.at("alias_of").is_null() &&
+                !keys_.contains(identityOf("clips", row.before.at("alias_of"))) &&
+                (foreignProject_ || current(db, catalog.get("clips"), Payload{{"id", values.at("alias_of")}}).is_null()))
+                values["alias_of"] = nullptr;
+            if (row.table == "mixer_strip" && !row.before.at("vca_group_id").is_null() &&
+                !keys_.contains(identityOf("tracks", row.before.at("vca_group_id"))) &&
+                (foreignProject_ || current(db, catalog.get("tracks"), Payload{{"id", values.at("vca_group_id")}}).is_null()))
+                values["vca_group_id"] = nullptr;
+            if (row.table == "devices" && !row.before.at("remote_host_id").is_null() &&
+                (foreignProject_ || current(db, catalog.get("remote_hosts"), Payload{{"id", values.at("remote_host_id")}}).is_null()))
+                values["remote_host_id"] = nullptr;
             auto key = keyOf(catalog.get(row.table), values);
             const Identity newIdentity{row.table, key.dump()};
             if (!image.rows.emplace(newIdentity,
@@ -757,7 +847,7 @@ Payload copyTrackContents(SQLite::Database &db, const Payload &capture, std::int
     const Catalog catalog(db);
     if (capture.at("assets") != pooledKeys(db, catalog, capture))
         throw std::runtime_error("The track's media or plug-in identities have changed since it was copied.");
-    return TrackCopyImage(db, catalog, capture, retainedDeviceId, false, ids).clone(db, catalog, parent, index, switches);
+    return TrackCopyImage(db, catalog, capture, retainedDeviceId, false, ids, parent).clone(db, catalog, parent, index, switches);
 }
 ClipDropTrack copyTrackForClipDrop(SQLite::Database &db, std::int64_t source, std::int64_t clip, bool copy,
                                   std::int64_t parent, std::int64_t index, std::int64_t retainedDeviceId,
@@ -769,7 +859,7 @@ ClipDropTrack copyTrackForClipDrop(SQLite::Database &db, std::int64_t source, st
     Image image(db, catalog);
     image.collect("tracks", source, copy ? clip : 0);
     const auto captured = image.encode(source);
-    const TrackCopyImage prepared(db, catalog, captured, retainedDeviceId);
+    const TrackCopyImage prepared(db, catalog, captured, retainedDeviceId, false, nullptr, parent);
     ClipDropTrack result;
     if (live) result.switches = captureTrackSwitches(captured, *live);
     result.contents = prepared.clone(db, catalog, parent, index, &result.switches);

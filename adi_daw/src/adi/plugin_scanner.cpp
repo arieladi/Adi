@@ -7,6 +7,7 @@
 #include "adi/media/blake3.hpp"
 #include <nlohmann/json.hpp>
 #include <utf8proc.h>
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <set>
@@ -230,7 +231,9 @@ std::vector<std::string> findCandidates(const std::vector<std::string>& roots,
 }
 
 std::int64_t systemUtcMicros() noexcept {
-    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    return std::max<std::int64_t>(0, static_cast<std::int64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count()));
 }
 Scanner::Scanner(Config config,std::unique_ptr<PluginRegistry> registry,std::string buildHash,
     std::uintmax_t helperSize,std::filesystem::file_time_type helperTime)
@@ -319,6 +322,7 @@ Result Scanner::probe(const std::string& format,const std::filesystem::path& pat
         const auto stamp=candidateStamp(format,canonical,helperBuildHash_,result.error);
         if(!stamp){result.cacheWarning=result.error;result.error.clear();}
         std::optional<ScanTicket> ticket;
+        const auto nowUtc=[&]() noexcept { return std::max<std::int64_t>(0,config_.clock()); };
         auto stable=[&]() {
             const auto after=candidateStamp(format,canonical,helperBuildHash_,result.error);
             std::error_code sizeError,timeError;
@@ -327,7 +331,7 @@ Result Scanner::probe(const std::string& format,const std::filesystem::path& pat
             if(after && *after==*stamp && !sizeError && !timeError &&
                currentSize==helperSize && currentTime==helperTime)return true;
             std::string finishError;
-            if(ticket && !registry_->finishScan(*ticket,ScanDisposition::Abandoned,"",config_.clock(),finishError)) {
+            if(ticket && !registry_->finishScan(*ticket,ScanDisposition::Abandoned,"",nowUtc(),finishError)) {
                 result.state=State::Quarantined;result.error=finishError;
             } else {result.state=State::Unavailable;result.error="scan candidate or helper changed during probe; retry required";}
             return false;
@@ -372,9 +376,9 @@ Result Scanner::probe(const std::string& format,const std::filesystem::path& pat
         }
         std::optional<ScanFailure> cachedFailure;
         if(stamp) {
-            auto admission=registry_->beginStampedScan(format,result.path,*stamp,config_.clock(),result.error,config_.cacheMode);
+            auto admission=registry_->beginStampedScan(format,result.path,*stamp,nowUtc(),result.error,config_.cacheMode);
             if(admission){ticket=std::move(admission->ticket);cachedFailure=std::move(admission->cachedFailure);}
-        } else ticket=registry_->beginScan(format,result.path,config_.clock(),result.error);
+        } else ticket=registry_->beginScan(format,result.path,nowUtc(),result.error);
         if(!ticket && !cachedFailure){result.state=State::Quarantined;return result;}
         if(cachedFailure) {
             if(!stable())return result;
@@ -389,7 +393,7 @@ Result Scanner::probe(const std::string& format,const std::filesystem::path& pat
             registry_->cachedScan(*ticket,*stamp,result.error):std::nullopt;
         if(!result.error.empty()) {
             std::string finishError;
-            if(!registry_->finishScan(*ticket,ScanDisposition::Abandoned,"",config_.clock(),finishError)) {
+            if(!registry_->finishScan(*ticket,ScanDisposition::Abandoned,"",nowUtc(),finishError)) {
                 result.state=State::Quarantined;result.error=finishError;
             } else result.state=State::Unavailable;
             return result;
@@ -400,11 +404,11 @@ Result Scanner::probe(const std::string& format,const std::filesystem::path& pat
             if(plugins && validate && !validate(*plugins,result.path,context,result.error))plugins.reset();
             if(plugins) {
                 if(config_.process.cancel && config_.process.cancel->load(std::memory_order_relaxed)) {
-                    result.state=registry_->finishScan(*ticket,ScanDisposition::Abandoned,"",config_.clock(),result.error)?
+                    result.state=registry_->finishScan(*ticket,ScanDisposition::Abandoned,"",nowUtc(),result.error)?
                         State::Cancelled:State::Quarantined;return result;
                 }
                 if(!stable())return result;
-                if(!registry_->finishScan(*ticket,ScanDisposition::Succeeded,"",config_.clock(),result.error)) {
+                if(!registry_->finishScan(*ticket,ScanDisposition::Succeeded,"",nowUtc(),result.error)) {
                     result.state=State::Quarantined;return result;
                 }
                 result.state=State::Ready;result.cacheHit=true;result.plugins=std::move(*plugins);return result;
@@ -431,7 +435,7 @@ Result Scanner::probe(const std::string& format,const std::filesystem::path& pat
             if(cancel || process.status==ProcessStatus::Cancelled)state=State::Cancelled;
             else if(process.status==ProcessStatus::LaunchFailed)state=State::HelperCouldNotStart;
             std::string error;
-            if(!registry_->finishScan(*ticket,ScanDisposition::Abandoned,"",config_.clock(),error)) {
+            if(!registry_->finishScan(*ticket,ScanDisposition::Abandoned,"",nowUtc(),error)) {
                 result.state=State::Quarantined;result.error=error;return result;
             }
             result.state=state;
@@ -444,18 +448,18 @@ Result Scanner::probe(const std::string& format,const std::filesystem::path& pat
         if(plugins && plugins->empty()){plugins.reset();result.error="scanner returned no plug-in classes";}
         if(plugins && validate && !validate(*plugins,result.path,context,result.error))plugins.reset();
         if(config_.process.cancel && config_.process.cancel->load(std::memory_order_relaxed)) {
-            result.state=registry_->finishScan(*ticket,ScanDisposition::Abandoned,"",config_.clock(),result.error)?
+            result.state=registry_->finishScan(*ticket,ScanDisposition::Abandoned,"",nowUtc(),result.error)?
                 State::Cancelled:State::Quarantined;return result;
         }
         if(plugins) {
             if(config_.process.cancel && config_.process.cancel->load(std::memory_order_relaxed)) {
-                result.state=registry_->finishScan(*ticket,ScanDisposition::Abandoned,"",config_.clock(),result.error)?
+                result.state=registry_->finishScan(*ticket,ScanDisposition::Abandoned,"",nowUtc(),result.error)?
                     State::Cancelled:State::Quarantined;return result;
             }
             if(stamp && !stable())return result;
             const bool finished=stamp?
-                registry_->finishCachedScan(*ticket,*stamp,process.output,config_.clock(),result.error):
-                registry_->finishScan(*ticket,ScanDisposition::UnstampedSuccess,"",config_.clock(),result.error);
+                registry_->finishCachedScan(*ticket,*stamp,process.output,nowUtc(),result.error):
+                registry_->finishScan(*ticket,ScanDisposition::UnstampedSuccess,"",nowUtc(),result.error);
             if(!finished) {
                 result.state=State::Quarantined;return result;
             }
@@ -473,11 +477,11 @@ Result Scanner::probe(const std::string& format,const std::filesystem::path& pat
         const auto kind=process.status==ProcessStatus::Crashed?ScanFailureKind::Crashed:
             (process.status==ProcessStatus::TimedOut?ScanFailureKind::TimedOut:ScanFailureKind::Rejected);
         if(stamp) {
-            const auto strikes=registry_->finishFailedScan(*ticket,*stamp,kind,result.error,config_.clock(),finishError);
+            const auto strikes=registry_->finishFailedScan(*ticket,*stamp,kind,result.error,nowUtc(),finishError);
             finished=strikes.has_value();if(strikes)result.failureStrikes=*strikes;
         } else finished=kind==ScanFailureKind::Rejected?
-            registry_->finishScan(*ticket,ScanDisposition::Rejected,"",config_.clock(),finishError):
-            registry_->finishScan(*ticket,ScanDisposition::Failed,result.error,config_.clock(),finishError);
+            registry_->finishScan(*ticket,ScanDisposition::Rejected,"",nowUtc(),finishError):
+            registry_->finishScan(*ticket,ScanDisposition::Failed,result.error,nowUtc(),finishError);
         if(!finished) {
             result.state=State::Quarantined;result.error=finishError;return result;
         }

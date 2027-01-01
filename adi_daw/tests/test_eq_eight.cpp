@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "adi/dsp/eq_eight.hpp"
+#include "high_rate_tone.hpp"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -386,6 +387,15 @@ int main() {
     rapidModes();
     liveEdits();
     measurements();
+    {
+        C eq;
+        band(eq, 0, C::Peak, 4000, 12, 4.0);
+        eq.prepare(768000);
+        const double at4k = adi::test::tailRms(render(eq, adi::test::tone768(4000, 0.25)));
+        eq.prepare(768000);
+        const double at8k = adi::test::tailRms(render(eq, adi::test::tone768(8000, 0.25)));
+        check(at4k > at8k * 2.5, "EQ Eight 768 kHz Peak centers at 4 kHz instead of an octave high at 8 kHz");
+    }
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

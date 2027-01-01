@@ -173,6 +173,8 @@ struct ParamOps::Runtime final : SessionRuntimeClient, std::enable_shared_from_t
     struct Attached;
     struct Gesture;
     bool presentationReady(const AppliedSource&,std::uint64_t) const noexcept override;
+    bool canRefreshSameInstanceToken(std::int64_t, const Attached&) const noexcept;
+    bool refreshSameInstanceToken(std::int64_t, Attached&);
     bool capturePending(std::int64_t, bool finishOpen = false);
     void advanceGestures(std::int64_t);
     std::size_t offerOne(std::vector<OpRequest>&);
@@ -327,14 +329,16 @@ struct ParamOps::Runtime final : SessionRuntimeClient, std::enable_shared_from_t
     std::pair<ParameterImage, bool> rebaseEditorOpening(const Attached::Editor&, const ParameterImage&,
                                                        const ParameterImage&, const SessionSpec&, const EditorClone&) const;
     bool sameControls(const ParameterImage& live, const ParameterImage& committed) const {
-        return live.parameters.size() == committed.parameters.size() &&
-            std::ranges::all_of(live.parameters, [&](const auto& entry) {
-                const auto prior = committed.parameters.find(entry.first);
-                if (prior == committed.parameters.end()) return false;
-                if (live.listeningOnly.contains(entry.first) || committed.listeningOnly.contains(entry.first))
-                    return true;
-                return std::fabs(entry.second - prior->second) <= tolerance_;
-            });
+        for (const auto& [key, value] : live.parameters) {
+            const auto prior = committed.parameters.find(key);
+            if (prior == committed.parameters.end()) return false;
+            if (live.listeningOnly.contains(key) || committed.listeningOnly.contains(key)) continue;
+            if (!(std::fabs(value - prior->second) <= tolerance_)) return false;
+        }
+        return std::ranges::all_of(committed.parameters, [&](const auto& entry) {
+            return live.parameters.contains(entry.first) ||
+                   (!live.declarations.contains(entry.first) && !committed.declarations.contains(entry.first));
+        });
     }
     using ControlEdits = std::vector<std::pair<std::string, double>>;
     std::pair<ParameterImage, bool> replayControls(ParameterImage, const ParameterImage&, const SessionSpec&,
@@ -499,7 +503,13 @@ struct ParamOps::Runtime::DeviceProducer final : gesture::Producer {
                     const auto id=row.at("param_id").get<std::string>();
                     if (value->image.listeningOnly.contains(id) || baseline.listeningOnly.contains(id)) continue;
                     const auto found=value->image.parameters.find(id);
-                    if(found==value->image.parameters.end())throw std::runtime_error("whole state snapshot omitted a stored parameter");
+                    if(found==value->image.parameters.end()) {
+                        // A prior plug-in version can have stored rows this version never declared.
+                        // Retain those rows, but still reject an incomplete live snapshot.
+                        if(baseline.declarations.contains(id) || value->image.declarations.contains(id))
+                            throw std::runtime_error("whole state snapshot omitted a stored parameter");
+                        continue;
+                    }
                     if(storedPosition(row)!=found->second)appendParameter(id,found->second);
                 }
                 for(auto& [hash,bytes]:resources)proposal.stateBlobs.push_back({hash,std::move(bytes)});
@@ -718,7 +728,11 @@ struct ParamOps::Runtime::DevicePresentation final : gesture::Presentation {
         const auto found=owner->devices_.find(task->deviceId);
         // An obsolete runtime cannot become current by waiting for its own capture barrier.
         // Retiring its exact owner needs no SDK access, including after a format interruption.
-        if(found==owner->devices_.end() || !owner->replay_->session->resolveDevice(task->input.token))return result(gesture::PresentationState::Detached,"captured device instance ended");
+        if(found==owner->devices_.end())return result(gesture::PresentationState::Detached,"captured device instance ended");
+        if(!owner->replay_->session->resolveDevice(task->input.token) &&
+           (task->ui || !owner->refreshSameInstanceToken(task->deviceId,found->second) ||
+            !owner->replay_->session->resolveDevice(task->input.token)))
+            return result(gesture::PresentationState::Detached,"captured device instance ended");
         const bool recovering=task->cancelRequested && found!=owner->devices_.end() && found->second.detached &&
             found->second.inst && found->second.inst->captureCallbacksQuiescent();
         if(!recovering && !owner->presentationReady(next.source,next.sequence))return result(gesture::PresentationState::Pending,"older device delivery or capture is still pending");
@@ -769,11 +783,15 @@ struct ParamOps::Runtime::DevicePresentation final : gesture::Presentation {
     gesture::PresentationStatus apply(const ParameterImage& image,bool clearing) {
         const auto owner=runtime.lock();const auto task=gestureOwner.lock();
         if(!owner || !task || !owner->replay_->session || owner->replay_->life.expired())return result(gesture::PresentationState::Detached);
-        auto* instance=owner->replay_->session->resolveDevice(image.token);
-        if(!instance)return result(gesture::PresentationState::Detached,"captured instance was replaced");
         auto found=owner->devices_.find(task->deviceId);
         if(found==owner->devices_.end())return result(gesture::PresentationState::Detached);
         auto& attached=found->second;
+        auto* instance=owner->replay_->session->resolveDevice(image.token);
+        if(!instance && !task->ui && attached.runtimeToken.sameInstance(image.token)) {
+            (void)owner->refreshSameInstanceToken(task->deviceId,attached);
+            instance=owner->replay_->session->resolveDevice(attached.runtimeToken);
+        }
+        if(!instance)return result(gesture::PresentationState::Detached,"captured instance was replaced");
         // All already-heard younger intentions retain their own lease and
         // ordinal, even when both came from one callback drain boundary.
         const auto newer=[&](const std::string& endpoint) {
@@ -805,7 +823,10 @@ struct ParamOps::Runtime::DevicePresentation final : gesture::Presentation {
                 if(!task->contains(parameter) || instance->listeningOnlyParam(parameter))continue;
                 if(newer(parameter))continue;
                 const auto index=Runtime::indexOf(*instance,parameter);
-                if(index<0)return result(gesture::PresentationState::Refused,"captured parameter no longer exists");
+                if(index<0) {
+                    if(task->state && !image.declarations.contains(parameter))continue;
+                    return result(gesture::PresentationState::Refused,"captured parameter no longer exists");
+                }
                 const auto slot=static_cast<std::size_t>(index);
                 const bool intended=slot<attached.mirror.size() && std::fabs(attached.mirror[slot]-value)<=owner->tolerance_;
                 const auto actual=instance->getParam(parameter).normalized;
@@ -1136,6 +1157,7 @@ bool ParamOps::Runtime::attachImpl(std::int64_t deviceId, device::DeviceInstance
     a.name = inst.identity().name;
     a.active = true;a.detached=false;
     a.stateAcknowledgement.reset();
+    a.editor.reset();
 
     // Seed: `before` is always defined from here on (capture rule 2). The
     // values are asked on this thread, which is the message thread, where
@@ -1230,6 +1252,7 @@ void ParamOps::Runtime::detach(std::int64_t deviceId) {
     it->second.uiCapture.reset(); // no UI producer can be in flight on this owner thread
     it->second.uiExplicit.clear(); it->second.uiPending.clear();
     it->second.stateAcknowledgement.reset();
+    it->second.editor.reset();
     // The Session/token still owns this instance. Keep its announced binding,
     // ring, fences and restoration identity until explicit quiescent recovery.
     if(it->second.session)it->second.detached=true;
@@ -1574,17 +1597,22 @@ AppliedDeliveryStatus ParamOps::Runtime::retryApplied(std::int64_t nowMs) {
                 const auto accepted=admit(projection.deviceId);
                 if(!accepted)return replay.status;
                 if(!*accepted || !projection.devicePresent) {++receipt.projection;receipt.parameter=0;continue;}
+                auto& attached=devices_.at(projection.deviceId);
                 while(receipt.parameter<projection.rows.size()) {
                     replay.status.parameterIndex=receipt.parameter;const auto& row=projection.rows[receipt.parameter];
-                    Payload payload={{"dev",projection.deviceId},{"param",row.at("param_id")},{"norm",row.at("normalized_value")}};
+                    const auto paramId=row.at("param_id").get<std::string>();
+                    if(!attached.committed.declarations.contains(paramId) && indexOf(*attached.inst,paramId)<0) {
+                        ++receipt.parameter;
+                        continue;
+                    }
+                    Payload payload={{"dev",projection.deviceId},{"param",paramId},{"norm",row.at("normalized_value")}};
                     if(!row.at("real_value").is_null())payload["real"]=row.at("real_value");
                     if(!receipt.acknowledgedStates.contains(projection.deviceId) && !deliverParameter(payload))return replay.status;
-                    devices_.at(projection.deviceId).committed.parameters[row.at("param_id").get<std::string>()]=row.at("normalized_value").get<double>();
+                    attached.committed.parameters[paramId]=row.at("normalized_value").get<double>();
                     ++receipt.parameter;
                 }
                 // Complete final row presence, including an empty set. Do not
                 // invent a default value for rows that are absent.
-                auto& attached=devices_.at(projection.deviceId);
                 std::set<std::int32_t> present;
                 for(const auto& row:projection.rows) {
                     const auto index=indexOf(*attached.inst,row.at("param_id").get<std::string>());
@@ -2309,6 +2337,7 @@ std::optional<ParamOps::DevicePresetState> ParamOps::Runtime::readDeviceState(st
         if (found == devices_.end())
             return refuse("The device is not available for state capture.");
         auto& attached = found->second;
+        (void)refreshSameInstanceToken(id, attached);
         const auto token = attached.runtimeToken;
         auto* instance = attached.inst;
         const auto fence = attached.stateFence;
@@ -2606,7 +2635,7 @@ bool ParamOps::Runtime::outsideBusy(std::int64_t id, const Attached& a) const no
 bool ParamOps::hasReadyOutsideRetry() const noexcept {
     for (const auto& [id, a] : runtime_->devices_)
         if (a.outsideRetry && a.active && a.inst && !a.sessionLife.expired() &&
-            a.session->resolveDevice(a.runtimeToken) == a.inst && !runtime_->outsideBusy(id, a))
+            runtime_->canRefreshSameInstanceToken(id, a) && !runtime_->outsideBusy(id, a))
             return true;
     return false;
 }
@@ -2656,7 +2685,7 @@ void ParamOps::followOutsideEdits(const Store& store, std::int64_t nowMs, const 
         if (found == owner.devices_.end()) continue;
         auto* attachedPtr = &found->second;
         if (!attachedPtr->active || !attachedPtr->inst || attachedPtr->sessionLife.expired() ||
-            attachedPtr->session->resolveDevice(attachedPtr->runtimeToken) != attachedPtr->inst) continue;
+            !owner.refreshSameInstanceToken(id, *attachedPtr)) continue;
         owner.settleStateAcknowledgement(*attachedPtr);
         const auto params = parameterRows(store, id);
         auto saved = Runtime::Recorded::fromRows(stateRows(store, id), params);
@@ -2685,7 +2714,9 @@ void ParamOps::followOutsideEdits(const Store& store, std::int64_t nowMs, const 
                 // distinguish that from an uncommitted silent opaque edit.
                 Runtime::ControlEdits controls;
                 for (const auto& entry : attachedPtr->committed.parameters)
-                    if (attachedPtr->recorded.parameters.contains(entry.first)) controls.push_back(entry);
+                    if (attachedPtr->recorded.parameters.contains(entry.first) &&
+                        owner.indexOf(*attachedPtr->inst, entry.first) >= 0)
+                        controls.push_back(entry);
                 const auto source = owner.replay_->source;
                 const auto sequence = source.sequence();
                 const auto token = attachedPtr->runtimeToken;
@@ -2721,18 +2752,128 @@ void ParamOps::followOutsideEdits(const Store& store, std::int64_t nowMs, const 
                     after.roles != live.roles || after.parameters != live.parameters) continue;
             }
         }
-        auto& attached = *attachedPtr;
         // Undo of the first edit restores the opening and then clears the row.
         // Never guess a default for an edit already present when we opened.
-        auto& knobs = attached.outsideKnobOpenings;
-        auto& states = attached.outsideStateOpenings;
         const auto missingOpening = [](const auto& prior, const auto& next, const auto& openings) {
             return std::ranges::any_of(prior, [&](const auto& row) {
                 return !next.contains(row.first) && !openings.contains(row.first);
             });
         };
-        if (missingOpening(attached.recorded.stateRoles, saved.stateRoles, states) ||
-            missingOpening(attached.recorded.parameters, saved.parameters, knobs)) continue;
+        if (missingOpening(attachedPtr->recorded.stateRoles, saved.stateRoles, attachedPtr->outsideStateOpenings) ||
+            missingOpening(attachedPtr->recorded.parameters, saved.parameters, attachedPtr->outsideKnobOpenings)) continue;
+        struct PendingStateLoad {
+            std::string role;
+            std::string hash;
+            std::vector<std::byte> bytes;
+            bool opening = false;
+        };
+        std::vector<PendingStateLoad> pendingStates;
+        for (const auto& [role, bytes] : attachedPtr->outsideStateOpenings) {
+            if (!saved.stateRoles.contains(role))
+                pendingStates.push_back({role, bytesHash(bytes), bytes, true});
+        }
+        bool blobsAvailable = true;
+        for (const auto& [role, hash] : saved.stateRoles) {
+            const auto prior = attachedPtr->recorded.stateRoles.find(role);
+            if (prior != attachedPtr->recorded.stateRoles.end() && prior->second == hash) continue;
+            const auto bytes = store.getStateBlob(hash);
+            if (!bytes) { blobsAvailable = false; break; }
+            pendingStates.push_back({role, hash, *bytes, false});
+        }
+        if (!blobsAvailable) continue;
+        const bool willLoadState = std::ranges::any_of(pendingStates, [internal](const PendingStateLoad& item) {
+            return !internal || !item.role.starts_with("sample:");
+        });
+        std::set<std::string> outsideStateKnobs;
+        if (willLoadState && !internal) {
+            Runtime::ControlEdits probeKnobs;
+            for (const auto& [key, opening] : attachedPtr->outsideKnobOpenings) {
+                if (saved.parameters.contains(key)) continue;
+                const auto prior = live.parameters.find(key);
+                if (prior != live.parameters.end() && std::fabs(opening - prior->second) > owner.tolerance_)
+                    probeKnobs.emplace_back(key, opening);
+            }
+            if (!probeKnobs.empty()) {
+                if (!makeClone) continue;
+                const auto source = owner.replay_->source;
+                const auto sequence = source.sequence();
+                const auto token = attachedPtr->runtimeToken;
+                const auto epoch = attachedPtr->inst->stateEpoch();
+                const auto fence = attachedPtr->stateFence;
+                const auto marks = fence ? fence->watermarks() : gesture::detail::StateProducerFence::Watermarks{};
+                const auto spec = attachedPtr->session->spec();
+                bool probed = false;
+                try {
+                    std::string cloneError;
+                    auto clone = makeClone(id, cloneError);
+                    if (clone && clone->loaded()) {
+                        const bool needsProcess = clone->identity().format == "vst3";
+                        if (needsProcess) clone->prepare(spec.sampleRate, spec.maxFrames);
+                        struct ReleaseClone {
+                            device::DeviceInstance& inst;
+                            bool active;
+                            ~ReleaseClone() { if (active) inst.release(); }
+                        } releaseClone{*clone, needsProcess};
+                        bool ok = true;
+                        for (const auto& [key, opening] : probeKnobs) {
+                            if (owner.indexOf(*clone, key) < 0) continue;
+                            if (!clone->setParam(key, device::ParamValue::fromNormalized(opening))) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (ok && needsProcess) {
+                            const auto channelCount = static_cast<std::size_t>(spec.channels);
+                            std::vector<float> samples(channelCount);
+                            std::vector<float*> outputs;
+                            outputs.reserve(channelCount);
+                            for (auto& sample : samples) outputs.push_back(&sample);
+                            NodeIo io;
+                            io.out = outputs.data();
+                            io.channels = spec.channels;
+                            io.frames = 1;
+                            io.inputSilent = true;
+                            clone->process(io);
+                        }
+                        for (const auto& item : pendingStates) {
+                            if (!ok) break;
+                            ok = clone->loadState(item.role, toU8(item.bytes));
+                        }
+                        if (ok) {
+                            for (const auto& [key, opening] : probeKnobs) {
+                                if (owner.indexOf(*clone, key) < 0) continue;
+                                if (std::fabs(clone->getParam(key).normalized - opening) <= owner.tolerance_)
+                                    outsideStateKnobs.insert(key);
+                            }
+                            probed = true;
+                        }
+                    }
+                } catch (const std::exception&) {
+                    probed = false;
+                }
+                found = owner.devices_.find(id);
+                const auto afterMarks = fence ? fence->watermarks() : gesture::detail::StateProducerFence::Watermarks{};
+                if (!probed || !source.alive() || !source.sameConnection(owner.replay_->source) ||
+                    found == owner.devices_.end() || !found->second.active || !found->second.inst ||
+                    found->second.sessionLife.expired() || found->second.session->resolveDevice(token) != found->second.inst ||
+                    afterMarks.fault || afterMarks.closed) continue;
+                attachedPtr = &found->second;
+                attachedPtr->outsideRetry = owner.outsideBusy(id, *attachedPtr) || source.sequence() != sequence ||
+                    attachedPtr->inst->stateEpoch() != epoch || afterMarks.reserved != marks.reserved;
+                if (!sameDevice(id, *attachedPtr)) {
+                    attachedPtr->outsideConflict = attachedPtr->outsideRetry = false;
+                    continue;
+                }
+                if (attachedPtr->outsideRetry ||
+                    Runtime::Recorded::fromRows(stateRows(store, id), parameterRows(store, id)) != saved) continue;
+                ParameterImage after;
+                if (!owner.readSnapshotImage(*attachedPtr, after).ok() ||
+                    after.roles != live.roles || after.parameters != live.parameters) continue;
+            }
+        }
+        auto& attached = *attachedPtr;
+        auto& knobs = attached.outsideKnobOpenings;
+        auto& states = attached.outsideStateOpenings;
         for (const auto& [key, value] : attached.committed.parameters)
             if (!attached.recorded.parameters.contains(key) && saved.parameters.contains(key))
                 knobs.try_emplace(key, value);
@@ -2744,29 +2885,28 @@ void ParamOps::followOutsideEdits(const Store& store, std::int64_t nowMs, const 
         bool accepted = true;
         // Replacing a built-in sample leaves the knobs untouched.
         bool stateLoaded = false;
-        for (const auto& [role, bytes] : states) {
-            if (saved.stateRoles.contains(role)) continue;
+        for (const auto& item : pendingStates) {
             const auto refused = owner.stats_.statesRefused;
-            (void)owner.appliedStateBytes({{"dev", id}, {"role", role}, {"liveHash", bytesHash(bytes)}},
-                                          bytes, true, nowMs, true);
+            if (item.opening) {
+                (void)owner.appliedStateBytes({{"dev", id}, {"role", item.role}, {"liveHash", item.hash}},
+                                              item.bytes, true, nowMs, true);
+            } else {
+                (void)owner.appliedStateBytes({{"dev", id}, {"role", item.role}, {"hash", item.hash}},
+                                              item.bytes, true, nowMs);
+            }
             if (owner.stats_.statesRefused != refused) { accepted = false; break; }
-            if (!internal || !role.starts_with("sample:")) stateLoaded = true;
-        }
-        if (!accepted) continue;
-        for (const auto& [role, hash] : saved.stateRoles) {
-            const auto prior = attached.recorded.stateRoles.find(role);
-            if (prior != attached.recorded.stateRoles.end() && prior->second == hash) continue;
-            const auto bytes = store.getStateBlob(hash);
-            if (!bytes) { accepted = false; break; }
-            const auto refused = owner.stats_.statesRefused;
-            (void)owner.appliedStateBytes({{"dev", id}, {"role", role}, {"hash", hash}}, *bytes, true, nowMs);
-            if (owner.stats_.statesRefused != refused) { accepted = false; break; }
-            if (!internal || !role.starts_with("sample:")) stateLoaded = true;
+            if (!internal || !item.role.starts_with("sample:")) stateLoaded = true;
         }
         if (!accepted) continue;
         for (const auto& [key, value] : knobs) {
             if (saved.parameters.contains(key)) continue;
-            if (!stateLoaded) {
+            // A plug-in can keep a knob outside its opaque state. Restore its
+            // witnessed opening only when state recall genuinely left it untouched.
+            const auto prior = live.parameters.find(key);
+            const bool unchanged = stateLoaded && !internal && outsideStateKnobs.contains(key) &&
+                prior != live.parameters.end() &&
+                std::fabs(attached.inst->getParam(key).normalized - prior->second) <= owner.tolerance_;
+            if (!stateLoaded || unchanged) {
                 const auto refused = owner.stats_.appliedRefused, unknown = owner.stats_.unknownParam;
                 (void)owner.appliedImpl({{"dev", id}, {"param", key}, {"norm", value}}, nowMs, false, true);
                 if (owner.stats_.appliedRefused != refused || owner.stats_.unknownParam != unknown) {
@@ -2782,6 +2922,8 @@ void ParamOps::followOutsideEdits(const Store& store, std::int64_t nowMs, const 
         // automated knobs are not disturbed during playback.
         for (const auto& row : params) {
             const auto paramId = row.at("param_id").get<std::string>();
+            if (!attached.committed.declarations.contains(paramId) &&
+                owner.indexOf(*attached.inst, paramId) < 0) continue;
             const auto norm = row.at("normalized_value").get<double>();
             if (!stateLoaded) {
                 const auto prior = attached.recorded.parameters.find(paramId);
@@ -2996,6 +3138,52 @@ std::shared_ptr<ParamOps::Runtime::Gesture> ParamOps::Runtime::beginGesture(std:
     return task;
 }
 
+bool ParamOps::Runtime::canRefreshSameInstanceToken(std::int64_t id, const Attached& attached) const noexcept {
+    if (!attached.session || attached.sessionLife.expired() || !attached.inst) return false;
+    if (attached.session->resolveDevice(attached.runtimeToken) == attached.inst) return true;
+    try {
+        const auto current = attached.session->deviceRuntimeToken(id);
+        const auto state = attached.stateFence ? attached.stateFence->watermarks()
+                                               : gesture::detail::StateProducerFence::Watermarks{};
+        const bool uiOwned = std::any_of(gestures_.begin(), gestures_.end(), [deviceId = id](const auto& task) {
+            return !task->terminal() && task->deviceId == deviceId && task->ui;
+        });
+        return current.sameInstance(attached.runtimeToken) &&
+               attached.session->resolveDevice(current) == attached.inst && !uiOwned && !state.fault;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool ParamOps::Runtime::refreshSameInstanceToken(std::int64_t id, Attached& attached) {
+    if (!attached.session || attached.sessionLife.expired() || !attached.inst) return false;
+    if (attached.session->resolveDevice(attached.runtimeToken) == attached.inst) return true;
+    const auto current = attached.session->deviceRuntimeToken(id);
+    const auto state = attached.stateFence ? attached.stateFence->watermarks()
+                                           : gesture::detail::StateProducerFence::Watermarks{};
+    const bool uiOwned = std::any_of(gestures_.begin(), gestures_.end(), [deviceId = id](const auto& task) {
+        return !task->terminal() && task->deviceId == deviceId && task->ui;
+    });
+    if (!current.sameInstance(attached.runtimeToken) || attached.session->resolveDevice(current) != attached.inst ||
+        uiOwned || state.fault)
+        return false;
+    // Same live instance across a format or port-shape change: refresh the
+    // runtime token so pending plug-in callbacks, state signals, plug-in-window
+    // gestures, copy/preset reads, and outside-edit reconciliation settle.
+    // Explicit UI surface drags still wait for their stale surface to cancel.
+    attached.runtimeToken = current;
+    attached.committed.token = current;
+    if (attached.editor && attached.editor->opening.token.sameInstance(current))
+        attached.editor->opening.token = current;
+    for (auto& task : gestures_) {
+        if (task->deviceId != id || (!task->terminal() && task->ui)) continue;
+        if (task->input.token.sameInstance(current)) task->input.token = current;
+        if (task->presentation && task->presentation->committed.token.sameInstance(current))
+            task->presentation->committed.token = current;
+    }
+    return true;
+}
+
 bool ParamOps::Runtime::capturePending(std::int64_t nowMs, bool finishOpen) {
     ownerNow_=nowMs;
     if(!coordinator_ || replay_->blocked)return !replay_->blocked;
@@ -3021,19 +3209,8 @@ bool ParamOps::Runtime::capturePending(std::int64_t nowMs, bool finishOpen) {
                     continue;
                 }
             }
-            if(attached.session->resolveDevice(attached.runtimeToken)!=attached.inst) {
-                const auto current=attached.session->deviceRuntimeToken(id);
-                const auto state=attached.stateFence?attached.stateFence->watermarks():gesture::detail::StateProducerFence::Watermarks{};
-                const bool owned=std::any_of(gestures_.begin(),gestures_.end(),[deviceId=id](const auto& task){return !task->terminal() && task->deviceId==deviceId;});
-                if(!current.sameInstance(attached.runtimeToken) || attached.session->resolveDevice(current)!=attached.inst ||
-                   owned || attached.capture->hasPendingEvents() ||
-                   attached.activityCursor!=attached.activities.size() || state.reserved!=state.consumed || state.fault) {
-                    attached.captureBlocked=true;ready=false;continue;
-                }
-                // Same live instance, no captured input/preparation to restamp.
-                // A normal prepare/release cycle changes the runtime format
-                // admission while preserving its parameter/state baseline.
-                attached.runtimeToken=current;attached.committed.token=current;
+            if(!refreshSameInstanceToken(id,attached)) {
+                attached.captureBlocked=true;ready=false;continue;
             }
             settleStateAcknowledgement(attached);
             const auto epoch=attached.inst->stateEpoch();

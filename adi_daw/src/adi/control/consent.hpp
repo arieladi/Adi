@@ -29,6 +29,8 @@ struct ConsentDestination {
     std::string connection;
     std::string endpoint;
     bool externalMcp = false;
+    /// A single-use approval stays with the requesting connection within a pairing.
+    std::uint64_t connectionInstance = 0;
 };
 
 struct ConsentRequest {

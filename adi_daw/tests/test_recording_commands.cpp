@@ -1725,6 +1725,82 @@ void loopPartialEdgesAndPriorComp() {
         check(digestProject(*fixture.store).text==before && fixture.play(Precision::Float32)==heardBefore,"undo restores original comp identities, source windows and exact PCM");
     }
 }
+void loopArchivesPreviousTake() {
+    Fixture fixture;
+    auto previous=fixture.capture(false,Precision::Float32,false,256,{},448);
+    const std::array<recording::ClipIds,1> oldIds={{{7,8,"Original"}}};
+    auto old=recording::prepareCommit(*fixture.store,previous,oldIds);
+    check(old.ok && recording::commit(*fixture.store,old).ok,"establish a main-lane clip before loop recording");
+    const auto heardBefore=fixture.play(Precision::Float32);
+    const auto before=digestProject(*fixture.store).text;
+    auto recorded=fixture.capture(false,Precision::Float32,true,256,{},512);
+    const auto ids=loopIds(recorded);
+    auto prepared=recording::prepareLoopCommit(*fixture.store,recorded,ids);
+    const auto committed=recording::commit(*fixture.store,prepared);
+    auto& db=fixture.store->db();
+    check(prepared.ok && committed.ok && committed.groupTxnIds.size()==2,
+          "loop recording over an existing main-lane clip commits both passes");
+    if(!committed.ok)return;
+    const auto archivedCount=db.execAndGet(
+        "SELECT count(*) FROM clips c JOIN lanes l ON l.id=c.lane_id JOIN audio_clips a ON a.clip_id=c.id "
+        "WHERE c.track_id=21 AND l.name='Previous Take' AND c.name='Original' "
+        "AND a.media_id=8 AND a.src_start_frames=0 AND a.src_len_frames=256").getInt();
+    check(archivedCount==1 && db.execAndGet("SELECT count(*) FROM lanes WHERE track_id=21").getInt()==3,
+          "loop recording archives the displaced main-lane clip whole onto a Previous Take lane");
+    if(archivedCount!=1)return;
+    check(db.execAndGet("SELECT name FROM lanes WHERE track_id=21 ORDER BY ord,id LIMIT 1 OFFSET 2").getString()=="Previous Take",
+          "the original follows the two newly recorded passes");
+    const auto archivedClip=db.execAndGet(
+        "SELECT c.id FROM clips c JOIN lanes l ON l.id=c.lane_id "
+        "WHERE c.track_id=21 AND l.name='Previous Take' AND c.name='Original'").getInt64();
+    const auto after=digestProject(*fixture.store).text;
+    History history(*fixture.store);
+    const auto chose=clip_edit::prepareChooseTake(*fixture.store,archivedClip,48000);
+    check(chose.ok && clip_edit::commitPrepared(*fixture.store,chose).ok &&
+          fixture.play(Precision::Float32)==heardBefore,
+          "choosing the archived Previous Take restores the original main-lane audio");
+    check(history.undo().ok && digestProject(*fixture.store).text==after,
+          "undoing Choose Take returns to the loop passes and archived Previous Take");
+    check(history.undo().ok && db.execAndGet("SELECT count(*) FROM lanes WHERE track_id=21").getInt()==2 &&
+          db.execAndGet("SELECT count(*) FROM lanes WHERE name='Previous Take'").getInt()==1,
+          "undoing the second pass retains the first pass and the original clip");
+    check(history.undo().ok && digestProject(*fixture.store).text==before &&
+          fixture.play(Precision::Float32)==heardBefore,
+          "undoing every loop pass removes Previous Take and restores the exact pre-recording project");
+    check(history.redo().ok && history.redo().ok && digestProject(*fixture.store).text==after,
+          "redoing both passes restores the archive, comp and lane order");
+    for (bool covered : {false, true}) {
+        auto seeded = std::make_unique<Fixture>();
+        auto& owned = *seeded;
+        auto prevOwned=owned.capture(false,Precision::Float32,false,covered ? 128 : 256,{},covered ? 512 : 448);
+        const std::array<recording::ClipIds,1> ownedOldIds={{{7,8,"Original"}}};
+        auto oldEdit=recording::prepareCommit(*owned.store,prevOwned,ownedOldIds);
+        check(oldEdit.ok && recording::commit(*owned.store,oldEdit).ok,"seed main-lane clip before owned-lane loop record");
+        owned.store->db().exec(
+            "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref) VALUES(301,'clip',7,'gain');"
+            "INSERT INTO automation_data(id,lane_id,clip_id,data) VALUES(401,301,7,X'00');");
+        const auto ownedBefore=digestProject(*owned.store).text;
+        auto loopRec=owned.capture(false,Precision::Float32,true,256,{},512);
+        const auto loopRecIds=loopIds(loopRec);
+        auto loopPrepared=recording::prepareLoopCommit(*owned.store,loopRec,loopRecIds);
+        const auto loopCommitted=recording::commit(*owned.store,loopPrepared);
+        const int remaining = covered ? 0 : 1;
+        check(loopPrepared.ok && loopCommitted.ok &&
+              owned.store->db().execAndGet("SELECT count(*) FROM pragma_foreign_key_check").getInt()==0 &&
+              owned.store->db().execAndGet("SELECT count(*) FROM automation_lanes WHERE id=301 AND owner_id=7").getInt()==remaining &&
+              owned.store->db().execAndGet("SELECT count(*) FROM automation_data WHERE lane_id=301").getInt()==remaining &&
+              owned.store->db().execAndGet("SELECT count(*) FROM clips JOIN lanes ON lanes.id=clips.lane_id "
+                                          "WHERE lanes.name='Previous Take' AND clips.name='Original'").getInt()==1,
+              covered ? "replacing the entire clip archives the take without dangling automation"
+                      : "a partial splice keeps automation on the surviving original alone");
+        if(loopCommitted.ok) {
+            History ownedHistory(*owned.store);
+            check(ownedHistory.undo().ok && ownedHistory.undo().ok &&
+                  digestProject(*owned.store).text==ownedBefore,
+                  "undoing loop recording restores the original clip and its clip-owned automation");
+        }
+    }
+}
 void loopSinglePassBoundaries() {
     for(const auto frames:{32,128,448}) {
         const std::int64_t loopEnd=frames==448?960:640;
@@ -1946,11 +2022,11 @@ void loopAtomicRefusalAndDedup() {
     fresh.discard();
 }
 
-void mixedAudioAndMidiLoopUndo(std::int64_t correction=0) {
+void mixedAudioAndMidiLoopUndo(std::int64_t correction=0,bool recoverable=false) {
     Fixture fixture;
     auto& store=*fixture.store;
     store.db().exec("INSERT INTO tracks(id,kind,name) VALUES(23,'midi','Loop Instrument')");
-    auto recorded=fixture.capture(false,Precision::Float32,true,256);
+    auto recorded=fixture.capture(false,Precision::Float32,true,256,{},512,recoverable);
     recorded.placementOffsetSamples=correction;
     const auto audioIds=loopIds(recorded);
     const auto start=fixtureTicks(512),length=fixtureTicks(640)-start;
@@ -1976,6 +2052,12 @@ void mixedAudioAndMidiLoopUndo(std::int64_t correction=0) {
     const auto audioLanes=[&]{return store.db().execAndGet("SELECT count(*) FROM lanes WHERE track_id=21").getInt();};
     const auto midiCount=[&]{return notes::captureNotes(store,210).records().size();};
     const int expectedLanes=correction==0?2:correction==256?0:1;
+    if(recoverable) {
+        const auto folder=recorded.tracks.front().file.parent_path();
+        const auto retried=recording::prepareInterrupted(store,folder.parent_path(),folder,recorded.recordingId(),{});
+        check(!recorded.recordingId().empty() && retried.status==recording::RecoveryStatus::AlreadyPlaced,
+              "SC-1404: a MIDI-only loop landing keeps its recovery receipt when all audio is outside the punch");
+    }
     check(committed.groupTxnIds.size()==2 && audioLanes()==expectedLanes && midiCount()==2 &&
           (expectedLanes>0 || (edit.audioOutsidePunch && std::filesystem::is_regular_file(recorded.tracks.front().file))),
           "mixed loop landing keeps one group per changed pass when some or all audio precedes its corrected start");
@@ -2190,6 +2272,59 @@ void recoverInterruptedLoop() {
           "an interrupted recording cannot be attached to another project");
     check(recording::recoverInterrupted(*f.store,root,original.parent_path()/".."/"recordings"/original.filename()).status==
           recording::RecoveryStatus::Refused,"a parent traversal is rejected before reading its plan");
+    // SC-735. The second target must be checked before staging even the first WAV.
+    const auto refusedBeforeStaging=[&](const char* what) {
+        const auto take=recording::recoverInterrupted(*f.store,root,original);
+        check(take.status==recording::RecoveryStatus::Refused && !take.capture.recovered() &&
+              take.error.find("recording track 22")!=std::string::npos,what);
+    };
+    {
+        SQLite::Transaction change(f.store->db());
+        f.store->db().exec("UPDATE tracks SET frozen=1,record_armed=0 WHERE id=22");
+        refusedBeforeStaging("SC-735: refuse a frozen audio target before repairing the stale WAV header");
+    }
+    {
+        auto& db=f.store->db();
+        SQLite::Transaction change(db);
+        db.exec("INSERT INTO tracks(id,kind,name,frozen) VALUES(23,'group','Frozen bus',1);"
+                "UPDATE tracks SET parent_id=23,record_armed=0 WHERE id=22");
+        const auto members=encodePayload(Payload::array({{{"id",22},{"armed",1}}}));
+        SQLite::Statement group(db,"INSERT INTO frozen_groups(track_id,members) VALUES(23,?)");
+        group.bind(1,members.data(),static_cast<int>(members.size()));
+        group.exec();
+        refusedBeforeStaging("SC-735: a member of a frozen group is protected even with its own frozen flag clear");
+    }
+    {
+        SQLite::Transaction change(f.store->db());
+        f.store->db().exec("UPDATE tracks SET kind='midi' WHERE id=22");
+        refusedBeforeStaging("SC-1732: a reused MIDI track cannot receive recovered audio");
+    }
+    {
+        // SC-2045. A short folder name or a mapped drive is another spelling of the same file, as this link is.
+        // The refusal names the track: the take was taken for one of this song.
+        const auto alias=project.parent_path()/"same-song.adi";
+        f.store.reset();
+        fs::create_hard_link(project,alias);
+        f.store=Store::open(alias,error);
+        if(!f.store)throw std::runtime_error(toString(error));
+        {
+            SQLite::Transaction change(f.store->db());
+            f.store->db().exec("UPDATE tracks SET kind='midi' WHERE id=22");
+            refusedBeforeStaging("SC-2045: a take is found again when its song is opened under another path to the same file");
+        }
+        f.store.reset();
+        fs::remove(alias);
+        fs::copy_file(project,alias);
+        f.store=Store::open(alias,error);
+        if(!f.store)throw std::runtime_error(toString(error));
+        const auto copied=recording::recoverInterrupted(*f.store,root,original);
+        check(copied.status==recording::RecoveryStatus::Refused &&
+              copied.error.find("different project")!=std::string::npos,"SC-2045: a copy of the song does not take its recording");
+        f.store.reset();
+        fs::remove(alias);
+        f.store=Store::open(project,error);
+        if(!f.store)throw std::runtime_error(toString(error));
+    }
     auto recovered=recording::recoverInterrupted(*f.store,root,original);
     check(recovered.status==recording::RecoveryStatus::Ready && recovered.capture.recovered(),
           recovered.error.empty()?"reopen a stale-header recorder take from its plan":recovered.error.c_str());
@@ -2207,6 +2342,12 @@ void recoverInterruptedLoop() {
         }
         check(exact && media::blake3File(damaged).hex==hash.hex,
               "header repair matches captured PCM and leaves the original untouched");
+    }
+    {
+        SQLite::Transaction change(f.store->db());
+        f.store->db().exec("UPDATE tracks SET kind='midi' WHERE id=22");
+        check(!recording::prepareLoopCommit(*f.store,recovered.capture,loopIds(recovered.capture)).ok,
+              "SC-1732: audio commit preparation refuses a MIDI destination");
     }
     auto refused=recording::prepareLoopCommit(*f.store,recovered.capture,loopIds(recovered.capture));
     refused.options.beforeCommit=[](SQLite::Database&,std::int64_t,std::string& text) {
@@ -2637,8 +2778,54 @@ void recoverAfterProcessExit(const std::filesystem::path& executable) {
     check(candidate!=launched.end() && candidate->tracks==std::vector<std::int64_t>{21} &&
           !candidate->projectUuid.empty() && !candidate->recordingId.empty(),
           "startup finds the unclosed process's recording without being given its directory despite Unicode entries");
+    if(candidate!=launched.end()) {
+        const auto name="recording-"+candidate->recordingId+".json";
+        bool tried=false;
+        for(const auto& session:fs::directory_iterator(sessions)) {
+            const auto registration=session.path()/name;
+            if(!fs::is_regular_file(registration))continue;
+            const auto original=[&]{std::ifstream in(registration);return Payload::parse(in);}();
+            auto record=original;
+            record["schema"]=2;
+            for(const auto* scheme:{"posix","windows64","windows128"}) {
+                record["untitledSource"]={{"scheme",scheme},{"volume",1},{"file",2},{"fileHigh",3}};
+                std::ofstream(registration)<<record.dump();
+                const auto trial=recording_recovery::findLaunchTakes();
+                const bool found=std::ranges::any_of(trial,[&](const auto& t){return t.directory==known;});
+                check(found==(std::string_view(scheme)=="windows128"),
+                      "SC-1735: only a wide launch file identity has a high half");
+            }
+            std::ofstream(registration)<<original.dump();
+            tried=true;
+        }
+        check(tried,"SC-1735: exercised the interrupted process's launch registration");
+    }
     check(strays.size()>1 && std::ranges::all_of(strays,[](const auto& path){return fs::is_regular_file(path);}),
           "startup leaves unrelated Unicode entries in the registry and session alone");
+    // Change only the timestamp in the exited child's real session. Retain
+    // the lease, registration, directory and take identity checks on discovery.
+    if (candidate != launched.end()) {
+        fs::path header;
+        for (const auto& session : fs::directory_iterator(sessions))
+            if (session.is_directory() && fs::is_regular_file(session.path()/("recording-"+candidate->recordingId+".json")))
+                header = session.path()/"session.json";
+        if (header.empty()) throw std::runtime_error("missing interrupted session header");
+        Payload meta;
+        { std::ifstream input(header, std::ios::binary); input >> meta; }
+        const auto discoveredWithStart = [&](const Payload& stamp) {
+            meta["started"] = stamp;
+            std::ofstream output(header, std::ios::binary);
+            output << meta.dump();
+            output.close();
+            if (!output) throw std::runtime_error("could not change session timestamp");
+            const auto found = recording::discoverInterrupted();
+            return std::ranges::any_of(found, [&](const auto& item) {
+                return item.recordingId == candidate->recordingId && item.directory == known;
+            });
+        };
+        check(!discoveredWithStart("yesterday"), "launch discovery rejects a malformed timestamp");
+        check(discoveredWithStart(-7200), "launch discovery finds an interrupted take with a pre-1970 timestamp");
+    }
     auto recovered=recording::recoverInterrupted(*fixture.store,root,directory);
     check(recovered.status==recording::RecoveryStatus::Ready && recovered.capture.frames==128 &&
           recovered.capture.startSample==512,
@@ -2699,8 +2886,9 @@ int main(int argc,char** argv){try{
     publicationStagingOwnership();forcedCrossDevicePublication();heardPlacementAndHistory();numberedRecordingFiles();linearTakeReplacesWhatItCovers();rollbackNeverDeletesLaterWriter();lateSqlAndOwnedReuse();existingMediaAndHistoryPaths();groupDedupAndGuards();loopPublicationRefusesFlattening();
     stagedPublicationAndRefresh();stagedPublicationRefusesChangedContent();
     unwarpedRecordingTempoChanges();
-    loopPassesAndHistory();loopPartialEdgesAndPriorComp();loopSinglePassBoundaries();loopEmptyCorrectedTrack();loopAtomicRefusalAndDedup();
+    loopPassesAndHistory();loopPartialEdgesAndPriorComp();loopArchivesPreviousTake();loopSinglePassBoundaries();loopEmptyCorrectedTrack();loopAtomicRefusalAndDedup();
     mixedAudioAndMidiLoopUndo();mixedAudioAndMidiLoopUndo(-128);mixedAudioAndMidiLoopUndo(128);mixedAudioAndMidiLoopUndo(256);
+    mixedAudioAndMidiLoopUndo(256,true);
     loopReusesOrderedLanes();loopNamesAcrossRecordings();loopMixedReuseAndFallback();loopReuseRefusesUnprovedExtents();
     recoverInterruptedLoop();recoverSubTickLoopTail();recoverPcm24AndReportDeletedTrack();discardOwnedTake();unwritableRecoveryNoteKeepsTheTake();recoveredTakeKeepsItsGaps();recoverRf64();recoverSongDelay();refuseReboundRecoveryFile();
     recordingAfterFolderMove();

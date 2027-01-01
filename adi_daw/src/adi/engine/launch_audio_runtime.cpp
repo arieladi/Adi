@@ -656,6 +656,7 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
     for (std::size_t index = 0; index < ranges_.size(); ++index) {
         auto& ranges = ranges_.data()[index];
         ranges.size = 0;
+        ranges.midiSize = 0;
         ranges.tailCount = 0;
     }
     const auto frames = block.frames;
@@ -940,7 +941,7 @@ void LaunchAudioRuntime::add(LaunchAudioDriver& driver, const LaunchAudioProject
         return;
     auto& ranges = ranges_.data()[track - ids];
     if (ranges.size >= ranges.items.size()) return;
-    if (!ranges.midi.empty()) ranges.midi.data()[ranges.size] = {section, block, base};
+    if (ranges.midiSize < ranges.midi.size()) ranges.midi.data()[ranges.midiSize++] = {section, block, base};
     const auto* retained = driver.retainedFor(section.track,section.clip,section.run);
     const auto* declared = retained ? pinnedCandidate(block.sample,section.track,section.clip) : nullptr;
     const auto* pinned = declared && samePinnedShape(retained->slot,declared->slot) ? retained->source : nullptr;
@@ -997,7 +998,25 @@ std::span<const LaunchRenderSlice> LaunchAudioRuntime::sectionsFor(std::int64_t 
     if (found == end || *found != track) return {};
     const auto& ranges = ranges_.data()[found - ids];
     return ranges.midi.empty() ? std::span<const LaunchRenderSlice>{}
-                               : std::span<const LaunchRenderSlice>{ranges.midi.data(), ranges.size};
+                               : std::span<const LaunchRenderSlice>{ranges.midi.data(), ranges.midiSize};
+}
+
+LaunchAudioRuntime::MonitorSpan LaunchAudioRuntime::monitorSpan(std::int64_t track,
+                                                               std::int32_t offset) const noexcept {
+    constexpr MonitorSpan rest{AudioState::Arrangement, std::numeric_limits<std::int32_t>::max()};
+    if (!active_ || tracks_.empty()) return rest;
+    const auto* ids = tracks_.data();
+    const auto* end = ids + tracks_.size();
+    const auto* found = std::lower_bound(ids, end, track);
+    if (found == end || *found != track) return rest;
+    const auto& ranges = ranges_.data()[found - ids];
+    if (ranges.size == 0) return rest;
+    const auto* stop = ranges.items.data() + ranges.size;
+    const auto* range = std::upper_bound(ranges.items.data(), stop, offset,
+        [](std::int32_t at, const Range& item) { return at < item.offset + item.frames; });
+    if (range == stop) return rest;
+    if (offset < range->offset) return {AudioState::Arrangement, range->offset};
+    return {range->pcm ? AudioState::Clip : AudioState::Silence, range->offset + range->frames};
 }
 
 std::int32_t LaunchAudioRuntime::latencyForTrack(std::int64_t track) const noexcept {

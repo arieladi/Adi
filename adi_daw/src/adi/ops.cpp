@@ -15,6 +15,7 @@
 #include "adi/row_capture.hpp"
 #include "adi/store.hpp"
 #include "adi/auto_filter_scale.hpp"
+#include "adi/cue_settings.hpp"
 #include "adi/track_image.hpp"
 #include "adi/track_colours.hpp"
 
@@ -703,28 +704,12 @@ CommitResult OpJournal::commitImpl(std::span<const OpRequest> reqs, const Commit
         // Preserve the abandoned line before writing. Performance-only batches
         // add audit rows outside the tree, so the redo line stays reachable.
         std::optional<std::int64_t> keptRedoBranch;
-        if (std::any_of(descs.begin(), descs.end(), [](const OpDescriptor* d) { return !d->ephemeral; })) {
-            SQLite::Statement kids(db,
-                "SELECT seq FROM ops WHERE tags <> 'ephemeral' AND op_type<>'history.root' AND "
-                "  ((? IS NULL AND parent_seq IS NULL) OR parent_seq = ?) "
-                "ORDER BY seq DESC LIMIT 1");
-            if (head) { kids.bind(1, *head); kids.bind(2, *head); }
-            else      { kids.bind(1);        kids.bind(2); }
-
-            if (kids.executeStep()) {
-                // Walk to the end of the abandoned line -- always the
-                // highest-seq child, which is the same rule redo follows.
-                std::int64_t tip = kids.getColumn(0).getInt64();
-                for (;;) {
-                    SQLite::Statement nxt(db,
-                        "SELECT seq FROM ops WHERE parent_seq = ? AND tags <> 'ephemeral' AND op_type<>'history.root' "
-                        "ORDER BY seq DESC LIMIT 1");
-                    nxt.bind(1, tip);
-                    if (!nxt.executeStep()) break;
-                    tip = nxt.getColumn(0).getInt64();
-                }
+        const bool hasUndoableOp =
+            std::any_of(descs.begin(), descs.end(), [](const OpDescriptor* d) { return !d->ephemeral; });
+        if (hasUndoableOp) {
+            if (const auto tip = history_detail::redoTipOf(db, head); tip && tip != head) {
                 keptRedoBranch = history_detail::keepRedoState(
-                    store_, tip, "forked at " + std::to_string(head.value_or(0)), ts);
+                    store_, *tip, "forked at " + std::to_string(head.value_or(0)), ts);
             }
         }
 
@@ -833,6 +818,7 @@ CommitResult OpJournal::commitImpl(std::span<const OpRequest> reqs, const Commit
                 r.error = "cannot capture applied operation: " + err;
                 return r;
             }
+            reconcileCueTargets(db, d->name);
             if (!d->ephemeral) head = seq;   // the chain advances; ephemeral does not
         }
 
