@@ -189,6 +189,70 @@ void advanceUnlinkedModulation(Payload& image,std::int64_t elapsed) {
         row["end_ticks"]=end;
     }
 }
+void mirrorLinkedModulation(Payload& image,std::int64_t size) {
+    if(size<=0)return;
+    auto& children=image.at("children");
+    const auto found=children.find("clip_modulation");
+    if(found==children.end() || !found->is_array() || found->empty())return;
+    for(auto& row:*found) {
+        if(detail::signedInteger(row.at("linked"))==0)continue;
+        if(!row.at("data").is_binary())throw std::runtime_error("unsupported clip modulation stream");
+        const auto& raw=row.at("data").get_binary();
+        StreamReader<AutomationPoint> reader(
+            {reinterpret_cast<const std::byte*>(raw.data()),raw.size()},FourCC::Automation);
+        auto points=reader.all(1000000);
+        if(!points || points->empty() || reader.version()!=1 ||
+           reader.header().flags!=StreamFlags::SortedByTime || reader.hasUnknownTail() ||
+           raw.size()!=sizeof(StreamHeader)+points->size()*sizeof(AutomationPoint))
+            throw std::runtime_error("unsupported clip modulation stream");
+        if(points->size()<=1)continue;
+        clip_mod::Envelope lane;
+        lane.points=std::move(*points);
+        std::vector<AutomationPoint> clipped;
+        clipped.reserve(lane.points.size()+1);
+        for(const auto& pt:lane.points) {
+            if(pt.time<=size)clipped.push_back(pt);
+            else break;
+        }
+        std::vector<AutomationPoint> reversed;
+        std::uint64_t nextId=1;
+        auto emit=[&](std::int64_t t,double v,std::uint8_t c) {
+            if(!reversed.empty() && reversed.back().time==t && reversed.back().value==v) {
+                reversed.back().curve=c;
+            } else {
+                reversed.push_back({t,v,0,c,0,0,nextId++});
+            }
+        };
+        if(clipped.empty()) {
+            emit(0,lane.points.front().value,0);
+        } else {
+            if(clipped.back().time<size && clipped.size()<lane.points.size())
+                clipped.push_back({size,lane.at(static_cast<double>(size)),0,0,0,0,0});
+            if(clipped.back().time<size)
+                emit(0,clipped.back().value,0);
+            for(std::size_t i=clipped.size()-1;i-->0;) {
+                const auto& a=clipped[i];
+                const auto& b=clipped[i+1];
+                if(a.time==b.time)continue;
+                const auto u0=size-b.time;
+                const auto u1=size-a.time;
+                if(a.curve==1) {
+                    emit(u0,b.value,1);
+                    emit(u1,a.value,0);
+                } else {
+                    emit(u0,a.value,0);
+                }
+            }
+            if(clipped.front().time>0)
+                emit(size-clipped.front().time,clipped.front().value,0);
+            if(reversed.empty())
+                emit(0,clipped.front().value,0);
+        }
+        const auto encoded=writeStream<AutomationPoint>(FourCC::Automation,reversed);
+        const auto* bytes=reinterpret_cast<const std::uint8_t*>(encoded.data());
+        row["data"]=Payload::binary(std::vector<std::uint8_t>(bytes,bytes+encoded.size()));
+    }
+}
 void freezeWarpFades(Store& store,Payload& image,const edit::TimeMap& time) {
     const auto& row=image.at("row");
     const auto offset=detail::signedInteger(row.at("content_offset_ticks"));
@@ -542,6 +606,7 @@ void reverseImage(Store& store,Payload& image,const edit::TimeMap& time,double r
         for(auto& clocks:children.at("clip_warp_fade_domains"))
             shiftFadeClocks(row,clocks,"in_begin_ticks","in_end_ticks","out_begin_ticks","out_end_ticks",
                             window.start-offsetTicks,window.start);
+        mirrorLinkedModulation(image,size);
     } else {
         auto& clocks=ensurePlayback(store,image);
         const auto clockSample=[&](const char* column) {
