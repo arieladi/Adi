@@ -1621,16 +1621,76 @@ void ArrangementView::leaveOut() {
     std::sort(geometry.foldedAway.begin(), geometry.foldedAway.end());
 }
 void ArrangementView::firstShownIfHidden() {
-    if (geometry.shown(geometry.selection.track))
-        return;
-    geometry.selection.track = 0;
-    geometry.selection.clip = 0;
-    geometry.selection.pickedClips.clear();
-    for (const auto row : geometry.rows(reader()))
-        if (geometry.shown(row.track->id)) {
-            geometry.selection.track = row.track->id;
-            break;
+    auto &sel = geometry.selection;
+    const auto rows = geometry.rows(reader());
+    // A track range keeps only the tracks inside it that stay shown.
+    if (sel.toTrack != 0 && (!geometry.shown(sel.track) || !geometry.shown(sel.toTrack))) {
+        const auto from = rows.find(sel.track), to = rows.find(sel.toTrack);
+        std::int64_t firstShown = 0, lastShown = 0;
+        if (from < rows.size() && to < rows.size()) {
+            if (from <= to) {
+                for (std::size_t i = from; i <= to; ++i)
+                    if (geometry.shown(rows[i].track->id)) {
+                        if (firstShown == 0)
+                            firstShown = rows[i].track->id;
+                        lastShown = rows[i].track->id;
+                    }
+            } else {
+                for (std::size_t i = from;; --i) {
+                    if (geometry.shown(rows[i].track->id)) {
+                        if (firstShown == 0)
+                            firstShown = rows[i].track->id;
+                        lastShown = rows[i].track->id;
+                    }
+                    if (i == to)
+                        break;
+                }
+            }
         }
+        if (firstShown != 0) {
+            sel.track = firstShown;
+            sel.toTrack = lastShown == firstShown ? 0 : lastShown;
+        } else {
+            sel.toTrack = 0;
+        }
+    }
+    std::erase_if(sel.picked, [&](std::int64_t id) { return !geometry.shown(id); });
+    if (!geometry.shown(sel.track)) {
+        sel.track = 0;
+        sel.toTrack = 0;
+        if (!sel.picked.empty()) {
+            sel.track = sel.picked.front();
+            sel.picked.erase(sel.picked.begin());
+        } else {
+            for (const auto row : rows)
+                if (geometry.shown(row.track->id)) {
+                    sel.track = row.track->id;
+                    break;
+                }
+        }
+    }
+    if (sel.toTrack == sel.track)
+        sel.toTrack = 0;
+    std::erase(sel.picked, sel.track);
+    if (sel.clip != 0 || !sel.pickedClips.empty()) {
+        const auto clipShown = [&](std::int64_t clipId) {
+            for (const auto &t : reader().tracks())
+                if (t && geometry.shown(t->id))
+                    for (const auto &c : t->clips)
+                        if (c && c->id == clipId)
+                            return true;
+            return false;
+        };
+        std::erase_if(sel.pickedClips, [&](std::int64_t id) { return !clipShown(id); });
+        if (sel.clip != 0 && !clipShown(sel.clip)) {
+            if (!sel.pickedClips.empty()) {
+                sel.clip = sel.pickedClips.front();
+                sel.pickedClips.erase(sel.pickedClips.begin());
+            } else {
+                sel.clearMaterial();
+            }
+        }
+    }
 }
 void ArrangementView::clearHiddenTakeState() {
     const bool arrangementHidden = root.state().mixView && !root.state().mixViewDetached;
@@ -1745,11 +1805,27 @@ void ArrangementView::toggleFold(std::int64_t track) {
         folded.insert(track);
     leaveOut();
     clearHiddenTakeState();
-    // Live keeps the selection in sight: a track folded away gives it to its group.
-    if (!geometry.shown(geometry.selection.track) && geometry.shown(track)) {
-        geometry.selection.track = track;
-        geometry.selection.clip = 0;
-        geometry.selection.pickedClips.clear();
+    // Live keeps the selection in sight: a selection wholly folded away gives it to its group,
+    // while a range or multi-selection reaching outside keeps its remaining shown tracks and clips.
+    auto &sel = geometry.selection;
+    const bool hadShownInRange = [&] {
+        if (sel.toTrack == 0)
+            return false;
+        const auto rows = geometry.rows(reader());
+        const auto from = rows.find(sel.track), to = rows.find(sel.toTrack);
+        if (from >= rows.size() || to >= rows.size())
+            return false;
+        const auto lo = std::min(from, to), hi = std::max(from, to);
+        for (std::size_t i = lo; i <= hi; ++i)
+            if (geometry.shown(rows[i].track->id))
+                return true;
+        return false;
+    }();
+    const bool hadShownPicked = std::any_of(sel.picked.begin(), sel.picked.end(),
+                                            [&](std::int64_t id) { return geometry.shown(id); });
+    if (!geometry.shown(sel.track) && !hadShownInRange && !hadShownPicked && geometry.shown(track)) {
+        sel.track = track;
+        sel.toTrack = 0;
     }
     firstShownIfHidden();
     changed();
@@ -2426,6 +2502,7 @@ bool ArrangementView::selectTimeRange(LoopRange loop) {
     auto &sel = geometry.selection;
     sel.track = first;
     sel.toTrack = last == first ? 0 : last;
+    sel.picked.clear();
     sel.clip = 0;
     sel.pickedClips.clear();
     sel.start = loop.start;
