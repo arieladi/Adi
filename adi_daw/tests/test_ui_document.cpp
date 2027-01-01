@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "test_groups.hpp"
 #include "wait_for_event.hpp"
+#include "clip_ram_fixture.hpp"
 #include "midi_destinations_fixture.hpp"
 #include "older_minor_fixture.hpp"
 #include "adi/audio/wav_file.hpp"
@@ -4231,6 +4232,196 @@ void pluginWindowStateUndo(const std::filesystem::path &dir) {
             check(false, "HI-07: open an editor with a chunk that also carries a host-visible control");
         }
     }
+    // Read the journalled chunk immediately. As in undo() and redo(), give the
+    // live device one normal owner tick to process the state change.
+    const auto savedEditorPatch = [](ui::ProjectDocument &doc, std::int64_t id) {
+        SQLite::Statement row(doc.store().db(), "SELECT b.data FROM plugin_state p JOIN state_blobs b ON "
+                                                "b.hash_blake3=p.state_hash WHERE p.device_id=? AND p.stream_role='chunk'");
+        row.bind(1, id);
+        if (!row.executeStep()) return -1;
+        const auto data = row.getColumn(0);
+        return data.getBytes() ? static_cast<int>(*static_cast<const std::uint8_t *>(data.getBlob())) : -1;
+    };
+    if (auto doc = start("revert-snapshot-open.adi")) {
+        const auto id = fixtureId(*doc);
+        auto *plugin = live(*doc, id);
+        const auto snap = doc->takeSnapshot("Baseline", 100, 0);
+        if (plugin && snap.ok && begin(*doc, id)) {
+            plugin->patch = 18;
+            const auto reverted = doc->ops().revertSnapshot(snap.id, 200);
+            check(reverted.ok, "HI-07: accept the snapshot prepared before the editor opened");
+            check(!reverted.sessionReloadRequired, "HI-07: the baseline snapshot needs no editor overlay reload");
+            check(reverted.opsApplied > 0, "HI-07: the captured plug-in edit is reverted");
+            check(doc->synchronise(), "HI-07: synchronise the snapshot");
+            check(savedEditorPatch(*doc, id) == 1, "HI-07: the snapshot restored the saved patch");
+            doc->tick(1);
+            check(patch(*doc, id) == 1, "HI-07: the snapshot restored the original live patch");
+            check(History(doc->store()).nextRedo() && redo(*doc) && patch(*doc, id) == 18,
+                  "HI-07: the edit before Snapshot Revert is redoable");
+        } else {
+            check(false, "HI-07: open an editor after taking a baseline snapshot");
+        }
+    }
+    if (auto doc = start("restore-redo-step-open.adi")) {
+        const auto id = fixtureId(*doc);
+        auto *plugin = live(*doc, id);
+        if (plugin && begin(*doc, id)) {
+            plugin->patch = 12;
+            check(end(*doc, id) && patch(*doc, id) == 12, "SC-2017: commit patch 12 for restore() test");
+            const auto redoStep = History(doc->store()).nextUndo();
+            check(redoStep && undo(*doc) && patch(*doc, id) == 1, "SC-2017: undo patch 12 onto redo line");
+            const auto stepsBefore = doc->ops().timeline().steps.size();
+            if (redoStep && begin(*doc, id) && live(*doc, id)) {
+                live(*doc, id)->patch = 29;
+                const auto restored = doc->ops().restore(redoStep->txnId);
+                check(restored.ok && doc->synchronise(),
+                      "SC-2017: restore() reaches a redo step even after settling an open editor forks it");
+                doc->tick(1);
+                check(patch(*doc, id) == 12 && doc->ops().timeline().steps.size() == stepsBefore + 1,
+                      "SC-2017: restore() loads the target redo patch while retaining the settled open-editor step");
+            } else {
+                check(false, "SC-2017: open editor before restore()");
+            }
+        } else {
+            check(false, "SC-2017: prepare undone patch before restore()");
+        }
+    }
+    if (auto doc = start("history-jump-open.adi")) {
+        const auto id = fixtureId(*doc);
+        auto *plugin = live(*doc, id);
+        const auto before = History(doc->store()).head();
+        if (plugin && begin(*doc, id)) {
+            plugin->patch = 12;
+            check(end(*doc, id) && patch(*doc, id) == 12, "HI-07: commit first patch before history jump");
+            const auto steps = doc->ops().timeline().steps.size();
+            if (begin(*doc, id) && live(*doc, id)) {
+                live(*doc, id)->patch = 27;
+                const auto jumped = doc->ops().restoreHistoryHead(before, 300);
+                check(jumped.ok, "HI-07: jump to the head before both patch changes");
+                check(doc->synchronise(), "HI-07: synchronise the history jump");
+                check(savedEditorPatch(*doc, id) == 1, "HI-07: history jump restored the saved patch");
+                check(History(doc->store()).head() == before, "HI-07: history jump reaches the requested head");
+                check(doc->ops().timeline().steps.size() == steps + 1,
+                      "HI-07: history retains the previously unannounced editor step");
+                doc->tick(1);
+                check(patch(*doc, id) == 1, "HI-07: history jump loads the original live patch");
+                check(redo(*doc) && patch(*doc, id) == 12 &&
+                          redo(*doc) && patch(*doc, id) == 27,
+                      "HI-07: both the closed and open editor steps can be redone after the jump");
+            } else {
+                check(false, "HI-07: reopen editor before history jump");
+            }
+        } else {
+            check(false, "HI-07: prepare first patch before history jump");
+        }
+    }
+    {
+        const auto replaceLoader = [](const engine::DeviceRequest &rq, std::string &)
+            -> std::unique_ptr<device::DeviceInstance> {
+            if (!rq.ref) return nullptr;
+            if (rq.ref->uid == "test.same-id-replace-x" || rq.ref->uid == "test.same-id-replace-y")
+                return std::make_unique<SilentStateKnobs>();
+            return nullptr;
+        };
+        const auto path = dir / "same-id-editor-reset.adi";
+        std::string err;
+        rows::PluginRef refX;
+        refX.format = "clap"; refX.uid = "test.same-id-replace-x"; refX.name = "Plug-in X"; refX.subtype = "effect";
+        rows::PluginRef refY;
+        refY.format = "clap"; refY.uid = "test.same-id-replace-y"; refY.name = "Plug-in Y"; refY.subtype = "effect";
+        std::int64_t reusedId = 0;
+        std::optional<std::int64_t> stepWithX;
+        if (auto first = ui::ProjectDocument::open(path, true, replaceLoader, err)) {
+            check(first->insertPlugin(refX, track) && first->capturePluginState(),
+                  "SC-2015: insert Plug-in X for same-ID editor reset test");
+            if (const auto panel = first->parameterFeed().current(); panel && !panel->empty())
+                reusedId = panel->front().id;
+            OpRequest rename;
+            rename.opType = "track.rename";
+            rename.payload = {{"id", track}, {"name", "With X"}};
+            check(reusedId > 0 && first->ops().submit(rename).ok && first->synchronise(),
+                  "SC-2015: record a step after Plug-in X");
+            stepWithX = History(first->store()).head();
+            check(first->deviceAction("device.remove", {{"id", reusedId}}),
+                  "SC-2015: remove Plug-in X before reopening");
+        }
+        auto second = ui::ProjectDocument::open(path, false, replaceLoader, err);
+        if (second && reusedId > 0 && stepWithX) {
+            check(second->insertPlugin(refY, track), "SC-2015: insert Plug-in Y reusing the same numeric device ID");
+            std::int64_t idY = 0;
+            if (const auto panel = second->parameterFeed().current(); panel && !panel->empty())
+                idY = panel->front().id;
+            if (auto *py = live(*second, idY)) py->patch = 7;
+            check(idY == reusedId && second->capturePluginState() && begin(*second, idY) &&
+                      second->hasPluginEditorState(idY),
+                  "SC-2015: track open editor on Plug-in Y with patch 7");
+            const auto jumped = second->ops().restoreHistoryHead(stepWithX, 500);
+            check(jumped.ok && second->synchronise(), "SC-2015: History Jump replaces Plug-in Y with Plug-in X");
+            second->tick(1);
+            const auto *entry = second->session().entryFor(reusedId);
+            check(entry && entry->resolvedUid == refX.uid && !second->hasPluginEditorState(reusedId) &&
+                      patch(*second, reusedId) == 1,
+                  "SC-2015: same-ID replacement clears Plug-in Y's editor state from Plug-in X");
+            check(undo(*second) && patch(*second, reusedId) == 1 && redo(*second) && patch(*second, reusedId) == 1,
+                  "SC-2015: Undo and Redo after same-ID replacement never load Plug-in Y's patch into Plug-in X");
+        } else {
+            check(false, "SC-2015: reopen project for same-ID editor reset test");
+        }
+    }
+    if (auto doc = start("redo-open.adi")) {
+        const auto id = fixtureId(*doc);
+        auto *plugin = live(*doc, id);
+        if (plugin && begin(*doc, id)) {
+            plugin->patch = 12;
+            check(end(*doc, id) && undo(*doc) && patch(*doc, id) == 1, "HI-07: create redo line for open editor");
+            if (begin(*doc, id) && live(*doc, id)) {
+                live(*doc, id)->patch = 29;
+                const auto redone = doc->ops().redo();
+                check(!redone.ok && doc->synchronise() && patch(*doc, id) == 29,
+                      "HI-07: Redo keeps the new patch in the open editor");
+            } else {
+                check(false, "HI-07: open editor before Redo");
+            }
+        } else {
+            check(false, "HI-07: prepare undone patch before Redo");
+        }
+    }
+    if (auto doc = start("redo-two-open-refuse.adi")) {
+        auto id1 = fixtureId(*doc);
+        check(doc->insertPlugin(ref, track) && doc->capturePluginState(),
+              "SC-2014: insert second plug-in for multi-editor refusal staging");
+        std::int64_t id2 = 0;
+        if (const auto panel = doc->parameterFeed().current()) {
+            for (const auto &item : *panel)
+                if (item.track == track && item.name == ref.name && item.id != id1) id2 = item.id;
+        }
+        if (id1 > id2) std::swap(id1, id2);
+        OpRequest rename;
+        rename.opType = "track.rename";
+        rename.payload = {{"id", track}, {"name", "Redo target"}};
+        const bool haveRedo = id1 > 0 && id2 > 0 && doc->ops().submit(rename).ok && doc->synchronise() && undo(*doc);
+        const auto headBefore = History(doc->store()).head();
+        const auto redoBefore = History(doc->store()).nextRedo();
+        if (haveRedo && redoBefore && begin(*doc, id1) && begin(*doc, id2) && live(*doc, id1) && live(*doc, id2)) {
+            live(*doc, id1)->patch = 18;
+            live(*doc, id2)->refuseSave = true;
+            check(!doc->ops().redo().ok && History(doc->store()).head() == headBefore &&
+                      History(doc->store()).nextRedo() &&
+                      History(doc->store()).nextRedo()->txnId == redoBefore->txnId,
+                  "SC-2014: refused Redo when a second open editor cannot save does not commit the first or wipe Redo");
+            check(!doc->ops().undo().ok && History(doc->store()).head() == headBefore,
+                  "SC-2014: refused Undo when a second open editor cannot save leaves history unchanged");
+            check(!doc->ops().restoreHistoryHead(headBefore, 400).ok && History(doc->store()).head() == headBefore &&
+                      History(doc->store()).nextRedo() &&
+                      History(doc->store()).nextRedo()->txnId == redoBefore->txnId,
+                  "SC-2014: refused History Jump when a second open editor cannot save preserves head and Redo");
+            live(*doc, id2)->refuseSave = false;
+            check(undo(*doc) && patch(*doc, id1) == 1 && History(doc->store()).head() == headBefore,
+                  "SC-2014: once the second plug-in saves again, Undo settles and reverts the first open editor cleanly");
+        } else {
+            check(false, "SC-2014: open two editors over a live redo line");
+        }
+    }
 }
 
 void devicePresetExportGate(const std::filesystem::path &dir) {
@@ -6164,11 +6355,27 @@ void importWithChoices(const std::filesystem::path &dir) {
     gain.payload = {{"id", original}, {"gain", -7.0}};
     check(doc->ops().submit(std::move(gain)).ok, "set the sample's own gain before saving defaults");
     doc->synchronise();
+    test::applyClipRamSchema(doc->store());
     const auto defaultsPath = dir / "import-sample-defaults.sqlite";
     const auto beforeSave = doc->ops().nextUndo();
     check(doc->saveSampleDefaults(original, defaultsPath) && beforeSave && doc->ops().nextUndo() &&
               beforeSave->txnId == doc->ops().nextUndo()->txnId,
           "saving authored defaults writes to the Library without adding project history");
+    // Change a saved value too. Both drops below must still get the earlier -7 dB.
+    OpRequest changeGain;
+    changeGain.opType = "clip.setGain";
+    changeGain.payload = {{"id", original}, {"gain", -12.0}};
+    check(doc->ops().submit(std::move(changeGain)).ok, "SC-219: change gain after saving the default");
+    OpRequest ram;
+    ram.opType = "audioClip.setRam";
+    ram.payload = {{"id", original}, {"ram", true}};
+    check(doc->ops().submit(std::move(ram)).ok, "SC-219: turn on RAM for the original clip");
+    doc->synchronise();
+    check(!doc->saveSampleDefaults(original, defaultsPath) && doc->error().find("RAM") != std::string::npos,
+          "SC-219: Save Default Clip explains that it cannot keep RAM mode");
+    check(doc->ops().undo().ok && doc->store().db().execAndGet("SELECT count(*) FROM clip_ram").getInt() == 0,
+          "SC-219: refusing Save Default Clip leaves RAM as the next Undo");
+    doc->synchronise();
     job = doc->materialJob(wav.string(), audioTrack, 8 * halfBeat, warp, 1'700'000'000'000'006);
     job.defaultsIndex = defaultsPath;
     prepared = ui::ProjectDocument::prepareMaterial(job);

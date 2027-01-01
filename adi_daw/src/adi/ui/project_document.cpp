@@ -2512,15 +2512,16 @@ bool ProjectDocument::hasPluginEditorState(std::optional<std::int64_t> deviceId)
     return parameterOps_.hasPluginEditorState(deviceId);
 }
 bool ProjectDocument::settlePluginEditors() {
-    for (const auto deviceId : parameterOps_.openPluginEditors())
-        if (!capturePluginStateImpl(deviceId, false)) return false;
-    return true;
+    const auto open = parameterOps_.openPluginEditors();
+    if (open.empty()) return true;
+    if (open.size() == 1) return capturePluginStateImpl(open.front(), false);
+    return capturePluginStateImpl({}, false, nullptr, engine::ParamOps::EditorCapture::Settle, open);
 }
 bool ProjectDocument::requirePluginState() {
     if (refuseDuringExport()) return false;
     return settlePluginEditors() && capturePluginStateImpl({}, false);
 }
-bool ProjectDocument::requireTrackPluginState(std::span<const std::int64_t> tracks) {
+bool ProjectDocument::requireTrackPluginState(std::span<const std::int64_t> tracks, bool includeDescendants) {
     // Asked before what is held lands, so that a refused command changes nothing (SC-684).
     if (refuseDuringExport()) return false;
     try {
@@ -2533,6 +2534,8 @@ bool ProjectDocument::requireTrackPluginState(std::span<const std::int64_t> trac
         error_ = error.what();
         return false;
     }
+    if (!includeDescendants)
+        return requirePluginStateOn("SELECT id FROM device_chains WHERE track_id=?", tracks);
     // Both group descendants and rack chains disappear with their owner.
     return requirePluginStateOn("SELECT id FROM device_chains WHERE track_id IN ("
         "WITH RECURSIVE removed(id) AS (SELECT id FROM tracks WHERE id=? "
@@ -2824,8 +2827,14 @@ bool ProjectDocument::capturePluginStateImpl(std::optional<std::int64_t> deviceI
         error_ += captured.status.message.empty() ? "." : ": " + captured.status.message;
         return false;
     }
-    if (!removal.empty() && captured.stateOps != 0)
-        for (const auto id : removal) clearOpenPluginEditorSave(id);
+    if (!removal.empty() && captured.stateOps != 0) {
+        try {
+            for (const auto id : removal) clearOpenPluginEditorSave(id);
+        } catch (const std::exception &exception) {
+            error_ = exception.what();
+            return false;
+        }
+    }
     if (deviceId && (editorCapture == engine::ParamOps::EditorCapture::Close || captured.stateOps != 0)) {
         try {
             clearOpenPluginEditorSave(*deviceId);

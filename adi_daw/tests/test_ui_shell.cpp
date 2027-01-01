@@ -9239,6 +9239,12 @@ void browserLabelEditing(const std::filesystem::path &dir) {
         box->setText("My kits");
         box->onReturnKey();
     }
+    const bool renameFactory = browser.keyPressed(juce::KeyPress('r', juce::ModifierKeys::commandModifier, 0));
+    box = editor();
+    check(renameFactory && box && box->getText() == "My kits",
+          "SC-763: the rename shortcut opens the factory category's existing title");
+    if (box)
+        box->onEscapeKey();
     check(row("My kits") == drums && settings.get("browser.lastLabel") == "label:Drums",
           "SC-141: renaming keeps the same category selected under its permanent key");
     click(favorites);
@@ -9289,6 +9295,165 @@ void browserLabelEditing(const std::filesystem::path &dir) {
     check(panel.toggleSelectionMark(1) && !panel.sidebarRowBounds(favorites).isEmpty() &&
               panel.toggleSelectionMark(1) && !panel.sidebarRowBounds(favorites).isEmpty(),
           "SC-141: the first mark shows a hidden collection and removing the mark keeps it shown");
+}
+void grooveSidebar(const std::filesystem::path &dir) {
+    const auto file = dir / "groove-sidebar.json";
+    std::optional<settings::AppSettings> reopened;
+    settings::AppSettings prefs(appdata::App::Daw, file);
+    AppCommands commands(prefs);
+    std::string error;
+    auto document = ProjectDocument::open(dir / "groove-sidebar.adi", true, {}, error);
+    check(document != nullptr, "SC-762: open a project for the Grooves label");
+    if (!document)
+        return;
+    test::applyGrooves(document->store().db());
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "groove-sidebar");
+    auto &browser = root.browser;
+    browser.setSize(308, 500);
+    browser.restoreLabel(prefs);
+    const auto row = [&](const juce::String &name) {
+        for (std::size_t i = 0; i < browser.sidebar().size(); ++i)
+            if (browser.sidebar()[i].name == name)
+                return static_cast<int>(i);
+        return -1;
+    };
+    const int grooves = row("Grooves"), categories = row("Categories");
+    check(grooves >= 0 && grooves == row("Samples") + 1 && categories >= 0, "SC-762: Grooves follows Samples");
+    if (grooves < 0 || categories < 0)
+        return;
+    browser.choose(row("User Library"));
+    for (const auto *volume : {"first", "second"}) {
+        LibraryListing listing;
+        listing.places.push_back({"User Library", dir, volume, true});
+        browser.setListing(std::move(listing));
+        const int user = row("User Library");
+        check(user >= 0 && browser.selected() == user && browser.sidebar()[static_cast<std::size_t>(user)].place == volume,
+              "SC-762: library updates keep User Library selected and refresh its place");
+    }
+    const auto click = [&](int index, bool popup = false) {
+        const auto bounds = browser.sidebarRowBounds(index);
+        const auto point = juce::Point<int>{bounds.getRight() - 16, bounds.getCentreY()}.toFloat();
+        browser.mouseDown(pressAt(browser, point, popup ? juce::ModifierKeys::rightButtonModifier
+                                                      : juce::ModifierKeys::leftButtonModifier));
+    };
+    juce::PopupMenu menu;
+    browser.onContextMenu = [&](juce::PopupMenu requested, juce::Point<int>) { menu = std::move(requested); };
+    browser.choose(row("All"));
+    LibraryListing rhythmFiles;
+    rhythmFiles.places = {{"User Library", dir, "user", true}};
+    rhythmFiles.files = {{"Rhythm.agr", dir / "Rhythm.agr", "user", LibraryFile::Kind::Groove}};
+    browser.setListing(std::move(rhythmFiles));
+    const auto &all = browser.rows();
+    const auto swing = groove::swings().begin();
+    check(swing != groove::swings().end() &&
+              std::ranges::count(all, swing->first, &BrowserPanel::Row::grooveId) == 1 &&
+              std::ranges::count_if(all, [](const auto &r) { return r.file && r.file->name == "Rhythm.agr"; }) == 1,
+          "SC-763: All includes built-in Grooves and Groove files once each in a staged song");
+    {
+        LibraryListing withSample;
+        withSample.places = {{"User Library", dir, "user", true}};
+        withSample.files = {{"Rhythm.agr", dir / "Rhythm.agr", "user", LibraryFile::Kind::Groove},
+                            {"Kick.wav", dir / "Kick.wav", "user", LibraryFile::Kind::Audio}};
+        browser.setListing(std::move(withSample));
+        std::filesystem::path previewed;
+        int previewClears = 0;
+        root.selectSamplePreview = [&](std::filesystem::path path) {
+            if (path.empty()) ++previewClears;
+            previewed = std::move(path);
+        };
+        const auto kickIt = std::ranges::find_if(all, [](const auto &r) { return r.file && r.file->name == "Kick.wav"; });
+        check(kickIt != all.end(), "SC-2020: sample row visible in All");
+        if (kickIt != all.end()) {
+            browser.list.selectRow(static_cast<int>(kickIt - all.begin()));
+            auto first = swing->second, second = swing->second;
+            first.name = "Pool One";
+            second.name = "Pool Two";
+            check(root.grooves.write(1, first) && root.grooves.write(2, second) &&
+                      root.submitEdit("clip.create", {{"id", 50}, {"track", 2}, {"kind", "midi"},
+                                                      {"pos", 0}, {"length", textproj::kWhole}}, "Add MIDI Clip") &&
+                      root.submitEdit("clip.setGroove", {{"id", 50}, {"groove", 1}}, "Set Clip Groove"),
+                  "SC-2020: add two pool grooves and assign the first to a clip");
+            root.frame();
+            const int chosen = browser.list.getSelectedRow();
+            check(chosen >= 0 && chosen < static_cast<int>(all.size()) && all[static_cast<std::size_t>(chosen)].file &&
+                      all[static_cast<std::size_t>(chosen)].file->name == "Kick.wav" &&
+                      previewed == dir / "Kick.wav" && previewClears == 0,
+                  "SC-2020: project edits keep the selected sample and preview alive in All");
+            const auto grooveRow = [&](std::int64_t id) {
+                const auto it = std::ranges::find(all, id, &BrowserPanel::Row::grooveId);
+                return it == all.end() ? -1 : static_cast<int>(it - all.begin());
+            };
+            const int secondRow = grooveRow(2);
+            check(root.grooves.forClip(50) && grooveRow(1) >= 0 && secondRow >= 0,
+                  "SC-2020: both pool grooves appear in All while groove 1 is in use");
+            if (secondRow >= 0) {
+                browser.list.selectRow(secondRow);
+                check(root.submitEdit("groove.set", {{"id", 1}, {"pattern", Payload::object()}}, "Remove Groove"),
+                      "SC-2020: delete a groove while it is used by a clip");
+                root.frame();
+                const int kept = browser.list.getSelectedRow();
+                check(!root.grooves.forClip(50) && grooveRow(1) < 0 && kept >= 0 && kept < static_cast<int>(all.size()) &&
+                          all[static_cast<std::size_t>(kept)].grooveId == 2,
+                      "SC-2020: deleting a used groove removes it from All while keeping another selected groove");
+                check(root.submitEdit("groove.set", {{"id", 2}, {"pattern", Payload::object()}}, "Remove Groove"),
+                      "SC-2020: delete the selected pool groove");
+                root.frame();
+                check(grooveRow(2) < 0 && browser.list.getSelectedRow() < 0,
+                      "SC-2020: deleting the selected groove removes and deselects it cleanly");
+            }
+            browser.setHotSwap(BrowserPanel::HotSwapFilter{{}, "OneShot", true});
+            const auto swapPick = std::ranges::find_if(browser.rows(), [](const auto &r) { return r.selectable(); });
+            check(swapPick != browser.rows().end(), "SC-2020: Hot-Swap has a selectable sample row");
+            if (swapPick != browser.rows().end()) {
+                const int swapRow = static_cast<int>(swapPick - browser.rows().begin());
+                browser.list.selectRow(swapRow);
+                check(root.grooves.setAmount(80.), "SC-2020: edit while Hot-Swap is open over All");
+                root.frame();
+                check(browser.hotSwapActive() && browser.list.getSelectedRow() == swapRow,
+                      "SC-2020: song edits do not clear Hot-Swap selection when All sits behind it");
+            }
+            browser.setHotSwap(std::nullopt);
+        }
+        root.selectSamplePreview = nullptr;
+    }
+    browser.showGrooves();
+    click(categories);
+    click(grooves, true);
+    for (juce::PopupMenu::MenuItemIterator item(menu); item.next();)
+        if (item.getItem().text == "Rename" && item.getItem().action)
+            item.getItem().action();
+    for (auto *child : browser.getChildren())
+        if (auto *box = dynamic_cast<juce::TextEditor *>(child); box && box != &browser.search && box->isVisible()) {
+            box->setText("My rhythms");
+            box->onReturnKey();
+            break;
+        }
+    check(row("My rhythms") == grooves && prefs.get("browser.lastLabel") == "label:Grooves",
+          "SC-762: Rename keeps the built-in Grooves key");
+    click(grooves);
+    click(categories);
+    check(browser.sidebarRowBounds(grooves).isEmpty() && browser.selected() == row("All"),
+          "SC-762: Done hides Grooves and leaves a visible selection");
+    browser.restoreLabel(reopened.emplace(appdata::App::Daw, file));
+    check(row("My rhythms") == grooves && browser.sidebarRowBounds(grooves).isEmpty(),
+          "SC-762: the name and visibility survive a settings reload");
+    std::string settingError;
+    check(reopened->set("browser.lastLabel", "label:Grooves", {}, settingError),
+          "SC-2021: point browser.lastLabel at hidden Grooves");
+    browser.restoreLabel(*reopened);
+    check(browser.selected() == row("All") && !browser.sidebarRowBounds(browser.selected()).isEmpty(),
+          "SC-2021: restoreLabel never selects a hidden label");
+    browser.search.setText("swing", false);
+    browser.search.onTextChange();
+    browser.setHotSwap(BrowserPanel::HotSwapFilter{{}, "OneShot", true});
+    browser.showGrooves();
+    check(!browser.hotSwapActive() && browser.selected() == grooves &&
+              !browser.sidebarRowBounds(grooves).isEmpty() && browser.search.isEmpty(),
+          "SC-2021: showGrooves exits Hot-Swap, unhides Grooves, selects it and clears search");
+    browser.restoreLabel(reopened.emplace(appdata::App::Daw, file));
+    check(browser.selected() == grooves && !browser.sidebarRowBounds(grooves).isEmpty(),
+          "SC-2021: unhiding Grooves via showGrooves persists across reload");
 }
 void browserSidebarResize(const std::filesystem::path &dir) {
     const auto settingsFile = dir / "browser-sidebar-width.json";
@@ -14309,6 +14474,13 @@ void trackClipboard(AppCommands &commands, const std::filesystem::path &dir) {
                     reason = sc09Doc->error();
                     return false;
                 };
+                winRoot.beforeUngroupTrack = [&](std::int64_t trackId, std::string &reason) {
+                    const std::array<std::int64_t, 1> removed{trackId};
+                    if (sc09Doc->requireTrackPluginState(removed, false))
+                        return true;
+                    reason = sc09Doc->error();
+                    return false;
+                };
                 UiPeerRoot winPeer;
                 winPeer.setSize(1440, 900);
                 winPeer.addAndMakeVisible(winRoot);
@@ -14352,6 +14524,93 @@ void trackClipboard(AppCommands &commands, const std::filesystem::path &dir) {
                           sc09Doc->view().current()->findTrack(targetTrack) != nullptr &&
                           livePlugin() != nullptr && livePlugin()->patch == 88,
                       "SC-09 window: Undo after Cut Track restores the unannounced patch 88");
+                selectTarget();
+                check(winRoot.groupTracks(false) && sc09Doc->synchronise(),
+                      "SC-09 window: group target track for Ungroup test");
+                const auto groupId = winRoot.arrangement.geometry.selection.track;
+                check(groupId != 0 && sc09Doc->insertPlugin(ref, groupId) && sc09Doc->capturePluginState(),
+                      "SC-09 window: insert silent-state plug-in on group track");
+                sc09Doc->tick(1);
+                const auto groupFeed = sc09Doc->parameterFeed().current();
+                const auto groupDev = std::find_if(groupFeed->begin(), groupFeed->end(), [&](const auto &d) {
+                    return d.track == groupId && d.name == ref.name;
+                });
+                check(groupDev != groupFeed->end(), "SC-09 window: group plug-in row found");
+                if (groupDev != groupFeed->end()) {
+                    const auto groupDevId = groupDev->id;
+                    const auto liveGroupPlugin = [&] {
+                        return dynamic_cast<SilentTrackPlugin *>(sc09Doc->session().instanceFor(groupDevId));
+                    };
+                    check(sc09Doc->beginPluginEditorState(groupDevId),
+                          "SC-09 window: guard the group editor before its unannounced patch change");
+                    if (auto *gp = liveGroupPlugin())
+                        gp->patch = 93;
+                    check(winRoot.groupTracks(true, groupId) && sc09Doc->synchronise() &&
+                              sc09Doc->view().current()->findTrack(groupId) == nullptr,
+                          "SC-09 window: Ungroup Tracks captures group plug-in state before deleting the group");
+                    check(winRoot.command(AppCommands::Undo) &&
+                              sc09Doc->view().current()->findTrack(groupId) != nullptr &&
+                              liveGroupPlugin() != nullptr && liveGroupPlugin()->patch == 93,
+                          "SC-09 window: Undo after Ungroup Tracks restores the unannounced patch 93");
+                    // A retired runtime can still have the right value in memory. Read the saved song afresh.
+                    auto saved = ProjectDocument::open(sc09Doc->store().path(), false, loader, docErr);
+                    auto *savedGroup = saved ? dynamic_cast<SilentTrackPlugin *>(
+                        saved->session().instanceFor(groupDevId)) : nullptr;
+                    check(savedGroup && savedGroup->patch == 93,
+                          "SC-09 window: a fresh session after Ungroup and Undo restores patch 93 from the song");
+                    saved.reset();
+                    if (auto *gp = liveGroupPlugin()) {
+                        gp->patch = 94;
+                        gp->refuseSave = true;
+                    }
+                    check(!winRoot.groupTracks(true, groupId) &&
+                              sc09Doc->view().current()->findTrack(groupId) != nullptr &&
+                              winRoot.error().find("Could not save plug-in state") != std::string::npos,
+                          "SC-09 window: Ungroup refuses to delete a group whose plug-in cannot save");
+                    if (auto *gp = liveGroupPlugin())
+                        gp->refuseSave = false;
+                    // Surviving child tracks are reparented, not deleted: a child plug-in refusing to save
+                    // must not block Ungroup, and an open child editor must not be prematurely committed.
+                    if (auto *cp = livePlugin()) {
+                        cp->patch = 95;
+                        cp->refuseSave = true;
+                    }
+                    check(winRoot.groupTracks(true, groupId) && sc09Doc->synchronise() &&
+                              sc09Doc->view().current()->findTrack(groupId) == nullptr &&
+                              sc09Doc->view().current()->findTrack(targetTrack) != nullptr &&
+                              livePlugin() != nullptr && livePlugin()->patch == 95,
+                          "SC-2013: Ungroup succeeds when a surviving child track plug-in refuses to save");
+                    if (auto *cp = livePlugin())
+                        cp->refuseSave = false;
+                    if (sc09Doc->view().current()->findTrack(groupId) == nullptr)
+                        check(winRoot.command(AppCommands::Undo) &&
+                                  sc09Doc->view().current()->findTrack(groupId) != nullptr,
+                              "SC-2013: Undo restores group after child-refusal Ungroup");
+                    check(sc09Doc->beginPluginEditorState(devId),
+                          "SC-2013: open editor on surviving child track before Ungroup");
+                    if (auto *cp = livePlugin())
+                        cp->patch = 96;
+                    const auto headBeforeChildUngroup = History(sc09Doc->store()).head();
+                    const auto stepsBeforeChildUngroup = sc09Doc->ops().timeline().steps.size();
+                    check(winRoot.groupTracks(true, groupId) && sc09Doc->synchronise() &&
+                              sc09Doc->view().current()->findTrack(groupId) == nullptr &&
+                              sc09Doc->hasPluginEditorState(devId) &&
+                              livePlugin() != nullptr && livePlugin()->patch == 96 &&
+                              sc09Doc->ops().timeline().steps.size() == stepsBeforeChildUngroup + 1,
+                          "SC-2013: Ungroup keeps surviving child track's open editor pending with one history step");
+                    const bool undidChildEdit = winRoot.command(AppCommands::Undo);
+                    sc09Doc->tick(1);
+                    check(undidChildEdit &&
+                              sc09Doc->view().current()->findTrack(groupId) == nullptr &&
+                              livePlugin() != nullptr && livePlugin()->patch == 95,
+                          "SC-2013: first Undo settles and reverts only the surviving child's pending edit");
+                    check(winRoot.command(AppCommands::Undo) &&
+                              sc09Doc->view().current()->findTrack(groupId) != nullptr &&
+                              History(sc09Doc->store()).head() == headBeforeChildUngroup,
+                          "SC-2013: second Undo restores the group with no extra state step left behind");
+                    check(sc09Doc->endPluginEditorState(devId),
+                          "SC-2013: close child editor after Ungroup test");
+                }
                 winPeer.removeChildComponent(&winRoot);
                 winPeer.removeFromDesktop();
             }
@@ -16921,7 +17180,7 @@ void browserRoster(AppCommands &commands, const std::filesystem::path &dir) {
         return labels;
     };
     const juce::StringArray roster{"Collections", "Favorites", "", "Categories", "All", "Sounds", "Drums", "Instruments",
-                                   "Audio Effects", "MIDI Effects", "Pd Devices", "Plug-Ins", "Samples", "Templates", "Tunings", "", "Places", "User Library",
+                                   "Audio Effects", "MIDI Effects", "Pd Devices", "Plug-Ins", "Clips", "Samples", "Templates", "Tunings", "", "Places", "User Library",
                                    "Add Folder..."};
     check(names() == roster, "SC-127: the empty Browser has the ordered roster of built labels");
     const juce::Rectangle<int> first(4, 28, 113, 19);
@@ -16957,11 +17216,10 @@ void browserRoster(AppCommands &commands, const std::filesystem::path &dir) {
     browser.setListing(std::move(listing));
     browser.setDevicePresets(preset::list(libraryPath));
     const auto namesWithPlace = names();
-    check(currentLabel() == "Sounds" && browser.shown().empty() && browser.rows().size() == 2 &&
-              browser.rows()[0].savedPreset && browser.rows()[0].savedPreset->path == other &&
-              browser.rows()[1].savedPreset && browser.rows()[1].savedPreset->path == written &&
+    check(currentLabel() == "Sounds" && browser.shown().empty() && browser.rows().size() == 1 &&
+              browser.rows()[0].savedPreset && browser.rows()[0].savedPreset->path == written &&
               namesWithPlace[namesWithPlace.size() - 2] == "Drums",
-          "SC-127: Sounds lists only device presets by name, and a user's Drums folder is still a Place");
+          "SC-763: Sounds keeps instrument presets, skips effects and leaves the user's Drums Place alone");
     browser.search.setText("KEYS dusty", false);
     browser.search.onTextChange();
     std::filesystem::path picked;
@@ -16972,6 +17230,52 @@ void browserRoster(AppCommands &commands, const std::filesystem::path &dir) {
     check(browser.rows().size() == 1 && browser.load(0) && picked == written &&
               preset::read(picked).name == "Dusty Keys",
           "SC-127: Sounds filters by word through LibraryQuery and uses the saved-preset loader");
+    browser.search.clear();
+    browser.search.onTextChange();
+    auto presets = preset::list(libraryPath);
+    const auto add = [&](std::string format, std::string id, const char *name) {
+        presets.push_back({preset::deviceKey({format, id, {}}), name, dir / name});
+    };
+    add("internal", "org.adidaw.builtin.arpeggiator", "Arp");
+    add("clap", "test.keys", "Bright Keys");
+    add("clap", "test.echo", "Echo");
+    browser.setDevicePresets(std::move(presets));
+    PluginScan scan;
+    scan.phase = PluginScan::Phase::Done;
+    scan.listing.plugins = {{"clap", "test.keys", "Keys", "Example", "1", {}, PluginEntry::Kind::Instrument},
+                            {"clap", "test.echo", "Echo", "Example", "1", {}, PluginEntry::Kind::Effect}};
+    browser.setPluginScan(scan);
+    const auto &rows = browser.rows();
+    check(rows.size() == 2 && rows[0].savedPreset && rows[0].savedPreset->name == "Bright Keys" &&
+              rows[1].savedPreset && rows[1].savedPreset->path == written,
+          "SC-763: Sounds follows the scan and lists only instrument presets in name order");
+    browser.choose(roster.indexOf("All"));
+    check(std::ranges::any_of(rows, [&](const auto &r) { return r.savedPreset && r.savedPreset->path == other; }) &&
+              std::ranges::any_of(rows, [](const auto &r) { return r.savedPreset && r.savedPreset->name == "Arp"; }),
+          "SC-763: effect presets stay available in All");
+    const auto firstFile = std::ranges::find_if(rows, [](const auto &r) { return r.file != nullptr; });
+    check(firstFile != rows.end() && std::none_of(firstFile, rows.end(), [](const auto &r) { return r.device || r.plugin; }),
+          "SC-763: All puts devices and plug-ins before files");
+    const auto clips = names().indexOf("Clips");
+    check(clips >= 0, "SC-763: a built Clips label even before saving a clip");
+    if (clips >= 0) {
+        browser.choose(clips);
+        check(browser.rows().empty(), "SC-763: Clips skips ordinary samples");
+        LibraryListing files;
+        files.places = {{"User Library", dir, "user", true}};
+        files.files = {{"Song.adi", dir / "Song.adi", "user", LibraryFile::Kind::Project},
+                       {"Beat.mid", dir / "Beat.mid", "user", LibraryFile::Kind::Midi},
+                       {"Beat.clip.adi", dir / "Beat.clip.adi", "user", LibraryFile::Kind::Project},
+                       {"Keys.CLIP.ADI", dir / "Keys.CLIP.ADI", "user", LibraryFile::Kind::Project}};
+        browser.setListing(std::move(files));
+        check(rows.size() == 2 && browser.shown().size() == 2 && rows[0].file && rows[1].file &&
+                  rows[0].file->name == "Beat.clip.adi" && rows[1].file->name == "Keys.CLIP.ADI",
+              "SC-763: Clips finds only saved clips, regardless of extension case");
+        browser.search.setText("keys", false);
+        browser.search.onTextChange();
+        check(rows.size() == 1 && rows.front().file && rows.front().file->name == "Keys.CLIP.ADI",
+              "SC-763: a typed search stays inside Clips");
+    }
 }
 void browserStarterDrums(AppCommands &commands, const std::filesystem::path &dir) {
     namespace fs = std::filesystem;
@@ -44529,6 +44833,118 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
         root.devices.publication = flat;
         root.frame();
     }
+    // Reopen + same-ID device replacement across History Jump closes the displaced plug-in's window.
+    {
+        struct TaggedPlugin final : device::DeviceInstance {
+            device::DeviceIdentity id_;
+            explicit TaggedPlugin(std::string uid, std::string name)
+                : id_{"clap", std::move(uid), std::move(name), "Test", "1.0"} {}
+            const device::DeviceIdentity &identity() const noexcept override { return id_; }
+            bool loaded() const noexcept override { return true; }
+            void process(const engine::NodeIo &io) noexcept override { device::passThrough(io); }
+        };
+        const auto taggedLoader = [](const engine::DeviceRequest &rq, std::string &)
+            -> std::unique_ptr<device::DeviceInstance> {
+            if (!rq.ref) return nullptr;
+            if (rq.ref->uid == "test.same-id-x") return std::make_unique<TaggedPlugin>(rq.ref->uid, "Plug-in X");
+            if (rq.ref->uid == "test.same-id-y") return std::make_unique<TaggedPlugin>(rq.ref->uid, "Plug-in Y");
+            return nullptr;
+        };
+        const auto path = dir / "same-id-replace-window.adi";
+        std::string err;
+        auto firstDoc = ProjectDocument::open(path, true, taggedLoader, err);
+        check(firstDoc != nullptr, "same-ID floating window fixture opens");
+        std::optional<std::int64_t> stepWithX;
+        std::int64_t reusedId = 0;
+        if (firstDoc) {
+            rows::PluginRef refX;
+            refX.format = "clap"; refX.uid = "test.same-id-x"; refX.name = "Plug-in X"; refX.subtype = "effect";
+            check(firstDoc->insertPlugin(refX, 4), "insert Plug-in X on 3 Audio");
+            firstDoc->tick(0);
+            const auto feedX = firstDoc->parameterFeed().current();
+            if (feedX && !feedX->empty()) reusedId = feedX->front().id;
+            stepWithX = History(firstDoc->store()).head();
+            check(reusedId > 0 && firstDoc->deviceAction("device.remove", {{"id", reusedId}}),
+                  "delete Plug-in X before reopening");
+            firstDoc->release();
+            firstDoc.reset();
+        }
+        auto secondDoc = ProjectDocument::open(path, false, taggedLoader, err);
+        check(secondDoc != nullptr, "reopen project after deleting Plug-in X");
+        if (secondDoc && reusedId > 0 && stepWithX) {
+            rows::PluginRef refY;
+            refY.format = "clap"; refY.uid = "test.same-id-y"; refY.name = "Plug-in Y"; refY.subtype = "effect";
+            check(secondDoc->insertPlugin(refY, 4), "insert Plug-in Y reusing the same numeric device ID");
+            secondDoc->tick(0);
+            const auto feedY = secondDoc->parameterFeed().current();
+            const std::int64_t idY = (feedY && !feedY->empty()) ? feedY->front().id : 0;
+            check(idY == reusedId, "reopened project allocates the same device ID for Plug-in Y");
+            AdiRootComponent repRoot(secondDoc->view(), secondDoc->ops(), secondDoc->mailbox(), commands,
+                                     secondDoc->views(), secondDoc->sessionState(), "same-id-replace");
+            repRoot.devices.publication = [&] { return secondDoc->parameterFeed().current(); };
+            repRoot.frame();
+            FloatingHost repHost(repRoot, commands, secondDoc->views(), secondDoc->view(),
+                                 [&](std::int64_t id) {
+                                     if (id == 0) return true;
+                                     const auto *e = secondDoc->session().entryFor(id);
+                                     return e && !e->retired;
+                                 }, false);
+            repRoot.pluginHost = &repHost;
+            std::string openedUid;
+            repRoot.pluginEditor = [&](std::int64_t id, std::string &) {
+                AdiRootComponent::PluginEditorView out;
+                const auto openingInstance = secondDoc->session().deviceRuntimeToken(id);
+                out.alive = [&, id, openingInstance] {
+                    return openingInstance.sameInstance(secondDoc->session().deviceRuntimeToken(id));
+                };
+                if (const auto *inst = secondDoc->session().instanceFor(id))
+                    openedUid = inst->identity().uid;
+                auto comp = std::make_unique<juce::Component>();
+                comp->setSize(200, 120);
+                out.view = std::move(comp);
+                return out;
+            };
+            const auto stepWithY = History(secondDoc->store()).head();
+            const auto key = AdiRootComponent::pluginWindowKey(reusedId);
+            check(repRoot.togglePluginWindow(reusedId, false) && repHost.contains(key) && openedUid == "test.same-id-y",
+                  "open Plug-in Y floating window on reused ID");
+            const auto displaced = secondDoc->session().deviceRuntimeToken(reusedId);
+            const auto jumped = secondDoc->ops().restoreHistoryHead(stepWithX, 500);
+            check(jumped.ok && secondDoc->synchronise(), "History Jump replaces Plug-in Y with Plug-in X on the same ID");
+            secondDoc->tick(1);
+            const auto *restored = secondDoc->session().instanceFor(reusedId);
+            check(restored && restored->identity().uid == "test.same-id-x" &&
+                      !displaced.sameInstance(secondDoc->session().deviceRuntimeToken(reusedId)),
+                  "the numeric ID now resolves to a different live plug-in instance");
+            // Even before collect() runs, the displaced window must not pose as Plug-in X's open editor.
+            check(!repRoot.pluginWindowOpen(reusedId),
+                  "SC-2016: displaced Plug-in Y window does not light up Plug-in X's wrench before collect()");
+            repRoot.followPluginWindows();
+            check(repHost.window(key) != nullptr &&
+                      repHost.window(key)->getName().toStdString().find("Plug-in X") == std::string::npos,
+                  "SC-2016: followPluginWindows does not relabel displaced Plug-in Y window as Plug-in X");
+            check(repRoot.openPluginWindow(reusedId) && repRoot.pluginWindowOpen(reusedId) &&
+                      openedUid == "test.same-id-x",
+                  "SC-2016: openPluginWindow before collect() replaces stale Plug-in Y window with Plug-in X");
+            check(secondDoc->ops().restoreHistoryHead(stepWithY, 510).ok && secondDoc->synchronise(),
+                  "SC-2016: History Jump back to Plug-in Y displaces Plug-in X on the same ID");
+            secondDoc->tick(2);
+            check(!repRoot.pluginWindowOpen(reusedId) &&
+                      repRoot.togglePluginWindow(reusedId, false) && repRoot.pluginWindowOpen(reusedId) &&
+                      openedUid == "test.same-id-y",
+                  "SC-2016: togglePluginWindow before collect() opens Plug-in Y directly instead of only closing stale Plug-in X");
+            check(secondDoc->ops().restoreHistoryHead(stepWithX, 520).ok && secondDoc->synchronise(),
+                  "SC-2016: History Jump to Plug-in X again for collect() check");
+            secondDoc->tick(3);
+            repHost.collect();
+            check(!repHost.contains(key),
+                  "FloatingHost closes displaced Plug-in Y window when the same numeric ID now belongs to Plug-in X");
+            check(repRoot.togglePluginWindow(reusedId, false) && repHost.contains(key) && openedUid == "test.same-id-x",
+                  "wrench opens restored Plug-in X editor instead of closing Plug-in Y's stale window");
+            repHost.closeAll(false);
+            repRoot.pluginHost = nullptr;
+        }
+    }
     host.closeAll(false);
     refuse = "This VST3 has no editor";
     check(!root.togglePluginWindow(3, false) && root.error() == refuse && !host.contains(key3),
@@ -64976,6 +65392,7 @@ int main(int argc, char **argv) {
         runFixture("browser", "closeWithBrowserKeyboard", [&] { closeWithBrowserKeyboard(temp.path()); });
         runFixture("browser", "browserTagLabels", [&] { browserTagLabels(temp.path()); });
         runFixture("browser", "browserLabelEditing", [&] { browserLabelEditing(temp.path()); });
+        runFixture("browser", "grooveSidebar", [&] { grooveSidebar(temp.path()); });
         runFixture("browser", "browserSidebarResize", [&] { browserSidebarResize(temp.path()); });
         runFixture("browser", "browserEdgeResize", [&] { browserEdgeResize(commands, temp.path()); });
         runFixture("edits", "splitAndRangeEdits", [&] { splitAndRangeEdits(commands, settings, temp.path()); });

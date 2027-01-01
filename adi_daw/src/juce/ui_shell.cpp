@@ -2601,7 +2601,7 @@ bool AdiRootComponent::insertDevice(const std::string &uid, std::int64_t track, 
 }
 std::string AdiRootComponent::pluginWindowKey(std::int64_t device) { return "plugin:" + std::to_string(device); }
 bool AdiRootComponent::pluginWindowOpen(std::int64_t device) const {
-    return pluginHost != nullptr && pluginHost->contains(pluginWindowKey(device));
+    return pluginHost != nullptr && pluginHost->live(pluginWindowKey(device));
 }
 void AdiRootComponent::enablementChanged() {
     if (pluginHost)
@@ -2627,14 +2627,18 @@ bool AdiRootComponent::togglePluginWindow(std::int64_t device, bool several) {
     if (pluginHost == nullptr || !pluginEditor)
         return fail("Plug-in windows open in the application.");
     const auto key = pluginWindowKey(device);
-    if (pluginHost->contains(key)) {
-        pluginHost->close(key);
-        return true;
+    const auto safe = juce::Component::SafePointer<AdiRootComponent>(this);
+    auto *host = pluginHost;
+    if (host->contains(key)) {
+        const bool wasLive = host->live(key);
+        host->close(key);
+        if (!safe || pluginHost != host)
+            return false;
+        if (wasLive || host->contains(key))
+            return wasLive;
     }
     if (openingPluginWindow_)
         return false;
-    const auto safe = juce::Component::SafePointer<AdiRootComponent>(this);
-    auto *host = pluginHost;
     openingPluginWindow_ = true;
     const juce::ScopeGuard opening{[safe] {
         if (safe)
@@ -2689,7 +2693,7 @@ bool AdiRootComponent::togglePluginWindow(std::int64_t device, bool several) {
         }
     };
     const bool opened = host->openView(key, device, std::move(editor.view), std::move(onFrame), false, title,
-                                       resizable, std::exchange(editor.onClose, {}));
+                                       resizable, std::exchange(editor.onClose, {}), std::move(editor.alive));
     if (!safe || pluginHost != host)
         return false;
     if (!opened)
@@ -2721,7 +2725,7 @@ void AdiRootComponent::followPluginWindows() {
                 known = d->plugin;
         if (known || --autoOpenFrames_ <= 0) {
             const auto device = std::exchange(autoOpen_, 0);
-            if (known && pluginHost != nullptr && !pluginHost->contains(pluginWindowKey(device)))
+            if (known && pluginHost != nullptr && !pluginHost->live(pluginWindowKey(device)))
                 togglePluginWindow(device, false); // one with no editor says so, as its wrench would
         }
     }
@@ -2735,6 +2739,8 @@ void AdiRootComponent::followPluginWindows() {
     const auto feed = devices.publication ? devices.publication() : nullptr;
     const auto selected = arrangement.geometry.selection.track;
     for (const auto &key : keys) {
+        if (!pluginHost->live(key))
+            continue;
         const auto id = std::stoll(key.substr(7));
         std::int64_t track = 0;
         if (feed)
@@ -6454,6 +6460,15 @@ bool AdiRootComponent::groupTracks(bool ungroup, std::int64_t group) {
                                                  RowIds(submitter_.store().db()).next("tracks"));
     if (!edit.refusal.empty())
         return fail(std::move(edit.refusal));
+    if (ungroup) {
+        settleRemoteMidi();
+        std::string error;
+        const std::array<std::int64_t, 1> removed{id};
+        const bool ok = beforeUngroupTrack ? beforeUngroupTrack(id, error)
+                                           : (!beforeDeleteTrack || beforeDeleteTrack(removed, error));
+        if (!ok)
+            return fail(std::move(error));
+    }
     // A new group's own colour in the same step (ADR-0211 d2); ungrouping creates none.
     colourNewTrack(submitter_.store().db(), edit.ops, [this](std::int64_t t) { return arrangement.colourIndex(t); });
     if (!submitRoutingEdits(std::move(edit.ops)))

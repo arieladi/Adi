@@ -3844,6 +3844,12 @@ class AdiApplication final : public juce::JUCEApplication,
             reason = document_->error();
             return false;
         };
+        root->beforeUngroupTrack = [this](std::int64_t track, std::string &reason) {
+            const std::array<std::int64_t, 1> removed{track};
+            if (document_->requireTrackPluginState(removed, false)) return true;
+            reason = document_->error();
+            return false;
+        };
         root->beforeClipTrackDrop = [this](std::string &reason) {
             if (document_->requirePluginState())
                 return true;
@@ -3942,8 +3948,8 @@ class AdiApplication final : public juce::JUCEApplication,
                 why = "The plug-in is not loaded, so it has no window.";
                 return out;
             }
+            const auto openingInstance = owner->session().deviceRuntimeToken(id);
             if (!owner->store().readOnly()) {
-                const auto openingInstance = owner->session().deviceRuntimeToken(id);
                 const bool alreadyTracked = owner->hasPluginEditorState(id);
                 if (!owner->beginPluginEditorState(id)) {
                     why = owner->error();
@@ -3952,8 +3958,6 @@ class AdiApplication final : public juce::JUCEApplication,
                 if (document_.get() != owner || generation != installGeneration_)
                     return out;
                 if (!openingInstance.sameInstance(owner->session().deviceRuntimeToken(id))) {
-                    if (!alreadyTracked)
-                        owner->abandonPluginEditorState(id);
                     why = "The plug-in changed before its window could open.";
                     return out;
                 }
@@ -3961,8 +3965,9 @@ class AdiApplication final : public juce::JUCEApplication,
                     if (document_.get() != owner)
                         return;
                     const auto current = owner->session().deviceRuntimeToken(id);
-                    if (generation != installGeneration_ || !openingInstance.sameInstance(current) ||
-                        (!opened && !alreadyTracked)) {
+                    if (generation != installGeneration_ || !openingInstance.sameInstance(current)) {
+                        // ParamOps cleared the displaced instance on detach/attach; leave any replacement intact.
+                    } else if (!opened && !alreadyTracked) {
                         owner->abandonPluginEditorState(id);
                     } else if (opened && !owner->endPluginEditorState(id) && root_) {
                         root_->say(owner->error());
@@ -3980,6 +3985,10 @@ class AdiApplication final : public juce::JUCEApplication,
                 return raw->error();
             };
             out.gone = [raw] { return !raw->editor() || !raw->editor()->valid(); };
+            out.alive = [this, owner, generation, id, openingInstance] {
+                return document_.get() == owner && generation == installGeneration_ &&
+                       openingInstance.sameInstance(owner->session().deviceRuntimeToken(id));
+            };
             out.resizable = raw->editor() && raw->editor()->resizable(); // SC-328
             out.view = std::move(editor);
             return out;
