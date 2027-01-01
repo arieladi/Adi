@@ -254,13 +254,14 @@ void backToArrangementCancelsPendingClock() {
     session.transport().play();
     Render render{session};
     render.runThrough(0);
+    const auto tempoAt = [&](std::int64_t tick) { return session.beginRender().bpmAtTick(tick); };
 
     commit("session.launchScene", {{"scene", 10}});
     render.runThrough(400);
     commit("session.backToArrangement", Payload::object());
     render.runThrough(96'500);
     require(render.count == 0 && device.count == 1 && device.changes[0].bpm == 120 &&
-                session.beginRender().bpmAtTick(12 * quarter) == 120.,
+                tempoAt(12 * quarter) == 120.,
             "global Back to Arrangement cancels a queued tempo scene");
 
     commit("session.launchScene", {{"scene", 10}});
@@ -274,7 +275,7 @@ void backToArrangementCancelsPendingClock() {
     require(render.count == 1 && device.changes[device.count - 1].bpm == 120. &&
                 device.changes[device.count - 1].numerator == 4 &&
                 device.changes[device.count - 1].denominator == 4 &&
-                session.beginRender().bpmAtTick(24 * quarter) == 120.,
+                tempoAt(24 * quarter) == 120.,
             "global Back to Arrangement cancels a queued scene and retires the prior scene clock");
 
     require(session.setExternalTempo(*store, 111.), "set an independent external tempo before queuing a tempo scene");
@@ -284,7 +285,7 @@ void backToArrangementCancelsPendingClock() {
     commit("session.backToArrangement", Payload::object());
     render.runThrough(session.transport().position() + 120'000);
     require(render.count == 1 && device.changes[device.count - 1].bpm == 111. &&
-                session.beginRender().bpmAtTick(40 * quarter) == 111.,
+                tempoAt(40 * quarter) == 111.,
             "canceling a queued tempo scene via Back to Arrangement keeps an independent external clock");
     require(allocations == 0 && audio::callbackFileIo == 0,
             "pending Back to Arrangement performs no callback allocation or file I/O");
@@ -321,7 +322,8 @@ void lateBackToArrangementPendingAudio(Store& store) {
             "late global Back to Arrangement keeps the pinned clock transition paired when inside the final buffer");
     (void)session.tick(6000);
     render.runThrough(session.transport().position() + 2 * blockSize);
-    require(session.beginRender().bpmAtTick(8 * quarter) == 120.,
+    const auto effective = session.beginRender().bpmAtTick(8 * quarter);
+    require(effective == 120.,
             "late global Back to Arrangement retires the settled scene clock on the next owner tick");
     require(allocations == 0 && audio::callbackFileIo == 0,
             "late Back to Arrangement performs no callback allocation or file I/O");
@@ -369,6 +371,7 @@ void stopAndClockEditsCancelPendingClock() {
                 require(OpJournal(*store).commit(request).ok, "commit pending exit audit");
             };
             Render render{session};
+            const auto tempoAt = [&](std::int64_t tick) { return session.beginRender().bpmAtTick(tick); };
             if (mode == PendingExit::Stop) {
                 // Launching a clock scene from stopped transport must still start playback.
                 commit("session.launchScene", {{"scene", 10}});
@@ -392,7 +395,7 @@ void stopAndClockEditsCancelPendingClock() {
                 render.runThrough(100'000);
                 const auto& heard = device.changes[device.count - 1];
                 require(render.count == 1 && heard.bpm == 120. && heard.numerator == 4 && heard.denominator == 4 &&
-                            session.beginRender().bpmAtTick(24 * quarter) == 120.,
+                            tempoAt(24 * quarter) == 120.,
                         "restarting after Stop cancels the queued scene and restores the Arrangement clock");
             } else if (mode == PendingExit::Freeze) {
                 session.transport().play();
@@ -413,7 +416,7 @@ void stopAndClockEditsCancelPendingClock() {
                 auto prepared = freeze::prepareFreeze(*store, capture, 0, 100);
                 require(prepared.ready() && freeze::commitFreeze(*store, prepared, 0).ok, "commit freeze cache");
                 require(session.refresh(*store), "refresh frozen track after stopping a queued clock scene");
-                require(session.beginRender().bpmAtTick(12 * quarter) == 120.,
+                require(tempoAt(12 * quarter) == 120.,
                         "frozen track after stopping a queued clock scene uses the authored clock");
             } else {
                 session.transport().play();
@@ -433,7 +436,7 @@ void stopAndClockEditsCancelPendingClock() {
                 const auto& heard = device.changes[device.count - 1];
                 require(render.count == 1 && heard.bpm == (tempo ? 95. : 120.) &&
                             heard.numerator == (tempo ? 4 : 5) && heard.denominator == 4 &&
-                            session.beginRender().bpmAtTick(24 * quarter) == (tempo ? 95. : 120.),
+                            tempoAt(24 * quarter) == (tempo ? 95. : 120.),
                         "editing Arrangement tempo or meter while a clock scene is queued retires the queued and prior scene clocks");
             }
         } catch (const std::exception& error) {
