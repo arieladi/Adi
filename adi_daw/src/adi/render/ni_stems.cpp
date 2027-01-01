@@ -23,8 +23,12 @@ using detail::Cancelled;
 void tick(const Control &control) {
     if (control.stop.stop_requested())
         throw Cancelled{};
-    if (control.serviceHost)
-        control.serviceHost();
+    if (control.serviceHost) {
+        if (control.onHost)
+            control.onHost(control.serviceHost);
+        else
+            control.serviceHost();
+    }
     if (control.stop.stop_requested())
         throw Cancelled{};
 }
@@ -64,21 +68,29 @@ fs::path captureProject(Store& source, const Stage &stage) {
     auto copy = Store::open(path, error);
     if (!copy)
         throw std::runtime_error("cannot open NI project snapshot");
+    const auto folder = media::projectFolder(source);
     SQLite::Transaction rewrite(copy->db());
-    SQLite::Statement rows(copy->db(), "SELECT id,embedded FROM media_files ORDER BY id");
+    // A missing pool entry can be irrelevant to every stream. Keep the
+    // refusal for any recording or frozen cache the song still references.
+    SQLite::Statement rows(copy->db(),
+        "SELECT id,embedded,id IN (SELECT media_id FROM audio_clips "
+        "UNION SELECT freeze_media_id FROM tracks WHERE freeze_media_id IS NOT NULL "
+        "UNION SELECT pre_media_id FROM frozen_renders UNION SELECT post_media_id FROM frozen_renders) "
+        "FROM media_files ORDER BY id");
     while (rows.executeStep()) {
         if (rows.getColumn(1).getInt() != 0)
             continue; // embedded bytes live in the same backup
         const auto id = rows.getColumn(0).getInt64();
         std::string why;
-        const auto resolved =
-            media::resolveMedia(media::projectFolder(source), media::mediaRow(source.db(), id), why);
-        if (resolved.empty())
+        const auto resolved = media::resolveMedia(folder, media::mediaRow(source.db(), id), why);
+        if (!resolved.empty()) {
+            SQLite::Statement set(copy->db(), "UPDATE media_files SET rel_path=NULL,abs_path_hint=? WHERE id=?");
+            set.bind(1, media::pathUtf8(fs::absolute(resolved)));
+            set.bind(2, id);
+            set.exec();
+        } else if (rows.getColumn(2).getInt() != 0) {
             throw std::runtime_error("NI snapshot media: " + why);
-        SQLite::Statement set(copy->db(), "UPDATE media_files SET rel_path=NULL,abs_path_hint=? WHERE id=?");
-        set.bind(1, media::pathUtf8(fs::absolute(resolved)));
-        set.bind(2, id);
-        set.exec();
+        }
     }
     rewrite.commit();
     return path;
@@ -151,7 +163,9 @@ Result renderNiStems(Job job, engine::DeviceLoader loader, Control control, JobI
         source.reset();
         const auto ni = *job.niStems;
         const auto collision = job.collision;
-        job.directory = stage.path;
+        const auto mainStage = stage.path / "main";
+        fs::create_directory(mainStage);
+        job.directory = mainStage;
         job.niStems.reset();
         job.collision = Collision::Fail; // private intermediates never inherit delivery renumbering
         job.encoding.format = audio::WavFormat::Float32;
@@ -196,6 +210,7 @@ Result renderNiStems(Job job, engine::DeviceLoader loader, Control control, JobI
                 control.progress(id, (ordinal + 1) * result.framesWritten, 5 * result.framesWritten);
         };
         encode(rendered.output, 0);
+        job.directory = stage.path;
         for (unsigned index = 0; index < 4; ++index) {
             fs::path wave;
             if (index < ni.stems.size()) {
