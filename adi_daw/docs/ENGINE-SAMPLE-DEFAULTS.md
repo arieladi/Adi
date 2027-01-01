@@ -51,7 +51,10 @@ already belonging to the project media row. It can Save an offline source with
 that metadata; it does not re-read the physical source on Save. Import always
 validates its actual source through the existing material path. Audio aliases
 still need the existing alias-resolution workflow; direct capture refuses them.
-Project/device clip automation is not portable and refuses capture. Unknown
+Project/device clip automation is not portable and refuses capture. The clip's
+own Warp controls and 1.1.1 position are kept (version 2), while clip envelopes
+and RAM mode (a `clip_ram` row, or a Session clip's `clip_launch.ram_mode`)
+refuse the whole save and the earlier default stays as it was. Unknown
 native audio/playback/fade/property fields also refuse instead of being dropped.
 Placement, project identities, selection, name/color and project scale context
 are not sample defaults. Authoritative data lives in `data/library.sqlite`,

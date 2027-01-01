@@ -1,6 +1,7 @@
 #include "midi_destinations_fixture.hpp"
 #include "adi/digest.hpp"
 #include "adi/bounce_commands.hpp"
+#include "adi/clip_commands.hpp"
 #include "adi/clip_volume.hpp"
 #include "adi/engine/snapshot.hpp"
 #include <algorithm>
@@ -405,6 +406,97 @@ void flattenFrozenTrack(int tailFrames) {
     check(history.redo().ok && digestProject(*p.store).text == after,
           "SC-86: one Redo reapplies the flatten without rendering");
 }
+void flattenMidiTrackDropsMidiTakes(bool bounce) {
+    Project p;
+    auto &db = p.store->db();
+    db.exec("INSERT INTO lanes(id,track_id,ord,name,kind) VALUES"
+            "(20,1,0,'Audio Take','take'),(21,1,1,'MIDI Take','take'),(24,1,2,'Spare','take');"
+            "INSERT INTO clips(id,track_id,lane_id,kind,time_base,pos_ns,length_ns) "
+            "VALUES(20,1,20,'audio',1,0,62500000);"
+            "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) VALUES(20,1,0,3000);"
+            "INSERT INTO clips(id,track_id,lane_id,kind,time_base,pos_ticks,length_ticks,name) "
+            "VALUES(21,1,21,'midi',0,0,5765760,'MIDI Take Clip'),"
+            "(25,1,20,'midi',0,0,5765760,'Mixed Lane');"
+            "INSERT INTO scenes(id,ord,name) VALUES(50,0,'Scene 1');"
+            "INSERT INTO clips(id,track_id,lane_id,kind,time_base,pos_ticks,length_ticks,name) "
+            "VALUES(23,1,NULL,'midi',0,0,5765760,'Slot MIDI Clip');"
+            "INSERT INTO clip_slots(track_id,scene_id,clip_id,has_stop) VALUES(1,50,23,1);"
+            "INSERT INTO clip_launch(clip_id,launch_mode) VALUES(23,1);");
+    if (!OpJournal(*p.store).commit(op("note.insert",
+            {{"clip", 21}, {"note", 1}, {"start", 0}, {"dur", 120120}, {"key", 60}})).ok)
+        throw std::runtime_error("seed MIDI take clip note");
+
+    Counts counts;
+    auto spec = p.spec();
+    spec.tracks = {1};
+    spec.endSample = 3000;
+    if (!bounce) {
+        const auto capture = render::captureFreezeAudio(*p.store, spec, p.loader(counts));
+        auto prepared = freeze::prepareFreeze(*p.store, capture, 0, 100);
+        const bool frozen = prepared.ready() && freeze::commitFreeze(*p.store, prepared, 0).ok;
+        check(frozen, prepared.ready() ? "freeze track with takes and Session clips" : prepared.error().c_str());
+        if (!frozen)
+            return;
+    }
+    const auto before = digestProject(*p.store).text;
+    CommitResult conversion;
+    if (bounce) {
+        clip_edit::InPlaceBounceOptions options;
+        options.sourceTrack = 1;
+        options.clipId = 40;
+        options.mediaId = 60;
+        options.replaceDevices = true;
+        options.job.beginSample = 0;
+        options.job.endSample = spec.endSample;
+        options.job.session = spec.session;
+        options.job.encoding.format = audio::WavFormat::Float32;
+        auto prepared = clip_edit::prepareBounceInPlace(*p.store, options, p.loader(counts));
+        if (!prepared.ready()) {
+            check(false, prepared.error().c_str());
+            return;
+        }
+        conversion = clip_edit::commitTrackBounce(*p.store, prepared, 0);
+    } else {
+        conversion = freeze::flatten(*p.store, 1, 40);
+    }
+    check(conversion.ok, conversion.ok ? "convert the MIDI track to audio" : conversion.error.c_str());
+    if (!conversion.ok)
+        return;
+    check(db.execAndGet("SELECT kind FROM tracks WHERE id=1").getString() == "audio" &&
+              db.execAndGet("SELECT count(*) FROM clips WHERE track_id=1 AND kind='midi'").getInt() == 0 &&
+              db.execAndGet("SELECT count(*) FROM lanes WHERE id IN(20,24)").getInt() == 2 &&
+              db.execAndGet("SELECT count(*) FROM lanes WHERE id=21").getInt() == 0 &&
+              db.execAndGet("SELECT count(*) FROM clip_slots WHERE track_id=1 AND scene_id=50 AND clip_id IS NULL").getInt() == 1 &&
+              db.execAndGet("SELECT count(*) FROM clip_launch WHERE clip_id=23").getInt() == 0 &&
+              db.execAndGet("SELECT count(*) FROM clips WHERE id=20 AND lane_id=20 AND kind='audio'").getInt() == 1,
+          "conversion removes MIDI takes and slots, retaining audio takes and unrelated empty lanes");
+
+    auto refreeze = render::captureFreezeAudio(*p.store, spec, p.loader(counts));
+    auto preparedAgain = freeze::prepareFreeze(*p.store, std::move(refreeze), 0, 200);
+    check(preparedAgain.ready(), preparedAgain.ready() ? "flattened audio track can still be frozen again"
+                                                       : preparedAgain.error().c_str());
+
+    const auto after = digestProject(*p.store).text;
+    History history(*p.store);
+    check(history.undo().ok && digestProject(*p.store).text == before &&
+              db.execAndGet("SELECT count(*) FROM clips WHERE id=21 AND lane_id=21 AND kind='midi'").getInt() == 1 &&
+              db.execAndGet("SELECT count(*) FROM clip_slots WHERE track_id=1 AND scene_id=50 AND clip_id=23").getInt() == 1,
+          "one Undo restores the original MIDI track, MIDI take lane, clip and Session slot");
+    check(history.redo().ok && digestProject(*p.store).text == after,
+          "one Redo reapplies the audio conversion cleanly");
+
+    if (bounce)
+        return;
+    // Guard prepareTakeToMain directly against a mismatched-kind take clip on an audio track.
+    db.exec("INSERT INTO lanes(id,track_id,ord,name,kind) VALUES(22,2,0,'Foreign MIDI Take','take');"
+            "INSERT INTO clips(id,track_id,lane_id,kind,time_base,pos_ticks,length_ticks) "
+            "VALUES(22,2,22,'midi',0,0,5765760)");
+    const auto compRefused = clip_edit::prepareTakeToMain(*p.store, 2, 22, {0, 0}, {0, 5765760}, 48000);
+    check(!compRefused.ok && compRefused.error.find("track kind") != std::string::npos,
+          compRefused.ok ? "refuse a MIDI take on an audio track" : compRefused.error.c_str());
+    const auto comp = clip_edit::prepareTakeToMain(*p.store, 1, 20, {1, 0}, {1, 62500000}, 48000);
+    check(comp.ok, comp.ok ? "the preserved audio take can be copied to Main" : comp.error.c_str());
+}
 void recovery() {
     Project p;
     Counts counts;
@@ -730,6 +822,107 @@ void freezeAfterFolderMove() {
     }
 #endif
 }
+
+void frozenPreFxSidechain() {
+    Project p;
+    auto &db = p.store->db();
+    db.exec("UPDATE clips SET muted=1 WHERE track_id=2;"
+            "INSERT INTO plugin_refs(id,format,uid,name,version,subtype) "
+            "VALUES(4,'vst3','test.key','Key Target','stored-version','effect');"
+            "INSERT INTO device_chains(id,track_id) VALUES(2,2);"
+            "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(4,2,0,4,'Key Target');");
+    const auto route = OpJournal(*p.store).commit(op("routing.connect",
+        {{"id", 31}, {"srcKind", "track"}, {"src", 1}, {"dstKind", "device"}, {"dst", 4},
+         {"kind", "sidechain"}, {"keyTap", "pre_fx"}}));
+    check(route.ok, "connect a Pre FX sidechain from Track 1 to Track 2's device");
+    if (!route.ok)
+        return;
+
+    struct Observation {
+        std::array<std::array<float, 64>, 2> key{};
+        int frames = 0;
+    } observation;
+    struct KeyProbe final : device::DeviceInstance {
+        device::DeviceIdentity id_{"vst3", "test.key", "Key Target", "ADI", "runtime-4"};
+        Observation &observed;
+        explicit KeyProbe(Observation &state) : observed(state) {}
+        const device::DeviceIdentity &identity() const noexcept override { return id_; }
+        bool loaded() const noexcept override { return true; }
+        std::int32_t sidechainInputChannels() const noexcept override { return 2; }
+        void process(const engine::NodeIo &io) noexcept override {
+            if (io.sidechain && io.channels == 2 && io.frames > 0 && io.blockOffset >= 0 &&
+                io.frames <= 64 && io.blockOffset <= 64 - io.frames && io.sidechain[0] && io.sidechain[1]) {
+                for (std::size_t channel = 0; channel < observed.key.size(); ++channel)
+                    std::copy_n(io.sidechain[channel] + io.blockOffset, io.frames,
+                                observed.key[channel].data() + io.blockOffset);
+                observed.frames += io.frames;
+            }
+            for (int c = 0; c < io.channels; ++c)
+                if (io.in && io.in[c] && io.out && io.out[c])
+                    std::copy_n(io.in[c] + io.blockOffset, io.frames, io.out[c] + io.blockOffset);
+        }
+    };
+
+    Counts counts;
+    auto loader = [&](const engine::DeviceRequest &request, std::string &error) -> std::unique_ptr<device::DeviceInstance> {
+        if (request.device && request.device->id == 4) {
+            return std::make_unique<KeyProbe>(observation);
+        }
+        return p.loader(counts)(request, error);
+    };
+
+    auto spec = p.spec();
+    spec.tracks = {1};
+    spec.endSample = 3000;
+    auto captured = render::captureFreezeAudio(*p.store, spec, loader);
+    auto prepared = freeze::prepareFreeze(*p.store, std::move(captured), 0, 100);
+    check(prepared.ready(), prepared.ready() ? "prepare Track 1 freeze with outgoing Pre FX sidechain"
+                                             : prepared.error().c_str());
+    if (!prepared.ready())
+        return;
+    const auto frozen = freeze::commitFreeze(*p.store, prepared, 0);
+    check(frozen.ok, frozen.ok ? "commit Track 1 freeze with outgoing Pre FX sidechain" : frozen.error.c_str());
+    if (!frozen.ok)
+        return;
+
+    engine::Session session;
+    session.graph().setFadeFrames(0);
+    const bool loaded = session.load(*p.store, loader, spec.session);
+    check(loaded, "load frozen track feeding Pre FX sidechain");
+    if (!loaded)
+        return;
+    std::string routingError;
+    check(session.problems().empty() && session.exportBlockingProblems().empty(),
+          "frozen Pre FX sidechain leaves zero graph or export-blocking problems");
+    const bool valid = session.validateRouting(rows::readModel(*p.store), routingError);
+    check(valid,
+          routingError.empty() ? "validateRouting accepts frozen Pre FX sidechain" : routingError.c_str());
+
+    session.transport().locate(0);
+    session.transport().play();
+    check(session.clips() && session.clips()->prime(), "prime frozen Pre FX sidechain playback");
+    observation = {};
+    std::array<float, 64> left{}, right{};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = 64;
+    const auto beforeIo = audio::callbackFileIo.load();
+    const auto beforeAlloc = callbackAllocations.load();
+    {
+        audio::CallbackScope mark;
+        session.process(io);
+    }
+    check(audio::callbackFileIo.load() == beforeIo && callbackAllocations.load() == beforeAlloc,
+          "frozen Pre FX sidechain playback has no callback file I/O or allocations");
+    bool exact = observation.frames == 64;
+    for (unsigned c = 0; c < 2; ++c)
+        for (unsigned f = 0; f < 64; ++f)
+            exact = exact && std::abs(observation.key[c][f] - signal(f, c)) < 1e-5f;
+    check(exact, "target receives the complete dry stereo Pre FX block from the frozen track");
+}
+
 void mutedMidiDoesNotForward() {
     Project p;
     auto& db=p.store->db();
@@ -762,6 +955,8 @@ int main() {
         lifecycle();
         flattenFrozenTrack(0);
         flattenFrozenTrack(750);
+        flattenMidiTrackDropsMidiTakes(false);
+        flattenMidiTrackDropsMidiTakes(true);
         recovery();
         refusals();
         mutedMidiDoesNotForward();
@@ -771,6 +966,7 @@ int main() {
         integrity();
         schemaInvalidation();
         clipVolumeFreezeStaleness();
+        frozenPreFxSidechain();
     } catch (const std::exception &e) {
         check(false, e.what());
     }

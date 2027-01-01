@@ -304,6 +304,8 @@ private:
     void mpe(Voice& v, Event e, bool update) noexcept;
     void mpeUntil(int end) noexcept;
     std::int64_t nextControl_ = 0;
+    void updateParameter(std::size_t index, double normalized, int frame) noexcept;
+    void releaseLatched(int frame) noexcept;
     void handle(const Event&) noexcept;
     double period() const noexcept { return value(1) != 0.0 ? rate_ * 60 / bpm_ * value(3) : rate_ * .001 * value(2); }
     void arpUntil(int end) noexcept;
@@ -698,7 +700,8 @@ void MidiNotes::arpUntil(int end) noexcept {
         const auto beat = std::floor((grid_ + static_cast<double>(tick - origin_)) * bpm_ / (60 * rate_));
         if (value(9) == 2 && beat != lastBeat_) step_ = 0;
         lastBeat_ = beat;
-        if (value(10) != 0.0 && step_ / total >= static_cast<std::size_t>(value(10))) continue;
+        const auto cycles = style == 14 ? step_ : step_ / total;
+        if (value(10) != 0.0 && cycles >= static_cast<std::size_t>(value(10))) continue;
         const auto play = [&](std::size_t index) {
             auto& voice = *order[index % held];
             auto on = voice.input;
@@ -807,9 +810,33 @@ void MidiNotes::mpeUntil(int end) noexcept {
     }
 }
 
+void MidiNotes::releaseLatched(int frame) noexcept {
+    for (auto& voice : voices_) {
+        if (!voice.active || !voice.latch) continue;
+        if (voice.latched) {
+            auto off = voice.output[0];
+            off.type = EventType::NoteOff;
+            off.frame = frame;
+            emit(off);
+            voice.active = false;
+        } else if (value(8) == 0) {
+            // A release-triggered chord is still waiting for its last key.
+            // Keep only held keys, so each release can trigger its timed note.
+            voice.latch = false;
+            if (voice.released) voice.active = false;
+        }
+    }
+}
+
+void MidiNotes::updateParameter(std::size_t index, double normalized, int frame) noexcept {
+    const bool latched = kind_ == Kind::NoteLength && index == 8 && value(8) > 0;
+    current_[index] = normalized;
+    if (latched && value(8) == 0) releaseLatched(frame);
+}
+
 void MidiNotes::handle(const Event& e) noexcept {
     if (e.type == EventType::ParamValue && e.paramId && e.paramId <= specs_.size() && std::isfinite(e.value)) {
-        current_[e.paramId - 1] = std::clamp(e.value, 0., 1.);
+        updateParameter(e.paramId - 1, std::clamp(e.value, 0., 1.), e.frame);
         if (kind_ == Kind::CCControl) controls(e.frame);
         return;
     }
@@ -836,16 +863,7 @@ void MidiNotes::handle(const Event& e) noexcept {
             for (auto& v : voices_) v.active = false;
             running_ = false;
         }
-        if (kind_ == Kind::NoteLength) {
-            for (auto& old : voices_) {
-                if (!old.active || !old.latched) continue;
-                auto off = old.output[0];
-                off.type = EventType::NoteOff;
-                off.frame = e.frame;
-                emit(off);
-                old.active = false;
-            }
-        }
+        if (kind_ == Kind::NoteLength) releaseLatched(e.frame);
         for (auto& voice : voices_) {
             if (voice.active) continue;
             attack(e, voice);
@@ -882,7 +900,10 @@ void MidiNotes::handle(const Event& e) noexcept {
                 for (const auto& v : voices_)
                     if (v.active && v.triggerOff && v.latch && !v.released) return;
                 for (auto& v : voices_)
-                    if (v.active && v.triggerOff && v.latch && !v.latched) lengthNote(v, e);
+                    if (v.active && v.triggerOff && v.latch && !v.latched) {
+                        lengthNote(v, e);
+                        if (!v.latched) v.active = false;
+                    }
             } else {
                 if (voice.triggerOff) lengthNote(voice, e);
                 if (!voice.latched) voice.active = false;
@@ -944,7 +965,7 @@ void MidiNotes::process(const NodeIo& io) noexcept {
         const auto edit = edits_[i].load(std::memory_order_acquire);
         if (edit != applied_[i]) {
             applied_[i] = edit;
-            current_[i] = values_[i].load(std::memory_order_relaxed);
+            updateParameter(i, values_[i].load(std::memory_order_relaxed), io.blockOffset);
         }
     }
     if (kind_ == Kind::CCControl) controls(io.blockOffset);

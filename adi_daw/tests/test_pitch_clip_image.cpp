@@ -11,9 +11,12 @@
 #include "adi/pitch_edit_store.hpp"
 #include "adi/store.hpp"
 #include "adi/track_image.hpp"
+#include "adi/ui/waveform.hpp"
 #include "temp_directory.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
+#include <array>
+#include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <iterator>
@@ -81,6 +84,30 @@ std::string stagedSchema() {
     return {std::istreambuf_iterator<char>(sql), std::istreambuf_iterator<char>()};
 }
 
+// Use the snapshot's actual source binding and give it a half-beat test loop.
+// The tempo halves on beat three. At 3.25 the prepared loop has turned once
+// more, while the streaming clock has advanced only half a lap.
+bool loopFrameIs(const engine::Snapshot& snapshot, const char* mode, double expected) {
+    const auto* track = snapshot.findTrack(21);
+    if (!track) return false;
+    for (const auto& node : track->clips) {
+        if (node->id != 7 || !node->audio) continue;
+        auto clip = *node;
+        clip.lengthTicks = 4 * beat;
+        clip.loopEnabled = true;
+        clip.loopStartTicks = beat / 2;
+        clip.loopLengthTicks = beat / 2;
+        clip.audio->warpEnabled = true;
+        clip.audio->warpMode = mode;
+        const std::array markers{WarpMarker{0, 0}, WarpMarker{rate, 2 * beat}};
+        const engine::TempoMap tempo{{{0, 120.}, {3 * beat, 60.}}};
+        const ui::ClipSourceMap map(clip, &tempo, rate, rate, std::span<const WarpMarker>(markers));
+        const auto frame = map.frameAt(13 * beat / 4);
+        return frame && std::abs(*frame - expected) < .01;
+    }
+    return false;
+}
+
 void lifecycle() {
     const auto schema = stagedSchema();
     test::TempDirectory temp{"pitch_clip_image", "lifecycle"};
@@ -106,6 +133,7 @@ void lifecycle() {
     require(audio::applyPitchEdits(analysis.analysis, edits, changes) == audio::PitchEditError::None,
             "cannot build authored pitch fixture");
     const auto before = digestProject(*store).fingerprint;
+    const auto beforeSnap = engine::SnapshotBuilder::fromStore(*store, {}, false);
     const auto request = prepareClipPitchEdits(analysis, edits);
     require(request.request.has_value(), request.error);
     const auto written = OpJournal(*store).commit(*request.request);
@@ -114,6 +142,11 @@ void lifecycle() {
     const auto saved = readClipPitchEdits(*store, 7);
     require(saved.edits.has_value() && !original.empty(), saved.error);
     check(digestProject(*store).fingerprint != before, "authored pitch contributes to the project digest");
+    const auto afterSnap = engine::SnapshotBuilder::fromStore(*store, *beforeSnap, {}, false);
+    check(loopFrameIs(*beforeSnap, "beats", 18000) && loopFrameIs(*afterSnap, "beats", 12000),
+          "SC-1742: committed pitch edits switch the reused snapshot to prepared Beats");
+    check(loopFrameIs(*afterSnap, "complex", 12000) && loopFrameIs(*afterSnap, "re-pitch", 18000),
+          "SC-1742: edited Complex is prepared but Re-Pitch keeps streaming");
 
     auto restored = project(temp.path() / "checkpoint.adi", schema);
     {
@@ -162,6 +195,8 @@ void lifecycle() {
     replacement.source.hash = otherHash;
     check(pitchBytes(*store, 7) == original && !resolveClipPitchEdits(*saved.edits, replacement).state,
           "source replacement gives no pitch edits to different content");
+    const auto dormant = engine::SnapshotBuilder::fromStore(*store, *afterSnap, {}, false);
+    check(loopFrameIs(*dormant, "beats", 18000), "SC-1742: dormant edits do not force the prepared clock");
     check(history.undo().ok && history.undo().ok &&
           pitchBytes(*store, 7) == original && resolveClipPitchEdits(*saved.edits, analysis).state,
           "undoing source replacement reactivates the matching authored source");

@@ -71,38 +71,39 @@ void Echo::set(Param id, double v) noexcept {
         return;
     const auto i = static_cast<std::size_t>(id);
     p_[i] = std::clamp(v, lo[i], hi[i]);
-    if (p_[Link] >= .5) {
-        if (id == TimeL)
-            p_[TimeR] = p_[TimeL];
-        if (id == TimeR)
-            p_[TimeL] = p_[TimeR];
-        if (id == SyncL)
-            p_[SyncR] = p_[SyncL];
-        if (id == SyncR)
-            p_[SyncL] = p_[SyncR];
-        if (id == BeatsL)
-            p_[BeatsR] = p_[BeatsL];
-        if (id == BeatsR)
-            p_[BeatsL] = p_[BeatsR];
-        if (id == SyncModeL)
-            p_[SyncModeR] = p_[SyncModeL];
-        if (id == SyncModeR)
-            p_[SyncModeL] = p_[SyncModeR];
-        if (id == Link) {
-            p_[TimeR] = p_[TimeL];
-            p_[SyncR] = p_[SyncL];
-            p_[BeatsR] = p_[BeatsL];
-            p_[SyncModeR] = p_[SyncModeL];
-        }
-    }
+    // Keep both stored values for unlink. A live edit leads its pair until
+    // Link is sent again, last in a snapshot, restoring the left side as leader.
+    if (id == TimeL)
+        timeFromRight_ = false;
+    else if (id == TimeR && p_[Link] >= .5)
+        timeFromRight_ = true;
+    else if (id == SyncL)
+        syncFromRight_ = false;
+    else if (id == SyncR && p_[Link] >= .5)
+        syncFromRight_ = true;
+    else if (id == BeatsL)
+        beatsFromRight_ = false;
+    else if (id == BeatsR && p_[Link] >= .5)
+        beatsFromRight_ = true;
+    else if (id == SyncModeL)
+        syncModeFromRight_ = false;
+    else if (id == SyncModeR && p_[Link] >= .5)
+        syncModeFromRight_ = true;
+    else if (id == Link)
+        timeFromRight_ = syncFromRight_ = beatsFromRight_ = syncModeFromRight_ = false;
 }
 double Echo::delay(std::size_t c) const noexcept {
     const bool right = c == 1;
-    double sec = p_[right ? TimeR : TimeL] / 1000;
-    if (p_[right ? SyncR : SyncL] >= .5) {
+    const bool linked = p_[Link] >= .5;
+    const bool rightTime = linked ? timeFromRight_ : right;
+    const bool rightSync = linked ? syncFromRight_ : right;
+    const bool rightBeats = linked ? beatsFromRight_ : right;
+    const bool rightMode = linked ? syncModeFromRight_ : right;
+    double sec = p_[rightTime ? TimeR : TimeL] / 1000;
+    if (p_[rightSync ? SyncR : SyncL] >= .5) {
         constexpr std::array<double, 4> scales{1, 2. / 3, 1.5, .25};
-        const auto mode = static_cast<std::size_t>(std::round(p_[right ? SyncModeR : SyncModeL]));
-        sec = 60 / bpm_ * p_[right ? BeatsR : BeatsL] * scales[mode];
+        const auto mode = static_cast<std::size_t>(std::round(p_[rightMode ? SyncModeR : SyncModeL]));
+        sec = 60 / bpm_ * p_[rightBeats ? BeatsR : BeatsL] * scales[mode];
     }
     return sec * (1 + p_[right ? OffsetR : OffsetL] / 100) * rate_;
 }

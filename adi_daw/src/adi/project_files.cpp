@@ -583,7 +583,7 @@ Payload prepareSharedCopy(SQLite::Database& db, StoreCopyPolicy policy, std::sto
     db.exec("INSERT INTO adi_meta(key,value) VALUES('project_uuid',lower(hex(randomblob(16)))) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value;"
             "DELETE FROM session_lock;"
-            "DELETE FROM adi_meta WHERE key IN ('history.undo.collaboration','history.undo.uploaded_through');"
+            "DELETE FROM adi_meta WHERE key IN ('history.undo.collaboration','history.undo.uploaded_through','untitled.saved_in_place');"
             "UPDATE remote_hosts SET enabled=0 WHERE enabled<>0;");
     Payload reportedLatency;
     if (policy == StoreCopyPolicy::projectTemplate) {
@@ -825,7 +825,8 @@ bool discardUntouchedProject(const fs::path& path, const media::FileIdentity& ex
                              "o.actor_detail='stored baseline' AND "
                              "EXISTS(SELECT 1 FROM history_origin_root r WHERE r.root_seq=o.seq))";
             if (db.execAndGet("SELECT EXISTS(SELECT 1 FROM ops o WHERE " + predicate + ") OR "
-                              "EXISTS(SELECT 1 FROM history_snapshots WHERE auto = 0)").getInt() != 0)
+                              "EXISTS(SELECT 1 FROM history_snapshots WHERE auto = 0) OR "
+                              "EXISTS(SELECT 1 FROM adi_meta WHERE key = 'untitled.saved_in_place')").getInt() != 0)
                 return false;
         }
         return lease->removeExclusive(*revision, error, [&] { return projectDestinationReady(lease->path()); });
@@ -1197,7 +1198,7 @@ std::string backupTimestamp(std::int64_t createdUtc) {
     using namespace std::chrono;
     const sys_time<microseconds> instant{microseconds{createdUtc}};
     const auto midnight = floor<days>(instant);
-    if (midnight < sys_days{year{1970}/January/1} || midnight > sys_days{year{9999}/December/31})
+    if (midnight < sys_days{year{1}/January/1} || midnight > sys_days{year{9999}/December/31})
         throw std::runtime_error("backup time is outside the supported range");
     const year_month_day date{midnight};
     const hh_mm_ss clock{instant - midnight};

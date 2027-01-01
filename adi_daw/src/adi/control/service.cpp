@@ -14,6 +14,7 @@ namespace {
 /// ADR-0232 d5: one refusal text whatever was wrong -- no grant, a revoked
 /// grant, or a tier too low -- so a refusal never tells a caller which.
 constexpr const char* kNotGranted = "not granted";
+constexpr const char* kIdempotencyKeyReused = "idempotencyKey reused with different arguments";
 
 /// At most `max` bytes, never ending inside a UTF-8 sequence.
 std::string clipUtf8(std::string text, std::size_t max) {
@@ -261,10 +262,15 @@ std::vector<const MethodSpec*> Service::methods() const {
     return out;
 }
 
-void Service::remember(const std::string& key, std::size_t paramsDigest, const Outcome& outcome) {
+void Service::remember(const std::string& key, std::size_t paramsDigest, const Outcome& outcome,
+                       std::shared_ptr<ProposalReplay> liveReplay) {
     std::lock_guard lock(cacheMutex_);
-    if (cache_.count(key)) return;
-    cache_.emplace(key, Cached{paramsDigest, outcome});
+    if (const auto it = cache_.find(key); it != cache_.end()) {
+        if (it->second.liveReplay && !liveReplay && !outcome.error && it->second.paramsDigest == paramsDigest)
+            it->second = Cached{paramsDigest, outcome, {}};
+        return;
+    }
+    cache_.emplace(key, Cached{paramsDigest, outcome, liveReplay});
     cacheOrder_.push_back(key);
     while (cacheOrder_.size() > options_.idempotencyEntries) {
         cache_.erase(cacheOrder_.front());
@@ -368,6 +374,7 @@ std::shared_ptr<PendingCall> Service::call(const Principal& who, std::string_vie
     //    digest: a retry with another head is not answered with the old one.
     std::string cacheKey;
     std::size_t paramsDigest = 0;
+    std::shared_ptr<ProposalReplay> liveReplay;
     // A wire reply that discloses project data must go through current
     // consent, including when the client retries an already queued proposal.
     // A host-bound call must also recheck the original project attachment.
@@ -389,13 +396,17 @@ std::shared_ptr<PendingCall> Service::call(const Principal& who, std::string_vie
         if (meta.runOrigin == RunOrigin::MarkerPrompt) digested += "\nmarker";
         paramsDigest = std::hash<std::string>{}(digested);
         if (auto hit = recall(cacheKey)) {
-            pending->take();
-            if (hit->paramsDigest != paramsDigest)
-                finish(Outcome::fail(errc::InvalidParams, "idempotencyKey reused with different arguments",
-                                     {{"refusal", "invalid"}}));
-            else
+            if (hit->paramsDigest != paramsDigest) {
+                pending->take();
+                finish(Outcome::fail(errc::InvalidParams, kIdempotencyKeyReused, {{"refusal", "invalid"}}));
+                return pending;
+            }
+            if (!hit->liveReplay) {
+                pending->take();
                 finish(std::move(hit->outcome));
-            return pending;
+                return pending;
+            }
+            liveReplay = std::move(hit->liveReplay);
         }
     }
     // 4. The screen, on this (the calling) thread: params checked and
@@ -415,7 +426,8 @@ std::shared_ptr<PendingCall> Service::call(const Principal& who, std::string_vie
             pending->take();
             // A refusal other than Internal is deterministic for equal params,
             // so it is remembered; an Internal one may pass on a retry.
-            if (!cacheKey.empty() && !(refusal->error && refusal->error->code == errc::Internal))
+            if (!cacheKey.empty() && !liveReplay && screenCtx.cacheable &&
+                !(refusal->error && refusal->error->code == errc::Internal))
                 remember(cacheKey, paramsDigest, *refusal);
             finish(std::move(*refusal));
             return pending;
@@ -424,7 +436,7 @@ std::shared_ptr<PendingCall> Service::call(const Principal& who, std::string_vie
     // 5. The deadline, and the hop to the owner.
     const std::int64_t deadlineAt = now() + meta.deadlineMs.value_or(options_.defaultDeadlineMs);
     Task run = [this, spec, who, meta, params = std::move(prepared), cacheKey, paramsDigest, deadlineAt,
-                pending, finish, restrictTier, ingressTier, agentEpoch]() mutable {
+                pending, finish, restrictTier, ingressTier, agentEpoch, liveReplay]() mutable {
         if (!pending->take()) return;   // the transport abandoned it and answered
         if (now() > deadlineAt) {
             // It waited past its deadline and nobody abandoned it: refuse
@@ -447,25 +459,35 @@ std::shared_ptr<PendingCall> Service::call(const Principal& who, std::string_vie
             return;
         }
         Outcome out;
+        bool cacheable = true;
         try {
             const auto ownerTier = restrictTier(std::min(ingressTier, *granted), params, meta);
             if (ownerTier < spec->minTier) {
                 finish(Outcome::fail(errc::NotGranted, kNotGranted));
                 return;
             }
-            CallContext ctx{who, ownerTier, meta, agentEpoch};
+            CallContext ctx{who, ownerTier, meta, agentEpoch, liveReplay};
             out = spec->run(ctx, params);
+            cacheable = ctx.cacheable;
+            liveReplay = std::move(ctx.liveReplay);
         } catch (const std::exception& e) {
             out = internalError(spec->name, e.what());
         } catch (...) {
             out = internalError(spec->name, "unknown exception");
         }
-        // The rate window and policy can change before the same call retries.
-        if (!cacheKey.empty() && !(out.error && (out.error->code == errc::Internal ||
-                                                out.error->code == errc::OverLimit ||
-                                                out.error->code == errc::AgentStopped ||
-                                                out.error->code == errc::NotGranted)))
-            remember(cacheKey, paramsDigest, out);
+        // The rate window and policy can change before the same call retries,
+        // and a key-reuse refusal from a handler must never bind the rejectee's
+        // digest over the key's real owner.
+        if (!cacheKey.empty() && cacheable && !(liveReplay && out.error) &&
+            !(out.error && (out.error->code == errc::Internal ||
+                            out.error->code == errc::OverLimit ||
+                            out.error->code == errc::AgentStopped ||
+                            out.error->code == errc::NotGranted))) {
+            if (liveReplay)
+                remember(cacheKey, paramsDigest, Outcome{}, std::move(liveReplay));
+            else
+                remember(cacheKey, paramsDigest, out);
+        }
         finish(std::move(out));
     };
     if (spec->ownerThread) owner_(std::move(run));

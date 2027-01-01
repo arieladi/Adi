@@ -72,6 +72,14 @@ SampleDefaultsCapture captureSampleDefaults(Store& store,std::int64_t clipId,dou
         // Project/device automation is not portable per-file metadata. Refuse
         // instead of presenting a partial authored save as a complete default.
         for(const auto* table:{"automation_data","automation_segment_ranges"})if(image.at("children").contains(table) && !image.at("children").at(table).empty())throw std::runtime_error("clip automation cannot be saved as sample defaults");
+        const auto& children=image.at("children");
+        if(children.contains("clip_modulation") && !children.at("clip_modulation").empty())
+            throw std::runtime_error("Sample defaults cannot keep clip envelopes. Nothing was saved.");
+        const bool sessionRam=image.contains("session_launch") &&
+                              image.at("session_launch").contains("ram_mode") &&
+                              boolean(image.at("session_launch").at("ram_mode"));
+        if(child(image,"clip_ram") || sessionRam)
+            throw std::runtime_error("Sample defaults cannot keep RAM mode. Nothing was saved.");
         SQLite::Statement media(store.db(),"SELECT hash_blake3,sample_rate,channels,frames FROM media_files WHERE id=?");media.bind(1,integer(source->at("media_id")));
         if(!media.executeStep() || media.getColumn(0).isNull() || media.getColumn(1).isNull() || media.getColumn(2).isNull() || media.getColumn(3).isNull())throw std::runtime_error("sample source identity/dimensions are missing");
         const auto rate=media.getColumn(1).getInt64(),channels=media.getColumn(2).getInt64(),frames=media.getColumn(3).getInt64();if(rate<1 || rate>768000 || channels<1 || channels>64 || frames<1)throw std::runtime_error("invalid source dimensions");
