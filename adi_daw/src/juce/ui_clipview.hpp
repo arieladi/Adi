@@ -529,9 +529,10 @@ class SampleEditor final : public juce::Component {
     friend class ClipViewPanel;
     enum class Drag { None, Ruler, Start, End, LoopStart, LoopEnd, Loop, WarpMarker, SourceRange };
     ClipViewPanel &panel;
-    bool fitPending_ = false, fitWaveHeight_ = false;
+    bool fitPending_ = false, fitWaveHeight_ = false, warpDeleteActive_ = false;
     bool warpMarkerKey(bool right, bool select);
     bool inWarpSelection(const WarpMarker &) const noexcept;
+    void syncWarpDeleteCommand();
     std::int64_t sourceEnd_ = 0, downTick_ = 0, original_ = 0, preview_ = 0;
     std::uint64_t waveformsSeen_ = 0;
     std::int64_t gestureClip_ = 0;

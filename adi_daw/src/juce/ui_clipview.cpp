@@ -4542,7 +4542,7 @@ bool SampleEditor::warpMarkerKey(bool right, bool select) {
         }
         selectedWarpFrame_ = marker->sourceFrame;
         sourceRange_.reset();
-        panel.root.commands().manager.commandStatusChanged();
+        syncWarpDeleteCommand();
         const auto x = time.x(reverse ? sourceEnd_ - marker->tick : marker->tick);
         if (x < 0. || x >= getWidth())
             time.pan(x - getWidth() * .5);
@@ -4570,6 +4570,13 @@ bool SampleEditor::hasSelectedWarpMarker() const noexcept {
     return !markers_.empty() && panel.node() &&
            (selectedWarpFrame_ || (sourceRange_ && std::ranges::any_of(markers_, [this](const auto &m) { return inWarpSelection(m); })));
 }
+void SampleEditor::syncWarpDeleteCommand() {
+    const bool active = hasSelectedWarpMarker();
+    if (active == warpDeleteActive_)
+        return;
+    warpDeleteActive_ = active;
+    panel.root.commands().manager.commandStatusChanged();
+}
 bool SampleEditor::deleteWarpMarker() {
     if (!selectedWarpFrame_ && sourceRange_ && panel.node()) {
         std::vector<std::int64_t> frames;
@@ -4578,8 +4585,14 @@ bool SampleEditor::deleteWarpMarker() {
                 frames.push_back(marker.sourceFrame);
         if (frames.empty())
             return false;
-        panel.root.commitEdit(clip_edit::prepareDeleteWarpMarkers(panel.root.editStore(), panel.node()->id,
-                                                                  frames, panel.root.editRate()));
+        if (panel.root.commitEdit(clip_edit::prepareDeleteWarpMarkers(panel.root.editStore(), panel.node()->id,
+                                                                      frames, panel.root.editRate()))) {
+            std::erase_if(markers_, [&](const WarpMarker &marker) {
+                return std::ranges::binary_search(frames, marker.sourceFrame);
+            });
+            syncWarpDeleteCommand();
+            repaint();
+        }
         return true;
     }
     if (!selectedWarpFrame_ || markers_.empty() || !panel.node())
@@ -4588,6 +4601,7 @@ bool SampleEditor::deleteWarpMarker() {
         cancelMarkerDrag();
     const auto frame = *selectedWarpFrame_;
     selectedWarpFrame_.reset();
+    syncWarpDeleteCommand();
     panel.root.commitEdit(clip_edit::prepareWarpMarkerEdit(panel.root.editStore(), panel.node()->id,
         clip_edit::WarpMarkerChange::Remove, {frame, 0}, panel.root.editRate()));
     repaint();
@@ -4612,8 +4626,10 @@ void SampleEditor::mouseDoubleClick(const juce::MouseEvent &e) {
     if (frame <= 0 || frame >= markers_.back().sourceFrame)
         return;
     if (panel.root.commitEdit(clip_edit::prepareWarpMarkerEdit(panel.root.editStore(), node->id,
-            clip_edit::WarpMarkerChange::Add, {frame, tick}, panel.root.editRate())))
+            clip_edit::WarpMarkerChange::Add, {frame, tick}, panel.root.editRate()))) {
         selectedWarpFrame_ = frame;
+        syncWarpDeleteCommand();
+    }
     repaint();
 }
 void SampleEditor::showClip() {
@@ -4626,6 +4642,7 @@ void SampleEditor::showClip() {
     selectedWarpFrame_.reset();
     markerRegionSelected_ = false;
     warpContextTick_.reset();
+    syncWarpDeleteCommand();
 }
 void SampleEditor::updateSource() {
     markers_.clear();
@@ -4650,6 +4667,7 @@ void SampleEditor::updateSource() {
         selectedWarpFrame_.reset();
     if (sourceRange_ && sourceRange_->second > sourceEnd_)
         sourceRange_.reset();
+    syncWarpDeleteCommand();
     resized();
     repaint();
 }
@@ -4763,7 +4781,7 @@ void SampleEditor::mouseDown(const juce::MouseEvent &e) {
         } else {
             selectedWarpFrame_.reset();
         }
-        panel.root.commands().manager.commandStatusChanged();
+        syncWarpDeleteCommand();
         repaint();
         return;
     }
@@ -4796,6 +4814,7 @@ void SampleEditor::mouseDown(const juce::MouseEvent &e) {
         drag_ = Drag::SourceRange;
         repaint();
     }
+    syncWarpDeleteCommand();
     dragGeneration_ = panel.root.committedGeneration();
     markerRegionSelected_ = hasMarkerDrag();
     preview_ = original_;
@@ -4866,7 +4885,7 @@ void SampleEditor::mouseUp(const juce::MouseEvent &e) {
     }
     const auto drag = std::exchange(drag_, Drag::None);
     if (drag == Drag::SourceRange)
-        panel.root.commands().manager.commandStatusChanged();
+        syncWarpDeleteCommand();
     if (wasMarker)
         panel.root.refreshHistoryControls();
     const auto *clip = panel.details();
@@ -4994,6 +5013,7 @@ bool SampleEditor::warpAsLoop(bool selection, std::int64_t bars) {
                                                            bars * bar, panel.root.editRate())))
         return false;
     sourceRange_.reset();
+    syncWarpDeleteCommand();
     repaint();
     return true;
 }
@@ -5116,8 +5136,11 @@ bool SampleEditor::cancelMarkerDrag() {
     return active;
 }
 void SampleEditor::visibilityChanged() {
-    if (!isVisible() && !cancelMarkerDrag())
-        drag_ = Drag::None;
+    if (!isVisible()) {
+        if (!cancelMarkerDrag())
+            drag_ = Drag::None;
+        syncWarpDeleteCommand();
+    }
 }
 bool SampleEditor::keyPressed(const juce::KeyPress &key) {
     if (key.getKeyCode() == juce::KeyPress::escapeKey && cancelMarkerDrag())

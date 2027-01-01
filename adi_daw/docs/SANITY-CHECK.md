@@ -1170,3 +1170,9 @@ Faults and small gaps found by checking ADI against the Live 12 public manual (c
 | SC-1608 | A mapped mixer control previews the move without trying to override a disabled lane. An active lane can be recorded or overridden on release. | B | Fixed · landing 40 | `src/juce/ui_midi_map.cpp` | automation | 2 | `midiLearnModes` checks refusal, disabled and active lanes, a return to the saved pan and the Activator value before the first audio block. |
 | SC-1609 | If another window edits the song while I hold two mapped mixer controls, finishing one move leaves the other control where I am holding it. | B | Fixed · landing 40 | `src/adi/ui/project_document.cpp` | automation | 2 | `mixerDragHeard` checks the held pan after an edit from a second connection and a volume commit, refusal or cancellation. |
 | SC-1865 | Closing a song while I am typing in the Browser no longer reads memory the Browser has already given back, which could crash ADI. | A | Fixed · landing 40 | `src/juce/ui_shell.cpp` | window | 1 | `closeWithBrowserKeyboard` closes a song with the keyboard in the search field. AddressSanitizer reported a use after free in `browserClipDrop` before the repair. |
+
+### Clip View, automation lanes and sample keys
+
+| SC | Basic, and what happens today | Grade | State | Where | Queue | Wave | Row |
+|---|---|---|---|---|---|---|---|
+| SC-2023 | In the Sample Editor, clearing, adding, range-deleting or restoring Warp markers updates Edit > Delete immediately and avoids a false error on a second Delete before the next frame. | B | Fixed · landing 42 | `src/juce/ui_clipview.hpp`, `src/juce/ui_clipview.cpp` | clips | 1 | `clipViewDeleteKeepsClip` checks ruler click, range delete before the next frame and Undo refresh notifications. |
