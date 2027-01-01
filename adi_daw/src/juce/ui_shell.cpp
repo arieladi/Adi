@@ -2833,6 +2833,9 @@ void AdiRootComponent::frame() noexcept {
         }
         if (arrangement.selectedLocator != 0 && (playing != playing_ || !playing))
             arrangement.repaint(arrangement.topButton(ArrangementView::TopButton::Set).getSmallestIntegerContainer());
+        // SC-1741: the output rate can switch a loop between streamed and prepared playback.
+        if (rate != sampleRate_)
+            dirty_.mark(DirtySet::Content);
         sampleRate_ = rate;
         playing_ = playing;
         position_ = position;

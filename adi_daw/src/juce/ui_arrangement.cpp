@@ -3976,7 +3976,7 @@ std::vector<float> FadeEditorPanel::soundLevels(bool later) const {
     const auto &finest = peaks->finest();
     if (finest.channels == 0 || finest.sampleRate == 0)
         return {};
-    const ClipSourceMap source(*clip, now->tempo.get(), static_cast<double>(finest.sampleRate));
+    const ClipSourceMap source(*clip, now->tempo.get(), static_cast<double>(finest.sampleRate), r->editRate());
     const float clipGain = std::abs(clip->gainDb) <= 120.f ? std::pow(10.f, clip->gainDb / 20.f) : 0.f;
     const auto curve = clip->volumeCurve ? std::span<const clip_volume::Point>(*clip->volumeCurve)
                                          : std::span<const clip_volume::Point>{};
@@ -9438,7 +9438,7 @@ void ArrangementCanvas::paintClipVolumeCurve(juce::Graphics &g, const engine::Cl
     const auto rate = clip.audio->mediaInfo ? clip.audio->mediaInfo->sampleRate.value_or(0) : 0;
     if (rate <= 0)
         return;
-    const ClipSourceMap source(clip, view.reader().tempo(), static_cast<double>(rate));
+    const ClipSourceMap source(clip, view.reader().tempo(), static_cast<double>(rate), view.root.editRate());
     const auto points = volumeCurveOf(clip);
     const float unity = top + (bottom - top) * .35f;
     const auto bounds = g.getClipBounds();
@@ -9548,7 +9548,7 @@ std::optional<ArrangementCanvas::CurveView> ArrangementCanvas::curveView(const e
     const auto rate = clip.audio->mediaInfo ? clip.audio->mediaInfo->sampleRate.value_or(0) : 0;
     if (rate <= 0)
         return std::nullopt;
-    const ClipSourceMap source(clip, view.reader().tempo(), static_cast<double>(rate));
+    const ClipSourceMap source(clip, view.reader().tempo(), static_cast<double>(rate), view.root.editRate());
     CurveView out;
     out.left = left;
     out.right = right;
@@ -9706,7 +9706,8 @@ bool ArrangementCanvas::beginCurveGesture(const juce::MouseEvent &e) {
                             mateClip->audio->mediaInfo ? mateClip->audio->mediaInfo->sampleRate.value_or(0) : 0;
                         std::optional<double> firstFrame;
                         if (mateRate > 0)
-                            firstFrame = ClipSourceMap(*mateClip, view.reader().tempo(), static_cast<double>(mateRate))
+                            firstFrame = ClipSourceMap(*mateClip, view.reader().tempo(), static_cast<double>(mateRate),
+                                                       view.root.editRate())
                                              .frameAt(mateClip->posTicks);
                         const auto initial = firstFrame.value_or(static_cast<double>(mateClip->audio->sourceStartFrames));
                         mate.initialFrame = std::isfinite(initial) ? std::max(0., initial) : 0.;
@@ -10051,7 +10052,7 @@ std::optional<ArrangementCanvas::CurveShapeFrame> ArrangementCanvas::curveShapeF
         const auto rate = c.audio->mediaInfo ? c.audio->mediaInfo->sampleRate.value_or(0) : 0;
         if (rate <= 0)
             return std::nullopt;
-        const ClipSourceMap source(c, view.reader().tempo(), static_cast<double>(rate));
+        const ClipSourceMap source(c, view.reader().tempo(), static_cast<double>(rate), view.root.editRate());
         const auto across = source.framesAcross(low, high);
         if (across.repeats || !(across.first.to > across.first.from))
             return std::nullopt;
@@ -10515,7 +10516,7 @@ void ArrangementCanvas::paintWaveform(juce::Graphics &g, const engine::ClipNode 
     };
     auto moved = clip;
     moved.posTicks = pos; // drawn where a drag would put it
-    const ClipSourceMap source(moved, snapshot != nullptr ? snapshot->tempo.get() : nullptr, rate);
+    const ClipSourceMap source(moved, snapshot != nullptr ? snapshot->tempo.get() : nullptr, rate, view.root.editRate());
     const float zoom = selectorInk ? 1.f : view.waveformZoomScale();
     const auto gain = std::abs(clip.gainDb) <= 120.f ? std::pow(10.f, clip.gainDb / 20.f) * zoom : 0.f;
     const auto waveColour = selectorInk.value_or(look::ink.withAlpha(muted ? 0.4f : 0.85f));

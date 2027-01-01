@@ -15194,7 +15194,10 @@ void waveformLoopRepeats(const std::filesystem::path &dir) {
     check(frameIs(7, 0, 100) && frameIs(7, beat, 24100), "the initial material plays into the loop");
     check(frameIs(7, 2 * beat, 24100) && frameIs(7, 5 * beat / 2, 36100),
           "the warped waveform repeats the loop's own source region");
-    check(frameIs(7, 7 * beat / 2, 24100), "a tempo change after the first repeat follows playback's rendered loop clock");
+    // SC-728: at beat three the tempo halves. Each later pass still lasts one beat.
+    check(frameIs(7, 7 * beat / 2, 36100) && frameIs(7, 4 * beat, 24100),
+          "SC-728: halfway through the slower beat is halfway through the warped loop");
+    check(frameIs(8, 13 * beat / 4, 12100), "SC-728: an unwarped loop keeps repeating in seconds after the tempo change");
     check(frameIs(8, 5 * beat / 2, 12100), "the legacy unwarped waveform repeats its physical loop bounds");
     if (const auto *track = snapshot->findTrack(21); track && !track->clips.empty() && track->clips.front()->audio) {
         const auto &clip = *track->clips.front();
@@ -15206,15 +15209,91 @@ void waveformLoopRepeats(const std::filesystem::path &dir) {
               "the boundary pixel reads only the source tail and head it plays and marks the repeat");
         check(!map.framesAcross(3 * beat / 2, 7 * beat / 4).repeats,
               "pixels away from a loop boundary have no repeat mark");
+        auto complex = clip;
+        complex.audio->warpMode = "complex";
+        const auto complexFrame = [&] {
+            return ui::ClipSourceMap(complex, snapshot->tempo.get(), 48000).frameAt(7 * beat / 2);
+        };
+        const auto forward = complexFrame();
+        complex.audio->reverse = true;
+        const auto prepared = complexFrame();
+        check(forward && near(*forward, 36100) && prepared && near(*prepared, 72099),
+              "SC-728: a forward Complex loop streams in ticks, a reversed render keeps its physical loop");
+        complex.audio->reverse = false;
+        for (const auto *name : {"complex", "complexPro", "tones"}) {
+            complex.audio->warpMode = name;
+            complex.audio->transposeSemis = 12.;
+            const auto limit = complexFrame();
+            complex.audio->transposeSemis = 14.;
+            const ui::ClipSourceMap outside(complex, snapshot->tempo.get(), 48000);
+            const auto wrapped = outside.frameAt(7 * beat / 2);
+            check(limit && near(*limit, 36100) && wrapped && near(*wrapped, 24100) &&
+                      outside.framesAcross(13 * beat / 4, 15 * beat / 4).repeats,
+                  "SC-1740: a pitch ratio of two streams but a higher ratio puts a physical seam at beat 3.5");
+        }
+        complex.audio->transposeSemis = 0.;
+        complex.audio->warpMode = "complex";
+        auto changed = *snapshot->tempo;
+        const auto changedFrame = [&] {
+            return ui::ClipSourceMap(complex, &changed, 48000).frameAt(7 * beat / 2);
+        };
+        changed.events.back().bpm = 55.;
+        const auto slow = changedFrame();
+        changed.events.back().bpm = 250.;
+        const auto fast = changedFrame();
+        check(slow && near(*slow, 100. + 24000. * 12. / 11.) && fast && near(*fast, 24100. + 24000. * .24),
+              "SC-1740: both stretch limits use the prepared clock across the tempo change");
+        auto resampled = complex;
+        const std::array resampledMarkers{WarpMarker{0, 0}, WarpMarker{88200, 4 * beat}};
+        resampled.audio->sourceLengthFrames = 88200;
+        resampled.audio->mediaInfo->sampleRate = 44100;
+        resampled.audio->warpMarkers = audio::writeWarpMap(resampledMarkers, 88200).bytes;
+        resampled.posTicks = resampled.contentOffsetTicks = 7 * beat / 2;
+        const auto firstFrame = ui::ClipSourceMap(resampled, snapshot->tempo.get(), 44100, 48000).frameAt(resampled.posTicks);
+        check(firstFrame && near(*firstFrame, 22150),
+              "SC-1741: the first curve point of a split 44.1 kHz loop at 48 kHz follows the prepared clock");
+        complex.audio->formantShift = 37.;
+        const auto shifted = complexFrame();
+        complex.audio->formantShift = 0.;
+        complex.audio->mediaInfo->channels = 65;
+        const auto manyChannels = complexFrame();
+        check(shifted && near(*shifted, 24100) && manyChannels && near(*manyChannels, 24100),
+              "SC-1740: unsupported formant or channel count falls back to the physical loop");
+        complex.audio->mediaInfo->channels = 1;
+        complex.audio->warpMode = "future_mode";
+        const auto unknown = complexFrame();
+        check(unknown && near(*unknown, 24100), "SC-1740: an unknown mode cannot select a streaming clock");
+        const auto middle = map.framesAcross(13 * beat / 4, 15 * beat / 4);
+        check(!middle.repeats && near(middle.first.from, 30100) && near(middle.first.to, 42100),
+              "SC-728: waveform, volume and fade previews have no false seam halfway through a slower beat");
+        const auto wrap = map.framesAcross(15 * beat / 4, 17 * beat / 4);
+        check(wrap.repeats && near(wrap.first.from, 42100) && near(wrap.first.to, 48100) &&
+                  near(wrap.second.from, 24100) && near(wrap.second.to, 30100),
+              "SC-728: the slower repeat notch straddles the same source tail and head");
+        const auto ruler = map.repeatedPositionAt(7 * beat / 2);
+        check(ruler && ruler->warpTicks && near(*ruler->warpTicks, 1.5 * beat) && near(ruler->seconds, .75),
+              "SC-728: the repeated source ruler reports both the beat and its original seconds");
+        const auto range = map.repeatedRangeAcross(7 * beat / 2, 4 * beat);
+        check(range && range->from && range->from->warpTicks && near(*range->from->warpTicks, 1.5 * beat) &&
+                  range->to.warpTicks && near(*range->to.warpTicks, 2. * beat),
+              "SC-728: a selection ending exactly at the seam stops at the loop end");
+        const auto across = map.repeatedRangeAcross(15 * beat / 4, 17 * beat / 4);
+        check(across && across->from && across->from->warpTicks && near(*across->from->warpTicks, beat) &&
+                  across->to.warpTicks && near(*across->to.warpTicks, 2. * beat),
+              "SC-728: selection over a wrap fits both ends of the loop");
     } else {
         check(false, "find waveform source ranges in the arrangement snapshot");
     }
+    db.exec("INSERT INTO tempo_map(pos_ticks,bpm) VALUES(23063040,240)");
+    snapshot = engine::SnapshotBuilder::fromStore(*store, *snapshot, {}, false);
+    check(frameIs(7, 9 * beat / 2, 36100) && frameIs(7, 5 * beat, 24100),
+          "SC-728: a later acceleration still draws one loop per beat");
     db.exec("UPDATE clips SET content_offset_ticks=20180160,pos_ticks=20180160 WHERE id=7");
     snapshot = engine::SnapshotBuilder::fromStore(*store, *snapshot, {}, false);
-    check(frameIs(7, 7 * beat / 2, 24100), "the first pixel of a clip split at a repeat keeps its loop source position");
+    check(frameIs(7, 7 * beat / 2, 36100), "SC-728: the first pixel of a clip split at a repeat keeps its loop source position");
     db.exec("UPDATE audio_clips SET reverse=1 WHERE clip_id=7");
     snapshot = engine::SnapshotBuilder::fromStore(*store, *snapshot, {}, false);
-    check(frameIs(7, 7 * beat / 2, 72099), "reversing a repeat reflects its source frame inside the file window");
+    check(frameIs(7, 7 * beat / 2, 60099), "SC-728: reversing a repeat reflects its source frame inside the file window");
     db.exec("UPDATE clip_playback_details SET loop_end_ns=3000000000 WHERE clip_id=8;"
             "UPDATE clips SET content_offset_ticks=46126080 WHERE id=8");
     snapshot = engine::SnapshotBuilder::fromStore(*store, *snapshot, {}, false);

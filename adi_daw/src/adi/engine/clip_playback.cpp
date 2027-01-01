@@ -456,13 +456,7 @@ bool supportsR3Ratios(std::span<const WarpMarker> markers,const WarpArrangementC
     // Include source history before a trimmed placement, and the tempo of
     // each audible loop lap. Tempo changes after the clip cannot affect it.
     const auto [minimum,maximum]=clock.framesPerTickRange(sourceOrigin,endTick);
-    for (std::size_t i=1; i<markers.size(); ++i) {
-        const double ticksPerSourceFrame = static_cast<double>(markers[i].tick-markers[i-1].tick) /
-            static_cast<double>(markers[i].sourceFrame-markers[i-1].sourceFrame);
-        if (!audio::RealtimeWarpR3::supportsRatio(ticksPerSourceFrame*minimum) ||
-            !audio::RealtimeWarpR3::supportsRatio(ticksPerSourceFrame*maximum)) return false;
-    }
-    return true;
+    return WarpR3Pages::supportsRatios(markers, minimum, maximum);
 }
 bool supportsLaunchRePitchRates(std::span<const WarpMarker> markers, const WarpArrangementClock& clock) noexcept {
     constexpr double minimumStride = 1.0/256.0, maximumStride = 256.0;

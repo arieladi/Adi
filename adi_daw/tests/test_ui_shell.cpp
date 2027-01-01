@@ -38958,12 +38958,12 @@ void sampleEditorMouse(AppCommands &commands, settings::AppSettings &settings, c
                           edit.time.left == leftBefore,
                       "one Zoom Back restores the view before fitting the selected repeat");
             };
-            // At 60 BPM, a quarter of an Arrangement beat is half a beat in the 120 BPM source loop.
-            fitRange(changeAt + beat / 8, changeAt + beat / 4, 4 * beat + beat / 4, 4 * beat + beat / 2,
+            // SC-728: Warp repeats the same musical interval as the tempo changes.
+            fitRange(changeAt + beat / 8, changeAt + beat / 4, 4 * beat + beat / 8, 4 * beat + beat / 4,
                      "selecting time in a later repeat fits its audible waveform interval");
-            fitRange(changeAt + 3 * beat / 8, changeAt + 5 * beat / 8, 4 * beat, 5 * beat,
+            fitRange(changeAt + 7 * beat / 8, changeAt + 9 * beat / 8, 4 * beat, 5 * beat,
                      "a selection across a later wrap fits both sides of the loop");
-            fitRange(changeAt + beat / 4, changeAt + beat / 2, 4 * beat + beat / 2, 5 * beat,
+            fitRange(changeAt + beat / 2, changeAt + beat, 4 * beat + beat / 2, 5 * beat,
                      "a selection ending at the wrap fits through the loop end");
             check(root.command(AppCommands::Undo), "restore the tempo before fitting looped ranges");
         }
@@ -38992,14 +38992,70 @@ void sampleEditorMouse(AppCommands &commands, settings::AppSettings &settings, c
             root.arrangement.followPaused = false;
             edit.time.left = 50.;
             root.frame();
-            const auto repeatedSource = 4 * beat + beat / 2;
+            const auto repeatedSource = 4 * beat + beat / 4;
             const auto pixel = edit.time.x(repeatedSource);
             check(edit.sourceTick(root.timelineTick()) > 8 * beat && edit.playhead.isVisible() &&
                       std::abs(pixel - edit.playhead.getX()) < 1.,
-                  "Follow pages to the audible repeat after a tempo change, beyond the unrolled source end");
+                  "SC-728: Follow pages to the audible repeat after a tempo change, beyond the unrolled source end");
             followDriver.play(false);
             document->mailbox().publish(followDriver);
             root.frame();
+
+            check(panel.chooseWarpMode(5), "SC-1741: select Complex at the original file rate");
+            root.frame();
+            const auto loopPoint = [&] { return edit.sourceRange(probe, probe + beat / 8).first; };
+            check(loopPoint() == repeatedSource, "SC-1741: half speed at 48 kHz still streams in ticks");
+            // The same 48 kHz recording now needs more than two output frames per source frame.
+            mailbox.setSampleRate(96000);
+            root.frame();
+            check((root.lastDrain() & DirtySet::Content) != 0,
+                  "SC-1741: changing device rate redraws the clip even with transport stopped");
+            const auto physical = 4 * beat + beat / 2;
+            check(loopPoint() == physical,
+                  "SC-1741: the Sample Editor range uses the prepared loop at 96 kHz");
+            followDriver.locate(std::llround(root.reader().tempo()->ticksToSeconds(probe) * 96000.));
+            followDriver.play(true);
+            mailbox.publish(followDriver);
+            root.arrangement.followPaused = false;
+            edit.time.left = 50.;
+            root.frame();
+            check(edit.playhead.isVisible() && std::abs(edit.time.x(physical) - edit.playhead.getX()) < 1.,
+                  "SC-1741: Follow uses the new device rate for the same source and tempo map");
+            followDriver.play(false);
+            mailbox.publish(followDriver);
+            mailbox.setSampleRate(48000);
+            root.frame();
+            check(loopPoint() == repeatedSource, "SC-1741: changing back restores streaming");
+
+            // SC-1743: a cut on a repeat preserves the unrolled Start. A click in
+            // the loop must reach its first occurrence inside the right piece.
+            const auto rightId = document->store().db().execAndGet("SELECT max(id)+1 FROM clips").getInt64();
+            const bool cut = root.commitEdit(clip_edit::prepareSplit(document->store(), id, rightId, {0, changeAt}, 48000));
+            check(cut, "SC-1743: split the Complex clip at the tempo change");
+            if (cut) {
+                root.frame();
+                root.arrangement.selectClip(track, rightId);
+                root.frame();
+                check(panel.node() && panel.node()->id == rightId && panel.node()->contentOffsetTicks > 5 * beat,
+                      "SC-1743: the right piece begins after the first loop turn");
+                const auto seek = [&](int hz, std::int64_t expected, const char *message) {
+                    mailbox.setSampleRate(hz);
+                    root.frame();
+                    edit.time.scale = 128.;
+                    edit.time.left = 3.;
+                    scrub(repeatedSource);
+                    const auto sample = std::llround(root.reader().tempo()->ticksToSeconds(expected) * hz);
+                    check(driver.playing() && std::llabs(driver.position() - sample) <= 1, message);
+                    mailbox.post(TransportMailbox::Command::Stop);
+                    mailbox.drain(driver);
+                };
+                seek(48000, changeAt + beat / 4, "SC-1743: streaming scrub advances by a quarter beat");
+                seek(96000, changeAt + beat / 8, "SC-1743: prepared scrub advances by a quarter of the original loop");
+                scrub(4 * beat);
+                check(driver.playing() && std::llabs(driver.position() -
+                          std::llround(root.reader().tempo()->ticksToSeconds(changeAt) * 96000.)) <= 1,
+                      "SC-1743: clicking the prepared loop start reaches the cut itself");
+            }
         }
     }
     commands.detach(root);
