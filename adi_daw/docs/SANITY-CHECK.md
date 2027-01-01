@@ -1344,3 +1344,9 @@ Faults and small gaps found by checking ADI against the Live 12 public manual (c
 | SC-925 | Reopening Settings after switching songs follows the new song window and fits the available display. | B | Done · test `windowPlaces` | `src/juce/ui_settings.cpp` | settings | 2 | `windowPlaces` changes the owner and checks placement and height. |
 | SC-926 | Hiding Info View or shrinking the window commits Info Text and releases focus. A failed write leaves the draft available when Info View returns. | B | Done · test `objectInfoText` | `src/juce/ui_shell.cpp` | look | 2 | `objectInfoText` checks Mix View, Browser, resizing, a second window, a refused write and Undo. |
 | SC-927 | With multiple instances off, a second launch brings the song forward even without a valid file. Active prompts stay in front, and hidden dialogs stay closed. | C | Done · test `launchIsolation` | `src/juce/ui_main.cpp` | look | 3 | `launchIsolation` checks window order, missing and existing files, flags and quiet test launches. |
+
+### Clip View and clip edits, 1 January 2027
+
+| SC | Basic, and what happens today | Grade | State | Where | Queue | Wave | Row |
+|---|---|---|---|---|---|---|---|
+| SC-1790 | After a split, deletion or left trim, unlinked clip envelopes continue from the cut. Loops wrap and finished envelopes hold their last value. | A | **Done on branch** | `src/adi/clip_commands.cpp` | clips | 1 | `test_clip_edit.cpp` |

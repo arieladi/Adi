@@ -7,6 +7,7 @@
 #include "adi/clip_image.hpp"
 #include "adi/edit_capture_schema.hpp"
 #include "adi/clip_volume.hpp"
+#include "adi/clip_modulation.hpp"
 #include "adi/automation_time_edit.hpp"
 #include "adi/automation_clipboard.hpp"
 #include "adi/edit_time.hpp"
@@ -126,6 +127,67 @@ void retainDetails(edit::RowEdits& plan,const Payload& image) {
     for(const char* table:{"clip_playback_details","clip_warp_fade_domains","clip_properties",clip_volume::kTable})
         if(image.at("children").contains(table))
             for(const auto& row:image.at("children").at(table))plan.set(table,id,row);
+    if(image.at("children").contains("clip_modulation"))
+        for(const auto& row:image.at("children").at("clip_modulation"))
+            plan.set("clip_modulation",detail::signedInteger(row.at("id")),row);
+}
+void advanceUnlinkedModulation(Payload& image,std::int64_t elapsed) {
+    if(elapsed==0)return;
+    auto& children=image.at("children");
+    const auto found=children.find("clip_modulation");
+    if(found==children.end() || !found->is_array() || found->empty())return;
+    for(auto& row:*found) {
+        if(detail::signedInteger(row.at("linked"))!=0)continue;
+        const bool looping=detail::signedInteger(row.at("loop_enabled"))!=0;
+        auto start=detail::signedInteger(row.at("start_ticks"));
+        auto end=detail::signedInteger(row.at("end_ticks"));
+        const auto loopStart=detail::signedInteger(row.at("loop_start_ticks"));
+        const auto loopLength=detail::signedInteger(row.at("loop_len_ticks"));
+        if(start<0 || end<=start || loopStart<0 || loopLength<=0)
+            throw std::runtime_error("invalid clip envelope region");
+        if(elapsed>0) {
+            const auto next=edit::addTime(start,elapsed);
+            if(looping) {
+                const auto stop=edit::addTime(loopStart,loopLength);
+                start=next<stop?next:loopStart+(next-loopStart)%loopLength;
+                end=std::max(end,edit::addTime(start,1));
+            } else if(next<end) {
+                start=next;
+            } else {
+                if(!row.at("data").is_binary())throw std::runtime_error("unsupported clip modulation stream");
+                const auto& raw=row.at("data").get_binary();
+                StreamReader<AutomationPoint> reader(
+                    {reinterpret_cast<const std::byte*>(raw.data()),raw.size()},FourCC::Automation);
+                auto points=reader.all(1000000);
+                if(!points || points->empty() || reader.version()!=1 ||
+                   reader.header().flags!=StreamFlags::SortedByTime || reader.hasUnknownTail() ||
+                   raw.size()!=sizeof(StreamHeader)+points->size()*sizeof(AutomationPoint))
+                    throw std::runtime_error("unsupported clip modulation stream");
+                clip_mod::Envelope lane;
+                lane.points=std::move(*points);
+                const auto held=lane.at(static_cast<double>(end));
+                start=end-1;
+                lane.points={{start,held,0,0,0,0,lane.points.back().point_id}};
+                const auto encoded=writeStream<AutomationPoint>(FourCC::Automation,lane.points);
+                const auto* bytes=reinterpret_cast<const std::uint8_t*>(encoded.data());
+                row["data"]=Payload::binary(std::vector<std::uint8_t>(bytes,bytes+encoded.size()));
+            }
+        } else {
+            if(elapsed==std::numeric_limits<std::int64_t>::min())
+                throw std::runtime_error("clip envelope shift is outside supported range");
+            const auto back=-elapsed;
+            if(looping && start>=loopStart) {
+                const auto phase=(start-loopStart)%loopLength;
+                const auto step=back%loopLength;
+                start=edit::addTime(loopStart,phase>=step?phase-step:loopLength-(step-phase));
+                end=std::max(end,edit::addTime(start,1));
+            } else {
+                start=start>back?start-back:0;
+            }
+        }
+        row["start_ticks"]=start;
+        row["end_ticks"]=end;
+    }
 }
 void freezeWarpFades(Store& store,Payload& image,const edit::TimeMap& time) {
     const auto& row=image.at("row");
@@ -321,6 +383,7 @@ void keepRight(Payload& image,const ImageCut& cut) {
         if(!clock)throw std::runtime_error("right clip lost its captured source clock");
         (*clock)["content_offset_ns"]=*cut.rightOffsetNs;
     }
+    advanceUnlinkedModulation(image,cut.beforeTicks);
 }
 std::int64_t sourceSampleRate(Store& store,std::int64_t id);
 std::optional<double> volumeCutFrame(Store& store, Payload& image, const ImageCut& cut) {
@@ -2948,6 +3011,7 @@ void trimFrozenStart(Payload& image,std::int64_t begin,const edit::TimeMap& time
         row[fade]=std::min(value,ticks);
     }
     row[position]=begin;row[length]=end-begin;row["content_offset_ticks"]=offset;
+    clip_edit::advanceUnlinkedModulation(image,origin-oldOrigin);
     auto retarget=[&](Payload& domain,const char* firstKey,const char* lastKey,
                       std::int64_t sourceBegin,std::int64_t sourceEnd,bool incoming) {
         if(incoming?!activeIn:!activeOut)return;
