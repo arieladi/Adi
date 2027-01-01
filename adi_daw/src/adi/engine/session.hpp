@@ -922,6 +922,7 @@ private:
         std::optional<double> externalBpm;
         std::optional<std::int64_t> authoredResume;
         bool sceneTempo = false;
+        std::optional<DriverClock> returnedAt;
     };
     std::optional<SceneClockRollback> sceneClockRollback_;
     std::optional<std::int64_t> authoredResumeAt_; // future authored map resumes here

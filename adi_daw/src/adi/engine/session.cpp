@@ -3894,20 +3894,24 @@ bool Session::returnedClockDiscontinuous() const noexcept {
 bool Session::restoreArrangementClock(const Store& store, const std::function<bool()>& publishGuard, bool handBack) {
     if (gestureHoldsExternalTempo(gestureRuntime_) || externalPublishGuard_) return false;
     if (publishGuard && !publishGuard()) return false;
+    // The elapsed prefix still belongs to the scene, but the authored
+    // clock has already taken over. A repeated Back only returns clips.
+    if (handBack && returnedAt_ && !sceneClockPending() && performedSignatures_.empty() &&
+        !returnedClockDiscontinuous()) return true;
     // A meter-only scene or unperformed tempo scene can sit over an independent external clock.
     auto previousPlayback = playbackModel_;
     auto previousProject = clipProject_;
     auto prior = SceneClockRollback{performedTempo_, performedSignatures_, sceneTempoBanks_,
-        spec_.externalTempoBpm, authoredResumeAt_, sceneTempoActive_};
+        spec_.externalTempoBpm, authoredResumeAt_, sceneTempoActive_, returnedAt_};
     auto staged = preparedScene_;
-    const auto previousReturn = returnedAt_;
     const bool pending = sceneClockPending();
     const bool playedTempo = pending ? sceneClockRollback_ && sceneClockRollback_->sceneTempo : prior.sceneTempo;
     DriverClock position;
     const bool playedMeter = pending ? sceneClockRollback_ && !sceneClockRollback_->signatures.empty()
                                      : !prior.signatures.empty();
     if (handBack && (playedTempo || playedMeter) && !readDriverClock(position)) return false;
-    auto rollback = std::move(sceneClockRollback_);
+    // clearSceneClock still needs the rollback's external tempo history.
+    auto rollback = sceneClockRollback_;
     const auto previousRetireAfter = retireSceneClockAfterToken_;
     clearSceneClock();
     if (handBack && position.playing) preparingClockReturn_ = tickAtSample(position.sample);
@@ -3915,8 +3919,10 @@ bool Session::restoreArrangementClock(const Store& store, const std::function<bo
         // The position is in samples of the performed map. Keep its prefix
         // so that this very sample still means the same beat. playbackTempo
         // rejoins the authored curve (including its original span) here.
-        performedTempo_ = pending ? rollback->tempo : prior.tempo;
-        authoredResumeAt_ = preparingClockReturn_;
+        const auto& heard = pending ? *rollback : prior;
+        performedTempo_ = heard.tempo;
+        authoredResumeAt_ = heard.authoredResume ? heard.authoredResume : preparingClockReturn_;
+        if (heard.authoredResume && !playedMeter) preparingClockReturn_.reset();
         sceneTempoActive_ = true;
         returnedAt_ = position;
     }
@@ -3939,7 +3945,7 @@ bool Session::restoreArrangementClock(const Store& store, const std::function<bo
         preparedScene_ = std::move(staged);
         sceneClockRollback_ = std::move(rollback);
         retireSceneClockAfterToken_ = previousRetireAfter;
-        returnedAt_ = previousReturn;
+        returnedAt_ = prior.returnedAt;
     }
     return restored;
 }
@@ -4434,7 +4440,7 @@ bool Session::prepareSceneLaunch(const Store& store, std::int64_t scene, std::in
     const auto previousBanks = sceneTempoBanks_;
     auto previousSignatures = performedSignatures_;
     auto previousClock = SceneClockRollback{performedTempo_, previousSignatures, previousBanks,
-        spec_.externalTempoBpm, authoredResumeAt_, sceneTempoActive_};
+        spec_.externalTempoBpm, authoredResumeAt_, sceneTempoActive_, returnedAt_};
     auto staged = std::make_shared<const PreparedSceneLaunch>(PreparedSceneLaunch{scene, tick, velocity,
         ++preparedSceneToken_, bpm.value_or(0), signature ? static_cast<std::int32_t>(signature->numerator) : 0,
         signature ? static_cast<std::int32_t>(signature->denominator) : 0});
@@ -4526,7 +4532,10 @@ bool Session::cancelPreparedScene(const Store& store, std::int64_t scene) {
         std::swap(authoredResumeAt_, prior.authoredResume);
         std::swap(sceneTempoActive_, prior.sceneTempo);
         preparedScene_ = staged;
-    } else sceneClockRollback_.reset();
+    } else {
+        returnedAt_ = prior.returnedAt;
+        sceneClockRollback_.reset();
+    }
     return canceled;
 }
 
