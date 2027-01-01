@@ -692,8 +692,9 @@ void ScrubArea::updateDrag(const juce::MouseEvent &e, bool scroll) {
         // To the nearest grid line while snapping (manual 6.6: "dragging from the left or right edge
         // adjusts the loop start/end points, while dragging the brace bar horizontally moves the loop
         // without changing its length"); never before the start, never shorter than a grid step.
-        const auto nearest = [this, &e](std::int64_t raw) {
-            if (!view.snaps(e.mods))
+        const bool snap = view.snaps(e.mods);
+        const auto nearest = [this, snap](std::int64_t raw) {
+            if (!snap)
                 return raw;
             const auto down = view.geometry.snap(raw, false), up = view.geometry.snap(raw, true);
             return raw - down <= up - raw ? down : up;
@@ -701,13 +702,18 @@ void ScrubArea::updateDrag(const juce::MouseEvent &e, bool scroll) {
         const auto delta = view.geometry.tick(e.position.x) - braceGrab_;
         auto to = braceFrom_;
         switch (brace_) {
-        case BracePart::Start:
-            to.start = std::clamp<std::int64_t>(nearest(braceFrom_.start + delta), 0,
-                                                view.geometry.nextGridLine(braceFrom_.end, false));
+        case BracePart::Start: {
+            const auto limit = snap ? view.geometry.nextGridLine(braceFrom_.end, false)
+                                    : std::max<std::int64_t>(0, braceFrom_.end - 1);
+            to.start = std::clamp<std::int64_t>(nearest(braceFrom_.start + delta), 0, limit);
             break;
-        case BracePart::End:
-            to.end = std::max(nearest(braceFrom_.end + delta), view.geometry.nextGridLine(braceFrom_.start, true));
+        }
+        case BracePart::End: {
+            const auto limit = snap ? view.geometry.nextGridLine(braceFrom_.start, true)
+                                    : braceFrom_.start + 1;
+            to.end = std::max(nearest(braceFrom_.end + delta), limit);
             break;
+        }
         case BracePart::Bar:
             to.start = std::max<std::int64_t>(0, nearest(braceFrom_.start + delta));
             to.end = to.start + braceFrom_.length();
