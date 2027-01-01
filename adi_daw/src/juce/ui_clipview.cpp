@@ -5414,7 +5414,7 @@ ClipViewPanel::ClipViewPanel(AdiRootComponent &r) : root(r), notes(*this), sampl
     grooveSwap_.setTooltip("Hot-Swap Groove");
     grooveSwap_.onClick = [this] { root.grooves.swap(0,clip_); };
     grooveCommit_.setTooltip("Commit Groove");
-    grooveCommit_.onClick = [this] { root.grooves.commit(clip_); };
+    grooveCommit_.onClick = [this] { if (finishTool()) root.grooves.commit(clip_); };
     addChildComponent(grooveChooser_);
     grooveChooser_.setTitle("Clip Groove");
     grooveChooser_.setTooltip("Choose a groove from the Groove Pool.");
@@ -5562,6 +5562,8 @@ void ClipViewPanel::mouseMove(const juce::MouseEvent &e) {
 }
 void ClipViewPanel::foldPanels(bool fold) {
     if (fold == panelsFolded_)
+        return;
+    if (fold && !finishTool())
         return;
     panelsFolded_ = fold;
     closeEditor();
@@ -5850,7 +5852,7 @@ bool ClipViewPanel::toggleFilterInvert() {
     return applyFilter();
 }
 bool ClipViewPanel::applyFilter() {
-    if (!details_ || !midi())
+    if (!details_ || !midi() || !finishTool() || !details_ || !midi())
         return false;
     // The bar's whole beats and sixteenths, in the clip's ticks; beats count from the clip's Start.
     filters.timeStart = details_->startMarkerTicks + static_cast<std::int64_t>(filterTimeStart) * textproj::kPPQ;
@@ -5994,6 +5996,8 @@ bool ClipViewPanel::showQuantizeSettings(std::function<bool(QuantizeSettings)> a
         safe->quantizeEnds = ends;
         safe->quantizeAmount = amount;
         safe->chooseQuantize(grid);
+        if (!safe->finishTool())
+            return;
         // Swing belongs to Functions. The dialog has no Swing control.
         auto settings = safe->quantizeSettings();
         settings.swing = 0;
@@ -6041,7 +6045,7 @@ juce::Rectangle<int> ClipViewPanel::chanceControl(int item) const noexcept {
     return velocityStripArea().contains(box) ? box : juce::Rectangle<int>();
 }
 bool ClipViewPanel::randomizeChance() {
-    if (!details_ || !midi())
+    if (!details_ || !midi() || !finishTool())
         return false;
     return notes.applyAcross([this](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
         NoteEdit edit;
@@ -6080,7 +6084,7 @@ bool ClipViewPanel::randomizeChance() {
     });
 }
 bool ClipViewPanel::randomize() {
-    if (!details_ || !midi())
+    if (!details_ || !midi() || !finishTool())
         return false;
     const auto offset = [this](int amount) {
         if (randomOffset)
@@ -6092,7 +6096,7 @@ bool ClipViewPanel::randomize() {
     });
 }
 bool ClipViewPanel::ramp() {
-    if (!details_ || !midi())
+    if (!details_ || !midi() || !finishTool())
         return false;
     return notes.applyAcross([this](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
         return rampVelocities(of, ids, rampStart, rampEnd);
@@ -6100,6 +6104,7 @@ bool ClipViewPanel::ramp() {
 }
 void ClipViewPanel::numberChanged(Field field, bool typed) {
     if (field == Field::Deviation && details_) {
+        if (!finishTool() || !details_) return;
         NoteEditor::VariationValues values;
         for (const auto id : notes.selected()) values.emplace_back(id,deviation);
         notes.applyVariation(values,false);
@@ -6116,6 +6121,7 @@ void ClipViewPanel::numberChanged(Field field, bool typed) {
 }
 void ClipViewPanel::visibilityChanged() {
     if (!isVisible()) {
+        finishTool();
         cancelMarkerDrag();
         notes.cancelDrags();
         envelopes.cancelGesture();
@@ -6126,6 +6132,8 @@ void ClipViewPanel::visibilityChanged() {
 }
 void ClipViewPanel::showEnvelopes(bool show) {
     if ((show && !midi() && !audioLanes()) || envelopesShown_ == show)
+        return;
+    if (show && (!finishTool() || (!midi() && !audioLanes())))
         return;
     envelopesShown_ = show;
     if (show) {
@@ -6393,6 +6401,7 @@ bool ClipViewPanel::pickGroove(std::int64_t target, std::int64_t key, const juce
             } else key = existing->first;
         } else if (key && !pool.patterns.contains(key)) return false;
         if (target) {
+            if (target == clip_ && !finishTool()) return false;
             const auto source = engine::readClipDetails(root.editStore(), target);
             if (!source.clip || source.clip->aliasOf) return false;
             if (source.clip->kind == "audio") {
@@ -6994,6 +7003,8 @@ bool ClipViewPanel::stretch(int percent) {
     }
     if (percent == 100)
         return true;
+    if (!finishTool())
+        return false;
     return notes.applyAcross([percent](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
         return stretchNotes(of, ids, percent, 100);
     });
@@ -7141,7 +7152,7 @@ bool ClipViewPanel::chooseChord(int item) {
     return true;
 }
 bool ClipViewPanel::runTool(Tool tool) {
-    if (!details_ || !midi())
+    if (!details_ || !midi() || !finishTool())
         return false;
     switch (tool) {
     case Tool::FitToScale:
@@ -7247,7 +7258,7 @@ bool ClipViewPanel::runTool(Tool tool) {
     return false;
 }
 bool ClipViewPanel::transpose(int semitones) {
-    return details_ && midi() && notes.applyAcross([semitones](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
+    return details_ && midi() && finishTool() && notes.applyAcross([semitones](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
         return transposeNotes(of, ids, semitones);
     });
 }
@@ -7583,6 +7594,8 @@ bool ClipViewPanel::commit(TrackEdit edit) {
     }
     if (edit.ops.empty())
         return true;
+    if (!finishTool())
+        return false;
     if (!root.submitEdits(std::move(edit.ops)))
         return false;
     reread();
@@ -7861,7 +7874,7 @@ juce::PopupMenu ClipViewPanel::titleMenu() const {
     return menu;
 }
 bool ClipViewPanel::chooseTitleItem(int item) {
-    if (item == AppCommands::ExtractGroove) return root.grooves.extract(clip_);
+    if (item == AppCommands::ExtractGroove) return finishTool() && root.grooves.extract(clip_);
     if (!details_)
         return false;
     if (item == 1) {
@@ -8172,7 +8185,7 @@ void ClipViewPanel::mouseDown(const juce::MouseEvent &e) {
     }
     for (int item : {NoteEditor::kPlayAll,NoteEditor::kPlayOne,NoteEditor::kUngroupNotes})
         if (chanceControl(item).contains(at)) {
-            notes.groupNotes(item);
+            if (finishTool()) notes.groupNotes(item);
             return;
         }
     if (randomizeBox().contains(at)) {

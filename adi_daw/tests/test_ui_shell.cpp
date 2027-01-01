@@ -25544,8 +25544,16 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
         panel.rampEnd = 110;
         check(panel.ramp() && !panel.hasToolPreview(), "Velocity Ramp commits generated notes before editing them");
         const auto ramped = engine::readClipDetails(*store, 11);
-        check(ramped.clip && ramped.clip->notes.size() == generated && ramped.clip->notes.front().velocity == 40,
-              "Velocity Ramp acts on the committed generated notes instead of discarding the Euclidean preview");
+        check(ramped.clip && ramped.clip->notes.size() == generated,
+              "Velocity Ramp keeps every generated note");
+        if (ramped.clip && !ramped.clip->notes.empty()) {
+            const auto &rampNotes = ramped.clip->notes;
+            const auto edges = std::minmax_element(rampNotes.begin(), rampNotes.end(), [](const auto &a, const auto &b) {
+                return a.startTicks != b.startTicks ? a.startTicks < b.startTicks : a.key < b.key;
+            });
+            check(edges.first->velocity == 40 && edges.second->velocity == 110,
+                  "Velocity Ramp applies both endpoints in time and pitch order");
+        }
         panel.rampStart = panel.rampEnd = 100;
         while (head() != before && root.command(AppCommands::Undo))
             root.frame();
