@@ -189,6 +189,38 @@ std::array<Sample, static_cast<std::size_t>(frames)> render(Store& project, Laun
     return result;
 }
 
+void captureFollowClock() {
+    Project project;
+    project.store->db().exec(
+        "UPDATE scenes SET follow_enabled=1,follow_duration_ticks=48048,follow_a=4 WHERE id=20;"
+        "UPDATE scenes SET tempo_bpm=180,tempo_enabled=1,signature_numerator=7,"
+        "signature_denominator=8,signature_enabled=1 WHERE id=21;");
+    std::string error;
+    const auto source = captureSessionPerformanceSource(*project.store, error);
+    require(source.has_value(), error);
+    std::array<LaunchTransition, 8> events{};
+    LaunchCaptureBuffer buffer(events);
+    SceneReceipts scenes;
+    std::int64_t endTick = 0;
+    const auto heard = render(*project.store, &buffer, &endTick, true, &scenes);
+    require(scenes.size == 2 && scenes.edges[1].fromFollow && scenes.edges[1].sample == 300 &&
+            scenes.edges[1].tempoBpm == 180 && scenes.edges[1].signatureNumerator == 7 &&
+            scenes.edges[1].signatureDenominator == 8, "SC-2056: receive the clock on the performed Follow edge");
+    for (std::size_t i = 0; i < heard.size(); ++i)
+        require(heard[i] == (i < 100 ? 0.125f : i < 300 ? 0.25f : -0.375f),
+                "SC-2056: no gap at the automatic clock change");
+    const auto plan = planLaunchCapture(buffer, {0, 0}, {frames, endTick}, {});
+    require(plan.error == LaunchCaptureError::None, "fold the automatic performance");
+    const SessionPerformanceClock clock{{0, 0}, {frames, endTick}, 120, std::span(scenes.edges).first(scenes.size)};
+    const auto prepared = prepareSessionPerformance(*project.store, *source, plan, sampleRate, clock,
+        SessionPerformanceAudio{Precision::Float32, true});
+    require(prepared.ok, prepared.error);
+    const auto committed = clip_edit::commitPrepared(*project.store, prepared);
+    require(committed.ok, committed.error);
+    require(render(*project.store) == heard, "SC-2056: offline Arrangement and live Follow samples agree");
+    require(callbackAllocations == 0 && audio::callbackFileIo == 0, "SC-2056: callback stays clean");
+}
+
 void followThroughGraph() {
     Project project;
     project.media("scene-follow.wav", 4, 0.625f);
@@ -729,6 +761,7 @@ int main() {
         proof(true);
         proof(false, true);
         followThroughGraph();
+        captureFollowClock();
         fractionalRawLoop();
         authoredWarpLoopWithPcmTape();
         liveRawRegion();

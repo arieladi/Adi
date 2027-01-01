@@ -1088,6 +1088,179 @@ void rawAudioClockBank(RawClockCase variant) {
     require(allocations == 0 && audio::callbackFileIo == 0, "raw clock-bank seeks allocate or read no files in the driver");
     std::printf("PASS -- Warp-off source preserves its physical phase in both directions across prepared tempo banks\n");
 }
+
+struct FollowRender {
+    test::TempDirectory folder{"scene_clock", "follow"};
+    std::unique_ptr<Store> store;
+    ClockProbe probe;
+    Session session;
+    std::int32_t width;
+    std::array<LaunchSceneTransition, 64> edges{};
+    std::size_t count = 0;
+    std::array<float, 2048> output{};
+    double bpm = 0;
+    double position = 0;
+
+    explicit FollowRender(int rate, std::int32_t frames, const std::string& changes = {}, bool external = false)
+        : width(frames) {
+        StoreError error{};
+        store = Store::createEmpty(folder.path() / "follow.adi", error);
+        require(store != nullptr, "create Follow project");
+        store->db().exec(
+            "INSERT INTO project(id,name,sample_rate) VALUES(1,'Follow',48000);"
+            "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'audio','Probe',0),(9,'master','Main',1);"
+            "INSERT INTO tempo_map(id,pos_ticks,bpm) VALUES(1,0,120);"
+            "INSERT INTO time_signature_map(id,pos_ticks,numerator,denominator) VALUES(1,0,4,4);"
+            "INSERT INTO scenes(id,ord,tempo_bpm,tempo_enabled,signature_numerator,signature_denominator,signature_enabled) "
+            "VALUES(30,0,120,0,4,4,0),(10,1,180,1,7,8,1),(20,2,90,1,3,4,1);"
+            "UPDATE scenes SET follow_enabled=1,follow_duration_ticks=48048,follow_a=4 WHERE id IN (30,10);");
+        if (!changes.empty()) store->db().exec(changes);
+        session.setSourcesFor([&](std::int64_t track) {
+            return track == 1 ? std::vector<Node*>{&probe} : std::vector<Node*>{};
+        });
+        session.graph().setFadeFrames(0);
+        SessionSpec spec{1, static_cast<double>(rate), width};
+        if (external) spec.externalTempoBpm = 150.;
+        if (!session.load(*store, {}, spec)) throw std::runtime_error(session.error());
+        session.transport().play();
+        LaunchRequest first;
+        first.kind = LaunchRequestKind::ScenePress;
+        first.scene = 30;
+        first.incarnation = session.launchIncarnation();
+        require(session.postLaunchGesture(std::array{first}), "start an ordinary scene on beat zero");
+    }
+
+    bool process(Session::RenderBlock& block) {
+        float* destination = output.data();
+        AudioIo io{&destination, nullptr, 1, 0, width, session.transport().streamedFrames()};
+        block.observeSceneLaunches(this, [](void* raw, const LaunchSceneTransition& edge, std::int64_t) noexcept {
+            auto& self = *static_cast<FollowRender*>(raw);
+            if (self.count < self.edges.size()) self.edges[self.count++] = edge;
+        });
+        if (!block.process(io)) return false;
+        bpm = block.bpmAtTick(block.tick());
+        position = block.beatAtSample(session.transport().position());
+        return true;
+    }
+
+    void render() {
+        bool ok;
+        {
+            auto block = session.beginRender();
+            ok = process(block);
+        }
+        require(ok && allocations == 0 && audio::callbackFileIo == 0, "render Follow without allocation or file I/O");
+    }
+
+    void refresh() {
+        if (!session.refresh(*store)) throw std::runtime_error(session.error());
+    }
+};
+
+void followBoundaries(int rate, std::int32_t frames, bool external) {
+    FollowRender live(rate, frames, {}, external);
+    const auto first = std::llround(rate / (external ? 300. : 240.));
+    const auto second = std::llround(rate * (external ? 2. / 300. : 1. / 240. + 1. / 360.));
+    while (live.session.transport().position() <= second) live.render();
+    require(live.count == 3 && live.edges[0].scene == 30 && live.edges[1].scene == 10 &&
+            live.edges[1].fromFollow && live.edges[1].sample == first && live.edges[1].tick == 48048 &&
+            live.edges[2].scene == 20 && live.edges[2].sample == second && live.edges[2].tick == 96096,
+            external ? "SC-2054: outer clock governs both Follow deadlines" :
+                       "SC-2051: each Follow deadline uses the previous scene's tempo");
+    const auto& changes = live.probe.changes;
+    require(live.probe.count == 3 && changes[1].sample == first && changes[2].sample == second &&
+            changes[1].bpm == (external ? 150 : 180) && changes[1].numerator == 7 && changes[1].denominator == 8 &&
+            changes[2].bpm == (external ? 150 : 90) && changes[2].numerator == 3 && changes[2].denominator == 4 &&
+            live.bpm == changes[2].bpm, "the device clock and rendered transport switch with the scene");
+    require(live.edges[1].tempoBpm == (external ? 0 : 180) && live.edges[2].tempoBpm == (external ? 0 : 90) &&
+            live.edges[1].signatureNumerator == 7 && live.edges[2].signatureNumerator == 3,
+            "receipt includes only clock fields actually performed");
+}
+
+void followShort() {
+    FollowRender live(48000, 512,
+        "UPDATE scenes SET follow_duration_ticks=24024 WHERE id=30;"
+        "UPDATE scenes SET follow_duration_ticks=36036,follow_a=2 WHERE id=10;");
+    live.render();
+    require(live.count == 6 && live.edges[1].sample == 100 && live.edges[5].sample == 500 &&
+            live.edges[5].scene == 10 && live.edges[5].tick == 24024 + 4 * 36036 && live.bpm == 180,
+            "SC-2052: a self-follow chains repeatedly inside a single callback");
+}
+
+void followSelection() {
+    FollowRender live(48000, 512,
+        "UPDATE scenes SET follow_b=9,follow_b_scene_id=20,follow_b_chance=100 WHERE id=30;"
+        "UPDATE scenes SET follow_enabled=1,follow_duration_ticks=24024,follow_a=3 WHERE id=20;"
+        "UPDATE scenes SET follow_enabled=0 WHERE id=10;");
+    live.render();
+    require(live.count == 3 && live.edges[1].scene == 20 && live.edges[1].tempoBpm == 90 &&
+            live.edges[2].scene == 10 && live.edges[2].tempoBpm == 180 && live.edges[2].sample == 333,
+            "SC-2053: the second Jump choice and Previous use ordered scene clocks");
+}
+
+void followEdit(bool undo) {
+    FollowRender live(48000, 64, "UPDATE scenes SET follow_enabled=0 WHERE id=10;");
+    live.render();
+    OpRequest order;
+    order.opType = "scene.reorder";
+    order.payload = {{"scenes", Payload::array({30, 20, 10})}};
+    const auto edited = OpJournal(*live.store).commit(order);
+    require(edited.ok, edited.error);
+    live.refresh();
+    if (undo) {
+        live.render();
+        require(History(*live.store).undo().ok, "undo scene order during playback");
+        live.refresh();
+    }
+    while (live.session.transport().position() <= 200) live.render();
+    require(live.count == 2 && live.edges[1].sample == 200 && live.edges[1].scene == (undo ? 10 : 20) &&
+            live.bpm == (undo ? 180 : 90), "SC-2055: use the final order at the originally scheduled deadline");
+}
+
+void followHandBack() {
+    FollowRender live(48000, 64);
+    for (int i = 0; i < 4; ++i) live.render();
+    require(live.count == 2 && live.bpm == 180., "SC-2057: automatic tempo active before Back");
+    LaunchRequest back;
+    back.kind = LaunchRequestKind::BackToArrangement;
+    back.incarnation = live.session.launchIncarnation();
+    require(live.session.postLaunchGesture(std::array{back}), "post global Back");
+    live.render();
+    live.render();
+    require(live.count == 2 && live.bpm == 120. && live.probe.changes[2].numerator == 4,
+            "Back restores the authored clock and cancels the next automatic launch");
+}
+
+void followLate() {
+    FollowRender live(48000, 64,
+        "UPDATE scenes SET follow_enabled=0,tempo_enabled=0,signature_enabled=0 WHERE id=10;");
+    for (int i = 0; i < 3; ++i) live.render();
+    std::atomic<int> phase{0};
+    bool ok = false;
+    std::jthread driver([&] {
+        auto block = live.session.beginRender();
+        phase.store(1);
+        while (phase.load() == 1) std::this_thread::yield();
+        ok = live.process(block);
+    });
+    while (phase.load() != 1) std::this_thread::yield();
+    try {
+        live.store->db().exec("UPDATE scenes SET tempo_enabled=1,signature_enabled=1 WHERE id=10;");
+        live.refresh();
+    } catch (...) {
+        phase.store(2);
+        throw;
+    }
+    phase.store(2);
+    driver.join();
+    require(ok && live.count == 2 && live.edges[1].sample == 200 && live.bpm == 120,
+            "SC-2058: a pinned block still launches on time without the late clock");
+    live.render();
+    require(live.bpm == 180 && live.probe.count == 2 && live.probe.changes[1].sample == 256 &&
+            live.probe.changes[1].numerator == 7 &&
+            std::abs(live.position - (256. / 24000. + 64. / 16000.)) < 1.e-6,
+            "SC-2058: exactly one late clock applied on the next block, preserving the beat");
+}
 } // namespace
 
 int main() {
@@ -1100,6 +1273,16 @@ int main() {
             failed = true;
         }
     };
+    for (const int rate : {44100, 48000, 96000})
+        for (const std::int32_t frames : {64, 512, 2048})
+            run("followBoundaries", [&] { followBoundaries(rate, frames, false); });
+    run("followExternal", [] { followBoundaries(48000, 512, true); });
+    run("followShort", followShort);
+    run("followSelection", followSelection);
+    run("followEdit", [] { followEdit(false); });
+    run("followUndo", [] { followEdit(true); });
+    run("followHandBack", followHandBack);
+    run("followLate", followLate);
     run("exercise", [] {
         for (const auto action : {ClockExit::Arrangement, ClockExit::Tempo, ClockExit::Meter, ClockExit::Stop, ClockExit::Freeze, ClockExit::External})
             exercise(action);

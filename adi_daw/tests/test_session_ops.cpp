@@ -100,36 +100,31 @@ void clockSceneFollows() {
     const auto count = p.scalar("SELECT count(*) FROM ops");
     Payload follow{{"scene",11},{"enabled",true},{"duration",5765760},{"actionA",9},{"jumpA",12},
                    {"actionB",0},{"chanceB",0.}};
-    const auto jump = OpJournal(*p.store).commit(request("session.setFollowAction", follow));
-    require(!jump.ok && jump.error.find("Follow Action") != std::string::npos &&
-                jump.error.find("tempo") != std::string::npos && p.rows() == original &&
-                p.scalar("SELECT count(*) FROM ops") == count,
-            "SC-733: refuse a clock scene Jump with an explanation and no journal entry");
+    p.edit("session.setFollowAction", follow);
+    require(p.scalar("SELECT count(*) FROM ops") == count + 1 &&
+                p.scalar("SELECT follow_a_scene_id FROM scenes WHERE id=11") == 12,
+            "SC-2050: a Jump to a tempo scene commits exactly once");
+    p.undo();
+    require(p.rows() == original, "SC-2050: Undo removes the Jump without changing the target");
+    p.redo();
     follow.erase("jumpA");
     follow["actionA"] = 4;
-    require(p.refuses("session.setFollowAction", follow), "SC-733: Next reaches the tempo scene");
-    follow["actionA"] = 1;
+    p.edit("session.setFollowAction", follow);
     follow["actionB"] = 8;
     follow["chanceB"] = 25.;
-    require(p.refuses("session.setFollowAction", follow), "SC-733: either active chance branch can hit a clock");
-    follow["chanceB"] = 0.;
-    p.edit("session.setFollowAction", follow);
-    p.edit("scene.setEnabled", {{"id", 12}, {"tempo", false}});
-    follow["actionA"] = 4;
-    p.edit("session.setFollowAction", follow);
-    require(p.refuses("scene.setEnabled", {{"id", 12}, {"signature", true}}),
-            "SC-733: enabling the target signature later also warns");
-    p.edit("scene.setEnabled", {{"id", 13}, {"signature", true}});
-    require(p.refuses("scene.reorder", {{"scenes", Payload::array({11, 13, 12})}}) &&
-                p.refuses("scene.delete", {{"id", 12}}),
-            "SC-733: changing scene order cannot silently retarget Next to a clock scene");
-    follow["enabled"] = false;
     p.edit("session.setFollowAction", follow);
     p.edit("scene.setEnabled", {{"id", 12}, {"signature", true}});
+    p.edit("scene.reorder", {{"scenes", Payload::array({11, 13, 12})}});
+    const auto reordered = p.rows();
+    p.edit("scene.delete", {{"id", 13}});
+    p.undo();
+    require(p.rows() == reordered, "SC-2050: Undo restores the order and both reachable choices");
+    follow["enabled"] = false;
+    p.edit("session.setFollowAction", follow);
     const auto disabled = p.rows();
     p.undo();
     p.redo();
-    require(p.rows() == disabled, "SC-733: dormant follow settings keep their ordinary history");
+    require(p.rows() == disabled, "SC-2050: dormant follow settings keep their ordinary history");
 }
 
 void scenesAndSettings() {
