@@ -575,7 +575,8 @@ struct CountInRun {
 };
 enum class Interrupt { none, restart, locate, deviceStop };
 CountInRun runCountIn(Precision width, std::int32_t latency, bool metronome, int frames,
-                      int callback = 128, Interrupt interrupt = Interrupt::none, int breakAt = 0, double levelDb = 0.) {
+                      int callback = 128, Interrupt interrupt = Interrupt::none, int breakAt = 0, double levelDb = 0.,
+                      bool compensated = true) {
     CountInRun run;
     Fixture f;
     check(f.op("transport.setCountIn", {{"bars", 1}}).ok &&
@@ -593,12 +594,17 @@ CountInRun runCountIn(Precision width, std::int32_t latency, bool metronome, int
     spec.sampleRate = 48000;
     spec.maxFrames = 128;
     spec.precision = width;
+    spec.delayCompensation = compensated;
     if (!session.load(*f.store, {}, spec)) {
         check(false, "latent count-in session loads");
         return run;
     }
+    const auto expectedLag = compensated ? latency : 0;
+    check(session.graph().currentGraph() && session.graph().currentGraph()->latencySamples() == latency,
+          "the graph reports the physical delay even with compensation disabled");
     {
         auto block = session.beginRender();
+        check(block.latencySamples() == expectedLag, "the pinned block reports only the applied compensation");
         run.started = block.startPlayback(0, true) &&
                       session.transport().countInRemaining() == 96000;
     }
@@ -638,8 +644,8 @@ CountInRun runCountIn(Precision width, std::int32_t latency, bool metronome, int
     }
     run.allocations = callbackStartAllocations.load() - alloc;
     run.frees = callbackStartFrees.load() - freed;
-    if (session.graph().renderedLatency() != latency)
-        check(false, "the latent source sets the rendered latency");
+    if (session.graph().renderedLatency() != expectedLag)
+        check(false, "the rendered latency follows applied compensation");
     return run;
 }
 bool silent(const std::vector<float> &audio, std::size_t at, std::size_t count) {
@@ -648,6 +654,18 @@ bool silent(const std::vector<float> &audio, std::size_t at, std::size_t count) 
     return std::all_of(audio.begin() + static_cast<std::ptrdiff_t>(at),
                        audio.begin() + static_cast<std::ptrdiff_t>(at + count),
                        [](float v) { return v == 0; });
+}
+void countInAndMetronomeUncompensated() {
+    for (const auto width : {Precision::Float32, Precision::Float64}) {
+        const auto reference = runCountIn(width, 0, true, 120000);
+        const auto run = runCountIn(width, 100, true, 120000, 127, Interrupt::none, 0, 0., false);
+        check(run.started && reference.started && run.audio == reference.audio &&
+                  audible(run.audio, 0, 80) && audible(run.audio, 24000, 80) &&
+                  audible(run.audio, 48000, 80) && audible(run.audio, 72000, 80) && audible(run.audio, 96000, 80),
+              "without compensation the complete count-in and first bar click follow the zero-delay grid");
+        check(run.allocations == 0 && run.frees == 0,
+              "uncompensated count-in and metronome callbacks allocate and free nothing");
+    }
 }
 // DF-E6 (a). Count-in clicks follow the latency-compensated clock, as the
 // rolling metronome does, so the last count-in beat and the first heard
@@ -902,6 +920,7 @@ int main() {
         startPolicy();
         countInSound();
         countInCompensated();
+        countInAndMetronomeUncompensated();
         countInRecording();
     } catch (const std::exception &e) {
         check(false, e.what());

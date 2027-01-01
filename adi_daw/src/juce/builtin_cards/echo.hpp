@@ -147,6 +147,8 @@ inline std::uint32_t tint(std::string_view id, const DevicePanelData &, const Se
 }
 
 inline bool enabled(std::string_view id, const DevicePanelData &data, const Selection &) noexcept {
+    if (id == "right-time" || id == "3" || id == "5" || id == "7" || id == "9")
+        return value(data, "10") < .5;
     if (id == "32" || id == "33") return value(data, "31") >= .5;
     if (id == "35" || id == "36") return value(data, "34") >= .5;
     if (id == "38" || id == "39") return value(data, "37") >= .5;

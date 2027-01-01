@@ -151,13 +151,24 @@ std::int64_t wrapSource(const LaunchSlot& slot, std::int64_t position) noexcept 
     return position;
 }
 
+// A Start marker inside the loop can follow the current position after a wrap.
+// Count the elapsed part on each side of that wrap in ticks or source frames.
+std::int64_t legatoElapsed(std::int64_t position, std::int64_t start,
+                           std::int64_t loopBegin, std::int64_t loopEnd) noexcept {
+    if (position >= start) return position - start;
+    if (loopBegin < 0 || position < loopBegin || start >= loopEnd) return 0;
+    return (loopEnd - start) + (position - loopBegin);
+}
+
 std::int64_t launchSourceTick(const LaunchSlot& target, const LaunchSlot* previous,
                              std::int64_t previousSourceTick) noexcept {
     auto position = target.startTick;
     if (previous && target.legato && previous->clip != target.clip) {
         const auto previousPosition = wrapSource(*previous,previousSourceTick);
         position = legatoUsesPreviousClipRelativePosition
-            ? add(target.startTick,std::max<std::int64_t>(0,previousPosition - previous->startTick)) : previousPosition;
+            ? add(target.startTick,legatoElapsed(previousPosition, previous->startTick,
+                                                 previous->loopStartTick, previous->loopEndTick))
+            : previousPosition;
     }
     position = wrapSource(target,position);
     return position < sourceEnd(target) ? position : target.startTick;
@@ -176,7 +187,8 @@ LaunchSourceCue launchSourceCue(const LaunchSlot& target, const LaunchSlot* prev
     auto frame = first.startFrame;
     if (previousFrame >= 0 && previous->physicalStartFrame >= 0) {
         frame = legatoUsesPreviousClipRelativePosition
-            ? add(first.startFrame,std::max<std::int64_t>(0,previousFrame - previous->physicalStartFrame))
+            ? add(first.startFrame,legatoElapsed(previousFrame, previous->physicalStartFrame,
+                                                 previous->physicalLoopBeginFrame, previous->physicalLoopEndFrame))
             : std::max(first.startFrame,previousFrame);
         if (frame >= first.endFrame)
             frame = target.physicalLoopEndFrame ? loop.startFrame + (frame - loop.endFrame) % loop.length() : first.startFrame;
@@ -408,7 +420,8 @@ void Launcher::applyUser(const LaunchRequest& request, const LaunchBlock& block,
     // boundary must remain paired with that published timing generation.
     if (userScene_ && userScene_->preparedToken &&
         (request.kind == LaunchRequestKind::ScenePress || request.kind == LaunchRequestKind::CancelScene ||
-         (request.kind == LaunchRequestKind::BackToArrangement && !request.track)))
+         (request.kind == LaunchRequestKind::BackToArrangement && !request.track &&
+          request.preparedSceneToken < userScene_->preparedToken)))
         return;
     switch (request.kind) {
     case LaunchRequestKind::CancelScene:
@@ -444,17 +457,29 @@ void Launcher::applyUser(const LaunchRequest& request, const LaunchBlock& block,
     case LaunchRequestKind::BackToArrangement: {
         const auto grid = backToArrangementIsImmediate ? LaunchQuantization::None : block.global;
         const Pending back{Action::Arrangement,gridForPress(block,grid,now),0,0,1.0f,grid,false,0,false,admission_};
+        const auto preparedThrough = request.track
+            ? std::max({request.preparedSceneToken,
+                        block.preparedScene ? block.preparedScene->token : std::uint64_t{0},
+                        userScene_ ? userScene_->preparedToken : std::uint64_t{0}})
+            : request.preparedSceneToken;
         const auto handBack = [&](Track& track) {
             track.user.reset();
             track.gateStop.reset();
+            track.follow.reset();
+            track.repeat.reset();
+            track.sceneFollow.reset();
+            track.dueScene.reset();
+            track.stoppedPreparedThrough = std::max(track.stoppedPreparedThrough,preparedThrough);
             // A later, quantized slot press must leave Arrangement audible
             // from this immediate hand-back until its own due sample.
             track.back = back;
         };
         if (request.track) handBack(*findTrack(*request.track));
         else {
-            userScene_.reset();
+            if (userScene_ && !userScene_->preparedToken) userScene_.reset();
+            stoppedPreparedAllThrough_ = std::max(stoppedPreparedAllThrough_,preparedThrough);
             cancelSceneFollow();
+            if (preparedThrough) stopAllSuppressesSceneFollow_ = true;
             for (auto& track : std::span(activeTracks_,trackCount_)) handBack(track);
         }
         return;

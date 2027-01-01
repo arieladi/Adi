@@ -50,6 +50,9 @@ struct BackgroundAudio {
 // SC-393: an empty request permits another driver if the system default fails.
 std::string audioStartupDriver(const settings::AppSettings &);
 bool selectAudioDriver(juce::AudioDeviceManager &, const std::string &choice);
+// Select the preferred backend if available, falling back to the system
+// driver. Leave both devices closed until the engine explicitly opens them.
+bool selectDefaultAudioDriver(juce::AudioDeviceManager &, const std::string &preferred = {});
 // The settings' requested startup devices and buffer. An unset rate follows the output's own rate.
 juce::AudioDeviceManager::AudioDeviceSetup audioStartupSetup(const settings::AppSettings &);
 enum class AudioInputPermission { granted, notDetermined, denied };
@@ -117,6 +120,7 @@ class AudioDevicePage final : public juce::Component, public SettingsPageHead, p
     void paint(juce::Graphics &) override;
     void resized() override;
     bool hold(const std::string &key, SettingRow &row) override;
+    void refreshFromSettings() override { refresh(); }
     static constexpr std::array<const char *, 3> kSections{"Audio Device", "Sample Rate", "Latency"};
     // A line's top within the page, by its name (Live's for the page's own lines, the setting's
     // label for a held row), or a heading's; -1 when the page has none.

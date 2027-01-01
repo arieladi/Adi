@@ -43,6 +43,7 @@ struct MidiCapturePacket {
     Event event;                    ///< typed input, frame relative to preceding Span
     std::uint64_t port = 0;         ///< stable identifier of the input endpoint
     MidiAttack attack{};
+    std::int64_t lateFrames = 0;    ///< playback delay beyond the normal monitoring buffer
 };
 /// A key held on the input, with the port it came from.
 struct MidiHeldNote {
@@ -74,7 +75,7 @@ private:
     void beginSlice(const AudioIo&, const Transport&, std::uint64_t inputEpoch, RecordingPunch,
                     const RecordingPunchWindow&) noexcept;
     void record(std::int64_t scheduledSample, std::int64_t inputSample, const Event&, std::uint64_t port,
-                const MidiAttack& attack = {}) noexcept;
+                const MidiAttack& attack = {}, std::int64_t lateFrames = 0) noexcept;
     // In the slice that starts the take, before its first event at or after `scheduledSample`: the keys
     // already held begin the take (Live 12 keeps a note held when recording starts).
     void seed(std::int64_t scheduledSample, std::span<const MidiHeldNote>) noexcept;

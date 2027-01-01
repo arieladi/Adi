@@ -45,6 +45,8 @@ class SettingsPageHead {
     virtual ~SettingsPageHead() = default;
     // True when the head holds `key`'s row: it has taken `row` as its child at its place.
     virtual bool hold(const std::string &key, SettingRow &row) = 0;
+    // Re-read the head's own controls after settings were updated or restored.
+    virtual void refreshFromSettings() {}
 };
 // A page's or a group's heading, as Live's: the words in bold, a rule to the page's edge.
 class SettingsHeading final : public juce::Component {
@@ -142,6 +144,12 @@ class SettingsPanel final : public juce::Component, private juce::ComponentListe
     // After every value the window sets, so what the application keeps of the settings
     // follows at once (no OK button: a change applies as it is made).
     std::function<void()> onChange;
+    // Before Audio > Restore Defaults mutates `audio.*`, so live recording or export can refuse
+    // the reset without changing settings on disk or promising an unscheduled deferred apply.
+    std::function<bool(std::string &why)> canRestoreAudioDefaults;
+    // After Audio > Restore Defaults resets `audio.*`, so the live device manager
+    // reopens with the restored defaults instead of overwriting them on the next event.
+    std::function<void()> onRestoreAudioDefaults;
     juce::TextEditor search;
     SettingsPageList pageList{*this};
     juce::TextButton defaults{"Restore Defaults"};
@@ -212,6 +220,7 @@ class SettingsWindow final : public juce::DocumentWindow {
     void closeButtonPressed() override;
     void resized() override;
     void parentSizeChanged() override;
+    void setOwner(juce::Component *owner) noexcept { owner_ = owner; }
     // WTS-01: a test launch's Settings window shows without taking the foreground; set before it shows.
     bool quiet = false;
     void visibilityChanged() override;

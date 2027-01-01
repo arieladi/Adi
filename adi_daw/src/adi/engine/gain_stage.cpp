@@ -126,7 +126,7 @@ GainStageResult Session::autoGainStage(Store& store, const GainStageOptions& opt
             bool hasClips=false, hasInstrument=false;
             for (const auto& clip : timelineClips(offline.model_))
                 hasClips=hasClips || (clip.trackId==track.id && !clip.muted);
-            for (auto* node : offline.chainFor(track.id))
+            for (auto* node : offline.trackChain(track.id))
                 hasInstrument=hasInstrument || node->eventFlow()==EventFlow::Consume;
             if (hasClips && !hasInstrument) return fail("MIDI track has clips but no resolved instrument");
         }

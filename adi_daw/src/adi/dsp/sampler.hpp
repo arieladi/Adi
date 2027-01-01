@@ -38,6 +38,13 @@ class Sampler final : public DeviceInstance {
     bool publishSlotZones(std::span<const Zone, kSlots>);
     /// Audio thread: every voice of every layer stops (a MIDI reset).
     void resetVoices() noexcept;
+    void setMpeZone(bool allowed, int explicitMaster, std::uint16_t explicitMembers) noexcept {
+        mpeAllowed_ = allowed;
+        explicitMpeMaster_ = (explicitMaster >= 0 && explicitMaster < 16) ? explicitMaster : -1;
+        explicitMpeMembers_ = explicitMpeMaster_ >= 0
+            ? static_cast<std::uint16_t>(explicitMembers & ~(1u << explicitMpeMaster_))
+            : std::uint16_t{0};
+    }
     /// Any thread: parameter index to a normalized value, no string lookup.
     bool setParamAt(std::size_t index, double normalized) noexcept;
     const DeviceIdentity &identity() const noexcept override { return identity_; }
@@ -101,6 +108,9 @@ class Sampler final : public DeviceInstance {
     double rate_ = 48000;
     int maxFrames_ = 4096;
     bool prepared_ = false;
+    bool mpeAllowed_ = true;
+    int explicitMpeMaster_ = -1;
+    std::uint16_t explicitMpeMembers_ = 0;
     DeviceIdentity identity_{"internal", "adi.sampler", "Sampler", "ADI", "1"};
 };
 } // namespace adi::device
