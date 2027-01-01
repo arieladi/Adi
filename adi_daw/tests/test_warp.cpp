@@ -395,10 +395,21 @@ void restoredMtimeKeepsDistinctWarpResults() {
     check(audio::requestWarp(plan) == originalTask,"unchanged source requests share the retained task");
     const auto originalPcm = read(*original->prepared);
 
-    std::this_thread::sleep_for(2ms);
-    write(-0.375f);
-    fs::last_write_time(source,modified);
-    const auto after = media::readFileRevision(source,error);
+    // Model a coarse file clock that reports the old revision on its first read.
+    int reads = 0;
+    const auto rewrite = [&] {
+        write(-0.375f);
+        fs::last_write_time(source,modified);
+        if (++reads == 1) return before;
+        return media::readFileRevision(source,error);
+    };
+    const auto revisionDeadline = std::chrono::steady_clock::now() + 2s;
+    auto after = rewrite();
+    while (before && after && before->changed == after->changed &&
+           std::chrono::steady_clock::now() < revisionDeadline) {
+        std::this_thread::sleep_for(1ms);
+        after = rewrite();
+    }
     check(before && after && before->identity == after->identity && before->size == after->size &&
         before->modified == after->modified && before->changed != after->changed,
         "in-place WAV rewrite preserves file identity, length and mtime while advancing its revision");
@@ -413,6 +424,21 @@ void restoredMtimeKeepsDistinctWarpResults() {
     const auto retained = originalTask->result();
     check(retained == original && read(*retained->prepared) == originalPcm,
         "the original task still exposes its pinned PCM to the earlier consumer");
+
+    // A cache cleanup can remove a completed result before the last consumer
+    // lets go. The same source revision now needs fresh work.
+    const auto expected = read(*replacement->prepared);
+    const auto cached = replacement->prepared->file;
+    std::error_code removeError;
+    check(fs::remove(cached, removeError) && !removeError && !fs::exists(cached),
+          "remove the prepared WAV while the completed Warp task is retained");
+    const auto restoredTask = audio::requestWarp(plan);
+    check(restoredTask && restoredTask != replacementTask, "a missing prepared WAV requires a fresh Warp task");
+    const auto restored = wait(restoredTask);
+    const bool available = restored && *restored && fs::is_regular_file(restored->prepared->file);
+    check(available, "a fresh Warp request restores the missing WAV");
+    if (available)
+        check(read(*restored->prepared) == expected, "the restored Warp render matches every original sample");
 }
 void decodeCancellation() {
     test::TempDirectory temporary{"warp", "decode-cancel"};

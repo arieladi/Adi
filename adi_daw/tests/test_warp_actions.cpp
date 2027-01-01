@@ -467,6 +467,206 @@ void warpFromHere() {
     const std::vector<WarpMarker> expected{before[0],before[1],{13230,q},{44100,17*q/10}};
     check(map()==expected,"the explicit BPM variant makes a straight suffix through the source endpoint");
 }
+void warpFromHereClampsBounds() {
+    Fixture f(false);
+    auto& db=f.store->db();
+    auto warp=f.options();
+    warp.analysis.sourceBpm=120;
+    if(!apply(f,clip_edit::prepareSetWarp(*f.store,7,warp,48000),"seed looped clip for Warp From Here"))return;
+    if(!apply(f,clip_edit::prepareBeatOrigin(*f.store,7,3*q/2,48000),"set 1.1.1 inside suffix"))return;
+    {
+        SQLite::Statement setLoop(db,"UPDATE clips SET loop_enabled=1,loop_start_ticks=0,loop_len_ticks=?,fade_out_ticks=? WHERE id=7");
+        setLoop.bind(1,2*q);setLoop.bind(2,q/2);setLoop.exec();
+        SQLite::Statement setEnd(db,"INSERT OR REPLACE INTO clip_properties(clip_id,end_marker_ticks) VALUES(7,?)");
+        setEnd.bind(1,2*q);setEnd.exec();
+        SQLite::Statement setFade(db,"INSERT OR REPLACE INTO clip_warp_fade_domains(clip_id,out_begin_ticks,out_end_ticks) VALUES(7,?,?)");
+        setFade.bind(1,3*q/2);setFade.bind(2,2*q);setFade.exec();
+    }
+    const auto before=digestProject(*f.store).text;
+    audio::AutoWarpOptions analysis;
+    analysis.sourceBpm=60;
+    if(!apply(f,clip_edit::prepareWarpFromHere(*f.store,7,q,{},analysis,48000),
+              "shrink Warp suffix via Warp From Here Set BPM"))return;
+    const auto newEnd=3*q/2;
+    check(db.execAndGet("SELECT loop_len_ticks FROM clips WHERE id=7").getInt64()==newEnd &&
+          db.execAndGet("SELECT fade_out_ticks FROM clips WHERE id=7").getInt64()==q/2 &&
+          db.execAndGet("SELECT end_marker_ticks FROM clip_properties WHERE clip_id=7").getInt64()==newEnd &&
+          db.execAndGet("SELECT out_begin_ticks FROM clip_warp_fade_domains WHERE clip_id=7").getInt64()==3*q/2 &&
+          db.execAndGet("SELECT out_end_ticks FROM clip_warp_fade_domains WHERE clip_id=7").getInt64()==2*q &&
+          db.execAndGet("SELECT origin_ticks FROM clip_beat_origins WHERE clip_id=7").getInt64()==5*q/4,
+          "shrinking Warp From Here clamps loop and end marker, remaps 1.1.1 and keeps a looped clip's unrolled fade");
+    Session session;
+    session.graph().setFadeFrames(0);
+    check(session.load(*f.store,{},{2,48000,256}) && session.clips() &&
+          !session.clips()->clipUnavailable(7) && session.problems().empty() &&
+          session.exportBlockingProblems().empty(),
+          "shrunk looped clip remains playable and exportable without out-of-window error");
+    const auto after=digestProject(*f.store).text;
+    History history(*f.store);
+    check(history.undo().ok && digestProject(*f.store).text==before &&
+          history.redo().ok && digestProject(*f.store).text==after,
+          "Undo and Redo restore exact Warp From Here bounds and beat origin");
+    // On a non-looped clip, playback ends at newEnd so a fade starting at or past newEnd is cleared.
+    if(!history.undo().ok)return;
+    db.exec("UPDATE clips SET loop_enabled=0 WHERE id=7");
+    if(!apply(f,clip_edit::prepareWarpFromHere(*f.store,7,q,{},analysis,48000),
+              "shrink non-looped Warp suffix via Warp From Here Set BPM"))return;
+    check(db.execAndGet("SELECT fade_out_ticks FROM clips WHERE id=7").getInt64()==0 &&
+          db.execAndGet("SELECT out_begin_ticks IS NULL AND out_end_ticks IS NULL FROM clip_warp_fade_domains WHERE clip_id=7").getInt()!=0,
+          "shrinking a non-looped clip clears a fade domain that starts at or past the new End");
+}
+void warpFromHerePreservesLoopedFadeAndSplitOffset() {
+    // 1. Multi-repeat looped clip: fade-out straddling newEnd must not silence the loop tail.
+    {
+        Fixture f(false);
+        auto& db=f.store->db();
+        db.exec("DELETE FROM clips WHERE id=7");
+        const auto exactWav=f.temporary.path()/"exact-beats.wav";
+        std::vector<float> input(44100,0.0f);
+        for(std::size_t beat=0;beat<4;++beat)input[11025*beat]=1.0f;
+        {audio::WavWriter writer(exactWav,44100,1,audio::WavFormat::Float32);writer.write(input.data(),static_cast<std::uint32_t>(input.size()));writer.close();}
+        clip_edit::ImportOptions imp;imp.copyIn=false;imp.source=exactWav;imp.track=1;imp.clipId=17;imp.mediaId=18;imp.at={0,q};
+        auto imported=clip_edit::prepareImportAudio(*f.store,imp,48000);
+        const bool importedOk=imported.edit.ok && clip_edit::commitMaterial(*f.store,imported).ok;
+        check(importedOk,"import exact 1-second audible clip for looped fade check");
+        if(!importedOk)return;
+        auto warp=f.options();
+        warp.analysis.sourceBpm=120;
+        if(!apply(f,clip_edit::prepareSetWarp(*f.store,17,warp,48000),"warp clip for looped fade check"))return;
+        SQLite::Statement setLoop(db,"UPDATE clips SET length_ticks=?,loop_enabled=1,loop_start_ticks=0,"
+                                     "loop_len_ticks=?,fade_out_ticks=? WHERE id=17");
+        setLoop.bind(1,4*q);setLoop.bind(2,2*q);setLoop.bind(3,3*q);setLoop.exec();
+        SQLite::Statement setFade(db,"INSERT OR REPLACE INTO clip_warp_fade_domains(clip_id,out_begin_ticks,out_end_ticks) VALUES(17,?,?)");
+        setFade.bind(1,q);setFade.bind(2,4*q);setFade.exec();
+        const auto before=digestProject(*f.store).text;
+        audio::AutoWarpOptions analysis;
+        analysis.sourceBpm=60;
+        if(!apply(f,clip_edit::prepareWarpFromHere(*f.store,17,q,{},analysis,48000),
+                  "shrink looped clip whose fade-out straddles newEnd"))return;
+        check(db.execAndGet("SELECT loop_len_ticks FROM clips WHERE id=17").getInt64()==3*q/2 &&
+              db.execAndGet("SELECT out_begin_ticks FROM clip_warp_fade_domains WHERE clip_id=17").getInt64()==q &&
+              db.execAndGet("SELECT out_end_ticks FROM clip_warp_fade_domains WHERE clip_id=17").getInt64()==4*q,
+              "Warp From Here keeps a looped clip's unrolled fade-out domain past newEnd");
+        const auto heard=render(f);
+        // Clip starts at pos_ticks=q (24000 frames); newEnd=3*q/2 lands at 60000 frames.
+        // The second loop repetition begins at 60000 with an impulse and must stay audible.
+        const auto peakAfter=std::max_element(heard.begin()+60000,heard.begin()+96000,[](float a,float b){return std::abs(a)<std::abs(b);});
+        check(peakAfter!=heard.end() && std::abs(*peakAfter)>0.05f,
+              "looped clip remains audible after newEnd instead of being silenced by a clamped fade-out");
+        History history(*f.store);
+        check(history.undo().ok && digestProject(*f.store).text==before,
+              "Undo restores the looped clip and its fade-out domain");
+    }
+    // 2. Split-repeat looped clip: unrolled content_offset_ticks folds to its loop phase and shifts fades.
+    {
+        Fixture f(false);
+        auto& db=f.store->db();
+        auto warp=f.options();
+        warp.analysis.sourceBpm=120;
+        if(!apply(f,clip_edit::prepareSetWarp(*f.store,7,warp,48000),"warp clip before splitting a loop repeat"))return;
+        SQLite::Statement setLoop(db,"UPDATE clips SET length_ticks=?,loop_enabled=1,loop_start_ticks=0,"
+                                     "loop_len_ticks=?,fade_out_ticks=? WHERE id=7");
+        setLoop.bind(1,4*q);setLoop.bind(2,2*q);setLoop.bind(3,q/2);setLoop.exec();
+        SQLite::Statement setFade(db,"INSERT OR REPLACE INTO clip_warp_fade_domains(clip_id,out_begin_ticks,out_end_ticks) VALUES(7,?,?)");
+        setFade.bind(1,7*q/2);setFade.bind(2,4*q);setFade.exec();
+        // Clip 7 sits at [q, 5*q]. Splitting at 7*q/2 gives clip 11 an unrolled offset of 5*q/2 (phase q/2).
+        if(!apply(f,clip_edit::prepareSplit(*f.store,7,11,{0,7*q/2},48000),"split looped clip inside its second repeat"))return;
+        check(db.execAndGet("SELECT content_offset_ticks FROM clips WHERE id=11").getInt64()==5*q/2,
+              "splitting a looped audio clip stores an unrolled offset past oldEnd");
+        const auto before=digestProject(*f.store).text;
+        audio::AutoWarpOptions analysis;
+        analysis.sourceBpm=60;
+        if(!apply(f,clip_edit::prepareWarpFromHere(*f.store,11,q,{},analysis,48000),
+                  "Warp From Here on split-repeat looped clip"))return;
+        check(db.execAndGet("SELECT content_offset_ticks FROM clips WHERE id=11").getInt64()==q/2 &&
+              db.execAndGet("SELECT loop_len_ticks FROM clips WHERE id=11").getInt64()==3*q/2 &&
+              db.execAndGet("SELECT out_begin_ticks FROM clip_warp_fade_domains WHERE clip_id=11").getInt64()==3*q/2 &&
+              db.execAndGet("SELECT out_end_ticks FROM clip_warp_fade_domains WHERE clip_id=11").getInt64()==2*q,
+              "split-repeat offset folds to its pre-anchor loop phase q/2 and shifts the fade-out domain with it");
+        Session session;
+        check(session.load(*f.store,{},{2,48000,256}) && session.clips() &&
+              !session.clips()->clipUnavailable(11) && session.problems().empty(),
+              "shrunk split-repeat looped clip stays playable");
+        const auto after=digestProject(*f.store).text;
+        History history(*f.store);
+        check(history.undo().ok && digestProject(*f.store).text==before &&
+              history.redo().ok && digestProject(*f.store).text==after,
+              "Undo and Redo restore the split-repeat offset and fade domain exactly");
+    }
+}
+void warpFromHereMovesLateStart() {
+    Fixture f(false);
+    auto warp=f.options();
+    warp.analysis.sourceBpm=120;
+    if(!apply(f,clip_edit::prepareSetWarp(*f.store,7,warp,48000),"seed late loop for Warp From Here"))return;
+    auto& db=f.store->db();
+    SQLite::Statement late(db,"UPDATE clips SET content_offset_ticks=?,loop_enabled=1,"
+                              "loop_start_ticks=?,loop_len_ticks=? WHERE id=7");
+    late.bind(1,7*q/4);late.bind(2,7*q/4);late.bind(3,q/4);late.exec();
+    const auto before=digestProject(*f.store).text;
+    audio::AutoWarpOptions analysis;
+    analysis.sourceBpm=60;
+    if(!apply(f,clip_edit::prepareWarpFromHere(*f.store,7,q,{},analysis,48000),
+              "shorten the suffix past both Start and loop start"))return;
+    const auto offset=db.execAndGet("SELECT content_offset_ticks FROM clips WHERE id=7").getInt64();
+    const auto start=db.execAndGet("SELECT loop_start_ticks FROM clips WHERE id=7").getInt64();
+    const auto length=db.execAndGet("SELECT loop_len_ticks FROM clips WHERE id=7").getInt64();
+    // 7/4 beats at 120 BPM lands at source frame 38587.5, rounded to 38588.
+    constexpr auto expected=q+(16538*q+22050)/44100;
+    check(offset==start && start==expected && length==3*q/2-expected,
+          "late loop and Start stay together inside the shortened suffix");
+    Session session;
+    check(session.load(*f.store,{},{2,48000,256}) && session.clips() &&
+          !session.clips()->clipUnavailable(7) && session.exportBlockingProblems().empty(),
+          "the shortened late loop retains a playable sample span");
+    const auto after=digestProject(*f.store).text;
+    History history(*f.store);
+    check(history.undo().ok && digestProject(*f.store).text==before &&
+          history.redo().ok && digestProject(*f.store).text==after,
+          "late Start and loop survive Undo and Redo");
+}
+void warpFromHereClampsSubFrameLoop() {
+    const auto exercise=[](std::int64_t start,std::int64_t length,double bpm,std::int64_t expectedLength,
+                           bool fast,bool moveOffset,const char* label) {
+        Fixture f(false);
+        auto warp=f.options();
+        warp.analysis.sourceBpm=120;
+        if(!apply(f,clip_edit::prepareSetWarp(*f.store,7,warp,48000),label))return;
+        auto& db=f.store->db();
+        if(fast)db.exec("INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120),("+std::to_string(q)+
+                        ",300),("+std::to_string(3*q/2)+",120)");
+        SQLite::Statement setLoop(db,"UPDATE clips SET pos_ticks=0,content_offset_ticks=?,loop_enabled=1,"
+                                     "loop_start_ticks=?,loop_len_ticks=? WHERE id=7");
+        setLoop.bind(1,moveOffset?start:0);setLoop.bind(2,start);setLoop.bind(3,length);setLoop.exec();
+        const auto playable=[&] {
+            auto session=std::make_unique<Session>();
+            return session->load(*f.store,{},{2,48000,256}) && session->clips() &&
+                   !session->clips()->clipUnavailable(7) && session->problems().empty() &&
+                   session->exportBlockingProblems().empty();
+        };
+        check(playable(),"the original loop is playable before shortening the map");
+        const auto before=digestProject(*f.store).text;
+        audio::AutoWarpOptions analysis;
+        analysis.sourceBpm=bpm;
+        if(!apply(f,clip_edit::prepareWarpFromHere(*f.store,7,q,{},analysis,48000),label))return;
+        check(db.execAndGet("SELECT loop_start_ticks FROM clips WHERE id=7").getInt64()==q &&
+              db.execAndGet("SELECT loop_len_ticks FROM clips WHERE id=7").getInt64()==expectedLength &&
+              db.execAndGet("SELECT content_offset_ticks FROM clips WHERE id=7").getInt64()==(moveOffset?q:0),label);
+        check(playable(),"shortening the map keeps a playable and exportable loop");
+        const auto after=digestProject(*f.store).text;
+        History history(*f.store);
+        check(history.undo().ok && digestProject(*f.store).text==before &&
+              history.redo().ok && digestProject(*f.store).text==after && playable(),
+              "Undo and Redo restore the exact loop state and playback");
+    };
+    exercise(3*q/2-5,q/2,60,q/2,false,false,"loop just inside the new End rounds to End");
+    exercise(3*q/2-5,q/2,60,q/2,false,true,"clip Start and loop both round to End");
+    // At 120 BPM, 300 ticks span 1.25 output frames. Mapping the last
+    // source frame into a 30 BPM suffix leaves less than half a frame.
+    exercise(2*q-300,300,30,300,false,false,"remapped late loop rounds to End");
+    // At the fallback point 300 BPM puts the first sample boundary at tick 301.
+    exercise(2*q-300,300,30,301,true,false,"fast fallback keeps the shortest playable loop");
+}
 void warpWholeSampleAsLoop() {
     Fixture f(false);
     auto warp=f.options();
@@ -493,6 +693,49 @@ void warpWholeSampleAsLoop() {
     check(history.undo().ok && clip_edit::captureImage(context,7)==before &&
           history.redo().ok && clip_edit::captureImage(context,7)==after,
           "Undo and Redo restore both captured map and loop state");
+}
+void warpAsLoopClearsExpiredSplitFade() {
+    Fixture f(false);
+    auto& db=f.store->db();
+    auto warp=f.options();
+    warp.analysis.sourceBpm=120;
+    if(!apply(f,clip_edit::prepareSetWarp(*f.store,7,warp,48000),"warp clip before adding fade-in and splitting"))return;
+    OpRequest fade;
+    fade.opType="clip.setFades";
+    fade.payload={{"id",7},{"in",{{"ticks",q/2}}}};
+    check(OpJournal(*f.store).commit(fade).ok,"add a fade-in before splitting the warped clip");
+    if(!apply(f,clip_edit::prepareSplit(*f.store,7,11,{0,2*q},48000),"split past the fade-in"))return;
+    check(db.execAndGet("SELECT content_offset_ticks FROM clips WHERE id=11").getInt64()==q &&
+          db.execAndGet("SELECT fade_in_ticks FROM clips WHERE id=11").getInt64()==0,
+          "split piece starts at source tick q with zero visible fade-in");
+    {
+        SQLite::Statement dom(db,"SELECT in_begin_ticks,in_end_ticks FROM clip_warp_fade_domains WHERE clip_id=11");
+        check(dom.executeStep() && dom.getColumn(0).getInt64()==0 && dom.getColumn(1).getInt64()==q/2,
+              "split piece retains the expired fade-in domain from before the cut");
+    }
+    const auto before=digestProject(*f.store).text;
+    const auto loop=clip_edit::prepareWarpAsLoop(*f.store,11,std::nullopt,4*q,48000);
+    check(loop.ok,loop.ok?"Warp Sample as Loop accepts a split clip whose retained fade-in already ended":loop.error.c_str());
+    if(!loop.ok || !apply(f,loop,"commit Warp Sample as Loop on split piece"))return;
+    check(db.execAndGet("SELECT loop_enabled=1 AND loop_start_ticks=0 AND content_offset_ticks=0 FROM clips WHERE id=11").getInt()==1 &&
+          db.execAndGet("SELECT loop_len_ticks FROM clips WHERE id=11").getInt64()==4*q &&
+          db.execAndGet("SELECT in_begin_ticks IS NULL AND in_end_ticks IS NULL FROM clip_warp_fade_domains WHERE clip_id=11").getInt()!=0,
+          "Warp Sample as Loop clears the expired fade-in domain and creates the loop cleanly");
+    const auto after=digestProject(*f.store).text;
+    History history(*f.store);
+    check(history.undo().ok && digestProject(*f.store).text==before &&
+          history.redo().ok && digestProject(*f.store).text==after,
+          "Undo and Redo restore the split piece and its retained fade domain");
+
+    // A live fade-in that is still active past content_offset_ticks must still be refused.
+    if(!history.undo().ok)return;
+    {
+        SQLite::Statement live(db,"UPDATE clip_warp_fade_domains SET in_begin_ticks=0,in_end_ticks=? WHERE clip_id=11");
+        live.bind(1,3*q/2);
+        live.exec();
+    }
+    check(!clip_edit::prepareWarpAsLoop(*f.store,11,std::nullopt,4*q,48000).ok,
+          "Warp Sample as Loop still refuses when a live fade-in would shift before source start");
 }
 // 1.1.1 stays on its sound when an edit rescales the source map.
 void beatOriginFollowsTheMap() {
@@ -622,9 +865,12 @@ void beatOriginStaysOnItsSound() {
                   probe.history.redo().ok && probe.origin()==afterOrigin && probe.reversed(),
                   "Undo and Redo of Reverse carry 1.1.1");
             probe.stays(marker(clip_edit::WarpMarkerChange::Move,{22050,q+q/8}),"moving a Warp marker of the reversed clip");
+            // Warp From Here rewrites the map after the point; a reversed clip counts 1.1.1 from the other end.
+            probe.stays(clip_edit::prepareWarpFromHere(*f.store,7,q/2,{},straight,48000),"Warp From Here on the reversed clip");
             if(!apply(f,clip_edit::prepareReverse(*f.store,clip,std::nullopt,48000),"reverse the clip back"))return;
             check(!probe.reversed() && std::abs(probe.heard()-frame)<0.01,"reversing back brings 1.1.1 to the same sound");
-            if(!probe.history.undo().ok || !probe.history.undo().ok || !probe.history.undo().ok){check(false,"undo the reverses");return;}
+            for(int step=0;step<4;++step)
+                if(!probe.history.undo().ok){check(false,"undo the reverses");return;}
         }
     }
     check(digestProject(*f.store).text==start,"after the Undo steps the song is as it was before Reverse");
@@ -771,6 +1017,10 @@ int main() {
     test::useDecodeTestHome(home.path());
     try {
         actionAndHistory();
+        warpFromHereClampsBounds();
+        warpFromHerePreservesLoopedFadeAndSplitOffset();
+        warpFromHereMovesLateStart();
+        warpFromHereClampsSubFrameLoop();
         stretchHistory();
         beatOriginFollowsTheMap();
         beatOriginStaysOnItsSound();
@@ -790,6 +1040,7 @@ int main() {
         futureMapRefusesRewrite();
         cancellationAndCaptureGuards();
         decodeCancellation();
+        warpAsLoopClearsExpiredSplitFade();
     } catch (const std::exception& e) {
         check(false, e.what());
     }

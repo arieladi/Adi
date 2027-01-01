@@ -749,7 +749,7 @@ Payload cloneForPaste(SQLite::Database& db, const Payload& source, std::int64_t 
         omitGroove = !pool.executeStep();
     }
     const bool omitModulation = lanes != children.end() && !lanes->empty() && !tablePresent(db,"clip_modulation");
-    if (!omitGroove && !omitModulation) return cloneImage(source, id, ids, purpose);
+    if (!omitGroove && !omitModulation) return cloneImage(source, id, ids, purpose, foreign);
     auto filtered = source;
     if (omitGroove) filtered["children"].erase("clip_grooves");
     if (omitModulation) filtered["children"].erase("clip_modulation");
@@ -757,7 +757,7 @@ Payload cloneForPaste(SQLite::Database& db, const Payload& source, std::int64_t 
         notice = omitGroove ? (omitModulation ? "Pasted without the source groove and clip modulation."
                                               : "Pasted without the source groove.")
                             : "Pasted without clip modulation.";
-    return cloneImage(filtered, id, ids, purpose);
+    return cloneImage(filtered, id, ids, purpose, foreign);
 }
 Payload tuningKey(Store&,std::int64_t);
 Payload clipTuning(Store& store,const Payload& image,const edit::TimeMap& time) {
@@ -2019,7 +2019,8 @@ MidiConsolidation prepareMidiConsolidation(Store& store, const RangeSelection& s
             if (streams.size() > 1 || (streams.size() == 1 && (streams[0].at("stream_kind") != "notes" ||
                 !streams[0].at("channel").is_null() || !streams[0].at("controller").is_null())))
                 throw std::runtime_error("Consolidate cannot yet merge MIDI controller or other event streams.");
-            std::set<std::uint64_t> sourceIds;
+            std::set<std::uint64_t> allSourceIds;
+            std::set<std::uint64_t> keptSourceIds;
             if (!streams.empty()) {
                 const auto& raw = streams[0].at("data").get_binary();
                 std::string error;
@@ -2034,22 +2035,37 @@ MidiConsolidation prepareMidiConsolidation(Store& store, const RangeSelection& s
                     auto note = notes::values(record, error);
                     if (!note)
                         throw std::runtime_error(error);
-                    if (note->start < offset || note->start >= finish || note->duration > finish - note->start)
+                    allSourceIds.insert(note->id);
+                    const bool beforeWindow = note->start < offset &&
+                        static_cast<std::uint64_t>(note->duration) <=
+                            static_cast<std::uint64_t>(offset) - static_cast<std::uint64_t>(note->start);
+                    if (beforeWindow || note->start >= finish)
+                        continue;
+                    if (note->start < offset || note->duration > finish - note->start)
                         throw std::runtime_error("Consolidate cannot yet trim notes at a source boundary.");
-                    sourceIds.insert(note->id);
+                    keptSourceIds.insert(note->id);
                     reservedNoteIds.insert(note->id);
                     note->start = (first - begin) + (note->start - offset);
                     captured.notes.push_back({std::move(record), *note});
                 }
             }
-            for (const auto& expression : sourceChildren.at("note_expression"))
-                if (!sourceIds.contains(notes::detail::expressionNoteId(detail::signedInteger(expression.at("note_id")))))
+            captured.expression = Payload::array();
+            for (auto& expression : sourceChildren.at("note_expression")) {
+                const auto noteId = notes::detail::expressionNoteId(detail::signedInteger(expression.at("note_id")));
+                if (!allSourceIds.contains(noteId))
                     throw std::runtime_error("Consolidate found expression without its source note.");
-            captured.expression = std::move(sourceChildren.at("note_expression"));
-            captured.variations = sourceChildren.value("note_variations", Payload::array());
-            for (const auto& rowValue : captured.variations)
-                if (!sourceIds.contains(notes::detail::expressionNoteId(detail::signedInteger(rowValue.at("note_id")))))
+                if (keptSourceIds.contains(noteId))
+                    captured.expression.push_back(std::move(expression));
+            }
+            auto variations = sourceChildren.value("note_variations", Payload::array());
+            captured.variations = Payload::array();
+            for (auto& rowValue : variations) {
+                const auto noteId = notes::detail::expressionNoteId(detail::signedInteger(rowValue.at("note_id")));
+                if (!allSourceIds.contains(noteId))
                     throw std::runtime_error("Consolidate found a variation without its source note.");
+                if (keptSourceIds.contains(noteId))
+                    captured.variations.push_back(std::move(rowValue));
+            }
         }
         if (sources.size() < 2 || (!picked.empty() && sources.size() != picked.size()))
             throw std::runtime_error("Select at least two whole MIDI clips on the same track.");
@@ -2333,6 +2349,10 @@ PreparedEdit prepareTakeToMain(Store& store,std::int64_t track,std::int64_t lane
         const auto row = edit::row(store.db(), "lanes", lane);
         if (!row || row->at("kind") != "take" || row->at("track_id") != track)
             throw std::runtime_error("the take lane is no longer on this track");
+        const auto trackRow = detail::captureRow(store.db(), "tracks", "id", track);
+        if (!trackRow)
+            throw std::runtime_error("the take lane's track no longer exists");
+        const auto trackKind = trackRow->at("kind").get<std::string>();
         if(begin.base==end.base && begin.value>end.value)std::swap(begin,end);
         const RangeSelection selection{{track}, begin, end};
         const edit::TimeMap clock(store.db(),edit::TimeMap::Prelude::Playback);
@@ -2342,6 +2362,12 @@ PreparedEdit prepareTakeToMain(Store& store,std::int64_t track,std::int64_t lane
             throw std::runtime_error(copy.error);
         if (copy.images.empty())
             throw std::runtime_error("the selected take range has no clips");
+        for (const auto& image : copy.images) {
+            const auto clipKind = image.at("row").at("kind").get<std::string>();
+            if ((trackKind == "audio" && clipKind != "audio") ||
+                ((trackKind == "midi" || trackKind == "instrument") && clipKind != "midi"))
+                throw std::runtime_error("the take clip does not match the track kind");
+        }
         edit_plan::Options options{referenceRate, {}};
         options.policy.automationFollowsClips = false;
         options.policy.edgeFades = edgeFades;

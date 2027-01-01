@@ -491,11 +491,13 @@ public:
     /// physical stream samples (AudioIo::streamTimeSamples), preserving wire
     /// order at equal samples. Use zero-based channels for all events. Note
     /// on/off IDs must be nonzero and unique across ports. An unaddressed
-    /// expression event may use ID zero.
+    /// expression event may use ID zero. For monitored recording, lateFrames
+    /// is the delay added to bring a late event into the current block,
+    /// excluding the producer's normal buffer latency.
     /// Returns false for invalid events or a full queue. Rebind the producer
     /// when the driver restarts its sample clock.
     bool enqueueMidiInput(std::int64_t streamSample, const Event&, std::int64_t inputSample = -1,
-                          std::uint64_t port = 0) noexcept;
+                          std::uint64_t port = 0, std::int64_t lateFrames = 0) noexcept;
     /// Discard queued events and release held live notes on the next callback.
     /// Call when the producer disconnects or replaces its port configuration.
     void resetMidiInput() noexcept;
@@ -723,6 +725,7 @@ private:
     void observeLaunchAudits(bool readOnly);
     bool cancelPreparedScene(const Store&, std::int64_t);
     friend struct GestureRuntime;
+    friend struct GraphPdcTestAccess;
     friend std::shared_ptr<const GestureControls> nativeGestureControls(Session&);
     friend class gesture::EnginePresentation;
     struct TimingView;
@@ -840,6 +843,8 @@ private:
         // its previous graph until this generation can be adopted.
         std::shared_ptr<ClipPlayback> readerSwap;
         bool checkReplacement = false;
+        bool primedPlaying = false;
+        std::uint64_t primedRevision = 0;
         ClipPlayback::Readiness delayedSourceReadiness;
         std::uint64_t tempoRevision=0;
         bool authoredPerformanceTempo=false;
@@ -1020,6 +1025,7 @@ private:
     AppliedSource appliedSource_;
     void observeEngineEdits();
     [[nodiscard]] bool refreshRackControls(const Store&);
+    void syncGraphPresentation();
     void refreshProblems();
     [[nodiscard]] std::vector<std::string> collectProblems(bool includeUnavailable);
     std::uint64_t appliedSequence_ = 0;
@@ -1059,7 +1065,8 @@ private:
     bool formatPlayable_ = true;
     bool driverFormatMatchesSpec_ = true;
     bool loaded_ = false;
-    bool presentationPending_=false; ///< graph already published; owner tick retries auxiliary Cue scene
+    bool presentationPending_=false; ///< owner retries Cue, scope taps and diagnostics
+    std::uint64_t presentedGeneration_=0, presentedLatencySequence_=0;
     bool live_ = false;      ///< a graph is prepared and published for a device
 };
 

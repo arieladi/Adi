@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <stdexcept>
+#include <thread>
 
 namespace { std::atomic<unsigned> allocations{0}; }
 void adi::test::countReplacedNew() noexcept { if (adi::audio::onAudioThread) ++allocations; }
@@ -235,6 +236,220 @@ void stopPreparedScenes(Store& store) {
     std::printf("PASS -- audited Track and All stops mask prepared audio at 96000, including early and late clock withdrawal\n");
 }
 
+void backToArrangementPreparedScenes(Store& store) {
+    enum class BackCase { Track, AllEarly, AllLate };
+    // static: GCC 13 asks for a capture in the nested lambda otherwise.
+    static constexpr std::int64_t cut = 96'000;
+    constexpr auto boundary = 4 * quarter;
+    const auto checkMode = [&](BackCase mode) {
+        Session session;
+        session.graph().setFadeFrames(0);
+        if (!session.load(store, {}, {2, 48000, blockSize})) throw std::runtime_error(session.error());
+        const auto stamp = session.launchIncarnation();
+        const auto audit = [&](const char* operation, Payload payload) {
+            payload["incarnation"] = stamp;
+            OpRequest request;
+            request.opType = operation;
+            request.payload = std::move(payload);
+            require(OpJournal(store).commit(request).ok,
+                "audit Back to Arrangement or scene on the live Session owner");
+        };
+        audit("session.launchScene", {{"scene", 10}});
+        Render render{session};
+        render.runThrough(0);
+        audit("session.launchScene", {{"scene", 20}});
+        require(!session.prepareSceneLaunch(store, 20, 8 * quarter), "prepare the audited clock scene before Back to Arrangement");
+        render.runThrough(mode == BackCase::AllLate ? cut - blockSize : 400);
+        if (mode == BackCase::Track) audit("session.backToArrangement", {{"track", 1}});
+        else audit("session.backToArrangement", {});
+
+        float afterFade = 0;
+        while (session.transport().position() <= cut + 192) {
+            const auto first = session.transport().position();
+            render.runThrough(first);
+            if (first <= cut + 192 && cut + 192 < first + blockSize)
+                afterFade = render.left[static_cast<std::size_t>(cut + 192 - first)];
+        }
+        const auto edges = std::span(render.clips).first(render.clipCount);
+        require(std::ranges::any_of(edges, [](const LaunchTransition& edge) {
+            return edge.track == 1 && edge.newClip == 0 && edge.arrangement;
+        }), "Back to Arrangement hands Track 1 back to Arrangement immediately");
+        require(std::ranges::none_of(edges, [](const LaunchTransition& edge) { return edge.newClip == 102; }),
+            "Back to Arrangement prevents the queued clock scene from overriding Track 1");
+        double bpm;
+        {
+            const auto pin = session.beginRender();
+            bpm = pin.bpmAtTick(boundary);
+        }
+        if (mode == BackCase::AllEarly) {
+            require(render.count == 1 && bpm == 120 && afterFade == 0.0f,
+                "early global Back to Arrangement cancels the queued tempo scene and its followers");
+        } else if (mode == BackCase::AllLate) {
+            require(render.count == 2 && render.scenes[1].sample == cut && bpm == 140 && afterFade == 0.0f,
+                "late global Back to Arrangement keeps the pinned clock edge while suppressing scene followers");
+        } else {
+            require(render.count == 2 && render.scenes[1].sample == cut && bpm == 140 &&
+                std::ranges::any_of(edges, [](const LaunchTransition& edge) {
+                    return edge.track == 2 && edge.newClip == 103 && edge.sample == cut;
+                }) && std::abs(afterFade + 0.25f) < 0.0005f,
+                "per-track Back to Arrangement leaves the prepared tempo and other track's follower intact");
+        }
+    };
+    bool passed = true;
+    for (const auto mode : {BackCase::Track, BackCase::AllEarly, BackCase::AllLate}) {
+        try {
+            checkMode(mode);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "Back to Arrangement case %d: %s\n", static_cast<int>(mode), e.what());
+            passed = false;
+        }
+    }
+    require(allocations == 0 && audio::callbackFileIo == 0,
+        "prepared scene Back to Arrangement runs with no callback allocation or file I/O");
+    Launcher raw(2);
+    const std::array<std::int64_t, 2> rawTracks{1, 2};
+    const std::array<std::int64_t, 1> rawScenes{20};
+    const auto makeRawSlot = [](std::int64_t track, std::int64_t clip) {
+        LaunchSlot slot;
+        slot.track = track;
+        slot.scene = 20;
+        slot.clip = clip;
+        slot.endTick = quarter;
+        return slot;
+    };
+    const std::array rawSlots{makeRawSlot(1, 102), makeRawSlot(2, 103)};
+    const LaunchView rawView{rawTracks, rawSlots, rawScenes};
+    const auto makeRawBlock = [](std::int64_t sample, std::int32_t frames) {
+        LaunchBlock b;
+        b.sample = sample;
+        b.frames = frames;
+        b.incarnation = 1;
+        b.global = LaunchQuantization::Bar;
+        b.tickAtSample = [](const void*, std::int64_t s) noexcept {
+            return (s * quarter) / 24'000;
+        };
+        b.sampleAtTick = [](const void*, std::int64_t t) noexcept {
+            return static_cast<std::int64_t>(std::llround(
+                static_cast<double>(t) * 24000.0 / static_cast<double>(quarter)));
+        };
+        return b;
+    };
+    struct RawCapture {
+        std::size_t sceneCount = 0;
+        bool track1Clip = false, track2Clip = false;
+    } rawCapture;
+    LaunchSink rawSink;
+    rawSink.context = &rawCapture;
+    rawSink.scenePerformed = [](void* user, const LaunchSceneTransition& edge) noexcept {
+        if (edge.scene == 20 && edge.preparedToken == 12) ++static_cast<RawCapture*>(user)->sceneCount;
+    };
+    rawSink.transition = [](void* user, const LaunchTransition& edge) noexcept {
+        auto& out = *static_cast<RawCapture*>(user);
+        if (edge.track == 1 && edge.newClip == 102) out.track1Clip = true;
+        if (edge.track == 2 && edge.newClip == 103) out.track2Clip = true;
+    };
+    auto armed = makeRawBlock(0, 1);
+    PreparedSceneLaunch prepared;
+    prepared.scene = 20;
+    prepared.tick = quarter;
+    prepared.token = 12;
+    armed.preparedScene = prepared;
+    LaunchRequest rawBack;
+    rawBack.kind = LaunchRequestKind::BackToArrangement;
+    rawBack.track = 1;
+    rawBack.incarnation = 1;
+    const std::array rawBackRequest{rawBack};
+    require(raw.process(armed, rawView, rawSink) && raw.post(rawBackRequest) &&
+        raw.process(makeRawBlock(1, 24'000), rawView, rawSink) &&
+        rawCapture.sceneCount == 1 && !rawCapture.track1Clip && rawCapture.track2Clip,
+        "direct unstamped per-track Back to Arrangement cancels only that track's prepared scene follower");
+
+    enum class MidCancelCase { CancelScene, StopAll };
+    for (const auto mode : {MidCancelCase::CancelScene, MidCancelCase::StopAll}) {
+        Session session;
+        session.graph().setFadeFrames(0);
+        if (!session.load(store, {}, {2, 48000, blockSize})) throw std::runtime_error(session.error());
+        const auto stamp = session.launchIncarnation();
+        const auto audit = [&](const char* operation, Payload payload) {
+            payload["incarnation"] = stamp;
+            OpRequest request;
+            request.opType = operation;
+            request.payload = std::move(payload);
+            require(OpJournal(store).commit(request).ok,
+                "audit mid-callback scene cancel and Back to Arrangement");
+        };
+        audit("session.launchScene", {{"scene", 10}});
+        Render render{session};
+        render.runThrough(0);
+        audit("session.launchScene", {{"scene", 20}});
+        render.runThrough(400);
+
+        // Hold the pre-cancel timing on the audio thread while the owner thread
+        // cancels the prepared scene and immediately requests global Back to Arrangement.
+        float* outputs[]{render.left.data(), render.right.data()};
+        AudioIo io{outputs, nullptr, 2, 0, blockSize, render.stream};
+        std::atomic<bool> pinned{false};
+        std::atomic<bool> posted{false};
+        bool renderedPinned = false;
+        std::thread audioThread([&] {
+            auto block = session.beginRender();
+            block.observeSceneLaunches(&render, [](void* user, const LaunchSceneTransition& scene, std::int64_t) noexcept {
+                auto& self = *static_cast<Render*>(user);
+                if (self.count < self.scenes.size()) self.scenes[self.count++] = scene;
+            });
+            block.observeLaunchTransitions(&render, [](void* user, const LaunchTransition& edge, std::int64_t) noexcept {
+                auto& self = *static_cast<Render*>(user);
+                if (self.clipCount < self.clips.size()) self.clips[self.clipCount++] = edge;
+            });
+            pinned.store(true, std::memory_order_release);
+            while (!posted.load(std::memory_order_acquire)) std::this_thread::yield();
+            renderedPinned = block.process(io);
+        });
+        while (!pinned.load(std::memory_order_acquire)) std::this_thread::yield();
+        try {
+            if (mode == MidCancelCase::CancelScene)
+                audit("session.cancelSceneLaunch", {{"scene", 20}});
+            else
+                audit("session.stopAll", {});
+            audit("session.backToArrangement", {});
+        } catch (...) {
+            posted.store(true, std::memory_order_release);
+            audioThread.join();
+            throw;
+        }
+        posted.store(true, std::memory_order_release);
+        audioThread.join();
+        require(renderedPinned, "render pinned pre-cancel block after Back to Arrangement");
+        render.stream += blockSize;
+
+        float afterFade = 0;
+        while (session.transport().position() <= cut + 192) {
+            const auto first = session.transport().position();
+            render.runThrough(first);
+            if (first <= cut + 192 && cut + 192 < first + blockSize)
+                afterFade = render.left[static_cast<std::size_t>(cut + 192 - first)];
+        }
+        const auto edges = std::span(render.clips).first(render.clipCount);
+        require(std::ranges::any_of(edges, [&](const LaunchTransition& edge) {
+            return edge.track == 1 && edge.newClip == 0 && edge.arrangement && edge.sample < cut;
+        }), mode == MidCancelCase::CancelScene
+                ? "global Back to Arrangement after CancelScene hands Track 1 back immediately"
+                : "global Back to Arrangement after StopAll hands Track 1 back immediately");
+        require(std::ranges::none_of(edges, [](const LaunchTransition& edge) { return edge.newClip == 102; }),
+            "canceled prepared scene never launches after mid-callback Back to Arrangement");
+        double bpm;
+        {
+            const auto pin = session.beginRender();
+            bpm = pin.bpmAtTick(boundary);
+        }
+        require(render.count == 1 && bpm == 120 && afterFade == 0.0f,
+            "mid-callback cancel and Back to Arrangement leave tempo at 120 BPM and Session silent");
+    }
+
+    require(passed, "all audited Back to Arrangement cases pass");
+    std::printf("PASS -- audited Track and Global Back to Arrangement handle prepared clock scenes\n");
+}
+
 void verifyHandover(Store& store) {
     Session session;
     session.graph().setFadeFrames(0);
@@ -442,6 +657,7 @@ void audioHandover() {
     verifyHandover(*store);
     verifyResidentTempoHistory(*store);
     stopPreparedScenes(*store);
+    backToArrangementPreparedScenes(*store);
 }
 
 enum class RawClockCase { Seek, Retain, Stop };

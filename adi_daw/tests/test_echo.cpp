@@ -125,6 +125,25 @@ void measurements() {
     c.set(C::TimeR, 80);
     run();
     check(a[3840] == 1, "linked right edit changes both delay times");
+    {
+        C snapshot;
+        snapshot.set(C::Feedback, 0);
+        snapshot.set(C::Mix, 100);
+        snapshot.set(C::TimeL, 20);
+        snapshot.set(C::TimeR, 60);
+        snapshot.set(C::Link, 1);
+        snapshot.prepare(48000);
+        std::vector<float> imp(4096), l(4096), r(4096);
+        imp[0] = 1;
+        snapshot.process(imp.data(), imp.data(), l.data(), r.data(), imp.size());
+        check(l[960] == 1 && r[960] == 1 && l[2880] == 0,
+              "linked Echo ascending snapshot keeps Left TimeL over stale TimeR");
+        snapshot.set(C::Link, 0);
+        snapshot.prepare(48000);
+        snapshot.process(imp.data(), imp.data(), l.data(), r.data(), imp.size());
+        check(l[960] == 1 && r[2880] == 1,
+              "Echo preserves independent TimeL and TimeR when Link returns off");
+    }
     c.set(C::Link, 0);
     c.set(C::TimeL, 100);
     c.set(C::OffsetL, 25);

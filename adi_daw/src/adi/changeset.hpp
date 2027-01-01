@@ -27,6 +27,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -34,6 +35,7 @@
 
 namespace adi {
 class Store;
+namespace rows { struct Model; }
 }
 
 namespace adi::agent {
@@ -97,9 +99,13 @@ struct Preview {
     std::optional<bool> bulkClipEdit;
 };
 
+/// Check the resulting model while preview or Apply can still roll back.
+using CandidateValidator = std::function<bool(const rows::Model&, std::string&)>;
+
 /// Runs every op inside a transaction that is always rolled back, projects
 /// the result, and throws the writes away (ADR-0148). The file is not written.
-[[nodiscard]] Preview preview(Store&, const Changeset&, const Limits& = {});
+[[nodiscard]] Preview preview(Store&, const Changeset&, const Limits& = {},
+                              const CandidateValidator& = {});
 
 struct ApplyResult {
     bool ok = false;
@@ -111,7 +117,8 @@ struct ApplyResult {
 
 /// Commits the whole changeset as one transaction, actor `agent`, with its
 /// agent_requests row in that same transaction; or refuses and writes nothing.
-[[nodiscard]] ApplyResult apply(Store&, const Changeset&, const Limits& = {});
+[[nodiscard]] ApplyResult apply(Store&, const Changeset&, const Limits& = {},
+                                const CandidateValidator& = {});
 
 /// The allowlist. Project edits only (Scope::Edit, not ephemeral), and of
 /// the media ops only those that change a reference, never a file. Never an

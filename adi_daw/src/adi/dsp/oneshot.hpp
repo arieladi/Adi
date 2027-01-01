@@ -136,10 +136,27 @@ class OneShot final : public DeviceInstance {
         double bend = 0;
         double modulation = 1; // Keep the authored depth until CC1 arrives.
         bool sustain = false;
+        bool mcmDefined = false;
+        std::uint16_t mcmMembers = 0;     // configured by MPE MCM (RPN 0,6)
+        std::uint16_t sustainMembers = 0; // active MPE member mask from tagged CC64
+        std::uint16_t modMembers = 0;     // active MPE member mask from tagged CC1
+        std::uint16_t bendMembers = 0;    // active MPE member mask from tagged Pitch Bend
+        std::uint8_t rpnMsb = 0x7f;
+        std::uint8_t rpnLsb = 0x7f;
     };
     using MidiChannels = std::array<MidiChannel, 16>;
     static void rememberMidiControl(MidiChannels &, const engine::Event &) noexcept;
     void setMidiChannels(const MidiChannels &channels) noexcept { midiChannels_ = channels; }
+    /// Configure MPE master-channel control routing. When `allowed` is false (Plain route),
+    /// master controls stay local. Under Auto (`explicitMaster < 0`), only MPE-tagged or
+    /// MCM-configured master channels apply to their zone's member channels.
+    void setMpeZone(bool allowed, int explicitMaster, std::uint16_t explicitMembers) noexcept {
+        mpeAllowed_ = allowed;
+        explicitMpeMaster_ = (explicitMaster >= 0 && explicitMaster < 16) ? explicitMaster : -1;
+        explicitMpeMembers_ = explicitMpeMaster_ >= 0
+            ? static_cast<std::uint16_t>(explicitMembers & ~(1u << explicitMpeMaster_))
+            : std::uint16_t{0};
+    }
 
   private:
     using Sample = PreparedSample;
@@ -171,6 +188,41 @@ class OneShot final : public DeviceInstance {
                       double &end) noexcept;
     void noteOn(const engine::Event &, const Sample &, const std::array<double, Count> &) noexcept;
     void releaseVoice(Voice &, const std::array<double, Count> &) noexcept;
+    [[nodiscard]] std::uint16_t effectiveMasterMask(std::size_t ch, std::uint16_t perControl) const noexcept {
+        if (!mpeAllowed_ || (ch != 0 && ch != 15)) return 0;
+        const auto &zone = midiChannels_[ch];
+        if (zone.mcmDefined) return zone.mcmMembers;
+        auto mask = perControl;
+        if (mask == 0 && static_cast<int>(ch) == explicitMpeMaster_) mask = explicitMpeMembers_;
+        const std::size_t opposite = ch == 0 ? 15 : 0;
+        const auto occupied = midiChannels_[opposite].mcmMembers;
+        if (occupied != 0)
+            mask = static_cast<std::uint16_t>(mask & ~(occupied | (1u << opposite)));
+        return mask;
+    }
+    [[nodiscard]] std::uint16_t effectiveAnyMasterMembers(std::size_t ch) const noexcept {
+        if (!mpeAllowed_ || ch >= 16) return 0;
+        const auto &c = midiChannels_[ch];
+        const auto active = static_cast<std::uint16_t>(c.sustainMembers | c.modMembers | c.bendMembers);
+        return effectiveMasterMask(ch, active);
+    }
+    [[nodiscard]] int mpeMasterForMask(std::uint8_t channel,
+                                       std::uint16_t MidiChannel::*field) const noexcept {
+        if (!mpeAllowed_ || channel >= 16) return -1;
+        const auto bit = static_cast<std::uint16_t>(1u << channel);
+        for (const int master : {0, 15})
+            if (master != static_cast<int>(channel) &&
+                (effectiveMasterMask(static_cast<std::size_t>(master),
+                                     midiChannels_[static_cast<std::size_t>(master)].*field) & bit) != 0)
+                return master;
+        return -1;
+    }
+    [[nodiscard]] bool channelSustained(std::uint8_t channel) const noexcept {
+        if (channel >= 16) return false;
+        if (midiChannels_[channel].sustain) return true;
+        const int master = mpeMasterForMask(channel, &MidiChannel::sustainMembers);
+        return master >= 0 && midiChannels_[static_cast<std::size_t>(master)].sustain;
+    }
     double read(const Sample &, double, int) const noexcept;
     void readBoth(const Sample &, double position, double *x) const noexcept;
     void processSample(const engine::NodeIo&, const Sample*, std::uint64_t,
@@ -184,6 +236,9 @@ class OneShot final : public DeviceInstance {
     std::shared_ptr<const Sample> sample_; // message thread only, including saveState
     std::uint64_t sampleSeq_ = 0, age_ = 0;
     int rootKey_ = 60;
+    bool mpeAllowed_ = true;
+    int explicitMpeMaster_ = -1;
+    std::uint16_t explicitMpeMembers_ = 0;
     bool borrowed_ = false;
     double rate_ = 48000;
     std::int32_t frames_ = 0;

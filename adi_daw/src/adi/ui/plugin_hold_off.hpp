@@ -22,6 +22,10 @@
 #include <optional>
 #include <string>
 
+namespace adi::media {
+class ProjectFileLease;
+}
+
 namespace adi::ui {
 
 /// What the marker says: the project, and the plug-in whose load had begun
@@ -38,7 +42,10 @@ struct LoadingMarker {
 /// hide the crash.
 class LoadingGuard {
   public:
-    explicit LoadingGuard(std::filesystem::path file) : file_(std::move(file)) {}
+    explicit LoadingGuard(std::filesystem::path file, bool isolateInstances = false);
+    ~LoadingGuard();
+    LoadingGuard(const LoadingGuard &) = delete;
+    LoadingGuard &operator=(const LoadingGuard &) = delete;
     // SC-674: the same marker spans startup. Only a plug-in load arms project recovery.
     [[nodiscard]] std::string beginStartup();
     void step(std::string stage, std::string detail = {}, bool scanRunning = false);
@@ -53,18 +60,26 @@ class LoadingGuard {
     void ended();
     /// The loads are over: the marker goes.
     void disarm();
+    /// Remove any abandoned crash marker for `project` once its held-off open has succeeded.
+    static void clear(const std::filesystem::path &file, const std::filesystem::path &project);
     [[nodiscard]] bool armed() const noexcept { return armed_; }
     [[nodiscard]] const std::filesystem::path &file() const noexcept { return file_; }
-    /// The marker a crashed open left, if any.
-    [[nodiscard]] static std::optional<LoadingMarker> read(const std::filesystem::path &file);
+    /// The marker a crashed open left, if any (ignoring live sibling instances).
+    [[nodiscard]] static std::optional<LoadingMarker> read(const std::filesystem::path &file,
+                                                           const std::filesystem::path &project = {});
     /// True when `marker` names `project` (the same file, however spelled).
     [[nodiscard]] static bool names(const LoadingMarker &marker, const std::filesystem::path &project);
 
   private:
-    void write() const;
+    void ensureInstanceFile();
+    void write();
     std::filesystem::path file_;
+    std::filesystem::path leaseFile_;
+    std::filesystem::path activeFile_;
+    std::shared_ptr<media::ProjectFileLease> lease_;
     LoadingMarker marker_;
     LoadingMarker startup_; // keeps an earlier project's hold-off while this launch runs
+    bool isolateInstances_ = false;
     bool armed_ = false;
 };
 

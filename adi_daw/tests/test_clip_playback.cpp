@@ -291,6 +291,22 @@ void liveInputMonitoring() {
         checkTail(punchedOff, "SC-738: Off restores the old clip at Punch Out during compensated capture");
         change("transport.setPunch", {{"in",false},{"out",false}});
         check(f.session.setAudioMonitorInputs({}), "disconnect all runtime inputs");
+        change("track.setArm", {{"id",1},{"armed",false}});
+        change("track.setInput", {{"id",1},{"input","resampling"}});
+        change("track.setMonitorMode", {{"id",1},{"mode",1}});
+        const auto resamplingIn = render(true);
+        check(std::all_of(resamplingIn.begin(), resamplingIn.end(), [](double sample) { return sample == 0.; }),
+              "Monitor In with Resampling suppresses Arrangement clips during playback");
+        change("track.setInput", {{"id",1},{"input",nullptr}});
+        const auto noInputIn = render(true);
+        check(std::all_of(noInputIn.begin(), noInputIn.end(), [](double sample) { return sample == 0.; }),
+              "Monitor In with No Input suppresses Arrangement clips during playback");
+        change("track.setInput", {{"id",1},{"input","ext:stereo:1"}});
+        const auto unboundExtIn = render(true);
+        check(std::all_of(unboundExtIn.begin(), unboundExtIn.end(), [](double sample) { return sample == 0.; }),
+              "Monitor In with an unbound external input suppresses Arrangement clips");
+        change("track.setMonitorMode", {{"id",1},{"mode",0}});
+        check(render(true) == off, "leaving Monitor In restores Arrangement clip playback");
     }
 }
 void placement() {
@@ -595,6 +611,27 @@ void takeLanePlayback() {
     check(f.session.model().clips.size() == 1 &&
           std::ranges::all_of(takeOnly, [](float sample) { return sample == 0; }),
           "refresh with only a stored take delivers silence");
+    {
+        Fixture g;
+        g.add(1, 0, 500, 11, 1000);
+        g.add(2, 0, 500, 51, 1000);
+        g.store->db().exec("INSERT INTO media_files(id,hash_blake3,rel_path,format) VALUES(2,'missing','missing-take.wav','wav');"
+                           "INSERT INTO lanes(id,track_id,name) VALUES(7,1,'Offline Take');"
+                           "UPDATE clips SET lane_id=7 WHERE id=2;"
+                           "UPDATE audio_clips SET media_id=2 WHERE clip_id=2");
+        g.load(512);
+        const auto* playback = g.session.clips();
+        check(playback && !playback->mediaUnavailable(1) && playback->mediaUnavailable(2) &&
+                  !playback->clipUnavailable(2) && playback->problems().empty() && playback->fatalProblems().empty(),
+              "an unplayed take clip with a missing file reports mediaUnavailable without adding playback problems");
+        g.store->db().exec("UPDATE audio_clips SET media_id=2 WHERE clip_id=1;"
+                           "UPDATE audio_clips SET media_id=1 WHERE clip_id=2");
+        check(g.session.auditionTakeLane(*g.store, 1, 7), "audition the healthy take lane while the main clip is offline");
+        const auto* auditioning = g.session.clips();
+        check(auditioning && auditioning->mediaUnavailable(1) && !auditioning->mediaUnavailable(2) &&
+                  !auditioning->clipUnavailable(1) && auditioning->problems().empty() && auditioning->fatalProblems().empty(),
+              "a main-lane clip with a missing file stays mediaUnavailable while a healthy take lane is auditioned");
+    }
 }
 void takeAuditionWhilePlaying() {
     constexpr int block = 64;

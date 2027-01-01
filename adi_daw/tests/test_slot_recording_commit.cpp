@@ -364,6 +364,47 @@ void routedMidiSlots() {
             "one Undo and Redo cover all routed slots and leave Arrangement alone");
 }
 
+void sameSampleNoteRelease() {
+    Project project;
+    SlotInputRecorder recorder;
+    AudioRecordingSpec format;
+    format.sourceProject = project.db().execAndGet("SELECT file FROM pragma_database_list WHERE name='main'").getString();
+    format.sampleRate = 48000;
+    format.maxFrames = 64;
+    const std::array targets{SlotRecordingTarget{{22, 11}, {}, {pads, 0}}};
+    std::string error;
+    require(recorder.start(format, targets, error), "arm MIDI slot for same-sample pad trigger");
+    AudioIo io;
+    io.frames = 64;
+    io.streamTimeSamples = 1000;
+    const std::array events{
+        SlotMidiInput{1015, 1015, {15, EventType::NoteOn, 0, 36, 7, 0, 100.0 / 127}, pads},
+        SlotMidiInput{1015, 1015, {15, EventType::NoteOff, 0, 36, 7, 0, 29.0 / 127}, pads},
+    };
+    recorder.process(io, SlotRecordingWindow{1010, 1060}, events, 1);
+    const auto take = recorder.poll(true);
+    require(take && take->state == SlotRecordingState::Complete, "capture same-sample NoteOn and NoteOff");
+    const auto midiIds = std::span(ids).subspan(1);
+    auto mismatched = *take;
+    for (auto& packet : mismatched.midi)
+        if (packet.kind == MidiCapturePacket::Kind::Event && packet.event.type == EventType::NoteOff) packet.event.dim = 37;
+    const auto refused = recording::prepareSlotCommit(*project.store, mismatched, midiIds, captureClock);
+    require(!refused.ok && refused.error.find("mismatches") != std::string::npos,
+            "same-sample release still has to match the key that was pressed");
+    auto edit = recording::prepareSlotCommit(*project.store, *take, midiIds, captureClock);
+    if (!edit.ok) throw std::runtime_error(edit.error);
+    const auto committed = recording::commit(*project.store, edit);
+    if (!committed.ok) throw std::runtime_error(committed.error);
+    const auto notes = stream<NoteRecord>(project, "SELECT data FROM event_streams WHERE clip_id=42 AND stream_kind='notes'", FourCC::Notes);
+    require(notes.size() == 1 && notes[0].key == 36 && sampleAt(notes[0].start_ticks) == 5 &&
+            notes[0].dur_ticks == 1 &&
+            notes[0].vel_on == 100 && notes[0].vel_off == 29,
+            "same-sample note release commits with minimum one-tick duration instead of discarding the take");
+    require(History(*project.store).undo().ok && project.scalar("SELECT count(*) FROM clip_slots") == 0 &&
+            History(*project.store).redo().ok && project.scalar("SELECT count(*) FROM clip_slots WHERE clip_id=42") == 1,
+            "Undo and Redo preserve the same-sample trigger take");
+}
+
 } // namespace
 
 int main() {
@@ -372,6 +413,7 @@ int main() {
         staleStage();
         midiOnly();
         routedMidiSlots();
+        sameSampleNoteRelease();
         std::printf("Session slot commit preserves 80 PCM frames, exact MIDI and one Undo.\n");
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());

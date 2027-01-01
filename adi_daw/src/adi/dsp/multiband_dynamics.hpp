@@ -110,13 +110,16 @@ class MultibandDynamics {
         float held = 0;
         float step(float first, float second) noexcept;
     };
-    // Direct form I, in float: y = b0*x + b1*x1 + b2*x2 - a1*y1 - a2*y2, summed in that order.
+    // Direct form I uses the original float order through 200 kHz internal.
+    // Higher rates need double precision to resolve the lowest splits.
     struct Biquad {
         enum class Kind { LowPass, HighPass, AllPass };
         float b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0, x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+        bool wide = false;
+        double db0 = 1, db1 = 0, db2 = 0, da1 = 0, da2 = 0, dx1 = 0, dx2 = 0, dy1 = 0, dy2 = 0;
         void design(float frequency, float rate, Kind kind) noexcept;
         float step(float v) noexcept;
-        void clear() noexcept { x1 = x2 = y1 = y2 = 0; }
+        void clear() noexcept { x1 = x2 = y1 = y2 = 0; dx1 = dx2 = dy1 = dy2 = 0; }
     };
     struct Lr4 {
         std::array<Biquad, 2> stage;
