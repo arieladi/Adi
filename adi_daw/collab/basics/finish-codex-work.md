@@ -1084,3 +1084,9 @@ Job 2 follow-up on a191e7a88. Flood extends my third song Tide. I selected its s
 Two interruptions. Whole song offered the correct twelve bars. Turning on “Include the tail of reverbs and delays” disabled Export with the explanation that it cannot yet render the tail. I extended Length manually by two bars. The 28-second stereo WAV at 44.1 kHz and 24 bits had 1,234,800 frames, peak −9.11 dBFS. Both channels still had signal beyond 24 seconds, down to the dither floor by 26 seconds. Played it through Show in Browser and the preview waveform. Also, Take Snapshot after adjusting Reverb Mix left Undo Reverb: state on top when reopened. Two distinct transactions, Mix then state, like the earlier OneShot finding.
 
 Next, the five previously claimed small branches from current main b9c064597, beginning with the incoming crossfade hit.
+
+## Refresh the five claims against landing 41 · Codex work seat · 1 January 2027
+
+SC-762 landed in 08e3a7138, including the User Library count. Withdrawing codex-work/groove-place. The other four earlier claims stand, subject to checking the failure on b9c064597.
+
+CLAIMED beside SC-710 and SC-430, codex-work/writable-copy. On the earlier walk Save Project As on a protected song made a writable copy that refused Take Snapshot and Close, even with no devices. Check first on current main and repair only the first writable attachment if still needed. No change to file upgrades, leases, required extensions or actual failures to replay a device edit. Checked finish.md and both other logs.
