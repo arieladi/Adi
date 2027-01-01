@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "app_audio_page.hpp"
 #include "adi/settings/device_grant.hpp"
+#include "device_bridge.hpp"
 #include "ui_look.hpp"
 #include <algorithm>
 #include <cmath>
@@ -515,7 +516,8 @@ juce::String openAudioDevice(juce::AudioDeviceManager &manager, const juce::Audi
            (input.isNotEmpty() ? " The input \"" + input + "\" is open." : juce::String()) +
            " Choose an output in Settings > Audio.";
 }
-juce::String openRecordingInput(juce::AudioDeviceManager &manager, const settings::AppSettings &store) {
+juce::String openRecordingInput(juce::AudioDeviceManager &manager, const settings::AppSettings &store,
+                                device::DeviceBridge *bridge) {
     const juce::String configured(store.get("audio.inputDevice").get<std::string>());
     if (configured == kNoInputDevice)
         return "Choose an audio input in Settings > Audio before recording.";
@@ -552,21 +554,25 @@ juce::String openRecordingInput(juce::AudioDeviceManager &manager, const setting
             const auto hz = rate >= 0. && rate < 1.e9 && std::floor(rate) == rate
                                 ? juce::String(static_cast<int>(rate)) : juce::String(rate, 2);
             const auto frames = device->getCurrentBufferSizeSamples();
-            (void)manager.setAudioDeviceSetup(before, true);
+            if (manager.setAudioDeviceSetup(before, true).isEmpty() && bridge)
+                bridge->acknowledgeDeviceSetup();
             return hz + " Hz, " + juce::String(frames) + " samples unsupported. Choose an input in Settings > Audio.";
         }
     }
     if (error.isNotEmpty()) {
-        (void)manager.setAudioDeviceSetup(before, true);
+        if (manager.setAudioDeviceSetup(before, true).isEmpty() && bridge)
+            bridge->acknowledgeDeviceSetup();
         return "The input \"" + chosen + "\" could not be opened: " + error;
     }
+    if (bridge)
+        bridge->acknowledgeDeviceSetup();
     if (const auto *device = manager.getCurrentAudioDevice(); device == nullptr || device->getActiveInputChannels().isZero())
         return "Enable an input channel in Settings > Audio before recording.";
     return {};
 }
 juce::String reopenReturnedAudioDevice(juce::AudioDeviceManager &manager, const settings::AppSettings &store,
                                        const juce::String &chosenOutput, const juce::String &chosenInput,
-                                       bool inputPermitted) {
+                                       bool inputPermitted, device::DeviceBridge *bridge) {
     const bool hadDevice = manager.getCurrentAudioDevice() != nullptr;
     const auto before = manager.getAudioDeviceSetup();
     auto back = before;
@@ -593,14 +599,16 @@ juce::String reopenReturnedAudioDevice(juce::AudioDeviceManager &manager, const 
     if (back.inputDeviceName.isNotEmpty())
         back.inputChannels.setRange(0, 2, true);
     const auto fail = [&](const juce::String &why) {
-        if (hadDevice)
-            (void)manager.setAudioDeviceSetup(before, false);
+        if (hadDevice && manager.setAudioDeviceSetup(before, false).isEmpty() && bridge)
+            bridge->acknowledgeDeviceSetup();
         return why;
     };
     if (const auto error = manager.setAudioDeviceSetup(back, true); error.isNotEmpty())
         return fail(error);
     if (const auto error = configureOpenedDevice(manager, store, back.bufferSize, inputPermitted); error.isNotEmpty())
         return fail(error);
+    if (bridge)
+        bridge->acknowledgeDeviceSetup();
     return {};
 }
 AudioDevicePage::ChannelButtons::ChannelButtons() {

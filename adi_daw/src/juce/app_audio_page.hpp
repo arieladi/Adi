@@ -14,6 +14,9 @@
 #include <span>
 #include <utility>
 #include <vector>
+namespace adi::device {
+class DeviceBridge;
+} // namespace adi::device
 namespace adi::ui {
 // The channels one side of a record keeps in use (1-based), as a device's channel bits (0-based),
 // for a device with `count` channels on that side.
@@ -81,7 +84,8 @@ juce::String openAudioDevice(juce::AudioDeviceManager &, const juce::AudioDevice
                              const settings::AppSettings &, bool inputPermitted,
                              const std::function<void(const std::string &)> &openingDevice = {});
 // Opens the configured or default input for recording, beside the running output. Call after permission.
-juce::String openRecordingInput(juce::AudioDeviceManager &, const settings::AppSettings &);
+juce::String openRecordingInput(juce::AudioDeviceManager &, const settings::AppSettings &,
+                                device::DeviceBridge *bridge = nullptr);
 // SC-378: suppress repeated Return attempts after a returning device fails to open or
 // negotiate a playable format, until the device disappears or the user edits Audio settings.
 struct ReturnedDeviceGuard {
@@ -98,7 +102,7 @@ struct ReturnedDeviceGuard {
 // keeping the active side when only the other side returned. Restores the prior device on failure.
 juce::String reopenReturnedAudioDevice(juce::AudioDeviceManager &, const settings::AppSettings &,
                                        const juce::String &chosenOutput, const juce::String &chosenInput,
-                                       bool inputPermitted = true);
+                                       bool inputPermitted = true, device::DeviceBridge *bridge = nullptr);
 // SC-383: `audio.inputDevice` / `audio.outputDevice` when the user chose No Device: closed on that
 // side, never the system default (which is the empty name a first run keeps).
 inline constexpr const char *kNoInputDevice = "No Device";

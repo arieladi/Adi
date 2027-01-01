@@ -44695,6 +44695,29 @@ void pluginEditorsDuringExport(AppCommands &commands, const std::filesystem::pat
     dialog.reset();
     duringQuit(1);
     check(replies == 1, "DF-W54: shutdown can delete the prompt before its reply arrives");
+
+    auto *staleModal = new juce::Component("StaleModal");
+    staleModal->enterModalState(false, nullptr, true);
+    juce::Component::SafePointer<juce::Component> staleSafe(staleModal);
+    dismissModalPrompt(staleSafe, true);
+    check(staleSafe == nullptr && juce::ModalComponentManager::getInstance()->getNumModalComponents() == 0,
+          "dismissModalPrompt(onlyIfModal=true) deletes an active stale modal and unblocks the window");
+
+    auto *unwinding = new juce::Component("Unwinding");
+    juce::Component::SafePointer<juce::Component> unwindingSafe(unwinding);
+    dismissModalPrompt(unwindingSafe, true);
+    check(unwindingSafe != nullptr,
+          "dismissModalPrompt(onlyIfModal=true) leaves a prompt already unwinding its own callback to JUCE");
+    dismissModalPrompt(unwindingSafe, false);
+    check(unwindingSafe == nullptr,
+          "dismissModalPrompt(onlyIfModal=false) deletes a non-modal prompt during shutdown");
+    check(startupChoicesAllowed(false, false, false, false, false) &&
+              !startupChoicesAllowed(false, true, false, false, false) &&
+              !startupChoicesAllowed(false, false, true, false, false) &&
+              !startupChoicesAllowed(false, false, false, true, false) &&
+              !startupChoicesAllowed(false, false, false, false, true) &&
+              !startupChoicesAllowed(true, false, false, false, false),
+          "startupChoicesAllowed refuses startup prompt actions while another song is opening or ADI is quitting");
 }
 // D3: a plug-in's own window (Live 12 manual 23.3, 23.3.1.1, 41.4; N8, #391), with a fake opener in
 // the app's place: the wrench on plug-in devices only; a click opens the editor in a floating window
@@ -64444,7 +64467,7 @@ void replugRestoresSavedFormatAndChannels(const std::filesystem::path &dir) {
           "without acknowledgement the audio callback reports the outgoing Speakers");
     check(openAudioDevice(manager, fallback, store, false).isEmpty(), "restore Speakers for the acknowledged switch");
     (void)bridge.takeDeviceProblem();
-    check(reopenReturnedAudioDevice(manager, store, "Interface", "Interface", true).isEmpty() &&
+    check(reopenReturnedAudioDevice(manager, store, "Interface", "Interface", true, &bridge).isEmpty() &&
               bridge.takeDeviceProblem().isEmpty(),
           "returning to the saved audio device acknowledges the intentional switch and clears bridge stop");
     juce::AudioDeviceManager::AudioDeviceSetup inputOnly;
@@ -64454,7 +64477,7 @@ void replugRestoresSavedFormatAndChannels(const std::filesystem::path &dir) {
           "open input-only Interface before switching recording input");
     (void)bridge.takeDeviceProblem();
     check(store.set("audio.inputDevice", "USB Mic", {}, why) &&
-              openRecordingInput(manager, store).isEmpty() &&
+              openRecordingInput(manager, store, &bridge).isEmpty() &&
               bridge.takeDeviceProblem().isEmpty(),
           "opening a recording input acknowledges the intentional switch and clears bridge stop");
     manager.removeAudioCallback(&bridge);

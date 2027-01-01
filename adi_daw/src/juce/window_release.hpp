@@ -26,4 +26,21 @@ auto documentPromptReply(juce::Component *root, Prompt *prompt, Reply reply) {
             answer(*dialog.getComponent(), chosen);
     };
 }
+
+// Startup failure choices belong only to a launch that has no song and is not already opening or quitting.
+[[nodiscard]] inline constexpr bool startupChoicesAllowed(bool hasDocument, bool projectOpen,
+                                                          bool installingDocument, bool closing,
+                                                          bool quitPosted) noexcept {
+    return !hasDocument && !projectOpen && !installingDocument && !closing && !quitPosted;
+}
+
+// Deletes a modal prompt left behind when another song opens or ADI shuts down.
+// With onlyIfModal, a prompt already unwinding its own dismissal callback is left to JUCE.
+template <class Prompt>
+void dismissModalPrompt(juce::Component::SafePointer<Prompt> &prompt, bool onlyIfModal = false) {
+    if (auto *dialog = prompt.getComponent(); dialog != nullptr && (!onlyIfModal || dialog->isCurrentlyModal())) {
+        prompt = nullptr;
+        delete dialog;
+    }
+}
 } // namespace adi::ui
