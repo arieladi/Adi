@@ -53,6 +53,7 @@ struct FollowDrawKey {
 class LaunchFollowPlayer {
 public:
     explicit LaunchFollowPlayer(const launch::LaunchData&);
+    [[nodiscard]] bool hasSceneFollows() const noexcept { return !sceneEntries_.empty(); }
 
     [[nodiscard]] std::optional<LaunchFollowRequest> followOnLaunch(
         const LaunchTransition&, const LaunchView&, std::uint64_t incarnation,

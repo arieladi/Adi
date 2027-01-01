@@ -24,6 +24,7 @@
 #include "juce/clap_host.hpp"
 #include "adi/engine/audio_recording.hpp"
 #include "adi/engine/launch_audio_runtime.hpp"
+#include "adi/engine/launch_follow_playback.hpp"
 #include "adi/engine/scene_follow_clock.hpp"
 #include "adi/engine/launch_ops.hpp"
 #include "adi/engine/launch_paged_audio.hpp"
@@ -1888,7 +1889,7 @@ void Session::prepareLaunchAudio(TimingView& timing, const rows::Model& model, C
         prior->spec.externalTempoBpm == timing.spec.externalTempoBpm &&
         prior->tempo.events == timing.tempo.events)
         timing.followClock = prior->followClock;
-    else
+    else if (project->followPlayer() && project->followPlayer()->hasSceneFollows())
         timing.followClock = std::make_shared<SceneFollowClock>(timing.spec.maxFrames);
     if (timedScenePending) {
         if (!timing.launchAudio->hasScene(preparedScene_->scene))
@@ -5271,6 +5272,7 @@ LaunchBlock Session::TimingView::launchBlock(std::int32_t frames) const noexcept
     };
     block.returnClock = [](const void* state, std::int64_t sample) noexcept {
         const auto& timing = *static_cast<const TimingView*>(state);
+        if (!timing.followClock) return;
         timing.followClock->late.reset();
         const auto projection = timing.renderClock();
         const auto* active = projection.atSample(sample);
@@ -5280,6 +5282,11 @@ LaunchBlock Session::TimingView::launchBlock(std::int32_t frames) const noexcept
         edge.tick = projection.tickAt(sample);
         timing.followClock->add(projection.change(edge, true));
     };
+    if (!followClock) {
+        block.followClock = nullptr;
+        block.returnClock = nullptr;
+        block.warpClock = nullptr;
+    }
     block.followActionsEnabled = settings.followActionsEnabled;
     block.preparedScenePinned = true;
     if (preparedScene) block.preparedScene = *preparedScene;
@@ -5610,7 +5617,12 @@ void Session::retryReaderSwap() {
 
 std::int64_t Session::tickAtSample(std::int64_t sample) const noexcept {
     const auto* timing = dynamic_cast<const TimingView*>(graph_.currentTransportState());
-    return timing ? timing->tempo.secondsToTicks(static_cast<double>(sample) / timing->sampleRate) : 0;
+    if (!timing) return 0;
+    if (timing->followClock) {
+        if (const auto cut = timing->followClock->publishedAt(sample))
+            return ScenePlaybackClock{timing->tempo, {&*cut, 1}, timing->sampleRate}.tickAt(sample);
+    }
+    return timing->tempo.secondsToTicks(static_cast<double>(sample) / timing->sampleRate);
 }
 
 Session::RenderBlock::RenderBlock(Session& session) noexcept
