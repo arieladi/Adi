@@ -4128,6 +4128,24 @@ CLAIMED SC-1620, core-2, 31 December 2026. codex/session-day-review Refresh late
 CLAIMED SC-1621, core-2, 31 December 2026. codex/session-day-review Keep held notes during a late graph change. gesture_playback, planned +82/-5 plus register.
 CLAIMED SC-1622, core-2, 31 December 2026. codex/session-day-review Wait for launch audio readiness. launch_audio_runtime, planned +9/-12 plus register.
 CLAIMED SC-1623, core-2, 31 December 2026. codex/session-day-review Clear hidden auditions without allocating in a changed frame. ui_shell, planned +12/-10 plus register.
+SC-1610 ba704589f adi_ui_document_tests, planned +50/-17 plus register, final +64/-19 including register. Keep interrupted audio available after placing only MIDI.
+SC-1611 e211d38a7 adi_param_live_replay_tests, planned +46/-7 plus register, final +36/-10 including register. Ignore obsolete plug-in controls during outside edits.
+SC-1612 da7c715e4 adi_cue_monitor_tests, planned +58/-3 plus register, final +46/-3 including register. Publish graph latency before exposing a stable compensation update.
+SC-1613 c9fd12cea adi_ui_document_tests, planned +63/-2 plus register, final +67/-2 including register. Keep expression on notes held across interrupted loop passes.
+SC-1614 e0fd87fcf adi_param_live_replay_tests, planned +49/-25 plus register, final +52/-25 including register. Refresh same-instance device tokens before copy and outside edits.
+SC-1615 bf6996df3 adi_warp_tests, planned +10/-4 plus register, final +16/-4 including register. Wait for a changed source revision in the Warp cache test.
+SC-1616 91dfe1839 adi_param_live_replay_tests, planned +36/-4 plus register, final +14/-5 including register. Restore opening controls left unchanged by outside state recall.
+SC-1617 0e8e491d3 adi_ui_shell_tests, planned +5/-5 plus register, final +6/-5 including register. Check the optional take lane before selecting a clip.
+SC-1618 1bf9f550e adi_gesture_playback_tests, planned +126/-4 plus register, final +127/-3 including register. Prepare launch audio before input monitoring in gesture previews.
+SC-1619 2a2e2b491 adi_recording_commands_tests, planned +56/-0 plus register, final +62/-0 including register. Keep take copies free of dangling automation references.
+SC-1620 fd37a3629 adi_ui_document_tests, planned +94/-0 plus register, final +96/-14 including register. Read recording delays after clearing take auditions.
+SC-1621 052ad2a53 adi_gesture_playback_tests, planned +82/-5 plus register, final +79/-6 including register. Keep a sounding note when enabling its clip loop.
+SC-1622 623c44bb6 adi_launch_audio_runtime_tests, planned +9/-12 plus register, final +10/-12 including register. Wait for the recorded take before discarding it in the launch test.
+SC-1623 239797bcb adi_ui_shell_tests, planned +12/-10 plus register, final +23/-10 including register. Avoid temporary storage while clearing hidden take auditions.
+Joined e9b6c96ec passed Linux 446 and Mac 473 with one optional skip each. Windows flagged five frame allocations and a Freeze failure. Two isolated Freeze runs passed. The last change was confined to the window, its test and the register. Mac shell and document passed 16/16 at f42f1f9e7. Main b9c064597 passed the landing checks, including Windows core and UI. The final standalone Windows all result was overwritten before retrieval.
+For win: codex/plugins-day-review at 91dfe1839 is ready. Already included in landing 41 on main b9c064597.
+For win: codex/session-day-review at 239797bcb is ready. Already included in landing 41 on main b9c064597.
+For win: codex/landing-41-core at f42f1f9e7 is ready. Already included in landing 41 on main b9c064597.
 
 ## Settings, keys and MIDI controllers · repairs · 2026-12-31
 
