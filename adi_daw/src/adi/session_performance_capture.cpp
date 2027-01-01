@@ -219,7 +219,9 @@ ClockPlan planClock(Store& store, const engine::TempoMap& authored, const MeterM
         const bool tempo = edge.tempoBpm != 0;
         const bool meter = edge.signatureNumerator != 0 || edge.signatureDenominator != 0;
         if (!tempo && !meter) continue;
-        if (!edge.preparedToken || (tempo && (!std::isfinite(edge.tempoBpm) || edge.tempoBpm < 20 || edge.tempoBpm > 999)) ||
+        const bool automatic = edge.fromFollow && edge.scene > 0 && edge.ordinal != 0;
+        if ((!edge.preparedToken && !automatic) ||
+            (tempo && (!std::isfinite(edge.tempoBpm) || edge.tempoBpm < 20 || edge.tempoBpm > 999)) ||
             (meter && !validMeter({edge.signatureNumerator, edge.signatureDenominator}, 99, 16)) ||
             edge.tick <= previousTick || edge.sample <= previousSample ||
             edge.tick > performed.end.tick || edge.sample > performed.end.sample)
