@@ -30527,8 +30527,8 @@ void clipViewMulti(AppCommands &commands, const std::filesystem::path &dir) {
     check(!panel.ramBox().isEmpty(), "SC-219: the single audio clip offers RAM with storage available");
     geo.selection.pickedClips = {14};
     root.frame();
-    check(panel.shownClips() == std::vector<std::int64_t>{13, 14} && !panel.ramBox().isEmpty(),
-          "SC-219: two selected audio clips share the RAM switch with Warp both on and off");
+    check(panel.shownClips() == std::vector<std::int64_t>{13, 14} && !panel.ramBox().isEmpty() && panel.readings().warpMixed,
+          "SC-219: two selected audio clips share the RAM switch with Warp both on and off and report warpMixed");
     if (!panel.ramBox().isEmpty()) {
         const auto clickRam = [&] {
             const auto at = panel.ramBox().getCentre().toFloat();
@@ -38541,6 +38541,7 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
             root.frame();
 
             root.arrangement.selectClip(4, id);
+            root.frame();
             root.arrangement.geometry.selection.pickedClips = {secondId};
             root.frame();
             check(panel.shownClips() == std::vector<std::int64_t>{id, secondId} &&

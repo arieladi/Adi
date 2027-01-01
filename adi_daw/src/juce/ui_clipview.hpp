@@ -42,6 +42,7 @@ struct ClipLayer {
     engine::ClipDetails details;
     juce::Colour colour;
     bool warped = false;
+    std::string warpMode = {};
     std::optional<engine::AudioMediaIdentity> media = {};
     std::optional<bool> ramMode = {};
 };
@@ -906,6 +907,7 @@ class ClipViewPanel final : public juce::Component,
         juce::String sampleName, sampleProperties;
         bool loop = false;
         bool loopMixed = false;
+        bool warpMixed = false;
         bool ramMixed = false;
         bool activatorMixed = false;
         bool scaleModeMixed = false;

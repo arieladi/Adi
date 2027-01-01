@@ -6246,6 +6246,7 @@ void ClipViewPanel::read(const SnapshotReader &reader) {
                 for (const auto &clip : track->clips)
                     if (clip->id == id && clip->audio) {
                         layer.warped = clip->audio->warpEnabled;
+                        layer.warpMode = clip->audio->warpMode;
                         layer.ramMode = clip->audio->ramMode;
                         layer.media = clip->audio->mediaInfo;
                         break;
@@ -6618,8 +6619,11 @@ ClipViewPanel::Readings ClipViewPanel::readings() const {
     bool sameRoot = true, sameScaleName = true;
     for (const auto &layer : others_) {
         out.loopMixed = out.loopMixed || layer.details.loopEnabled != d.loopEnabled;
-        if (node_ && node_->audio && layer.ramMode != node_->audio->ramMode)
-            out.ramMixed = true;
+        if (node_ && node_->audio) {
+            out.warpMixed = out.warpMixed || layer.warped != node_->audio->warpEnabled;
+            if (layer.ramMode != node_->audio->ramMode)
+                out.ramMixed = true;
+        }
         out.activatorMixed = out.activatorMixed || layer.details.muted != d.muted;
         const auto &other = clipScaleChoice(layer.details);
         sameRoot = sameRoot && other.root == shownScale.root;
@@ -6716,7 +6720,7 @@ juce::Rectangle<int> ClipViewPanel::fieldBox(Field field) const noexcept {
     if (field == Field::SourceTempo) {
         const auto header = headerArea();
         const auto warp = warpBox();
-        if (warp.isEmpty() || header.getWidth() < 285)
+        if (!others_.empty() || warp.isEmpty() || header.getWidth() < 285)
             return {};
         return {warp.getRight() + 4, warp.getY(), 75, warp.getHeight()};
     }
@@ -7509,13 +7513,76 @@ juce::Rectangle<int> ClipViewPanel::warpModeBox() const noexcept {
         return {};
     return {left, warp.getY(), width, warp.getHeight()};
 }
+namespace {
+using WarpChecks = std::vector<decltype(CommitOptions::beforeCommit)>;
+bool appendPreparedWarpEdit(clip_edit::PreparedEdit &combined, WarpChecks &checks, clip_edit::PreparedEdit part) {
+    if (!part.ok) {
+        combined = std::move(part);
+        return false;
+    }
+    if (combined.sourceFile.empty()) {
+        combined.sourceFile = std::move(part.sourceFile);
+    } else if (!part.sourceFile.empty() && combined.sourceFile != part.sourceFile) {
+        combined = {};
+        combined.error = "The project changed while preparing the Warp edit.";
+        return false;
+    }
+    if (!combined.options.expectHead) {
+        combined.options.expectHead = part.options.expectHead;
+    } else if (part.options.expectHead && *combined.options.expectHead != *part.options.expectHead) {
+        combined = {};
+        combined.error = "The project changed while preparing the Warp edit.";
+        return false;
+    }
+    for (auto &request : part.requests)
+        combined.requests.push_back(std::move(request));
+    if (part.options.beforeCommit)
+        checks.push_back(std::move(part.options.beforeCommit));
+    return true;
+}
+clip_edit::PreparedEdit finishWarpEdits(clip_edit::PreparedEdit combined, WarpChecks checks) {
+    if (!checks.empty())
+        combined.options.beforeCommit = [checks = std::move(checks)](
+            SQLite::Database &db, std::int64_t txnId, std::string &error) {
+            for (const auto &check : checks)
+                if (!check(db, txnId, error))
+                    return false;
+            return true;
+        };
+    return combined;
+}
+struct SelectedWarpMode {
+    std::optional<audio::WarpMode> mode;
+    bool any = false, mixed = false;
+};
+SelectedWarpMode selectedWarpMode(const engine::AudioClipSource &source, const std::vector<ClipLayer> &layers) {
+    SelectedWarpMode result;
+    const auto inspect = [&](bool warped, std::string_view raw) {
+        if (!warped)
+            return;
+        const auto parsed = audio::parseWarpMode(raw);
+        if (!result.any)
+            result.mode = parsed;
+        else if (result.mode != parsed)
+            result.mixed = true;
+        result.any = true;
+    };
+    inspect(source.warpEnabled, source.warpMode);
+    for (const auto &layer : layers)
+        inspect(layer.warped, layer.warpMode);
+    return result;
+}
+} // namespace
 juce::PopupMenu ClipViewPanel::warpModeMenu() const {
     juce::PopupMenu menu;
-    if (!node_ || !node_->audio || !node_->audio->warpEnabled)
+    if (!node_ || !node_->audio)
         return menu;
-    const auto mode = audio::parseWarpMode(node_->audio->warpMode);
+    const auto selected = selectedWarpMode(*node_->audio, others_);
+    if (!selected.any)
+        return menu;
     for (std::size_t i = 0; i < kWarpModeChoices.size(); ++i) {
-        menu.addItem(static_cast<int>(i) + 1, kWarpModeLabels[i], true, mode == kWarpModeChoices[i].mode);
+        menu.addItem(static_cast<int>(i) + 1, kWarpModeLabels[i], true,
+                     !selected.mixed && selected.mode == kWarpModeChoices[i].mode);
     }
     return menu;
 }
@@ -7523,19 +7590,42 @@ bool ClipViewPanel::chooseWarpMode(int item) {
     if (!details_ || item < 1 || item > static_cast<int>(kWarpModeChoices.size()))
         return false;
     const auto current = root.current();
-    const auto *track = current ? current->findTrack(details_->trackId) : nullptr;
-    if (!track)
+    if (!current)
         return false;
-    const auto chosen = std::find_if(track->clips.begin(), track->clips.end(), [this](const auto &clip) {
-        return clip && clip->id == clip_;
-    });
-    if (chosen == track->clips.end() || !(*chosen)->audio || !(*chosen)->audio->warpEnabled)
-        return false;
+    const auto findClip = [&](std::int64_t trackId, std::int64_t clipId) -> const engine::ClipNode * {
+        const auto *track = current->findTrack(trackId);
+        if (!track)
+            return nullptr;
+        const auto chosen = std::find_if(track->clips.begin(), track->clips.end(), [clipId](const auto &clip) {
+            return clip && clip->id == clipId;
+        });
+        return chosen == track->clips.end() ? nullptr : chosen->get();
+    };
     clip_edit::WarpOptions options;
     options.mode = kWarpModeChoices[static_cast<std::size_t>(item - 1)].mode;
-    if (audio::parseWarpMode((*chosen)->audio->warpMode) == options.mode)
+    clip_edit::PreparedEdit combined;
+    combined.ok = true;
+    WarpChecks checks;
+    bool anyWarped = false;
+    const auto include = [&](std::int64_t trackId, std::int64_t clipId) {
+        const auto *clip = findClip(trackId, clipId);
+        if (!clip || !clip->audio || !clip->audio->warpEnabled)
+            return true;
+        anyWarped = true;
+        if (audio::parseWarpMode(clip->audio->warpMode) == options.mode)
+            return true;
+        return appendPreparedWarpEdit(combined, checks, clip_edit::prepareSetWarp(root.editStore(), clipId, options, root.editRate()));
+    };
+    if (!include(details_->trackId, clip_))
+        return root.commitEdit(std::move(combined));
+    for (const auto &layer : others_)
+        if (!include(layer.details.trackId, layer.details.id))
+            return root.commitEdit(std::move(combined));
+    if (!anyWarped)
+        return false;
+    if (combined.requests.empty())
         return true;
-    return root.commitEdit(clip_edit::prepareSetWarp(root.editStore(), clip_, options, root.editRate()));
+    return root.commitEdit(finishWarpEdits(std::move(combined), std::move(checks)));
 }
 juce::Rectangle<int> ClipViewPanel::sourceTempoFactorBox(bool doubleTempo) const noexcept {
     constexpr int width = 23;
@@ -7927,14 +8017,40 @@ bool ClipViewPanel::toggleWarp() {
 bool ClipViewPanel::setWarp(bool enabled, std::optional<double> sourceBpm) {
     if (!node_ || !node_->audio)
         return false;
-    clip_edit::WarpOptions options;
-    options.enabled = enabled;
-    options.analysis.sourceBpm = sourceBpm;
-    options.shortSamplePolicy = library::sampleWarpPolicyFromSettings(root.commandSettings().stored());
-    options.mode = audio::parseWarpMode(node_->audio->warpMode).value_or(audio::WarpMode::Beats);
-    if (const auto snapshot = root.current(); snapshot && snapshot->tempo)
-        options.analysis.tempoHint = snapshot->tempo->bpmAt(node_->posTicks);
-    return root.commitEdit(clip_edit::prepareSetWarp(root.editStore(), node_->id, options, root.editRate()));
+    const auto snapshot = root.current();
+    const auto policy = library::sampleWarpPolicyFromSettings(root.commandSettings().stored());
+    const auto prepareOne = [&](const engine::ClipNode &target) {
+        clip_edit::WarpOptions options;
+        options.enabled = enabled;
+        options.analysis.sourceBpm = sourceBpm;
+        options.shortSamplePolicy = policy;
+        options.mode = audio::parseWarpMode(target.audio->warpMode).value_or(audio::WarpMode::Beats);
+        if (snapshot && snapshot->tempo)
+            options.analysis.tempoHint = snapshot->tempo->bpmAt(target.posTicks);
+        return clip_edit::prepareSetWarp(root.editStore(), target.id, options, root.editRate());
+    };
+    if (sourceBpm || others_.empty())
+        return root.commitEdit(prepareOne(*node_));
+    clip_edit::PreparedEdit combined;
+    combined.ok = true;
+    WarpChecks checks;
+    if (node_->audio->warpEnabled != enabled && !appendPreparedWarpEdit(combined, checks, prepareOne(*node_)))
+        return root.commitEdit(std::move(combined));
+    if (snapshot) {
+        for (const auto &layer : others_) {
+            if (layer.warped == enabled)
+                continue;
+            const auto *track = snapshot->findTrack(layer.details.trackId);
+            if (!track)
+                continue;
+            const auto found = std::find_if(track->clips.begin(), track->clips.end(), [&](const auto &clip) {
+                return clip && clip->id == layer.details.id && clip->audio;
+            });
+            if (found != track->clips.end() && !appendPreparedWarpEdit(combined, checks, prepareOne(**found)))
+                return root.commitEdit(std::move(combined));
+        }
+    }
+    return root.commitEdit(finishWarpEdits(std::move(combined), std::move(checks)));
 }
 juce::String ClipViewPanel::fieldText(Field field) {
     if (const auto control = warpControl(field))
@@ -8143,7 +8259,9 @@ void ClipViewPanel::mouseDown(const juce::MouseEvent &e) {
         return;
     }
     if (const auto mode = warpModeBox(); mode.contains(at)) {
-        if (node_->audio->warpEnabled) {
+        const bool anyWarped = node_->audio->warpEnabled ||
+                               std::any_of(others_.begin(), others_.end(), [](const ClipLayer &layer) { return layer.warped; });
+        if (anyWarped) {
             juce::Component::SafePointer<ClipViewPanel> safe(this);
             warpModeMenu().showMenuAsync(
                 juce::PopupMenu::Options().withTargetComponent(this).withTargetScreenArea(localAreaToGlobal(mode)),
@@ -8948,9 +9066,16 @@ void ClipViewPanel::paint(juce::Graphics &g) {
         labels_.push_back(invert);
         labels_.push_back(select);
     }
-    if (const auto warp = warpBox(); !warp.isEmpty())
-        controls::button(g, warp.toFloat(), node_->audio->warpEnabled ? controls::ButtonState::On : controls::ButtonState::Rest,
+    if (const auto warp = warpBox(); !warp.isEmpty()) {
+        controls::button(g, warp.toFloat(),
+                         node_->audio->warpEnabled && !r.warpMixed ? controls::ButtonState::On : controls::ButtonState::Rest,
                          "Warp", look::fontSmall);
+        if (r.warpMixed) {
+            juce::Graphics::ScopedSaveState half(g);
+            g.reduceClipRegion(warp.withWidth(warp.getWidth() / 2));
+            controls::button(g, warp.toFloat(), controls::ButtonState::On, "Warp", look::fontSmall);
+        }
+    }
     if (const auto box = fieldBox(Field::SourceTempo); !box.isEmpty()) {
         double bpm = sample.sourceBpm();
         if (pressed_ == Field::SourceTempo && dragged_) {
@@ -9006,12 +9131,14 @@ void ClipViewPanel::paint(juce::Graphics &g) {
         labels_.push_back(box);
     }
     if (const auto box = warpModeBox(); !box.isEmpty()) {
-        const auto mode = audio::parseWarpMode(node_->audio->warpMode);
+        const auto selected = selectedWarpMode(*node_->audio, others_);
+        const auto mode = selected.any ? selected.mode : audio::parseWarpMode(node_->audio->warpMode);
         const auto choice = std::find_if(kWarpModeChoices.begin(), kWarpModeChoices.end(),
                                          [mode](const auto &entry) { return entry.mode == mode; });
-        const auto &label = choice == kWarpModeChoices.end() ? kUnsetWarpModeLabel
+        const juce::String label = selected.mixed ? juce::String("*")
+            : choice == kWarpModeChoices.end() ? kUnsetWarpModeLabel
             : kWarpModeLabels[static_cast<std::size_t>(choice - kWarpModeChoices.begin())];
-        controls::chooser(g, box.toFloat(), label, look::fontSmall, node_->audio->warpEnabled);
+        controls::chooser(g, box.toFloat(), label, look::fontSmall, selected.any);
         labels_.push_back(box);
     }
     const auto name = sampleNameBox();
