@@ -408,7 +408,8 @@ void Launcher::applyUser(const LaunchRequest& request, const LaunchBlock& block,
     // boundary must remain paired with that published timing generation.
     if (userScene_ && userScene_->preparedToken &&
         (request.kind == LaunchRequestKind::ScenePress || request.kind == LaunchRequestKind::CancelScene ||
-         (request.kind == LaunchRequestKind::BackToArrangement && !request.track)))
+         (request.kind == LaunchRequestKind::BackToArrangement && !request.track &&
+          request.preparedSceneToken < userScene_->preparedToken)))
         return;
     switch (request.kind) {
     case LaunchRequestKind::CancelScene:
@@ -444,16 +445,26 @@ void Launcher::applyUser(const LaunchRequest& request, const LaunchBlock& block,
     case LaunchRequestKind::BackToArrangement: {
         const auto grid = backToArrangementIsImmediate ? LaunchQuantization::None : block.global;
         const Pending back{Action::Arrangement,gridForPress(block,grid,now),0,0,1.0f,grid,false,0,false,admission_};
+        const auto preparedThrough = request.track || !request.preparedSceneToken ? std::uint64_t{0} : std::max({
+            request.preparedSceneToken, block.preparedScene ? block.preparedScene->token : std::uint64_t{0},
+            userScene_ ? userScene_->preparedToken : std::uint64_t{0}});
         const auto handBack = [&](Track& track) {
             track.user.reset();
             track.gateStop.reset();
+            if (preparedThrough) {
+                track.dueScene.reset();
+                track.stoppedPreparedThrough = std::max(track.stoppedPreparedThrough,preparedThrough);
+            }
             // A later, quantized slot press must leave Arrangement audible
             // from this immediate hand-back until its own due sample.
             track.back = back;
         };
         if (request.track) handBack(*findTrack(*request.track));
         else {
-            userScene_.reset();
+            // A published clock still settles when the owner cannot withdraw it;
+            // discardUnpublishedScene drops userScene_ once the withdrawn graph lands.
+            if (userScene_ && !userScene_->preparedToken) userScene_.reset();
+            if (preparedThrough) stoppedPreparedAllThrough_ = std::max(stoppedPreparedAllThrough_,preparedThrough);
             cancelSceneFollow();
             for (auto& track : std::span(activeTracks_,trackCount_)) handBack(track);
         }
@@ -579,6 +590,22 @@ void Launcher::discardUnpublishedScene(const LaunchBlock& block) noexcept {
         if (track.user && track.user->sceneGesture && track.user->scene == userScene_->scene) track.user.reset();
     }
     userScene_.reset();
+}
+
+void Launcher::dismissPreparedScene(std::uint64_t token) noexcept {
+    if (!token) return;
+    lastPreparedScene_ = std::max(lastPreparedScene_, token);
+    stoppedPreparedAllThrough_ = std::max(stoppedPreparedAllThrough_, token);
+    if (userScene_ && userScene_->preparedToken && userScene_->preparedToken <= token) {
+        for (auto& track : std::span(activeTracks_,trackCount_)) {
+            if (track.user && track.user->sceneGesture && track.user->scene == userScene_->scene) track.user.reset();
+        }
+        userScene_.reset();
+    }
+    for (auto& track : std::span(activeTracks_,trackCount_)) {
+        if (track.dueScene && track.dueScene->prepared) track.dueScene.reset();
+        track.stoppedPreparedThrough = std::max(track.stoppedPreparedThrough, token);
+    }
 }
 
 void Launcher::settleScene(const ScenePending& pending, bool fromFollow, bool rolling,

@@ -2965,14 +2965,19 @@ bool Session::readPlayback(const Store &store) {
         auto nextModel = rows::readModel(store);
         // Compare authored maps only. A clip edit or a seek must retain the
         // performed history, including any prepared audio banks.
-        const bool retireSceneClock = !externalPublishGuard_ && hasPerformedSceneClock() &&
-            (!playbackRunning_.load(std::memory_order_acquire) ||
-             !std::ranges::equal(model_.tempo, nextModel.tempo, [](const auto& a, const auto& b) {
-                 return a.posTicks == b.posTicks && a.bpm == b.bpm && a.curve == b.curve &&
-                        a.tension == b.tension && a.rampSpan == b.rampSpan;
-             }) || !std::ranges::equal(model_.signatures, nextModel.signatures, [](const auto& a, const auto& b) {
-                 return a.posTicks == b.posTicks && a.numerator == b.numerator && a.denominator == b.denominator;
-             }));
+        const bool authoredClockChanged =
+            !std::ranges::equal(model_.tempo, nextModel.tempo, [](const auto& a, const auto& b) {
+                return a.posTicks == b.posTicks && a.bpm == b.bpm && a.curve == b.curve &&
+                       a.tension == b.tension && a.rampSpan == b.rampSpan;
+            }) || !std::ranges::equal(model_.signatures, nextModel.signatures, [](const auto& a, const auto& b) {
+                return a.posTicks == b.posTicks && a.numerator == b.numerator && a.denominator == b.denominator;
+            });
+        const bool stoppedPending = sceneClockPending() && launchAudioDriver_ &&
+            launchAudioDriver_->stoppedPreparedSceneToken() >= preparedScene_->token &&
+            !playbackRunning_.load(std::memory_order_acquire);
+        const bool retireSceneClock = !externalPublishGuard_ &&
+            ((hasPerformedSceneClock() && (!playbackRunning_.load(std::memory_order_acquire) || authoredClockChanged)) ||
+             (sceneClockPending() && (stoppedPending || authoredClockChanged)));
         std::optional<DeviceLayout> nextLayout;
         nextLayout.emplace(nextModel);
         // A key edit reuses the MIDI devices but publishes a new playback clock.
@@ -2989,8 +2994,13 @@ bool Session::readPlayback(const Store &store) {
         nextModel.staleFrozenTracks = freeze::staleVolumeTracks(const_cast<Store &>(store));
         freeze::remember(const_cast<Store &>(store));
         const auto cached = freeze::renders(const_cast<SQLite::Database &>(store.db()));
+        const bool keepExternalOnRetire = retireSceneClock && sceneClockPending() &&
+            sceneClockRollback_ && !sceneClockRollback_->sceneTempo;
         const bool clearSceneTempo = retireSceneClock && sceneTempoActive_;
-        if(!clearSceneTempo && (spec_.externalTempoBpm || !performedTempo_.empty()) && !cached.empty())
+        const bool nextHasExternalTempo = clearSceneTempo
+            ? (keepExternalOnRetire && (sceneClockRollback_->externalBpm || !sceneClockRollback_->tempo.empty()))
+            : (spec_.externalTempoBpm || !performedTempo_.empty());
+        if (nextHasExternalTempo && !cached.empty())
             throw std::runtime_error("unfreeze cached tracks before preparing an external tempo generation");
         std::set<std::int64_t> before, after;
         for (const auto &entry : frozenSources_)
@@ -3000,7 +3010,24 @@ bool Session::readPlayback(const Store &store) {
         if (loaded_ && playbackRunning_.load(std::memory_order_acquire) && before != after)
             throw std::runtime_error("stop playback before freezing or unfreezing");
         auto nextPlayback = nextModel;
-        nextPlayback.tempo = clearSceneTempo ? nextModel.tempo : playbackTempo(nextModel);
+        if (!clearSceneTempo) {
+            nextPlayback.tempo = playbackTempo(nextModel);
+        } else if (keepExternalOnRetire) {
+            if (!sceneClockRollback_->tempo.empty()) {
+                nextPlayback.tempo = sceneClockRollback_->tempo;
+                if (sceneClockRollback_->authoredResume) {
+                    const auto boundary = *sceneClockRollback_->authoredResume;
+                    std::erase_if(nextPlayback.tempo, [boundary](const auto& event) { return event.posTicks >= boundary; });
+                    appendAuthoredTempo(nextPlayback.tempo, nextModel.tempo, boundary);
+                }
+            } else if (sceneClockRollback_->externalBpm) {
+                nextPlayback.tempo = {rows::TempoEvent{0, *sceneClockRollback_->externalBpm, 0, 0}};
+            } else {
+                nextPlayback.tempo = nextModel.tempo;
+            }
+        } else {
+            nextPlayback.tempo = nextModel.tempo;
+        }
         std::map<std::int64_t, std::pair<std::int64_t, std::int64_t>> nextFrozenSources;
         std::set<std::int64_t> nextFrozenGroupChildren;
         auto nextVerified = verifiedFrozenMedia_;
@@ -3827,6 +3854,10 @@ bool Session::hasPerformedSceneClock() const noexcept {
 }
 
 void Session::clearSceneClock() {
+    const bool keepExternal = sceneClockPending() && sceneClockRollback_ && !sceneClockRollback_->sceneTempo;
+    auto externalTempo = keepExternal ? sceneClockRollback_->tempo : std::vector<rows::TempoEvent>{};
+    const auto externalBpm = keepExternal ? sceneClockRollback_->externalBpm : std::optional<double>{};
+    const auto externalResume = keepExternal ? sceneClockRollback_->authoredResume : std::optional<std::int64_t>{};
     if (sceneTempoActive_) {
         performedTempo_.clear();
         spec_.externalTempoBpm.reset();
@@ -3834,27 +3865,38 @@ void Session::clearSceneClock() {
         sceneTempoBanks_.reset();
         sceneTempoActive_ = false;
     }
+    if (keepExternal) {
+        performedTempo_ = std::move(externalTempo);
+        spec_.externalTempoBpm = externalBpm;
+        authoredResumeAt_ = externalResume;
+    }
     performedSignatures_.clear();
     preparedScene_.reset();
     sceneClockRollback_.reset();
+    retireSceneClockAfterToken_ = 0;
 }
 
-bool Session::restoreArrangementClock(const Store& store) {
+bool Session::restoreArrangementClock(const Store& store, const std::function<bool()>& publishGuard) {
     if (gestureHoldsExternalTempo(gestureRuntime_) || externalPublishGuard_) return false;
-    // A meter-only scene can be playing over an independent external clock.
+    if (publishGuard && !publishGuard()) return false;
+    // A meter-only scene or unperformed tempo scene can sit over an independent external clock.
+    auto previousPlayback = playbackModel_;
+    auto previousProject = clipProject_;
     auto prior = SceneClockRollback{performedTempo_, performedSignatures_, sceneTempoBanks_,
         spec_.externalTempoBpm, authoredResumeAt_, sceneTempoActive_};
     auto staged = preparedScene_;
     auto rollback = std::move(sceneClockRollback_);
+    const auto previousRetireAfter = retireSceneClockAfterToken_;
     clearSceneClock();
-    const std::function<bool()> guard;
-    externalPublishGuard_ = &guard;
+    externalPublishGuard_ = &publishGuard;
     bool restored = false;
     try { restored = refresh(store); }
     catch (const std::exception& failure) { error_ = failure.what(); }
     catch (...) { error_ = "could not restore Arrangement clock"; }
     externalPublishGuard_ = nullptr;
     if (!restored) {
+        playbackModel_ = std::move(previousPlayback);
+        clipProject_ = std::move(previousProject);
         performedTempo_ = std::move(prior.tempo);
         performedSignatures_ = std::move(prior.signatures);
         sceneTempoBanks_ = std::move(prior.banks);
@@ -3863,6 +3905,7 @@ bool Session::restoreArrangementClock(const Store& store) {
         sceneTempoActive_ = prior.sceneTempo;
         preparedScene_ = std::move(staged);
         sceneClockRollback_ = std::move(rollback);
+        retireSceneClockAfterToken_ = previousRetireAfter;
     }
     return restored;
 }
@@ -4399,6 +4442,7 @@ bool Session::prepareSceneLaunch(const Store& store, std::int64_t scene, std::in
     } else {
         if (bpm) sceneTempoActive_ = true;
         sceneClockRollback_ = std::move(previousClock);
+        retireSceneClockAfterToken_ = 0;
     }
     return admitted;
 }
@@ -4875,8 +4919,14 @@ bool Session::overrideDeviceAutomation(std::int64_t deviceId, const std::string&
 
 bool Session::tick(std::int64_t nowMs) {
     retryReaderSwap();
-    // Retire a completed scene after Stop on the owner, never in the callback.
-    if (hasPerformedSceneClock() && !playbackRunning_.load(std::memory_order_acquire)) {
+    // Retire a completed, stopped-pending, or late-returned scene on the owner, never in the callback.
+    const bool stoppedPending = sceneClockPending() &&
+        launchAudioDriver_->stoppedPreparedSceneToken() >= preparedScene_->token &&
+        !playbackRunning_.load(std::memory_order_acquire);
+    const bool retireLateBack = retireSceneClockAfterToken_ != 0 && hasPerformedSceneClock() &&
+        launchAudioDriver_ && launchAudioDriver_->performedSceneToken() >= retireSceneClockAfterToken_;
+    if ((hasPerformedSceneClock() && !playbackRunning_.load(std::memory_order_acquire)) ||
+        stoppedPending || retireLateBack) {
         if (const auto* store = adi::detail::appliedSourceStore(appliedSource_))
             (void)restoreArrangementClock(*store);
     }
@@ -5822,13 +5872,35 @@ bool Session::postLaunchGesture(std::span<const LaunchRequest> requests) noexcep
     for (const auto& request : requests)
         if (request.kind == LaunchRequestKind::ScenePress && request.scene && timing->launchAudio->sceneClock(*request.scene))
             return false;
-    if (hasPerformedSceneClock() && std::ranges::any_of(requests, [](const LaunchRequest& request) {
+    if ((hasPerformedSceneClock() || sceneClockPending()) && std::ranges::any_of(requests, [](const LaunchRequest& request) {
             return request.kind == LaunchRequestKind::BackToArrangement && !request.track;
         })) {
-        // Do not retire an audible clock for a stale or refused gesture.
+        // Do not retire an audible or queued clock for a stale or refused gesture.
         if (requests.size() != 1 || requests.front().incarnation != timing->launchAudio->incarnation() ||
             !std::isfinite(requests.front().velocity) || !launchAudioDriver_->canPost(1)) return false;
         const auto* store = adi::detail::appliedSourceStore(appliedSource_);
+        if (sceneClockPending()) {
+            auto request = requests.front();
+            const auto staged = preparedScene_;
+            request.preparedSceneToken = staged->token;
+            if (!launchAudioDriver_->post(std::span<const LaunchRequest>(&request, 1))) return false;
+            const auto sample = timing->sampleForTick(staged->tick);
+            const auto maxFrames = timing->spec.maxFrames;
+            DriverClock origin;
+            bool retired = false;
+            if (store && readDriverClock(origin)) {
+                const std::function<bool()> guard = [&] {
+                    DriverClock latest;
+                    return launchAudioDriver_->performedSceneToken() < staged->token && readDriverClock(latest) &&
+                        latest.revision == origin.revision && latest.sample <= sample &&
+                        (!latest.playing || sample - latest.sample >= maxFrames);
+                };
+                try { retired = restoreArrangementClock(*store, guard); }
+                catch (...) { retired = false; }
+            }
+            if (!retired) retireSceneClockAfterToken_ = std::max(retireSceneClockAfterToken_, staged->token);
+            return true;
+        }
         try { return store && restoreArrangementClock(*store) && launchAudioDriver_->post(requests); }
         catch (...) { return false; }
     }

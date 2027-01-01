@@ -151,6 +151,9 @@ public:
     [[nodiscard]] std::uint64_t performedSceneToken() const noexcept {
         return performedScene_.load(std::memory_order_acquire);
     }
+    [[nodiscard]] std::uint64_t stoppedPreparedSceneToken() const noexcept {
+        return stoppedPreparedScene_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] bool sourceEditReserved() const noexcept {
         return sourceLease_.held();
     }
@@ -232,6 +235,7 @@ private:
     std::uint64_t lastMediaRevision_ = 0;
     static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
     std::atomic<std::uint64_t> performedScene_{0};
+    std::atomic<std::uint64_t> stoppedPreparedScene_{0};
 };
 
 struct LaunchTempoBank {
