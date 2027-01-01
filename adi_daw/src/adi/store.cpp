@@ -33,6 +33,7 @@
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <exception>
 #include <chrono>
 #include <cmath>
 #include <fstream>
@@ -1113,10 +1114,22 @@ bool migrateSchema(SQLite::Database& db, int fromMinor, std::string& error,
         return false;
     }
 
+    bool outOfSpace = false;
     try {
         const auto& objects = currentSchemaObjects();
         db.setBusyTimeout(5000);
         SQLite::Transaction txn(db, SQLite::TransactionBehavior::IMMEDIATE);
+        // The rollback can clear SQLite's system error. Read it while the
+        // failing write is still the last operation on this connection.
+        struct CaptureQuota {
+            sqlite3* handle;
+            bool& full;
+            int depth = std::uncaught_exceptions();
+            ~CaptureQuota() {
+                if (std::uncaught_exceptions() > depth && (sqlite3_errcode(handle) & 0xff) == SQLITE_IOERR)
+                    full = media::outOfDiskSpace({sqlite3_system_errno(handle), std::system_category()});
+            }
+        } capture{db.getHandle(), outOfSpace};
         if (db.execAndGet("PRAGMA application_id").getInt() != kApplicationId)
             throw std::runtime_error("application ID changed before upgrade");
         const auto version = db.execAndGet("PRAGMA user_version").getInt();
@@ -1196,7 +1209,11 @@ bool migrateSchema(SQLite::Database& db, int fromMinor, std::string& error,
         return true;
     } catch (const SQLite::Exception& e) {
         error = e.what();
-        if (diskFull) *diskFull = (e.getErrorCode() & 0xff) == SQLITE_FULL;
+        if (diskFull) {
+            const auto code = e.getErrorCode() & 0xff;
+            *diskFull = code == SQLITE_FULL || (code == SQLITE_IOERR && (outOfSpace ||
+                media::outOfDiskSpace({sqlite3_system_errno(db.getHandle()), std::system_category()})));
+        }
         return false;
     } catch (const std::exception& e) {
         error = e.what();
