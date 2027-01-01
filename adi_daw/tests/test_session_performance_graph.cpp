@@ -257,6 +257,10 @@ void captureFollowClock(bool handBack) {
                 "SC-2056: no gap at the automatic clock change");
     const auto plan = planLaunchCapture(buffer, {0, 0}, {frames, endTick}, {});
     require(plan.error == LaunchCaptureError::None, "fold the automatic performance");
+    require(handBack ? plan.clockReturns.size() == 1 && plan.clockReturns.front().sample == 700 &&
+                       plan.clockReturns.front().tick == 900 * textproj::kPPQ / 24000
+                     : plan.clockReturns.empty(),
+            "SC-2056: only a performed global Back writes one return at the heard sample and tick");
     const SessionPerformanceClock clock{{0, 0}, {frames, endTick}, 120, std::span(scenes.edges).first(scenes.size)};
     const auto prepared = prepareSessionPerformance(*project.store, *source, plan, sampleRate, clock,
         SessionPerformanceAudio{Precision::Float32, true});

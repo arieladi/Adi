@@ -1273,21 +1273,25 @@ void followLong() {
     // compaction point and the owner's wrap, checking the absolute grid.
     FollowRender live(48000, 64, "UPDATE scenes SET follow_duration_ticks=1001,follow_a=2 WHERE id=10;");
     std::int64_t n = 0;
-    std::int64_t previousTick = 0;
     for (int pass = 0; pass < 256; ++pass) {
         live.count = 0;
         const auto start = live.session.transport().position();
+        // A rounded cut at start can replace the prediction for that sample.
+        // The last sample actually played must still read exactly as before.
+        const auto previousTick = start ? live.session.tickAtSample(start - 1) : 0;
         live.render();
         const auto end = live.session.transport().position();
-        require(live.session.tickAtSample(start) == previousTick && live.session.tickAtSample(end) == live.tick,
+        require(!start || live.session.tickAtSample(start - 1) == previousTick,
                 "SC-2052: owner reads keep the previous anchor through clock history wrap");
-        previousTick = live.tick;
+        require(live.session.tickAtSample(end) == live.tick,
+                "SC-2052: the owner and driver agree at the playhead after history wrap");
         std::size_t index = pass == 0 ? 1 : 0;
         for (; 200 + (25 * n + 4) / 9 < end; ++n) {
             require(index < live.count, "SC-2052: missing a short scene at repeat " + std::to_string(n));
             const auto& edge = live.edges[index++];
             require(edge.scene == 10 && edge.tick == 48048 + n * 1001 &&
                     edge.sample == 200 + (25 * n + 4) / 9 && edge.offset == edge.sample - start &&
+                    live.session.tickAtSample(edge.sample) == edge.tick &&
                     edge.tempoBpm == 180 && edge.signatureNumerator == 7,
                     "SC-2052: repeated scene drifted at repeat " + std::to_string(n));
         }
