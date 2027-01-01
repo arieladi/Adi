@@ -1065,6 +1065,144 @@ void testLivePolicyReconfigure() {
     competing.stop();
 }
 
+class EditorGuardPlugin final : public device::DeviceInstance {
+public:
+    const device::DeviceIdentity& identity() const noexcept override { return id_; }
+    bool loaded() const noexcept override { return true; }
+    void process(const engine::NodeIo& io) noexcept override { device::passThrough(io); }
+    std::vector<std::string> stateRoles() const override { return {"chunk"}; }
+    std::vector<std::uint8_t> saveState(const std::string& role) const override {
+        return role == "chunk" ? std::vector<std::uint8_t>{patch} : std::vector<std::uint8_t>{};
+    }
+    bool loadState(const std::string& role, const std::vector<std::uint8_t>& bytes) override {
+        if (role != "chunk" || bytes.size() != 1) return false;
+        patch = bytes.front();
+        return true;
+    }
+
+    std::uint8_t patch = 1;
+
+private:
+    device::DeviceIdentity id_{"clap", "test.live-editor-guard", "Editor Guard Fixture", "Test", "1.0"};
+};
+
+void testLiveOpenPluginEditorGuard() {
+    test::TempDirectory temp("app_control", "open_editor");
+    useTestHome(temp.path() / "home");
+    const auto loader = [](const engine::DeviceRequest& request, std::string&)
+        -> std::unique_ptr<device::DeviceInstance> {
+        return request.ref && request.ref->uid == "test.live-editor-guard"
+            ? std::make_unique<EditorGuardPlugin>() : nullptr;
+    };
+    const auto projectPath = temp.path() / "Open editor.adi";
+    std::string error;
+    auto document = ui::ProjectDocument::open(projectPath, true, loader, error);
+    if (!document) throw std::runtime_error("open editor guard document: " + error);
+    const auto createTrack = [&](std::int64_t id, const char* kind, const char* name, int index) {
+        OpRequest create;
+        create.opType = "track.create";
+        create.payload = {{"id", id}, {"kind", kind}, {"name", name}, {"index", index}};
+        require(document->ops().submit(std::move(create)).ok, "create track for open editor guard");
+    };
+    createTrack(101, "audio", "Synth", 0);
+    createTrack(102, "group", "Bus", 1);
+    createTrack(103, "audio", "Other", 2);
+    rows::PluginRef ref;
+    ref.format = "clap";
+    ref.uid = "test.live-editor-guard";
+    ref.name = "Editor Guard Fixture";
+    ref.subtype = "effect";
+    require(document->insertPlugin(ref, 101) && document->capturePluginState(),
+            "insert third-party plug-in and save initial state");
+    const auto deviceId = document->store().db().execAndGet(
+        "SELECT d.id FROM devices d JOIN device_chains c ON c.id=d.chain_id WHERE c.track_id=101").getInt64();
+    const auto initialHash = document->store().db().execAndGet(
+        "SELECT state_hash FROM plugin_state WHERE device_id=" + std::to_string(deviceId) +
+        " AND stream_role='chunk'").getString();
+    auto* plugin = dynamic_cast<EditorGuardPlugin*>(document->session().instanceFor(deviceId));
+    require(plugin != nullptr && plugin->patch == 1, "plug-in instance is live at initial patch");
+    plugin->patch = 7;
+    require(document->capturePluginState() && !initialHash.empty() &&
+            document->store().getStateBlob(initialHash).has_value(),
+            "save updated baseline state while retaining an earlier state blob");
+
+    auto live = LiveProject::open(*document, error);
+    if (!live) throw std::runtime_error("open live project for editor guard: " + error);
+
+    require(document->beginPluginEditorState(deviceId) && document->hasPluginEditorState(deviceId) &&
+            !document->hasPendingParameterGestures(),
+            "open plug-in editor without starting a parameter gesture");
+    plugin->patch = 42;
+    const auto headBefore = OpJournal(document->store()).headSeq();
+
+    const auto tryApplyBatch = [&](const char* label,
+                                   std::initializer_list<std::pair<const char*, Payload>> ops) {
+        auto edit = agent::begin(document->store(), label, "test", 0);
+        for (const auto& [opType, payload] : ops) {
+            OpRequest op;
+            op.opType = opType;
+            op.payload = payload;
+            edit.ops.push_back(std::move(op));
+        }
+        return live->applyChangeset(edit, {});
+    };
+    const auto tryApply = [&](const char* opType, Payload payload) {
+        return tryApplyBatch(opType, {{opType, std::move(payload)}});
+    };
+
+    const auto loadRefused = tryApply("device.loadState",
+        {{"dev", deviceId}, {"role", "chunk"}, {"hash", initialHash}});
+    require(!loadRefused.ok && loadRefused.refusal == agent::Refusal::ReadOnly &&
+            OpJournal(document->store()).headSeq() == headBefore && plugin->patch == 42,
+            "overwriting state on a device with an open plug-in editor is refused without losing live edits");
+    const auto removeRefused = tryApply("device.remove", {{"id", deviceId}});
+    require(!removeRefused.ok && removeRefused.refusal == agent::Refusal::ReadOnly &&
+            OpJournal(document->store()).headSeq() == headBefore && plugin->patch == 42,
+            "removing a device with an open plug-in editor is refused without losing live edits");
+    const auto trackRefused = tryApply("track.delete", {{"id", 101}});
+    require(!trackRefused.ok && trackRefused.refusal == agent::Refusal::ReadOnly &&
+            OpJournal(document->store()).headSeq() == headBefore && plugin->patch == 42,
+            "deleting a track containing an open plug-in editor is refused without losing live edits");
+    const auto reparentDeleteRefused = tryApplyBatch("reparent-delete", {
+        {"track.setParent", {{"id", 101}, {"parent", 102}}},
+        {"track.delete", {{"id", 102}}}});
+    require(!reparentDeleteRefused.ok && reparentDeleteRefused.refusal == agent::Refusal::ReadOnly &&
+            OpJournal(document->store()).headSeq() == headBefore && plugin->patch == 42,
+            "reparenting a track with an open plug-in editor into a deleted group is refused");
+    const auto companionDeleteRefused = tryApplyBatch("companion-delete", {
+        {"track.setParent", {{"id", 103}, {"parent", 102},
+                             {"companions", Json::array({{{"id", 101}, {"parent", 102}}})}}},
+        {"track.delete", {{"id", 102}}}});
+    require(!companionDeleteRefused.ok && companionDeleteRefused.refusal == agent::Refusal::ReadOnly &&
+            OpJournal(document->store()).headSeq() == headBefore && plugin->patch == 42,
+            "reparenting a companion track with an open plug-in editor into a deleted group is refused");
+
+    const auto renameOk = tryApply("track.rename", {{"id", 101}, {"name", "Lead Synth"}});
+    require(renameOk.ok && plugin->patch == 42,
+            "unrelated edits still apply while a plug-in editor is open");
+
+    require(document->endPluginEditorState(deviceId) && !document->hasPluginEditorState(deviceId),
+            "closing the plug-in editor saves the live edits");
+    const auto removeOk = tryApply("device.remove", {{"id", deviceId}});
+    const auto* removedEntry = document->session().entryFor(deviceId);
+    require(removeOk.ok && (!removedEntry || removedEntry->retired) &&
+            document->store().db().execAndGet(
+                "SELECT count(*) FROM devices WHERE id=" + std::to_string(deviceId)).getInt() == 0,
+            "removing the device succeeds once the plug-in editor is closed");
+    live->detach();
+    live.reset();
+    document->release();
+    document.reset();
+
+    auto reopened = ui::ProjectDocument::open(projectPath, false, loader, error);
+    require(reopened && reopened->ops().undo().ok && reopened->synchronise(),
+            "reopening and undoing restores the removed device");
+    auto* restored = dynamic_cast<EditorGuardPlugin*>(reopened->session().instanceFor(deviceId));
+    require(restored != nullptr && restored->patch == 42,
+            "undo after reopening restores the musician's saved plug-in edits");
+    reopened->release();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1073,6 +1211,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--slow-apply-helper") return slowApplyHelper();
         testAppControl(std::filesystem::absolute(argv[0]));
         testLiveDragAndSyncGuard();
+        testLiveOpenPluginEditorGuard();
         testAgentToolTimeoutAfterTaken(std::filesystem::absolute(argv[0]));
         testResponseFrameLimits();
         testLoopbackStandingConsentSurvivesReconnect();

@@ -1917,6 +1917,35 @@ void pendingInputAcrossFormatChange(PendingInput kind) {
         check(parameterRows(document->store()) > 0 && std::abs(storedGain(document->store()) - 0.875) < 1e-9 &&
               document->capturePluginState(),
               "open plug-in-window drag across format change finishes without deadlocking capture");
+        {
+            Fixture f;
+            std::vector<OpRequest> out;
+            check(f.capture.uiEvent(7, "bias", ParamEventKind::Begin, 0.0, f.ownerTime(), out) &&
+                      f.capture.uiEvent(7, "bias", ParamEventKind::Value, 0.125, f.ownerTime(), out),
+                  "start an explicit UI drag before a plug-in-window gesture on another knob");
+            auto pending = f.capture.pendingGestures();
+            require(pending.size() == 1 && pending.front().owner, "UI drag is owned");
+            const auto uiOwner = pending.front().owner;
+            f.device->beginOwnGesture(0, 0.875);
+            (void)f.capture.pumpGestures(f.ownerTime());
+            pending = f.capture.pendingGestures();
+            require(pending.size() == 2 && pending.back().owner, "plug-in-window drag is owned");
+            const auto pluginOwner = pending.back().owner;
+            f.device->refuseParameters = true;
+            check(!f.capture.cancelPending(*pluginOwner, f.ownerTime()).status.ok(),
+                  "refused plug-in-window cancel waits in Cancelling");
+            f.device->refuseParameters = false;
+            check(f.session.setPrecision(Precision::Float64),
+                  "format change advances the runtime token while both gestures are open");
+            check(f.capture.cancelPending(*uiOwner, f.ownerTime()).status.ok(),
+                  "cancelling the stale UI drag releases the device for the plug-in gesture");
+            (void)f.capture.pumpGestures(f.ownerTime());
+            check(!f.capture.hasPendingGestures() &&
+                      std::abs(f.device->getParam("gain").normalized - 0.5) < 1e-9,
+                  "plug-in-window gesture in Cancelling refreshes token and restores committed gain");
+            f.precision = Precision::Float64;
+            f.sound(0.375, "cancelled plug-in-window gesture restores committed gain into audio after format change");
+        }
     } else {
         document->prepare(96000, 128);
         DeviceCopy copied;

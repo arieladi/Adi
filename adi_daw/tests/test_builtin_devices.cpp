@@ -2898,6 +2898,193 @@ void shifterMidiBypassReset() {
     const auto afterResize=runTwo();
     check(dft(afterResize,440.0)>dft(afterResize,880.0)*4.0,"Buffer-only prepare centers pitch bend");
 }
+// Loading a linked Delay or Echo state onto an already-prepared device must
+// keep Left as leader even when Link and Left are unchanged and only Right differs.
+void linkedDelayAndEchoLoadState() {
+    TransportInfo transport;
+    transport.bpm = 120.0;
+    transport.playing = true;
+    const auto renderImpulse = [&](DeviceInstance& device, std::size_t frames, bool checkAllocs,
+                                   const Event* firstEvent = nullptr) {
+        std::vector<float> inL(frames, 0.0f), inR(frames, 0.0f), outL(frames, 0.0f), outR(frames, 0.0f);
+        inL[0] = 1.0f;
+        inR[0] = 1.0f;
+        for (std::size_t pos = 0; pos < frames; pos += 64) {
+            const float* inPtrs[2]{inL.data() + pos, inR.data() + pos};
+            float* outPtrs[2]{outL.data() + pos, outR.data() + pos};
+            NodeIo io;
+            io.in = inPtrs;
+            io.out = outPtrs;
+            io.channels = 2;
+            io.frames = 64;
+            io.transport = &transport;
+            if (pos == 0 && firstEvent) io.events = EventSpan{firstEvent, 1};
+            if (pos == 0 && checkAllocs) {
+                allocations.store(0, std::memory_order_relaxed);
+                counting = true;
+                {
+                    audio::CallbackScope callback;
+                    device.process(io);
+                }
+                counting = false;
+                check(allocations.load(std::memory_order_relaxed) == 0,
+                      "applying a recalled Delay/Echo state allocates nothing");
+            } else {
+                device.process(io);
+            }
+        }
+        return std::pair{std::move(outL), std::move(outR)};
+    };
+    const auto renderSilence = [&](DeviceInstance& device, std::size_t frames, bool checkAllocs = false) {
+        std::array<float, 64> zero{}, outL{}, outR{};
+        const float* inPtrs[2]{zero.data(), zero.data()};
+        float* outPtrs[2]{outL.data(), outR.data()};
+        for (std::size_t pos = 0; pos < frames; pos += 64) {
+            NodeIo io;
+            io.in = inPtrs;
+            io.out = outPtrs;
+            io.channels = 2;
+            io.frames = 64;
+            io.transport = &transport;
+            if (pos == 0 && checkAllocs) {
+                allocations.store(0, std::memory_order_relaxed);
+                counting = true;
+                {
+                    audio::CallbackScope callback;
+                    device.process(io);
+                }
+                counting = false;
+                check(allocations.load(std::memory_order_relaxed) == 0,
+                      "applying a recalled Echo state allocates nothing");
+            } else {
+                device.process(io);
+            }
+        }
+    };
+
+    {
+        auto configureDelay = [](DeviceInstance& d) {
+            return d.setParam("3", ParamValue::fromNormalized(1.0)) &&
+                   d.setParam("4", ParamValue::fromNormalized(1.0)) &&
+                   d.setParam("5", ParamValue::withReal(2.0 / 15.0, 3.0)) &&
+                   d.setParam("6", ParamValue::withReal(3.0 / 15.0, 4.0)) &&
+                   d.setParam("9", ParamValue::fromNormalized(1.0)) &&
+                   d.setParam("10", ParamValue::fromNormalized(0.0)) &&
+                   d.setParam("12", ParamValue::fromNormalized(0.0)) &&
+                   d.setParam("23", ParamValue::fromNormalized(1.0)) &&
+                   d.setParam("25", ParamValue::fromNormalized(1.0)) &&
+                   d.setParam("27", ParamValue::fromNormalized(0.0));
+        };
+        auto delay = load("org.adidaw.builtin.delay");
+        auto source = load("org.adidaw.builtin.delay");
+        check(configureDelay(*delay) && configureDelay(*source), "configure Delay for live linked loadState");
+        check(source->setParam("9", ParamValue::fromNormalized(0.0)) &&
+                  source->setParam("6", ParamValue::withReal(7.0 / 15.0, 8.0)) &&
+                  source->setParam("9", ParamValue::fromNormalized(1.0)),
+              "build linked Delay preset with hidden RightNotes = 8/16");
+        const auto linkedPreset = source->saveState("state");
+
+        delay->prepare(48000, 64);
+        renderSilence(*delay, 64);
+        check(delay->loadState("state", linkedPreset), "load linked Delay preset onto live prepared instance");
+        auto result = renderImpulse(*delay, 50048, true);
+        check(result.first[18000] == 1.0f && result.second[18000] == 1.0f &&
+                  result.first[48000] == 0.0f && result.second[48000] == 0.0f,
+              "live Delay loadState with Link on plays LeftNotes (3/16), not hidden RightNotes (8/16)");
+
+        check(delay->setParam("9", ParamValue::fromNormalized(0.0)), "unlink Delay after linked loadState");
+        result = renderImpulse(*delay, 50048, false);
+        check(result.first[18000] == 1.0f && result.second[48000] == 1.0f,
+              "unlinking Delay after live loadState reveals the stored RightNotes (8/16)");
+
+        check(delay->setParam("9", ParamValue::fromNormalized(1.0)), "re-link Delay");
+        renderSilence(*delay, 64);
+        check(delay->setParam("6", ParamValue::withReal(5.0 / 15.0, 6.0)),
+              "live RightNotes edit while linked leads both channels");
+        const auto sameTargetsState = delay->saveState("state");
+        result = renderImpulse(*delay, 50048, false);
+        check(result.first[36000] == 1.0f && result.second[36000] == 1.0f,
+              "live linked RightNotes edit plays 6/16 before state recall");
+        check(delay->loadState("state", sameTargetsState),
+              "recall linked Delay state whose stored targets already match");
+        result = renderImpulse(*delay, 50048, false);
+        check(result.first[18000] == 1.0f && result.second[18000] == 1.0f && result.first[36000] == 0.0f,
+              "recalling linked Delay state restores LeftNotes (3/16) as leader even when no target changes");
+
+        Event lane{};
+        lane.frame = 0;
+        lane.type = EventType::ParamValue;
+        lane.paramId = 5;
+        lane.value = 1.0 / 15.0;
+        result = renderImpulse(*delay, 50048, false, &lane);
+        check(result.first[12000] == 1.0f && result.second[12000] == 1.0f,
+              "Delay LeftNotes automation lane moves linked delay to 2/16");
+        check(delay->loadState("state", linkedPreset),
+              "load linked Delay preset leaving LeftNotes and Link unchanged");
+        result = renderImpulse(*delay, 50048, false);
+        check(result.first[12000] == 1.0f && result.second[12000] == 1.0f &&
+                  result.first[18000] == 0.0f && result.first[48000] == 0.0f,
+              "linked Delay loadState preserves an active LeftNotes lane without flipping to RightNotes");
+    }
+
+    {
+        auto echo = load("org.adidaw.builtin.echo");
+        auto source = load("org.adidaw.builtin.echo");
+        const auto ms20 = echo->paramValueFromText("2", "20 ms").normalized;
+        const auto ms60 = echo->paramValueFromText("3", "60 ms").normalized;
+        check(ms20.has_value() && ms60.has_value(), "Echo parses 20 ms and 60 ms");
+        if (ms20 && ms60) {
+            auto configureEcho = [&](DeviceInstance& e) {
+                return e.setParam("2", ParamValue::fromNormalized(*ms20)) &&
+                       e.setParam("3", ParamValue::fromNormalized(*ms20)) &&
+                       e.setParam("4", ParamValue::fromNormalized(0.0)) &&
+                       e.setParam("5", ParamValue::fromNormalized(0.0)) &&
+                       e.setParam("10", ParamValue::fromNormalized(1.0)) &&
+                       e.setParam("15", ParamValue::fromNormalized(0.0)) &&
+                       e.setParam("43", ParamValue::fromNormalized(0.0)) &&
+                       e.setParam("49", ParamValue::fromNormalized(1.0));
+            };
+            check(configureEcho(*echo) && configureEcho(*source), "configure Echo for live linked loadState");
+            check(source->setParam("10", ParamValue::fromNormalized(0.0)) &&
+                      source->setParam("3", ParamValue::fromNormalized(*ms60)) &&
+                      source->setParam("10", ParamValue::fromNormalized(1.0)),
+                  "build linked Echo preset with hidden TimeR = 60 ms");
+            const auto linkedPreset = source->saveState("state");
+
+            echo->prepare(48000, 64);
+            renderSilence(*echo, 64);
+            check(echo->loadState("state", linkedPreset), "load linked Echo preset onto live prepared instance");
+            renderSilence(*echo, 1024, true);
+            auto result = renderImpulse(*echo, 4096, false);
+            check(std::abs(result.first[960] - 1.0f) < 1e-3f && std::abs(result.second[960] - 1.0f) < 1e-3f &&
+                      std::abs(result.first[2880]) < 1e-3f && std::abs(result.second[2880]) < 1e-3f,
+                  "live Echo loadState with Link on keeps TimeL (20 ms), not hidden TimeR (60 ms)");
+
+            check(echo->setParam("10", ParamValue::fromNormalized(0.0)), "unlink Echo after linked loadState");
+            renderSilence(*echo, 1024);
+            result = renderImpulse(*echo, 4096, false);
+            check(std::abs(result.first[960] - 1.0f) < 1e-3f && std::abs(result.second[2880] - 1.0f) < 1e-3f,
+                  "unlinking Echo after live loadState reveals the stored TimeR (60 ms)");
+
+            check(echo->setParam("10", ParamValue::fromNormalized(1.0)), "re-link Echo");
+            renderSilence(*echo, 1024);
+            check(echo->setParam("3", ParamValue::fromNormalized(*ms20)) &&
+                      echo->setParam("3", ParamValue::fromNormalized(*ms60)),
+                  "live TimeR edit while linked leads both Echo channels");
+            renderSilence(*echo, 1024);
+            result = renderImpulse(*echo, 4096, false);
+            check(std::abs(result.first[2880] - 1.0f) < 1e-3f && std::abs(result.second[2880] - 1.0f) < 1e-3f,
+                  "live linked Echo TimeR edit plays 60 ms before state recall");
+            check(echo->loadState("state", linkedPreset),
+                  "recall linked Echo state whose stored targets already match");
+            renderSilence(*echo, 1024);
+            result = renderImpulse(*echo, 4096, false);
+            check(std::abs(result.first[960] - 1.0f) < 1e-3f && std::abs(result.second[960] - 1.0f) < 1e-3f &&
+                      std::abs(result.first[2880]) < 1e-3f,
+                  "recalling linked Echo state restores TimeL (20 ms) as leader even when no target changes");
+        }
+    }
+}
 // A song or preset from a stranger can nest a device's state without end; the reader refuses it as damaged.
 void deeplyNestedState() {
     for(const std::uint8_t opener:{std::uint8_t{0x81},std::uint8_t{0x9F},std::uint8_t{0x5F},std::uint8_t{0x7F}}) {
@@ -2914,5 +3101,6 @@ int main(){try{
 #if ADI_WITH_PD
     deeplyNestedState();
     shifterMidiBypassReset();
+    linkedDelayAndEchoLoadState();
 #endif
     catalogueAndHost();paramsAndState();utilityVersions();lowHighMarker();parameterMarkers();unusedUtilityReference();insertionAndHistory();thirdPartyPlacement();hotSwapPlacement();moveDeviceRange();playingSession();instrumentSession();duplicatePrepareKeepsBuiltinState();structuralExclusiveArm();builtinInstrumentPlacement();}catch(const std::exception& exception){counting=false;check(false,exception.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
