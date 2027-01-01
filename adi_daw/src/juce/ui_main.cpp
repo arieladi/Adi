@@ -6597,6 +6597,10 @@ class AdiApplication final : public juce::JUCEApplication,
             root_->say("Wait for the take to finish before restoring a version.");
             return;
         }
+        if (document_->trackRenderRunning()) {
+            root_->say("Wait for the track render before restoring a version.");
+            return;
+        }
         const juce::ScopedValueSetter<bool> installing(installingDocument_, true);
         const juce::ScopedValueSetter<bool> reloading(reloadingHistory_, true);
         if (!document_->requirePluginState()) {

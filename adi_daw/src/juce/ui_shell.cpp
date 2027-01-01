@@ -5543,7 +5543,7 @@ bool AdiRootComponent::canRenderTrack(TrackRenderAction action, const engine::Tr
             return false;
         break;
     case TrackRenderAction::Unfreeze:
-        if (!regular || !track.frozen)
+        if (!regular || !track.frozen || running)
             return false;
         break;
     case TrackRenderAction::BounceToNewTrack:
