@@ -244,18 +244,25 @@ double pastedValue(double value,const Payload& source,const Payload& destination
     // for the same unit and map bounded controls through normalized travel
     // when the units differ.
     constexpr bool kMapBetweenControlRanges=true;
+    const auto inverted=[](const Payload& lane) {
+        return lane.at("owner_kind")=="track" && lane.at("param_ref")=="mute";
+    };
     const auto bounds=[](const Payload& lane) {
         const double low=lane.at("min_value").is_null()?0:lane.at("min_value").get<double>();
         const double high=lane.at("max_value").is_null()?1:lane.at("max_value").get<double>();
         const bool known=lane.at("value_domain")=="normalized" ||
+            (lane.at("owner_kind")=="track" && lane.at("param_ref")=="mute") ||
+            (lane.at("owner_kind")=="device" && lane.at("param_ref")=="enabled") ||
             (!lane.at("min_value").is_null() && !lane.at("max_value").is_null());
         return std::tuple(low,high,known);
     };
     const auto [fromLow,fromHigh,fromKnown]=bounds(source);
     const auto [toLow,toHigh,toKnown]=bounds(destination);
+    const bool flip=inverted(source)!=inverted(destination);
     if(kMapBetweenControlRanges && fromKnown && toKnown && fromLow<fromHigh && toLow<toHigh &&
-       (source.at("value_domain")!=destination.at("value_domain") || source.at("unit")!=destination.at("unit"))) {
-        const auto position=std::clamp((value-fromLow)/(fromHigh-fromLow),0.0,1.0);
+       (flip || source.at("value_domain")!=destination.at("value_domain") || source.at("unit")!=destination.at("unit"))) {
+        auto position=std::clamp((value-fromLow)/(fromHigh-fromLow),0.0,1.0);
+        if(flip)position=1.0-position;
         value=toLow+(toHigh-toLow)*position;
     }
     if(!destination.at("min_value").is_null())value=std::max(value,toLow);
@@ -348,6 +355,8 @@ void stageClipAutomation(Store& store, RowEdits& rows, clip_edit::CopyIds& ids, 
         // Cut each played pass in the clip clock. Keep both values at a wrap,
         // then splice once so the outside guards belong to the whole run.
         std::vector<automation::NativeSpliceKnot> incoming;
+        const auto runBegin = native(time, run.begin);
+        const auto runEnd = native(time, run.end);
         auto phase = run.sourceTick;
         for (auto at = run.begin; at < run.end;) {
             auto count = run.end - at;
@@ -355,11 +364,25 @@ void stageClipAutomation(Store& store, RowEdits& rows, clip_edit::CopyIds& ids, 
             if (count <= 0) throw std::runtime_error("invalid Session envelope loop phase");
             const auto from = native(sourceTime, phase), to = native(sourceTime, addTime(phase, count));
             const auto begin = native(time, at), end = native(time, at + count);
-            if (to <= from || sampleAt(time, base, end, rate) <= sampleAt(time, base, begin, rate))
+            if (to <= from || sampleAt(time, base, end, rate) <= sampleAt(time, base, begin, rate)) {
+                if (at + count == run.end && !incoming.empty() && to >= from && end >= begin) {
+                    incoming.back().point.time = end;
+                    break;
+                }
+                if (incoming.empty() && at + count < run.end && run.loopEnd > 0 &&
+                    sampleAt(time, base, runEnd, rate) > sampleAt(time, base, runBegin, rate) &&
+                    sampleAt(time, base, native(time, addTime(at + count, run.loopEnd - run.loopBegin)), rate) >
+                        sampleAt(time, base, end, rate)) {
+                    at += count;
+                    phase = run.loopBegin;
+                    continue;
+                }
                 throw std::runtime_error("Session envelope pass is shorter than one sample");
+            }
             const auto cut = cutEnvelope(store.db(), *lane, sourceTime, from, to, rate, original, data.at("id"));
             if (cut.points.size() > automation::kSplicePointBudget - incoming.size())
                 throw std::runtime_error("Session envelope exceeds the automation splice budget");
+            const bool firstPass = incoming.empty();
             for (std::size_t i = 0; i < cut.points.size(); ++i) {
                 auto point = cut.points[i];
                 if (base == 1 && i + 1 < cut.points.size()) {
@@ -369,15 +392,16 @@ void stageClipAutomation(Store& store, RowEdits& rows, clip_edit::CopyIds& ids, 
                     const auto elapsed = time.duration(at, ticks);
                     if (elapsed != sourceTime.duration(phase, ticks)) point.time = elapsed;
                 }
-                point.time = i + 1 == cut.points.size() ? end : std::min(end, addTime(begin, point.time));
+                point.time = i + 1 == cut.points.size()
+                    ? end
+                    : (firstPass && point.time == 0 ? runBegin : std::min(end, addTime(begin, point.time)));
                 const auto slice = cut.ranges.contains(i) ? std::optional{sliceAt(cut, i)} : std::nullopt;
                 incoming.push_back({point, slice});
             }
             at += count;
             phase = run.loopBegin;
         }
-        automation::stageEnvelopeSplice(store, rows, ids, time, laneId, native(time, run.begin),
-                                         native(time, run.end), incoming, rate);
+        automation::stageEnvelopeSplice(store, rows, ids, time, laneId, runBegin, runEnd, incoming, rate);
     }
 }
 
@@ -1047,6 +1071,13 @@ void placeAutomationMaterial(Store& store,RowEdits& rows,clip_edit::CopyIds& ids
     }
 }
 
+static bool sameTimeLaneContract(const Payload& a, const Payload& b) {
+    for (const char* column : {"id", "owner_kind", "owner_id", "param_ref", "time_base",
+                               "value_domain", "unit", "min_value", "max_value"})
+        if (a.at(column) != b.at(column)) return false;
+    return true;
+}
+
 void pasteAutomationTime(Store& store,RowEdits& plan,clip_edit::CopyIds& ids,const Payload& clipboard,
                         std::int64_t atTicks,std::int64_t ticks,std::int64_t atNanos,
                         std::int64_t nanos,double rate) {
@@ -1054,19 +1085,10 @@ void pasteAutomationTime(Store& store,RowEdits& plan,clip_edit::CopyIds& ids,con
     for(const auto& item:clipboard) {
         const auto& capturedLane=item.at("lane");const auto laneId=detail::signedInteger(capturedLane.at("id"));
         auto lane=plan.current("automation_lanes",laneId);
-        auto contract = capturedLane;
         const int steps = item.value("filterSteps",0);
         const bool changed = steps != 0 && lane && filter_scale::isType(db,*lane) &&
                              (steps == 11) != filter_scale::expanded(db,laneId,&plan);
-        if (changed) {
-            const auto convert = steps == 10 ? filter_scale::current : filter_scale::previous;
-            contract["default_value"] = convert(contract.at("default_value").get<double>());
-        }
-        if(lane) {
-            if(lane->contains("visible"))contract["visible"]=lane->at("visible");
-            if(lane->contains("height"))contract["height"]=lane->at("height");
-        }
-        if(!lane || *lane!=contract)throw std::runtime_error("automation clipboard lane changed its owner or contract");
+        if(!lane || !sameTimeLaneContract(*lane,capturedLane))throw std::runtime_error("automation clipboard lane changed its owner or contract");
         const int base=static_cast<int>(detail::signedInteger(lane->at("time_base")));
         if(base!=0 && base!=1)throw std::runtime_error("automation clipboard has an unknown clock");
         const auto at=base==0?atTicks:atNanos,span=base==0?ticks:nanos,end=addTime(at,span);
