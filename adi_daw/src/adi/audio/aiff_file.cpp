@@ -87,7 +87,8 @@ void validateAiffSize(std::uint64_t frames, std::uint16_t channels, WavFormat fo
 }
 
 void writeAiffFromWav(const std::filesystem::path& input, const std::filesystem::path& output,
-                      const std::function<void()>& poll) {
+                      const std::function<void()>& poll,
+                      const std::function<void(std::uint32_t)>& advance) {
     WavReader wave(input);
     const auto dataBytes = payloadSize(wave.frames(), wave.channels(), wave.format());
     std::ofstream out(output, std::ios::binary);
@@ -101,7 +102,7 @@ void writeAiffFromWav(const std::filesystem::path& input, const std::filesystem:
     std::vector<float> samples(static_cast<std::size_t>(block) * wave.channels());
     std::vector<unsigned char> encoded(samples.size() * bytes);
     for (std::uint64_t done = 0; done < wave.frames();) {
-        poll();
+        if (poll) poll();
         const auto frames = wave.read(samples.data(), block);
         if (frames == 0)
             throw std::runtime_error("The staged audio ended before the AIFF file was complete.");
@@ -117,7 +118,9 @@ void writeAiffFromWav(const std::filesystem::path& input, const std::filesystem:
         if (!out)
             throw std::runtime_error("Could not write the AIFF file.");
         done += frames;
+        if (advance) advance(frames);
     }
+    if (poll) poll();
     if ((dataBytes & 1) != 0)
         out.put('\0');
     out.close();

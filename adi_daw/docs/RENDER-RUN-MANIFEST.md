@@ -93,11 +93,12 @@ Version 1 records:
 - Stable job IDs, ordered run membership, completed/failed/cancelled/unstarted
   states, removal-before-start, and capture completeness.
 - Requested project/output directory/template, source track/tap, sample range
-  and optional cycle-region ID; format, precision, rate, channels, block size,
-  compensation, optional external tempo, dither/seed, normalization and NI
-  stem metadata. These are explicitly **requested** values. For example, NI
-  uses Float32 intermediate WAVs, while its requested profile may still contain
-  the ordinary job's WAV encoding. Float32 ignores requested dither.
+  and optional cycle-region ID; container (`wav`, `aiff`, `flac`, `mp3`, or
+  `ni_stems_mp4`), precision, rate, channels, block size, compensation,
+  optional external tempo, dither/seed, normalization and NI stem metadata.
+  These are explicitly **requested** values. For example, NI uses Float32
+  intermediate WAVs, while its requested profile may still contain the
+  ordinary job's WAV encoding. Float32 ignores requested dither.
 - The requested `job.collision` (`fail` or `increment`); `result.output` is the
   actual selected path, including any preflight increment. A failed preflight
   can retain its rejected candidate path without having published it.

@@ -1266,6 +1266,7 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
         Stage stage(job.directory, result);
         const bool mp3 = job.container == PcmContainer::Mp3;
         const bool flac = job.container == PcmContainer::Flac;
+        const bool aiff = job.container == PcmContainer::Aiff;
         const auto staged = stage.path / (mp3 ? "render.mp3" : "render.wav");
         std::unique_ptr<Mp3Writer> mp3Writer;
         std::unique_ptr<audio::WavWriter> writer;
@@ -1289,7 +1290,7 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
                             (normalized ? 1u : 0u);
         const double totalWork = static_cast<double>(leadingSilence) +
                                  static_cast<double>((std::max)(std::int64_t{0}, rawEnd)) +
-                                 static_cast<double>(total) * (2.0 * passes + (mp3 || flac ? 1.0 : 0.0)); // encode and measure each pass
+                                 static_cast<double>(total) * (2.0 * passes + (mp3 || flac || aiff ? 1.0 : 0.0)); // encode and measure each pass
         BackgroundBudget budget;
         double workDone = 0;
         auto advanceWork = [&](std::uint32_t frames) {
@@ -1401,12 +1402,13 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
             delivery = stage.path / "render.flac";
             encodeStagedFlac(staged,delivery,serviceEncoding,advanceWork);
             cancellation(control);
-        } else if (job.container == PcmContainer::Aiff) {
+        } else if (aiff) {
             delivery = stage.path / "render.aiff";
             audio::writeAiffFromWav(staged, delivery, [&] {
-                cancellation(control);
+                serviceEncoding();
                 if (background) budget.yieldIfNeeded();
-            });
+            }, advanceWork);
+            cancellation(control);
         }
         detail::deliverStagedOutput(delivery, stage.path, result, control, "export destination already exists", id, true);
     } catch (const Cancelled&) {
@@ -1586,7 +1588,8 @@ std::string serializeRunManifest(const RunReport& run) {
                 {"delay_compensation", job.session.delayCompensation},
                 {"external_tempo_bpm", optionalNumber(job.session.externalTempoBpm)},
                 {"container", job.niStems ? "ni_stems_mp4" : job.container == PcmContainer::Mp3 ? "mp3" :
-                              job.container == PcmContainer::Flac ? "flac" : "wav"},
+                              job.container == PcmContainer::Flac ? "flac" :
+                              job.container == PcmContainer::Aiff ? "aiff" : "wav"},
                 {"wav_encoding", job.encoding.format == audio::WavFormat::Float32 ? "float32" :
                     (job.encoding.format == audio::WavFormat::Pcm16 ? "pcm16" : "pcm24")},
                 {"dither", job.encoding.dither == audio::WavDither::None ? "none" :
