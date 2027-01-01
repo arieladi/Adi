@@ -6915,47 +6915,104 @@ struct AutomationCurveProjection {
 
     bool held(const AutomationMark &point) const { return range.stepped || point.curve == kAutomationHold; }
 
-    void appendSegment(juce::Path &line, const AutomationMark &from, const AutomationMark &to,
-                       float left, float right) const {
+    void appendClippedSegment(juce::Path &line, bool &started, const AutomationMark &from, const AutomationMark &to,
+                              float left, float right) const {
+        const auto moveTo = [&](float x, float y) {
+            if (!started) {
+                line.startNewSubPath(x, y);
+                started = true;
+            } else {
+                line.lineTo(x, y);
+            }
+        };
+        const double lo = left, hi = right;
+        const double fromX = geometry.x(from.time), toX = geometry.x(to.time);
+        if (toX < lo || fromX > hi)
+            return;
+        if (toX <= fromX) {
+            if (fromX >= lo && fromX <= hi) {
+                const float x = static_cast<float>(fromX);
+                moveTo(x, from.at.y);
+                line.lineTo(x, to.at.y);
+            }
+            return;
+        }
+        const double clipFrom = std::max(fromX, lo), clipTo = std::min(toX, hi);
         if (held(from)) {
-            line.lineTo(to.at.x, from.at.y);
-        } else {
-            const float visibleFrom = std::max(from.at.x, left), visibleTo = std::min(to.at.x, right);
-            // Point edits retain the source domain when the two endpoints retain their values
-            // and remain neighbors, even when their times change.
-            const auto *slice = from.sliceEnd && (from.sliceEnd->id != to.id || from.sliceEnd->value != to.value)
-                                    ? nullptr : from.slice;
-            // On a fader's lane a point at the foot starts the segment at the floor, as the engine plays it.
-            const bool lifted = (from.value > laneFloor) != (to.value > laneFloor);
-            const double low = std::min(from.value, to.value), high = std::max(from.value, to.value);
-            const bool clamped = (lifted ? std::max(low, laneFloor) : low) < range.minimum || high > range.maximum;
-            const bool straight = !slice && !clamped && (from.curve == kAutomationLinear || from.tension == 0.f);
-            if (!straight && visibleFrom < visibleTo) {
-                const int steps = static_cast<int>(std::clamp(
-                    std::ceil((visibleTo - visibleFrom) / kAutomationCurveSampleSpacing), 1.f,
-                    static_cast<float>(kAutomationCurveSampleLimit)));
-                for (int sample = 0; sample <= steps; ++sample) {
-                    const float x = std::lerp(visibleFrom, visibleTo,
-                                              static_cast<float>(sample) / static_cast<float>(steps));
-                    if (x == from.at.x || x == to.at.x)
-                        continue;
-                    const auto phase = static_cast<double>(x - from.at.x) / (to.at.x - from.at.x);
-                    const auto value = automationSegmentValue(from.value, to.value, phase, from.curve,
-                                                              from.tension, slice, laneFloor);
-                    line.lineTo(x, automationY(value, range, top, bottom));
-                }
+            moveTo(static_cast<float>(clipFrom), from.at.y);
+            line.lineTo(static_cast<float>(clipTo), from.at.y);
+            if (toX <= hi)
+                line.lineTo(static_cast<float>(toX), to.at.y);
+            return;
+        }
+        // Point edits retain the source domain when the two endpoints retain their values
+        // and remain neighbors, even when their times change.
+        const auto *slice = from.sliceEnd && (from.sliceEnd->id != to.id || from.sliceEnd->value != to.value)
+                                ? nullptr : from.slice;
+        // On a fader's lane a point at the foot starts the segment at the floor, as the engine plays it.
+        const bool lifted = (from.value > laneFloor) != (to.value > laneFloor);
+        const double low = std::min(from.value, to.value), high = std::max(from.value, to.value);
+        const bool clamped = (lifted ? std::max(low, laneFloor) : low) < range.minimum || high > range.maximum;
+        const bool straight = !slice && !clamped && (from.curve == kAutomationLinear || from.tension == 0.f);
+        const auto yAt = [&](double x) {
+            if (x <= fromX)
+                return from.at.y;
+            if (x >= toX)
+                return to.at.y;
+            const double phase = (x - fromX) / (toX - fromX);
+            const auto value = automationSegmentValue(from.value, to.value, phase, from.curve,
+                                                      from.tension, slice, laneFloor);
+            return automationY(value, range, top, bottom);
+        };
+        moveTo(static_cast<float>(clipFrom), yAt(clipFrom));
+        if (!straight && clipFrom < clipTo) {
+            const int steps = static_cast<int>(std::clamp(
+                std::ceil((clipTo - clipFrom) / static_cast<double>(kAutomationCurveSampleSpacing)), 1.0,
+                static_cast<double>(kAutomationCurveSampleLimit)));
+            for (int sample = 1; sample < steps; ++sample) {
+                const double x = std::lerp(clipFrom, clipTo,
+                                           static_cast<double>(sample) / static_cast<double>(steps));
+                line.lineTo(static_cast<float>(x), yAt(x));
             }
         }
-        line.lineTo(to.at);
+        line.lineTo(static_cast<float>(clipTo), yAt(clipTo));
+    }
+
+    juce::Path segmentPath(const AutomationMark &from, const AutomationMark &to, float left, float right) const {
+        juce::Path line;
+        bool started = false;
+        appendClippedSegment(line, started, from, to, left, right);
+        return line;
     }
 
     juce::Path path(std::span<const AutomationMark> points, float left, float right) const {
         juce::Path line;
-        line.startNewSubPath(left, points.front().at.y);
-        line.lineTo(points.front().at);
+        if (points.empty() || right < left)
+            return line;
+        const double lo = left, hi = right;
+        bool started = false;
+        const double firstX = geometry.x(points.front().time);
+        if (firstX >= hi) {
+            line.startNewSubPath(left, points.front().at.y);
+            line.lineTo(right, points.front().at.y);
+            return line;
+        }
+        if (firstX > lo) {
+            line.startNewSubPath(left, points.front().at.y);
+            line.lineTo(static_cast<float>(firstX), points.front().at.y);
+            started = true;
+        }
         for (std::size_t i = 1; i < points.size(); ++i)
-            appendSegment(line, points[i - 1], points[i], left, right);
-        line.lineTo(right, points.back().at.y);
+            appendClippedSegment(line, started, points[i - 1], points[i], left, right);
+        const double lastX = geometry.x(points.back().time);
+        if (lastX < hi) {
+            const float fromX = static_cast<float>(std::max(lo, lastX));
+            if (!started)
+                line.startNewSubPath(fromX, points.back().at.y);
+            else
+                line.lineTo(fromX, points.back().at.y);
+            line.lineTo(right, points.back().at.y);
+        }
         return line;
     }
 };
@@ -7185,11 +7242,11 @@ void ArrangementCanvas::paintAutomation(juce::Graphics &g) const {
                 chosenSegment_->left.lane == env.lane->id && chosenSegment_->left.data == env.data->id) {
                 for (std::size_t i = 1; i < points.size(); ++i) {
                     if (points[i - 1].id == chosenSegment_->left.point && points[i].id == chosenSegment_->right.point) {
-                        juce::Path segment;
-                        segment.startNewSubPath(points[i - 1].at);
-                        projection.appendSegment(segment, points[i - 1], points[i], 0.f, right);
-                        g.setColour(look::handleChosen);
-                        g.strokePath(segment, automationLineStroke());
+                        const auto segment = projection.segmentPath(points[i - 1], points[i], 0.f, right);
+                        if (!segment.isEmpty()) {
+                            g.setColour(look::handleChosen);
+                            g.strokePath(segment, automationLineStroke());
+                        }
                         break;
                     }
                 }
@@ -7214,8 +7271,12 @@ void ArrangementCanvas::paintAutomation(juce::Graphics &g) const {
                 paintStored();
             }
             // The draft is part of this lane's envelope: pale when the lane is not the one being edited.
-            g.setColour(envelopeColour);
-            strokeEnvelope(projection.path(draft, left, std::max(rightEdge, left + 1.f)));
+            const float draftLeft = std::max(0.f, left);
+            const float draftRight = std::min(right, std::max(rightEdge, left + 1.f));
+            if (draftRight > draftLeft) {
+                g.setColour(envelopeColour);
+                strokeEnvelope(projection.path(draft, draftLeft, draftRight));
+            }
         };
         if (dragLane && drag->spliceBounds && (drag->valueDelta != 0 || drag->timeDelta != 0)) {
             if (drag->timeDelta != 0 && env.data) {
@@ -8786,7 +8847,7 @@ std::optional<ArrangementCanvas::AutomationSegmentHit> ArrangementCanvas::automa
         const auto &points = envelope.data->points;
         // The horizontal extensions outside the authored knots aren't editable segments.
         const auto right = std::upper_bound(points.begin(), points.end(), at.x, [&](float x, const auto &point) {
-            return x < static_cast<float>(geometry.x(point.time));
+            return static_cast<double>(x) < geometry.x(point.time);
         });
         if (right == points.begin() || right == points.end())
             continue;
@@ -8797,9 +8858,9 @@ std::optional<ArrangementCanvas::AutomationSegmentHit> ArrangementCanvas::automa
         const auto from = projection.mark(leftPoint.time, leftPoint.value, leftPoint.curve, leftPoint.tension,
                                           leftPoint.curveSlice ? &*leftPoint.curveSlice : nullptr);
         const auto to = projection.mark(rightPoint.time, rightPoint.value);
-        juce::Path path;
-        path.startNewSubPath(from.at);
-        projection.appendSegment(path, from, to, 0.f, static_cast<float>(getWidth()));
+        const auto path = projection.segmentPath(from, to, 0.f, static_cast<float>(getWidth()));
+        if (path.isEmpty())
+            continue;
         juce::Point<float> nearest;
         path.getNearestPoint(at, nearest);
         const float distance = nearest.getDistanceFrom(at);
