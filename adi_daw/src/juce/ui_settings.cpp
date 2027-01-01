@@ -6,6 +6,7 @@
 #include "adi/ui/library_folder_settings.hpp"
 #include "adi/ui/recording_edits.hpp"
 #include "adi/ui/settings_availability.hpp"
+#include <algorithm>
 #include <cmath>
 namespace adi::ui {
 namespace {
@@ -960,10 +961,29 @@ void SettingsWindow::visibilityChanged() {
     if (isVisible()) {
         if (isFullScreen())
             setFullScreen(false);
+        const auto &displays = juce::Desktop::getInstance().getDisplays();
+        const auto *display = owner_ ? displays.getDisplayForRect(owner_->getScreenBounds())
+                                     : displays.getPrimaryDisplay();
+        int width = getWidth();
+        int height = getHeight();
+        juce::Rectangle<int> area;
+        if (display != nullptr) {
+            area = display->userBounds.toNearestInt();
+            if (!area.isEmpty()) {
+                const int minW = std::min(500, area.getWidth());
+                const int minH = std::min(560, area.getHeight());
+                setResizeLimits(minW, minH, 2000, 1600);
+                width = std::clamp(width, minW, area.getWidth());
+                height = std::clamp(height, minH, area.getHeight());
+            }
+        }
         if (owner_)
-            centreAroundComponent(owner_, getWidth(), getHeight());
+            centreAroundComponent(owner_, width, height);
         else
-            centreWithSize(getWidth(), getHeight());
+            centreWithSize(width, height);
+        if (!area.isEmpty())
+            setBounds(getBounds().constrainedWithin(area));
+        keepReachable(*this);
     }
     if (!quiet)
         DocumentWindow::visibilityChanged();

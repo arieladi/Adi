@@ -257,6 +257,7 @@ class AudioExportWindow final : public juce::DialogWindow {
     AudioExportWindow(std::unique_ptr<ExportPage>, juce::Component *owner, bool native = true);
     std::function<void()> onClose;
     void closeButtonPressed() override;
+    void parentSizeChanged() override;
     bool keyPressed(const juce::KeyPress &) override;
     // The page's own tooltips, plain: why a line cannot be ticked, said when the pointer rests on it. The
     // app's tooltip window shows only icons' titles, and only in ADI's window.

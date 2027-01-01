@@ -317,6 +317,10 @@ class ProjectProgressWindow final : public juce::DocumentWindow {
     bool cancelled() const noexcept { return body_->cancelled; }
     void disableCancel() { body_->cancel.setEnabled(false); }
     void closeButtonPressed() override { body_->requestCancel(); }
+    void parentSizeChanged() override {
+        DocumentWindow::parentSizeChanged();
+        keepReachable(*this, false);
+    }
 
   private:
     struct Body final : juce::Component {
@@ -383,7 +387,7 @@ class AdiApplication final : public juce::JUCEApplication,
                              private juce::Timer,
                              private juce::ChangeListener {
     struct ProjectPluginLoad {
-        std::shared_ptr<LoadingGuard> guard = std::make_shared<LoadingGuard>(loadingMarkerFile());
+        std::shared_ptr<LoadingGuard> guard = std::make_shared<LoadingGuard>(loadingMarkerFile(), true);
         std::shared_ptr<PluginHoldOff> holdOff = std::make_shared<PluginHoldOff>();
     };
     struct ExportPicker {
@@ -1673,6 +1677,8 @@ class AdiApplication final : public juce::JUCEApplication,
             }
             audioExport_.reset();
         }
+        exportInterruption_.settled();
+        exportInterruptionPrompt_.close();
         if (exportPage_) {
             if (!completion.output.empty())
                 exportPage_->showWritten(completion);
@@ -1689,6 +1695,8 @@ class AdiApplication final : public juce::JUCEApplication,
     void stopRender() {
         requestAudioExportCancel();
         afterAudioExport_ = {};
+        exportInterruption_.settled();
+        exportInterruptionPrompt_.close();
         renderAlive_->store(false);
         if (render_.joinable()) {
             renderHost_->wait(renderDone_);
@@ -1700,11 +1708,14 @@ class AdiApplication final : public juce::JUCEApplication,
     }
     void confirmExportInterruption(const juce::String &action, std::function<void()> proceed) {
         const std::weak_ptr<render::HeavyJobLease> interrupted = audioExport_ ? audioExport_->lease : nullptr;
-        if (!exportInterruption_.request(audioExport_.has_value(), [this, interrupted, proceed = std::move(proceed)]() mutable {
+        const bool cancelling = audioExport_ && audioExport_->lease->stopToken().stop_requested();
+        if (!exportInterruption_.request(audioExport_.has_value(), cancelling,
+                                         [this, interrupted, proceed = std::move(proceed)]() mutable {
                 if (audioExport_ && audioExport_->lease == interrupted.lock()) {
                     afterAudioExport_ = std::move(proceed);
                     requestAudioExportCancel();
                 } else {
+                    exportInterruption_.settled();
                     proceed();
                 }
             }))
@@ -1719,8 +1730,8 @@ class AdiApplication final : public juce::JUCEApplication,
                                  .withButton(juce::MessageBoxButtonOptions("Cancel Export and Continue", 1)
                                                  .withRole(juce::MessageBoxButtonRole::destroy))
                                  .withAssociatedComponent(exportWindow_.get());
-        exportInterruptionPrompt_ = juce::AlertWindow::showScopedAsync(options, [this](int answer) {
-            if (juce::JUCEApplicationBase::getInstance() == this)
+        exportInterruptionPrompt_ = juce::AlertWindow::showScopedAsync(options, [this, interrupted](int answer) {
+            if (juce::JUCEApplicationBase::getInstance() == this && audioExport_ && audioExport_->lease == interrupted.lock())
                 exportInterruption_.answer(answer == 1);
         });
     }
@@ -2259,9 +2270,22 @@ class AdiApplication final : public juce::JUCEApplication,
         }), true);
     }
 
-    void openProject(const juce::File &file, bool create) {
+    void openProject(const juce::File &file, bool create, bool alreadyRaised = false) {
         if (pluginStateQuit_.pending())
             return;
+        if (document_ && !quitAfterExport_ && !projectSave_ && !projectOpen_ && !installingDocument_ &&
+            ProjectDocument::isAlreadyOpen(document_->store().path(), document_->store().readOnly(),
+                                           projectPlugins_.holdOff->scope != PluginHoldOff::Scope::None,
+                                           pathFromUtf8(file.getFullPathName().toStdString()), create)) {
+            if (window_ && !alreadyRaised && !testLaunch()) {
+                if (window_->isMinimised())
+                    window_->setMinimised(false);
+                window_->toFront(true);
+                if (auto *modal = juce::Component::getCurrentlyModalComponent())
+                    modal->toFront(true);
+            }
+            return;
+        }
         confirmExportInterruption(create ? "Creating a new project" : "Opening another project",
                                   [this, file, create] { beginProjectOpen(file, create); });
     }
@@ -2306,7 +2330,7 @@ class AdiApplication final : public juce::JUCEApplication,
             }
             std::string catalogueError;
             (void)loader_.hydrateCatalogue(catalogueError);
-            if (auto marker = LoadingGuard::read(open.plugins.guard->file()); marker && LoadingGuard::names(*marker, open.path)) {
+            if (auto marker = LoadingGuard::read(open.plugins.guard->file(), open.path)) {
                 open.crashed = std::move(marker);
                 open.plugins.holdOff->scope = PluginHoldOff::Scope::All;
             }
@@ -2417,8 +2441,10 @@ class AdiApplication final : public juce::JUCEApplication,
             clearProjectOpen();
             if (!install(file, false, std::move(next), std::move(plugins)))
                 return;
-            if (crashed)
+            if (crashed) {
+                LoadingGuard::clear(projectPlugins_.guard->file(), document_->store().path());
                 askHeldOff(*crashed);
+            }
             std::optional<std::string> recoveryNotice;
             if (auto take = std::exchange(startupTake_, {})) {
                 const bool started = document_->startTakeRecovery(*take);
@@ -2467,9 +2493,8 @@ class AdiApplication final : public juce::JUCEApplication,
         const juce::ScopedValueSetter<bool> installing(installingDocument_, true);
         const auto &path = document_->store().path();
         auto *guard = projectPlugins_.guard.get();
-        // A cancelled recovery open can leave a different project's marker for its next open.
-        const auto interrupted = LoadingGuard::read(guard->file());
-        const ScopedLoadingMarker marker(!interrupted || LoadingGuard::names(*interrupted, path) ? guard : nullptr, path);
+        // This launch writes its own marker even if another song is waiting for recovery.
+        const ScopedLoadingMarker marker(guard, path);
         if (const auto woke = document_->wakeMissingPlugins(); woke != 0 && root_)
             root_->say(woke == 1 ? std::string("A missing plug-in is installed now and loaded in its place.")
                                  : std::to_string(woke) + " missing plug-ins are installed now and loaded in their places.");
@@ -2532,7 +2557,7 @@ class AdiApplication final : public juce::JUCEApplication,
         importStop_.request_stop();
         if (import_.joinable())
             import_.join();
-        exportInterruption_.answer(false);
+        exportInterruption_.settled();
         exportInterruptionPrompt_.close();
         pluginStateQuit_.answer(false);
         pluginStateQuitPrompt_.close();
@@ -2642,15 +2667,15 @@ class AdiApplication final : public juce::JUCEApplication,
     }
     void anotherInstanceStarted(const juce::String &commandLine) override {
         // A test launch runs on its own (WTS-01); should one reach here, it opens nothing.
-        if (closing_ || quitPosted_ || isTestLaunch(commandLine))
+        if (closing_ || quitPosted_ || testLaunch())
             return;
-        for (const auto &argument : launchArguments(commandLine))
-            if (!argument.startsWithChar('-')) {
-                const auto file = juce::File::getCurrentWorkingDirectory().getChildFile(argument);
-                if (file.existsAsFile())
-                    openProject(file, false);
-                return;
-            }
+        const auto project = forwardedLaunch(commandLine, juce::File::getCurrentWorkingDirectory(),
+            {window_.get(), settingsWindow_.get(), openProgress_.get(), saveProgress_.get(), exportWindow_.get(),
+             recordingRecoveryPrompt_.getComponent(), startupPrompt_.getComponent(), backupPrompt_.getComponent(),
+             exportStopPrompt_.getComponent(), snapshotPrompt_.getComponent(), presetPrompt_.getComponent(),
+             juce::Component::getCurrentlyModalComponent()});
+        if (project != juce::File{})
+            openProject(project, false, true);
     }
 
   private:
@@ -2904,6 +2929,8 @@ class AdiApplication final : public juce::JUCEApplication,
         if (!afterHistoryReload) {
             yieldProjectBackup();
             const bool reopening = document_ && next && document_->reopeningSameFile(*next);
+            if (reopening && !create && !next->adoptWindowHistory(*document_))
+                report(next->error());
             closeProject(takeSettled, !reopening);
         }
         document_ = std::move(next);
@@ -3899,6 +3926,8 @@ class AdiApplication final : public juce::JUCEApplication,
         root->undoHistory.rootLabel = std::string(create ? "New Project: \u201c" : "Open Project: \u201c") +
                                       file.getFileName().toStdString() + "\u201d";
         window_ = std::make_unique<AdiWindow>(std::move(root), *commands_, !headlessProbe());
+        if (settingsWindow_)
+            settingsWindow_->setOwner(window_.get());
         applyWindowRenderer();
         window_->onClose = [this] { systemRequestedQuit(); };
         window_->setName("ADI - " + file.getFileNameWithoutExtension());

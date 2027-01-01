@@ -220,6 +220,7 @@ class SettingsWindow final : public juce::DocumentWindow {
     void closeButtonPressed() override;
     void resized() override;
     void parentSizeChanged() override;
+    void setOwner(juce::Component *owner) noexcept { owner_ = owner; }
     // WTS-01: a test launch's Settings window shows without taking the foreground; set before it shows.
     bool quiet = false;
     void visibilityChanged() override;

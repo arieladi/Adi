@@ -34869,6 +34869,59 @@ void objectInfoText(AppCommands &commands, const std::filesystem::path &dir) {
               song.command(AppCommands::Undo) && clipText() == prior,
           "SC-367: a new draft supersedes the old Redo and stays undoable");
 
+    for (const auto &[hideCmd, note] : std::initializer_list<std::pair<int, const char *>>{
+             {AppCommands::ToggleMixView, "Mix note"},
+             {AppCommands::ToggleBrowser, "Browser note"},
+             {AppCommands::ToggleInfoView, "Info note"}}) {
+        type(note);
+        check(song.command(hideCmd) && !draft->isVisible() && clipText() == note,
+              "hiding or covering Info View commits and closes an active Info Text edit");
+        check(song.command(hideCmd), "restore Info View after hiding it");
+    }
+    {
+        type("Short window note");
+        const auto fullBounds = song.getBounds();
+        song.setSize(fullBounds.getWidth(), 60);
+        check(!draft->isVisible() && clipText() == "Short window note",
+              "shrinking the window until Info View disappears commits and closes the Info Text edit");
+        song.setBounds(fullBounds);
+    }
+    {
+        type("Other window note");
+        std::string infoErr;
+        check(local.setInfoView(false, infoErr), "another window hides Info View");
+        song.frame();
+        check(!draft->isVisible() && clipText() == "Other window note",
+              "hiding Info View from another window commits and closes an active Info Text edit");
+        check(local.setInfoView(true, infoErr), "restore Info View after another window hid it");
+        song.frame();
+    }
+    {
+        // SC-367: if committing fails when another window hides Info View, hide the editor
+        // cleanly without trapping focus, and restore the unsaved draft when Info View returns.
+        type("Unsaved cross-window draft");
+        db.exec("CREATE TEMP TRIGGER refuse_cross_info BEFORE UPDATE ON object_info "
+                "BEGIN SELECT RAISE(ABORT,'refuse cross info'); END;");
+        std::string infoErr;
+        check(local.setInfoView(false, infoErr), "another window hides Info View during a failed write");
+        song.frame();
+        check(!draft->isVisible() && clipText() == "Other window note",
+              "failed cross-window hide still closes the 0x0 editor without losing the stored note");
+        check(!song.commitInfoText() && draft->getText() == "Unsaved cross-window draft",
+              "a hidden draft still blocks leaving the song while the write fails");
+        db.exec("DROP TRIGGER refuse_cross_info");
+        check(local.setInfoView(true, infoErr), "reopen Info View to recover failed cross-window draft");
+        song.frame();
+        check(draft->isVisible() && draft->getText() == "Unsaved cross-window draft",
+              "reopening Info View restores the uncommitted draft");
+        draft->onFocusLost();
+        check(!draft->isVisible() && clipText() == "Unsaved cross-window draft",
+              "recovered cross-window draft commits cleanly once writes succeed");
+    }
+    for (int step = 0; step < 6; ++step)
+        check(song.command(AppCommands::Undo), "undo committed Info Text edit after hiding Info View");
+    check(clipText() == prior, "undoing the six committed Info Text edits restores the prior note");
+
     // A tap from a controller, or a latching key let go, takes back its own step and never the draft.
     const auto lastStep = [&] { return document->ops().nextUndo() ? document->ops().nextUndo()->txnId : 0; };
     const auto beforeTaps = lastStep();
@@ -34895,6 +34948,56 @@ void objectInfoText(AppCommands &commands, const std::filesystem::path &dir) {
     draft->onEscapeKey();
     check(song.command(AppCommands::Undo) && lastStep() == beforeTaps && clipText() == prior,
           "SC-367: the run of taps is still a single Undo step");
+
+    // Read-only songs keep Info Text readable on hover but refuse editing so Close, Quit, Save As, New, and Open stay unlocked.
+    {
+        check(song.command(AppCommands::AddLocator) && song.arrangement.selectedLocator != 0,
+              "add a locator for the read-only Info Text check");
+        const auto locatorId = song.arrangement.selectedLocator;
+        StoreError roErr{};
+        auto roStore = Store::open(document->store().path(), roErr, true);
+        check(roStore != nullptr && roStore->readOnly(), "open the Info Text fixture read-only");
+        if (roStore) {
+            engine::ProjectView roView;
+            roView.refresh(*roStore);
+            OpSubmitter roOps(*roStore, roView);
+            TransportMailbox roMailbox;
+            ViewStateStore roViews(*roStore);
+            SessionState roSession(*roStore);
+            settings::AppSettings roPrefs(appdata::App::Daw, dir / "info-readonly.json");
+            AppCommands roCommands(roPrefs);
+            AdiWindow roWindow(std::make_unique<AdiRootComponent>(roView, roOps, roMailbox, roCommands,
+                                                                  roViews, roSession, "info-readonly"),
+                               roCommands, false);
+            roWindow.setSize(1440, 900);
+            auto &roSong = roWindow.root();
+            roSong.frame();
+            roSong.arrangement.geometry.selection.clip = 8;
+            auto *roDraft = dynamic_cast<juce::TextEditor *>(roSong.findChildWithID("objectInfo"));
+            int roCalls = 0;
+            roWindow.onClose = [&] { ++roCalls; };
+            roSong.applicationCommand = [&](int) { ++roCalls; return true; };
+            juce::ApplicationCommandInfo editInfo(AppCommands::EditInfoText);
+            roCommands.getCommandInfo(AppCommands::EditInfoText, editInfo);
+            check(roSong.hasObjectInfo() && (editInfo.flags & juce::ApplicationCommandInfo::isDisabled) != 0,
+                  "read-only project keeps Info Text readable while disabling Edit Info Text");
+            const bool opened = roSong.editObjectInfo("clip", 8);
+            if (opened && roDraft)
+                roDraft->setText("Blocked draft");
+            check(!opened && (!roDraft || !roDraft->isVisible()),
+                  "read-only project refuses to open the Info Text editor");
+            roWindow.closeButtonPressed();
+            for (const int cmd : {AppCommands::Quit, AppCommands::SaveAs, AppCommands::NewProject, AppCommands::OpenProject})
+                (void)roSong.command(cmd);
+            check(roCalls == 5, "read-only project does not trap Close, Quit, Save As, New, or Open behind Info Text");
+            roSong.arrangement.selectedLocator = locatorId;
+            juce::ApplicationCommandInfo locatorInfo(AppCommands::EditInfoText);
+            roCommands.getCommandInfo(AppCommands::EditInfoText, locatorInfo);
+            check((locatorInfo.flags & juce::ApplicationCommandInfo::isDisabled) != 0 &&
+                      !roSong.command(AppCommands::EditInfoText) && !roSong.arrangement.scrub.editor.isVisible(),
+                  "read-only project also refuses locator Edit Info Text");
+        }
+    }
 }
 
 // Live's locators (C3, N25; Live 12 manual 6.4, 6.9; MR 3.3): Set, which reads Del on a selected
@@ -50697,6 +50800,17 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
         interruption.answer(true);
         interruption.answer(true);
         check(proceeded == 2, "cancelling the export proceeds exactly once");
+        check(!interruption.request(true, proceed) && proceeded == 2,
+              "repeating Quit or Open while export cancellation unwinds does not ask a second time");
+        interruption.settled();
+        check(interruption.request(true, proceed) && proceeded == 2,
+              "after the export finishes, a later export can ask again");
+        interruption.settled();
+        interruption.answer(true);
+        check(proceeded == 2, "a stale prompt answer after export completion does not run the deferred action");
+        check(!interruption.request(true, true, proceed) && proceeded == 3,
+              "an export already cancelling from its own Cancel button queues the action without asking Keep Exporting");
+        interruption.settled();
 
         PluginStateQuit stateQuit;
         int captures = 0, exits = 0;
@@ -50892,6 +51006,12 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
               "Escape requests cancellation and leaves progress visible during cleanup");
         progressWindow.exitModalState(0);
         check(!root.isCurrentlyBlockedByAnotherModalComponent(), "cleanup returns input to the project window");
+        if (const auto monitors = desktopMonitors(); !monitors.empty()) {
+            progressWindow.setBounds(20000, 20000, progressWindow.getWidth(), progressWindow.getHeight());
+            static_cast<juce::Component &>(progressWindow).parentSizeChanged();
+            check(window_place::reachable(toPlace(progressWindow.getBounds()), monitors),
+                  "unplugging a monitor brings an off-screen export window back onto a reachable display");
+        }
     }
     document->release();
 }
@@ -62596,6 +62716,35 @@ void windowPlaces(const std::filesystem::path &dir) {
         fresh.setVisible(true);
         check(centred(fresh) && fresh.getLocalBounds() == resized,
               "SC-666: relaunching Settings centres the saved window size");
+        // Replacing the main window (opening a second song) keeps Settings bound to the new main window.
+        {
+            auto replaced = std::make_unique<juce::DocumentWindow>("First", look::frame, juce::DocumentWindow::allButtons);
+            replaced->centreWithSize(830, std::min(700, workHeight - 96));
+            replaced->setVisible(true);
+            SettingsWindow follow(settings, {}, replaced.get());
+            follow.quiet = true;
+            follow.setSize(follow.getWidth(), std::min(follow.getHeight(), std::max(576, workHeight - 112)));
+            replaced.reset();
+            juce::DocumentWindow second("Second", look::frame, juce::DocumentWindow::allButtons);
+            second.centreWithSize(830, std::min(700, workHeight - 96));
+            second.setTopLeftPosition(second.getPosition() + juce::Point<int>{36, -16});
+            second.setVisible(true);
+            follow.setOwner(&second);
+            follow.setVisible(true);
+            const auto expected = follow.getLocalBounds().withCentre(second.getScreenBounds().getCentre())
+                                      .constrainedWithin(second.getParentMonitorArea().reduced(12))
+                                      .constrainedWithin(second.getParentMonitorArea());
+            check(follow.getBounds() == expected,
+                  "reopening Settings after opening a second song follows the new main window");
+        }
+        // Reopening Settings after moving to a smaller or higher-scale screen clamps its size to the usable area.
+        preferences.closeButtonPressed();
+        preferences.setResizeLimits(500, 560, 2000, workHeight + 200);
+        preferences.setSize(preferences.getWidth(), workHeight + 120);
+        preferences.setVisible(true);
+        check(preferences.getHeight() <= owner.getParentMonitorArea().getHeight() &&
+                  preferences.getWidth() <= owner.getParentMonitorArea().getWidth(),
+              "reopening Settings on a shorter screen clamps it to the monitor's usable area");
     }
     int saves = 0;
     watch.save = [&] { ++saves; };
@@ -63057,6 +63206,40 @@ void launchIsolation(AppCommands &commands) {
     window.quiet = true;
     window.setVisible(true);
     check(window.isVisible() && !window.hasKeyboardFocus(true), "a quiet window shows and takes no focus");
+    {
+        const juce::File folder(juce::String::fromUTF8(media::pathUtf8(temp.path()).c_str()));
+        UiPeerRoot peer;
+        peer.setSize(600, 400);
+        peer.setVisible(true);
+        peer.addToDesktop(0);
+        juce::Component song, settings, hidden, modal, cover;
+        for (auto *child : {&song, &settings, &hidden, &modal, &cover}) {
+            peer.addChildComponent(child);
+            child->setBounds(0, 0, 120, 80);
+        }
+        const auto above = [&](juce::Component &top, juce::Component &other) {
+            return peer.getIndexOfChildComponent(&top) > peer.getIndexOfChildComponent(&other);
+        };
+        song.setVisible(true);
+        cover.setVisible(true);
+        const auto forward = [&](const juce::String &line) {
+            return forwardedLaunch(line, folder, {&song, &settings, nullptr, &hidden, &modal});
+        };
+        for (const auto &line : juce::StringArray{"", "--no-audio", "missing.adi"}) {
+            cover.toFront(false);
+            check(forward(line) == juce::File{} && above(song, cover) && !hidden.isVisible(),
+                  "SC-927: a second ordinary launch with no song raises the existing song only");
+        }
+        settings.setVisible(true);
+        modal.setVisible(true);
+        cover.toFront(false);
+        check(forward("quiet.adi --smoke-output out.png") == juce::File{} && above(cover, modal) && above(cover, song),
+              "SC-927: test launches neither raise windows nor open a project");
+        check(forward("quiet.adi") == folder.getChildFile("quiet.adi") && above(modal, settings) &&
+                  above(settings, song) && above(song, cover) && !hidden.isVisible(),
+              "SC-927: opening a song on second launch brings a shown modal above Settings and the song");
+        peer.removeFromDesktop();
+    }
     commands.detach(window.root());
     window.setVisible(false);
     document->release();

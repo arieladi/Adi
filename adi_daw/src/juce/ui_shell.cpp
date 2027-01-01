@@ -1418,7 +1418,7 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         info.setActive(active_ != nullptr && active_->arrangement.selectedLocator != 0);
         break;
     case EditInfoText:
-        info.setActive(active_ && (active_->arrangement.selectedLocator != 0 ||
+        info.setActive(active_ && !active_->editStore().readOnly() && (active_->arrangement.selectedLocator != 0 ||
             (active_->hasObjectInfo() && (active_->devices.focusedDevice() ||
              active_->arrangement.geometry.selection.clip != 0 || active_->arrangement.geometry.selection.track != 0))));
         break;
@@ -3007,11 +3007,13 @@ bool AdiRootComponent::hasObjectInfo() const {
 bool AdiRootComponent::editObjectInfo(const std::string &kind, std::int64_t id) {
     if (!hasObjectInfo() || !id)
         return false;
-    if (infoEditor_.isVisible() && !finishObjectInfo(true))
+    if (submitter_.store().readOnly())
+        return fail("This project is read-only. Use Save As to keep your changes.");
+    if (!commitInfoText())
         return false;
     if (infoArea_.isEmpty() && !command(AppCommands::ToggleInfoView))
         return false;
-    if (infoArea_.isEmpty())
+    if (infoEditor_.getBounds().isEmpty())
         return fail("Open the Info View to edit Info Text.");
     editedOwner_ = {kind, id};
     const auto snapshot = current();
@@ -3041,19 +3043,24 @@ bool infoOwnerExists(Store &store, const engine::Snapshot::InfoOwner &owner) {
 }
 } // namespace
 bool AdiRootComponent::finishObjectInfo(bool commit) {
-    const auto owner = std::exchange(editedOwner_, engine::Snapshot::InfoOwner{});
+    auto owner = std::exchange(editedOwner_, engine::Snapshot::InfoOwner{});
     if (!owner.second)
         return true;
-    const auto text = infoEditor_.getText();
-    if (commit && text != originalInfo_ &&
-        !submitEdits({track_edits_detail::op("info.setText",
-            {{"kind", owner.first}, {"id", owner.second}, {"text", text.toStdString()}}, "Edit Info Text")})) {
-        if (infoOwnerExists(submitter_.store(), owner)) {
-            editedOwner_ = owner;
-            return false;
+    try {
+        const auto text = infoEditor_.getText();
+        if (commit && text != originalInfo_ &&
+            !submitEdits({track_edits_detail::op("info.setText",
+                {{"kind", owner.first}, {"id", owner.second}, {"text", text.toStdString()}}, "Edit Info Text")})) {
+            if (infoOwnerExists(submitter_.store(), owner)) {
+                editedOwner_ = std::move(owner);
+                return false;
+            }
+            // Undo or another edit removed the object while its box was open.
+            say("This object no longer exists. Its Info Text was not saved.");
         }
-        // Undo or another edit removed the object while its box was open. Nothing can take this note.
-        say("This object no longer exists. Its Info Text was not saved.");
+    } catch (...) {
+        editedOwner_ = std::move(owner);
+        throw;
     }
     infoEditor_.setVisible(false);
     return true;
@@ -3211,6 +3218,22 @@ void AdiRootComponent::resized() {
     mixViewArea_ = fullMix ? mixViewDock_ : juce::Rectangle<int>{};
     transport.mix.setToggleState(state_.mixView, juce::dontSendNotification);
     transport.arrangementPage.setToggleState(!state_.mixView, juce::dontSendNotification);
+    // Another window or a resize can hide the editor during frame(). Keep a failed
+    // draft for reopening and suppress the second commit that focus loss would cause.
+    const auto hideInfoEditor = [&]() noexcept {
+        if (!infoEditor_.isVisible())
+            return;
+        try {
+            (void)commitInfoText();
+        } catch (...) {}
+        if (infoEditor_.isVisible()) {
+            auto onBlur = std::exchange(infoEditor_.onFocusLost, nullptr);
+            try {
+                infoEditor_.setVisible(false);
+            } catch (...) {}
+            infoEditor_.onFocusLost = std::move(onBlur);
+        }
+    };
     if (fullMix) {
         status.mixerToggle.setToggleState(false, juce::dontSendNotification);
         status.clipToggle.setToggleState(false, juce::dontSendNotification);
@@ -3220,6 +3243,7 @@ void AdiRootComponent::resized() {
             child->setVisible(false);
         browserArea_ = mixerArea_ = mixerViewArea_ = {};
         clipArea_ = deviceArea_ = infoArea_ = {};
+        hideInfoEditor();
         infoEditor_.setBounds({});
         infoSpectrum.setBounds({});
         if (mixViewPanel.getParentComponent() == this) {
@@ -3298,8 +3322,12 @@ void AdiRootComponent::resized() {
     }
     infoEditor_.setBounds(infoArea_.reduced(look::border));
     infoSpectrum.setBounds(infoArea_.reduced(look::border));
-    if (infoArea_.isEmpty())
+    if (infoEditor_.getBounds().isEmpty()) {
+        hideInfoEditor();
         infoSpectrum.setVisible(false);
+    } else if (editedOwner_.second != 0 && !infoEditor_.isVisible()) {
+        infoEditor_.setVisible(true);
+    }
     const int browserColumn = browserHidden ? 0 : bw;
     const int detailX = browserLeft ? gap + browserColumn : gap;
     const int detailWidth = std::max(0, w - browserColumn - 2 * gap);
@@ -3918,6 +3946,8 @@ std::int64_t AdiRootComponent::analysisTrack(const SnapshotReader &snapshot, boo
     return 0;
 }
 bool AdiRootComponent::setMixView(bool open, bool detached) {
+    if (open && !detached && !commitInfoText())
+        return false;
     const bool wasOpen = state_.mixView, wasDetached = state_.mixViewDetached;
     const int oldTab = state_.mixViewTab;
     const auto focusMembers = open && !wasOpen ? MixFocus::soloedChannels(SnapshotReader(current()))
@@ -5665,6 +5695,8 @@ bool AdiRootComponent::fail(std::string message) {
 bool AdiRootComponent::toggle(Panel p) {
     const auto previous = state_.panels;
     const auto *g = state_.panels.find(p);
+    if (p == Panel::Browser && !g->collapsed && !commitInfoText())
+        return false;
     if (auto refusal = state_.panels.setCollapsed(p, !g->collapsed, getWidth()))
         return fail(refusal.message);
     if (!persist()) {
@@ -9793,6 +9825,8 @@ bool AdiRootComponent::command(int id) {
             return false;
         const bool shown = commands_.infoView();
         const bool showInfo = reopening || !shown;
+        if (!showInfo && !commitInfoText())
+            return false;
         std::string why;
         if (showInfo != shown && !commands_.setInfoView(showInfo, why)) {
             if (reopening)
@@ -10068,6 +10102,8 @@ bool AdiRootComponent::command(int id) {
     case AppCommands::DeleteLocator:
         return deleteLocator(arrangement.selectedLocator);
     case AppCommands::EditInfoText:
+        if (submitter_.store().readOnly())
+            return fail("This project is read-only. Use Save As to keep your changes.");
         if (arrangement.selectedLocator != 0)
             return arrangement.scrub.beginLocatorEdit(arrangement.selectedLocator, true);
         if (const auto device = devices.focusedDevice())
@@ -10391,6 +10427,31 @@ bool isTestLaunch(const juce::String &commandLine) {
         if (t == "--smoke-output" || t == "--control-test")
             return true;
     return false;
+}
+juce::File forwardedLaunch(const juce::String &commandLine, const juce::File &directory,
+                           std::initializer_list<juce::Component::SafePointer<juce::Component>> windows) {
+    if (isTestLaunch(commandLine))
+        return {};
+    // Raising one window can dismiss another. Check each safe pointer at use,
+    // with the current modal last so it remains above the windows it blocks.
+    for (const auto &safe : windows) {
+        auto *window = safe.getComponent();
+        if (!window)
+            continue;
+        auto *doc = dynamic_cast<juce::DocumentWindow *>(window);
+        if (doc && doc->isMinimised())
+            doc->setMinimised(false);
+        if (safe && safe->isVisible())
+            safe->toFront(true);
+    }
+    for (const auto &argument : launchArguments(commandLine))
+        if (!argument.startsWithChar('-')) {
+            const auto file = directory.getChildFile(argument);
+            if (file.existsAsFile())
+                return file;
+            break;
+        }
+    return {};
 }
 int windowRenderer(const juce::StringArray &engines, bool accelerated) {
     if (accelerated)

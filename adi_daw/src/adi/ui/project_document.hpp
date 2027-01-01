@@ -206,6 +206,14 @@ class ProjectDocument final : public engine::BlockProcessor {
     bool requirePluginState();
     bool requireTrackPluginState(std::span<const std::int64_t> tracks, bool includeDescendants = true);
     bool synchronise();
+    // Continue the outgoing window's Undo history only when reopening the same song.
+    bool adoptWindowHistory(const ProjectDocument &outgoing);
+    // True when opening `target` would reopen `current` with no state change:
+    // read-only songs (which may now open writable) and songs with held-off
+    // plug-ins (which may reopen to reload plug-ins) are allowed to reopen.
+    [[nodiscard]] static bool isAlreadyOpen(const std::filesystem::path &current, bool readOnly,
+                                            bool pluginsHeldOff, const std::filesystem::path &target,
+                                            bool create);
     // SC-318: a plug-in scan has ended; every placeholder whose plug-in now loads wakes in its place.
     // Returns how many woke (the view then re-reads the session).
     std::size_t wakeMissingPlugins();

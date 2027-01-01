@@ -4286,10 +4286,11 @@ juce::PopupMenu ArrangementView::headerMenu(std::int64_t contextTrack, bool from
     const auto *channel = reader().findTrack(track);
     const bool mainTrack = channel && channel->kind == "master";
     if (channel && root.hasObjectInfo()) {
-        menu.addItem("Edit Info Text", [safe = SafePointer<ArrangementView>(this), track] {
-            if (safe)
-                safe->root.editObjectInfo("track", track);
-        });
+        menu.addItem("Edit Info Text", !root.editStore().readOnly(), false,
+                     [safe = SafePointer<ArrangementView>(this), track] {
+                         if (safe)
+                             safe->root.editObjectInfo("track", track);
+                     });
         menu.addSeparator();
     } else if (mainTrack) {
         juce::PopupMenu::Item info("Edit Info Text");
@@ -4926,7 +4927,7 @@ juce::PopupMenu ArrangementView::contextMenuItems(bool header, const engine::Aut
                 addActive(Command::Split);
                 addActive(Command::RenameTrack);
                 if (root.hasObjectInfo())
-                    menu.addItem("Edit Info Text", [safe, clipId = sel.clip] {
+                    menu.addItem("Edit Info Text", !root.editStore().readOnly(), false, [safe, clipId = sel.clip] {
                         if (safe)
                             safe->root.editObjectInfo("clip", clipId);
                     });

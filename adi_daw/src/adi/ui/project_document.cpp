@@ -2230,6 +2230,31 @@ bool ProjectDocument::synchronise() {
     updateDailyHistory();
     return true;
 }
+bool ProjectDocument::adoptWindowHistory(const ProjectDocument &outgoing) {
+    if (!windowHistory_ || !outgoing.windowHistory_ || !reopeningSameFile(outgoing))
+        return true;
+    // The window continues on a new connection. Only its own observed commits
+    // belong to it. A third writer still establishes a boundary, as in pollProjectWrites.
+    try {
+        const auto version = store_->db().execAndGet("PRAGMA main.data_version").getInt64();
+        view_.refresh(*store_, session_.overriddenLanes());
+        windowHistory_->known = outgoing.windowHistory_->known;
+        windowHistory_->boundary = outgoing.windowHistory_->boundary;
+        windowHistory_->observeHead(History(*store_).head());
+        windowHistory_->version = version;
+    } catch (const std::exception &e) {
+        error_ = e.what();
+        return false;
+    }
+    return synchronise();
+}
+bool ProjectDocument::isAlreadyOpen(const std::filesystem::path &current, bool readOnly, bool pluginsHeldOff,
+                                    const std::filesystem::path &target, bool create) {
+    if (create || readOnly || pluginsHeldOff || current.empty() || target.empty())
+        return false;
+    std::error_code sameError;
+    return std::filesystem::equivalent(target, current, sameError) && !sameError;
+}
 // SC-305. Auto Select alone is not a song edit. Once the song changes, the
 // switches go into it too, so a changed song keeps them without Take Snapshot.
 // Rows that ops bring in, from a copied or restored rack, are read here.
