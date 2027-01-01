@@ -5599,7 +5599,7 @@ juce::Rectangle<int> ClipViewPanel::editorArea() const noexcept {
 // ---- Find and Select Notes (manual 10.5.3) -----------------------------------------------------
 juce::Rectangle<int> ClipViewPanel::filterArea() const noexcept {
     const auto area = editorArea();
-    return midi() && filtersShown_ ? area.withHeight(std::min(kStripHeight, area.getHeight())) : juce::Rectangle<int>();
+    return midi() && filtersShown_ && !envelopesShown() ? area.withHeight(std::min(kStripHeight, area.getHeight())) : juce::Rectangle<int>();
 }
 juce::Rectangle<int> ClipViewPanel::findBox() const noexcept {
     const auto scale = scaleFoldSlot();
@@ -6020,7 +6020,7 @@ bool ClipViewPanel::showQuantizeSettings(std::function<bool(QuantizeSettings)> a
 }
 juce::Rectangle<int> ClipViewPanel::velocityStripArea() const noexcept {
     const auto area = editorArea();
-    return midi() && area.getHeight() >= 140 ? area.withTop(area.getBottom() - (notes.chanceLane_ ? 2 : 1)*kStripHeight) : juce::Rectangle<int>();
+    return midi() && !envelopesShown() && area.getHeight() >= 140 ? area.withTop(area.getBottom() - (notes.chanceLane_ ? 2 : 1)*kStripHeight) : juce::Rectangle<int>();
 }
 juce::Rectangle<int> ClipViewPanel::randomizeBox() const noexcept {
     const auto strip = velocityStripArea();
