@@ -1452,6 +1452,47 @@ void moveDeviceRange() {
     const auto head = OpJournal(store).headSeq();
     check(!prepareDeviceMove(store, pair, 5, {}).ok && order(5).empty() && OpJournal(store).headSeq() == head,
           "SC-1325: a range containing two copies of the same function cannot move onto a clean channel");
+
+    // Enclosing rack kinds and drum return chains must restrict moves and insertions at any nesting depth.
+    db.exec("CREATE TABLE IF NOT EXISTS rack_drum_chains ("
+            "chain_id INTEGER PRIMARY KEY REFERENCES device_chains(id) ON DELETE CASCADE,"
+            "receive_note INTEGER CHECK (receive_note BETWEEN 0 AND 127),"
+            "play_note INTEGER CHECK (play_note BETWEEN 0 AND 127),"
+            "choke_group INTEGER CHECK (choke_group BETWEEN 1 AND 16),"
+            "is_return INTEGER NOT NULL DEFAULT 0 CHECK (is_return IN (0,1))) STRICT;"
+            "INSERT INTO devices(id,chain_id,ord,name,is_rack,rack_kind) VALUES(80,10,-1,'MIDI Rack',1,'midi_effect');"
+            "INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES(81,80,0,'Midi 1');"
+            "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(82,81,0,1,'Pitch');"
+            "INSERT INTO devices(id,chain_id,ord,name,is_rack,rack_kind) VALUES(83,81,1,'Nested MIDI Rack',1,'midi_effect');"
+            "INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES(84,83,0,'Inner Midi');"
+            "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(85,84,0,1,'Inner Pitch');"
+            "INSERT INTO devices(id,chain_id,ord,name,is_rack,rack_kind) VALUES(86,10,7,'Drum Rack',1,'drum');"
+            "INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES(87,86,0,'Return A');"
+            "INSERT INTO rack_drum_chains(chain_id,is_return) VALUES(87,1);"
+            "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(88,87,0,3,'Return FX');"
+            "INSERT INTO devices(id,chain_id,ord,name,is_rack,rack_kind) VALUES(89,87,1,'Nested Return Rack',1,NULL);"
+            "INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES(90,89,0,'Inner Return');"
+            "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(91,90,0,3,'Inner Return FX');");
+    check(!prepareDeviceMove(store, DeviceMoveSource{70, 1, 10}, 1, 82).ok &&
+              !prepareDeviceMove(store, DeviceMoveSource{50, 1, 10}, 1, 82).ok &&
+              !prepareDeviceMove(store, DeviceMoveSource{50, 1, 10}, 1, 85).ok &&
+              !prepareDeviceMove(store, DeviceMoveSource{12, 1, 10}, 1, 82).ok &&
+              !prepareBuiltinInsert(store, "org.adidaw.rack.audio-effect", 1, 82).ok,
+          "audio effects, Audio Effect Racks and native Mix View functions cannot move or insert into a MIDI Effect Rack");
+    check(!prepareDeviceMove(store, DeviceMoveSource{10, 1, 10}, 1, 53).ok &&
+              !prepareDeviceMove(store, DeviceMoveSource{11, 1, 10}, 1, 53).ok &&
+              !prepareDeviceMove(store, DeviceMoveSource{11, 1, 10}, 1, 52).ok &&
+              !prepareBuiltinInsert(store, "org.adidaw.rack.midi-effect", 1, 53).ok,
+          "MIDI effects and instruments cannot move or insert into an Audio Effect Rack");
+    check(!prepareDeviceMove(store, DeviceMoveSource{10, 1, 10}, 1, 88).ok &&
+              !prepareDeviceMove(store, DeviceMoveSource{11, 1, 10}, 1, 88).ok &&
+              !prepareDeviceMove(store, DeviceMoveSource{10, 1, 10}, 1, 91).ok &&
+              !prepareBuiltinInsert(store, "org.adidaw.rack.midi-effect", 1, 88).ok,
+          "MIDI effects and instruments cannot move or insert into a Drum Rack return chain or a rack nested inside it");
+    check(prepareDeviceMove(store, DeviceMoveSource{10, 1, 10}, 1, 82).ok &&
+              prepareDeviceMove(store, DeviceMoveSource{12, 1, 10}, 1, 53).ok &&
+              prepareDeviceMove(store, DeviceMoveSource{12, 1, 10}, 1, 88).ok,
+          "matching device roles still move into MIDI Effect, Audio Effect and Drum Rack return chains");
 }
 // DF-E50: automation on a built-in device is applied, at its frame. Utility's
 // Gain is "11", -120..35 dB on a linear curve, so 0 dB is 120/155 and +6 dB

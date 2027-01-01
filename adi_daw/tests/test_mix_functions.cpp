@@ -129,6 +129,13 @@ void rackAndInstrumentOrdering() {
     const auto intoMidiRack = prepareFunctionMove(*f.store, eq, 4, 46);
     check(!intoMidiRack.ok && f.order(44) == "46",
           "moving a native Mix View function into a MIDI Effect Rack chain is refused");
+
+    db.exec("INSERT INTO devices(id,chain_id,ord,name,enabled,is_rack,rack_kind) VALUES(60,44,1,'Nested Rack',1,1,NULL);"
+            "INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES(61,60,0,'Inner');"
+            "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name,enabled,is_rack) VALUES(62,61,0,4,'Nested Delay',1,0);");
+    const auto intoNestedMidiRack = prepareFunctionMove(*f.store, eq, 4, 62);
+    check(!intoNestedMidiRack.ok && f.order(61) == "62",
+          "moving a native Mix View function into a nested rack inside a MIDI Effect Rack is refused");
 }
 void refusalsAndState() {
     Fixture f;

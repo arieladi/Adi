@@ -41027,6 +41027,115 @@ void fadeEditorCrossfades(AppCommands &commands, const std::filesystem::path &di
             };
             runCombined("100", false, "Fade In plus opened touching Crossfade commits arranger.splice before clip.setFades");
             runCombined("497", true, "Fade In plus opened touching Crossfade validates overlap against post-splice clip length");
+            // Moving the touching clips while the fade editor is open must refuse instead of writing stale fades.
+            {
+                root.arrangement.showFadeEditor({joinLeft, joinRight}, true);
+                editor = root.arrangement.fadeEditorPanel();
+                check(editor && editor->crossfadeAvailable() && editor->showCrossfade(),
+                      "open Fade Editor on the touching join before moving the clips");
+                if (editor && editor->crossfadeAvailable()) {
+                    OpRequest moveRight, moveLeft;
+                    moveRight.opType = "clip.move";
+                    moveRight.payload = {{"id", joinRight}, {"track", 4}, {"to", 62 * q}};
+                    moveLeft.opType = "clip.move";
+                    moveLeft.payload = {{"id", joinLeft}, {"track", 4}, {"to", 61 * q}};
+                    check(root.submitEdits({std::move(moveRight), std::move(moveLeft)}),
+                          "move both touching clips right while the Fade Editor stays open");
+                    root.frame();
+                    const auto movedHead = head();
+                    editor->equalPowerSwitch.setToggleState(false, juce::dontSendNotification);
+                    editor->equalPowerSwitch.onClick();
+                    check(!editor->done() && head() == movedHead &&
+                              fadeHandles(node(joinLeft), false).peakTicks == 0 &&
+                              fadeHandles(node(joinRight), true).peakTicks == 0,
+                          "Done refuses a crossfade when its clips moved while the Fade Editor was open");
+                    check(root.command(AppCommands::Undo), "restore the touching clips after the stale-editor check");
+                    root.frame();
+                }
+            }
+            // Moving one clip of an already-overlapping pair to another track at the same timeline position
+            // while another selected pair still overlaps must also refuse instead of writing stale crossfade fades.
+            {
+                const bool extraPair = place(40 * q, "Pair2A", false) && place(41 * q, "Pair2B", false);
+                root.frame();
+                check(extraPair, "place a second overlapping pair for stale track-move refusal");
+                if (extraPair) {
+                    const auto allClips = clipsNow();
+                    std::int64_t p2a = 0, p2b = 0;
+                    for (const auto *c : allClips) {
+                        if (c->posTicks == 40 * q) p2a = c->id;
+                        if (c->posTicks == 41 * q) p2b = c->id;
+                    }
+                    const auto otherTrack = store.db().execAndGet("SELECT COALESCE(MAX(id),0)+1 FROM tracks").getInt64();
+                    OpRequest addTrack;
+                    addTrack.opType = "track.create";
+                    addTrack.payload = {{"id", otherTrack}, {"kind", "audio"}, {"name", "Other Audio"}};
+                    const bool trackReady = p2a != 0 && p2b != 0 && root.submitEdits({std::move(addTrack)});
+                    root.frame();
+                    check(trackReady, "prepare extra audio track for stale-pair track-move check");
+                    if (trackReady) {
+                        root.arrangement.showFadeEditor({earlier, later, p2a, p2b}, true);
+                        editor = root.arrangement.fadeEditorPanel();
+                        check(editor && editor->crossfadeAvailable() && editor->showCrossfade(),
+                              "open Fade Editor on two overlapping pairs");
+                        if (editor && editor->crossfadeAvailable()) {
+                            OpRequest moveTrack;
+                            moveTrack.opType = "clip.move";
+                            moveTrack.payload = {{"id", p2b}, {"track", otherTrack}, {"to", 41 * q}};
+                            check(root.submitEdits({std::move(moveTrack)}),
+                                  "move one clip of the second pair to another track at the same tick");
+                            root.frame();
+                            const auto staleHead = head();
+                            editor->equalPowerSwitch.setToggleState(false, juce::dontSendNotification);
+                            editor->equalPowerSwitch.onClick();
+                            check(!editor->done() && head() == staleHead,
+                                  "Done refuses a stale overlapping pair whose clip moved to another track at the same tick");
+                            check(root.command(AppCommands::Undo), "undo clip move to another track");
+                            root.frame();
+                        }
+                        check(root.command(AppCommands::Undo), "remove extra audio track");
+                        root.frame();
+                    }
+                    check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo),
+                          "remove second overlapping pair");
+                    root.frame();
+                }
+            }
+            // Three touching clips with a short middle clip: findPairs must plan joins together so Done
+            // never writes overlapping fades onto the middle clip.
+            {
+                const auto joinTail = store.db().execAndGet("SELECT COALESCE(MAX(id),0)+1 FROM clips").getInt64();
+                const auto joinRest = joinTail + 1;
+                const bool splitMid =
+                    root.commitEdit(clip_edit::prepareSplit(store, joinRight, joinTail, {0, 61 * q + 3 * q / 500}, 48000)) &&
+                    root.commitEdit(clip_edit::prepareSplit(store, joinTail, joinRest, {0, 61 * q + 5 * q / 500}, 48000));
+                root.frame();
+                check(splitMid, "split three touching clips with a 3 ms middle clip and 2 ms third clip");
+                if (splitMid) {
+                    const auto beforeThree = head();
+                    root.arrangement.showFadeEditor({joinLeft, joinRight, joinTail}, true);
+                    editor = root.arrangement.fadeEditorPanel();
+                    check(editor && editor->crossfadeAvailable(), "Fade Editor opens on all three touching clips");
+                    if (editor && editor->crossfadeAvailable()) {
+                        editor->lengthUnit.setSelectedId(1, juce::sendNotificationSync);
+                        editor->lengthBox.setText("100", false);
+                        editor->lengthBox.onReturnKey();
+                        check(editor->showCrossfade(), "switch to Crossfade on the three touching clips");
+                        editor->equalPowerSwitch.setToggleState(false, juce::dontSendNotification);
+                        editor->equalPowerSwitch.onClick();
+                        check(editor->done(), "Done commits Fade In plus two sequential opened joins without overlapping the middle clip");
+                        root.frame();
+                        const auto midIn = fadeHandles(node(joinRight), true).peakTicks;
+                        const auto midOut = fadeHandles(node(joinRight), false).peakTicks;
+                        check(head() > beforeThree && midIn > 0 && midOut > 0 &&
+                                  midIn + midOut <= node(joinRight).lengthTicks,
+                              "the short middle clip's two crossfade ramps fit within its post-splice length");
+                        check(root.command(AppCommands::Undo) && head() == beforeThree,
+                              "one Undo restores all three touching clips");
+                        root.frame();
+                    }
+                }
+            }
         }
     } else {
         check(false, "place the touching join fixture");

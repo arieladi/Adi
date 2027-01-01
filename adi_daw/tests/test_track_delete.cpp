@@ -14,6 +14,7 @@
 #include "adi/track_audio_output.hpp"
 #include "adi/track_image.hpp"
 #include "adi/row_capture.hpp"
+#include "adi/row_ids.hpp"
 #include "adi/library_transfer.hpp"
 #include "adi/builtin_catalog.hpp"
 #include "adi/rack_presets.hpp"
@@ -1336,5 +1337,120 @@ void slotsStayInTheirSong() {
     }
 }
 
+void copyTrackAfterDeletingExternalTargets() {
+    test::TempDirectory folder("track_delete", "external-targets");
+    StoreError error{};
+    auto store = Store::create(folder.path() / "song.adi", error);
+    auto other = Store::create(folder.path() / "other.adi", error);
+    if (!store || !other)
+        throw std::runtime_error(toString(error));
+    const char *staged =
+        "CREATE TABLE IF NOT EXISTS groove_pool ("
+        "id INTEGER PRIMARY KEY CHECK (id>0), name TEXT NOT NULL CHECK (length(name)>0),"
+        "length_ticks INTEGER NOT NULL CHECK (length_ticks>0), base_ticks INTEGER NOT NULL CHECK (base_ticks>0),"
+        "quantize REAL NOT NULL DEFAULT 0, timing REAL NOT NULL DEFAULT 100,"
+        "random REAL NOT NULL DEFAULT 0, velocity REAL NOT NULL DEFAULT 0, data BLOB NOT NULL) STRICT;"
+        "CREATE TABLE IF NOT EXISTS clip_grooves ("
+        "clip_id INTEGER PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE,"
+        "groove_id INTEGER NOT NULL REFERENCES groove_pool(id) ON DELETE CASCADE) STRICT;"
+        "CREATE TABLE IF NOT EXISTS rack_drum_chains ("
+        "chain_id INTEGER PRIMARY KEY REFERENCES device_chains(id) ON DELETE CASCADE,"
+        "receive_note INTEGER CHECK (receive_note BETWEEN 0 AND 127),"
+        "play_note INTEGER CHECK (play_note BETWEEN 0 AND 127),"
+        "choke_group INTEGER CHECK (choke_group BETWEEN 1 AND 16),"
+        "is_return INTEGER NOT NULL DEFAULT 0 CHECK (is_return IN (0,1))) STRICT;"
+        "CREATE TABLE IF NOT EXISTS rack_chain_sends ("
+        "id INTEGER PRIMARY KEY,"
+        "chain_id INTEGER NOT NULL REFERENCES rack_drum_chains(chain_id) ON DELETE CASCADE,"
+        "return_chain_id INTEGER REFERENCES rack_drum_chains(chain_id) ON DELETE CASCADE,"
+        "return_track_id INTEGER REFERENCES tracks(id) ON DELETE CASCADE,"
+        "gain_db REAL NOT NULL DEFAULT 0.0 CHECK (gain_db BETWEEN -150.0 AND 6.0),"
+        "CHECK ((return_chain_id IS NULL) <> (return_track_id IS NULL))) STRICT;";
+    auto &db = store->db();
+    auto &otherDb = other->db();
+    db.exec(staged);
+    otherDb.exec(staged);
+    db.exec("INSERT INTO tracks(id,kind,name) VALUES(10,'group','VCA'),(11,'return','Verb'),(12,'audio','Drums'),(900,'master','Main');"
+            "INSERT INTO tracks(id,kind,name) VALUES(13,'group','Group A'),(14,'group','Group B');"
+            "INSERT INTO tracks(id,kind,name,parent_id) VALUES(15,'return','Group A Verb',13),(16,'audio','Grouped Drums',13);"
+            "INSERT INTO mixer_strip(track_id,vca_group_id) VALUES(12,10);"
+            "INSERT INTO remote_hosts(id,name,host,port) VALUES(50,'Studio','127.0.0.1',55055);"
+            "INSERT INTO groove_pool(id,name,length_ticks,base_ticks,data) VALUES(70,'Swing',5765760,1441440,X'00');"
+            "INSERT INTO clips(id,track_id,kind,name,pos_ticks,length_ticks) VALUES(100,12,'audio','Loop',0,960);"
+            "INSERT INTO clip_grooves(clip_id,groove_id) VALUES(100,70);"
+            "INSERT INTO device_chains(id,track_id,name) VALUES(20,12,'Root'),(22,16,'Grouped Root');"
+            "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind,remote_host_id) VALUES(30,20,'Drum Rack',1,'drum',50),(31,22,'Grouped Drum Rack',1,'drum',NULL);"
+            "INSERT INTO device_chains(id,parent_device_id,name) VALUES(21,30,'Pad'),(23,31,'Grouped Pad');"
+            "INSERT INTO rack_drum_chains(chain_id,receive_note,play_note,is_return) VALUES(21,36,36,0),(23,36,36,0);"
+            "INSERT INTO rack_chain_sends(id,chain_id,return_track_id,gain_db) VALUES(40,21,11,-6.0),(41,23,15,-4.0);");
+    const auto copied = detail::captureTrackForCopy(db, 12);
+    const auto groupedCopied = detail::captureTrackForCopy(db, 16);
+    const auto libraryCopied = detail::captureLibraryRows(db, 12, std::nullopt);
+
+    // Pasting a drum track with a grouped return send into a different group drops the unreachable send,
+    // while pasting inside the same group keeps it.
+    {
+        const auto crossGroup = detail::copyTrackContents(db, groupedCopied, 14, 0);
+        const auto crossId = crossGroup.at("root").get<std::int64_t>();
+        const auto crossCommit = OpJournal(*store).commit(op("track.create", {{"id", crossId}, {"kind", "audio"}, {"contents", crossGroup}}));
+        check(crossCommit.ok &&
+                  db.execAndGet("SELECT count(*) FROM rack_chain_sends s JOIN device_chains c ON c.id=s.chain_id "
+                                "JOIN devices d ON d.id=c.parent_device_id JOIN device_chains r ON r.id=d.chain_id "
+                                "WHERE r.track_id=" + std::to_string(crossId)).getInt() == 0,
+              "pasting a drum track into another group drops its send to the source group's private return");
+        const auto sameGroup = detail::copyTrackContents(db, groupedCopied, 13, 1);
+        const auto sameId = sameGroup.at("root").get<std::int64_t>();
+        const auto sameCommit = OpJournal(*store).commit(op("track.create", {{"id", sameId}, {"kind", "audio"}, {"contents", sameGroup}}));
+        check(sameCommit.ok &&
+                  db.execAndGet("SELECT count(*) FROM rack_chain_sends s JOIN device_chains c ON c.id=s.chain_id "
+                                "JOIN devices d ON d.id=c.parent_device_id JOIN device_chains r ON r.id=d.chain_id "
+                                "WHERE r.track_id=" + std::to_string(sameId) + " AND s.return_track_id=15").getInt() == 1,
+              "pasting a drum track inside the same group keeps its send to that group's return");
+        check(History(*store).undo().ok && History(*store).undo().ok, "undo grouped drum send pastes");
+    }
+
+    // Delete all four external targets before pasting in the same project.
+    check(OpJournal(*store).commit(op("track.delete", {{"id", 10}})).ok &&
+              OpJournal(*store).commit(op("track.delete", {{"id", 11}})).ok,
+          "delete VCA group track and return track");
+    db.exec("DELETE FROM remote_hosts WHERE id=50; DELETE FROM groove_pool WHERE id=70;");
+    const auto beforePaste = digestProject(*store).text;
+    const auto contents = detail::copyTrackContents(db, copied, 0, 2);
+    const auto pastedId = contents.at("root").get<std::int64_t>();
+    const auto pasted = OpJournal(*store).commit(op("track.create", {{"id", pastedId}, {"kind", "audio"}, {"contents", contents}}));
+    const auto sid = std::to_string(pastedId);
+    check(pasted.ok && db.execAndGet("SELECT count(*) FROM pragma_foreign_key_check").getInt() == 0 &&
+              db.execAndGet("SELECT vca_group_id IS NULL FROM mixer_strip WHERE track_id=" + sid).getInt() == 1 &&
+              db.execAndGet("SELECT count(*) FROM devices d JOIN device_chains c ON c.id=d.chain_id "
+                            "WHERE c.track_id=" + sid + " AND d.remote_host_id IS NULL").getInt() == 1 &&
+              db.execAndGet("SELECT count(*) FROM clip_grooves g JOIN clips c ON c.id=g.clip_id "
+                            "WHERE c.track_id=" + sid).getInt() == 0 &&
+              db.execAndGet("SELECT count(*) FROM rack_chain_sends s JOIN device_chains c ON c.id=s.chain_id "
+                            "JOIN devices d ON d.id=c.parent_device_id JOIN device_chains r ON r.id=d.chain_id "
+                            "WHERE r.track_id=" + sid).getInt() == 0,
+          "pasting a track after deleting its VCA group, remote host, groove and drum return succeeds cleanly: " + pasted.error);
+    const auto afterPaste = digestProject(*store).text;
+    History history(*store);
+    check(history.undo().ok && digestProject(*store).text == beforePaste &&
+              history.redo().ok && digestProject(*store).text == afterPaste,
+          "Undo and Redo of the cleaned track paste match exactly");
+
+    // In another song with colliding IDs, none of the external references may bind across songs.
+    otherDb.exec("INSERT INTO tracks(id,kind,name) VALUES(10,'group','OtherVCA'),(11,'return','OtherVerb'),(900,'master','Main');"
+                 "INSERT INTO remote_hosts(id,name,host,port) VALUES(50,'Other','127.0.0.2',55056);"
+                 "INSERT INTO groove_pool(id,name,length_ticks,base_ticks,data) VALUES(70,'OtherSwing',5765760,1441440,X'00');");
+    RowIds foreignIds(otherDb);
+    const auto imported = detail::cloneLibraryRows(otherDb, libraryCopied, std::nullopt, 0, 0, foreignIds);
+    const auto created = OpJournal(*other).commit(op("track.create", {{"id", imported.id}, {"kind", "audio"}, {"contents", imported.contents}}));
+    const auto fid = std::to_string(imported.id);
+    check(created.ok && otherDb.execAndGet("SELECT count(*) FROM pragma_foreign_key_check").getInt() == 0 &&
+              otherDb.execAndGet("SELECT vca_group_id IS NULL FROM mixer_strip WHERE track_id=" + fid).getInt() == 1 &&
+              otherDb.execAndGet("SELECT count(*) FROM devices d JOIN device_chains c ON c.id=d.chain_id "
+                                 "WHERE c.track_id=" + fid + " AND d.remote_host_id IS NULL").getInt() == 1 &&
+              otherDb.execAndGet("SELECT count(*) FROM clip_grooves").getInt() == 0 &&
+              otherDb.execAndGet("SELECT count(*) FROM rack_chain_sends").getInt() == 0,
+          "foreign track import never binds VCA, remote host, groove or drum return by colliding numeric ID: " + created.error);
 }
-int main(){try{fullInverse();libraryClipTransfer();mainCannotBeDeleted();copyAGroup();pasteDropsCrossGroupReturnSend();batchAndConflicts();ungroupAndGuards();legacyAndReplay();transferPanelAxes();transferRackAutoSelect();outputModeFollowsTrackLifecycle();instrumentClearsMidiTo();instrumentMoveClearsMidiTo();midiOutputFollowsTrackLifecycle();audioInputFollowsReceiverLifecycle();slotsStayInTheirSong();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+
+}
+int main(){try{fullInverse();libraryClipTransfer();mainCannotBeDeleted();copyAGroup();pasteDropsCrossGroupReturnSend();batchAndConflicts();ungroupAndGuards();legacyAndReplay();transferPanelAxes();transferRackAutoSelect();outputModeFollowsTrackLifecycle();instrumentClearsMidiTo();instrumentMoveClearsMidiTo();midiOutputFollowsTrackLifecycle();audioInputFollowsReceiverLifecycle();slotsStayInTheirSong();copyTrackAfterDeletingExternalTargets();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

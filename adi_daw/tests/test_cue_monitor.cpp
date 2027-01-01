@@ -216,6 +216,58 @@ void deletedReferenceRole() {
               readCueSettings(*roleFix.store).referenceTrack == 1,
           "clearing tracks.role clears stored reference_on so a later reference track is not silently enabled");
 }
+void restoredCheckpointReconcilesCueTargets() {
+    Fixture f;
+    const auto tempId = RowIds(f.store->db()).next("tracks");
+    check(tempId == 10 &&
+              f.op("track.rename", {{"id", 1}, {"name", "Kept"}}) &&
+              History(*f.store).undo().ok &&
+              f.op("track.create", {{"id", tempId}, {"kind", "audio"}, {"name", "Temp"}}),
+          "fork after Undo to record a kept Redo checkpoint without the new track");
+    std::int64_t keptBranch = 0;
+    for (const auto& branch : History(*f.store).branches())
+        if (branch.keptRedoStateHash) { keptBranch = branch.id; break; }
+    check(keptBranch > 0 &&
+              f.op("cue.setTrack", {{"id", 1}, {"on", true}}) &&
+              f.op("cue.setTrack", {{"id", tempId}, {"on", true}}) &&
+              f.op("cue.setReference", {{"on", true}, {"id", tempId}}),
+          "cue and reference the forked track before restoring the kept Redo checkpoint");
+    const auto restored = History(*f.store).restoreKeptRedo(keptBranch, History::StoredRestore::SessionReloadPrepared);
+    check(restored.ok, "restoring the kept Redo checkpoint succeeds");
+    const auto afterRestore = readCueSettings(*f.store);
+    check(afterRestore.selectedTracks == std::vector<std::int64_t>{1} &&
+              !afterRestore.referenceOn && afterRestore.referenceTrack == 0,
+          "restoring a checkpoint removes missing track ids from cue.controls");
+    const auto reusedId = RowIds(f.store->db()).next("tracks");
+    check(reusedId == tempId && f.op("track.create", {{"id", reusedId}, {"kind", "audio"}, {"name", "Fresh"}}),
+          "creating a track after checkpoint restore reuses the removed track id");
+    const auto afterReuse = readCueSettings(*f.store);
+    check(afterReuse.selectedTracks == std::vector<std::int64_t>{1} &&
+              !afterReuse.referenceOn && afterReuse.referenceTrack == 0,
+          "a new track reusing a pre-checkpoint id is neither auto-cued nor hijacked as reference");
+
+    Fixture roleFix;
+    roleFix.store->db().exec("ALTER TABLE tracks ADD COLUMN role TEXT;");
+    check(roleFix.op("track.rename", {{"id", 1}, {"name", "Kept"}}) &&
+              History(*roleFix.store).undo().ok &&
+              roleFix.op("track.setRole", {{"id", 2}, {"role", "reference"}}) &&
+              roleFix.op("cue.setReference", {{"on", true}}) &&
+              readCueSettings(*roleFix.store).referenceOn &&
+              readCueSettings(*roleFix.store).referenceTrack == 2,
+          "role-based reference activates on the forked line");
+    std::int64_t roleBranch = 0;
+    for (const auto& branch : History(*roleFix.store).branches())
+        if (branch.keptRedoStateHash) { roleBranch = branch.id; break; }
+    check(roleBranch > 0 &&
+              History(*roleFix.store).restoreKeptRedo(roleBranch, History::StoredRestore::SessionReloadPrepared).ok,
+          "restore the kept Redo checkpoint where no track has role='reference'");
+    const auto afterRoleRestore = readCueSettings(*roleFix.store);
+    check(!afterRoleRestore.referenceOn && afterRoleRestore.referenceTrack == 0 &&
+              roleFix.op("track.setRole", {{"id", 1}, {"role", "reference"}}) &&
+              !readCueSettings(*roleFix.store).referenceOn &&
+              readCueSettings(*roleFix.store).referenceTrack == 1,
+          "restoring a checkpoint without tracks.role='reference' clears reference_on before another track gets the role");
+}
 void settings() {
     Fixture f;const auto initial=SnapshotBuilder::fromStore(*f.store);
     check(!initial->cue.cueMode && initial->cue.soloInPlace && initial->cue.volumeDb==0,"Cue defaults match saved Solo/SIP and unity cue volume");
@@ -1399,5 +1451,5 @@ void allocation() {
 }
 
 }
-int main(){try{settings();deletedCueAndReferenceTracks();deletedReferenceRole();for (const bool mono : {false,true}) {trackExternalOutput(Precision::Float32, mono);trackExternalOutput(Precision::Float64, mono);}referenceSwap(Precision::Float32);referenceSwap(Precision::Float64);soloAndCue();compensatedAndClick();metronomeLevel();samplePreview();sparseCueOutput();metronomeOptions();automationOnlyRecordingClick();compensatedPunchClick();locateOutsideMidiPunchSilencesClick();formatChangeClearsPendingRecordingClick();offline();offlineCueModeIgnoresHiddenSolo();selectionAndRole();defaultRole();for(auto precision:{Precision::Float32,Precision::Float64}) { mainListening(precision,false); mainListening(precision,true); }filterListenLifecycle();automationLifetime();automationPlays();monitorDestinations();hardwareMainOut();inactiveBits();coldReference();dynamicRebuildAndRetapSyncCueTapsAndProblems();allocation();}
+int main(){try{settings();deletedCueAndReferenceTracks();deletedReferenceRole();restoredCheckpointReconcilesCueTargets();for (const bool mono : {false,true}) {trackExternalOutput(Precision::Float32, mono);trackExternalOutput(Precision::Float64, mono);}referenceSwap(Precision::Float32);referenceSwap(Precision::Float64);soloAndCue();compensatedAndClick();metronomeLevel();samplePreview();sparseCueOutput();metronomeOptions();automationOnlyRecordingClick();compensatedPunchClick();locateOutsideMidiPunchSilencesClick();formatChangeClearsPendingRecordingClick();offline();offlineCueModeIgnoresHiddenSolo();selectionAndRole();defaultRole();for(auto precision:{Precision::Float32,Precision::Float64}) { mainListening(precision,false); mainListening(precision,true); }filterListenLifecycle();automationLifetime();automationPlays();monitorDestinations();hardwareMainOut();inactiveBits();coldReference();dynamicRebuildAndRetapSyncCueTapsAndProblems();allocation();}
     catch(const std::exception& e){check(false,e.what());}std::printf("%s -- %d checks, %d failure(s)\n",failures?"FAIL":"PASS",checks,failures);return failures?1:0;}

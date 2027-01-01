@@ -4053,6 +4053,67 @@ void pluginWindowStateUndo(const std::filesystem::path &dir) {
             }
         }
     }
+    if (auto doc = start("open-drag-open-editor.adi")) {
+        const auto id = fixtureId(*doc);
+        const auto changePatch = [&](std::uint8_t value) {
+            auto *instance = live(*doc, id);
+            if (!instance) return false;
+            instance->patch = value;
+            return true;
+        };
+        const auto snapBefore = doc->takeSnapshot("Open Drag Baseline", 100, 0);
+        OpRequest rename1;
+        rename1.opType = "project.setName";
+        rename1.payload = {{"name", "Before Drag"}};
+        const auto step1 = doc->ops().submit(rename1);
+        OpRequest rename2;
+        rename2.opType = "project.setName";
+        rename2.payload = {{"name", "Redo Target"}};
+        const auto step2 = doc->ops().submit(rename2);
+        check(live(*doc, id) && snapBefore.ok && step1.ok && step2.ok && undo(*doc) && begin(*doc, id),
+              "open drag + open editor: prepare redoable history with an open plug-in editor");
+        if (live(*doc, id) && snapBefore.ok && step1.ok && step2.ok) {
+            const auto headBefore = History(doc->store()).head();
+            const auto redoBefore = doc->ops().nextRedo();
+            check(redoBefore.has_value() && changePatch(71),
+                  "open drag + open editor: make an unsettled plug-in editor change while Redo is available");
+            const gesture::RelativeScalarSelection fader{gesture::ScalarKind::TrackVolume, track, {}, {-70, 6, -150}};
+            check(doc->beginMixerDrag(fader, -12, "Change Track Volume") &&
+                      doc->view().current()->findTrack(track)->volumeDb == -12,
+                  "open drag + open editor: open a live mixer fader drag");
+            const auto rUndo = doc->ops().undo();
+            const auto rRedo = doc->ops().redo();
+            const auto rHead = doc->ops().restoreHistoryHead(headBefore, 500);
+            const auto rSnap = doc->ops().revertSnapshot(snapBefore.id, 600);
+            const auto rStep = doc->ops().restore(redoBefore->txnId);
+            const auto redoAfter = doc->ops().nextRedo();
+            check(!rUndo.ok && !rRedo.ok && !rHead.ok && !rSnap.ok && !rStep.ok &&
+                      History(doc->store()).head() == headBefore && redoAfter &&
+                      redoAfter->txnId == redoBefore->txnId && patch(*doc, id) == 71 &&
+                      doc->view().current()->findTrack(track)->volumeDb == -12,
+                  "open drag + open editor: history navigation refuses before settling editor, preserving Redo and drag preview");
+            check(doc->endMixerDrag() && doc->synchronise(), "open drag + open editor: release mixer drag");
+
+            // An open device parameter drag must also refuse history navigation without being forcibly committed.
+            const auto headBeforeKnob = History(doc->store()).head();
+            check(doc->parameterGesture(id, "cutoff", engine::ParamEventKind::Begin, 0.5) &&
+                      doc->parameterGesture(id, "cutoff", engine::ParamEventKind::Value, 0.8),
+                  "open drag + open editor: open a device knob drag while editor window is open");
+            check(!doc->ops().undo().ok && !doc->ops().restoreHistoryHead(headBeforeKnob, 700).ok &&
+                      History(doc->store()).head() == headBeforeKnob && !doc->pendingParameterGestures().empty(),
+                  "open drag + open editor: history navigation refuses without forcibly finishing the open knob drag");
+            check(doc->parameterGesture(id, "cutoff", engine::ParamEventKind::End, 0.8) &&
+                      doc->settleParameters() && doc->synchronise(),
+                  "open drag + open editor: finish the device knob drag cleanly");
+
+            // No-op Redo at the tip of history must not split an open plug-in editor's window step.
+            const auto headAtTip = History(doc->store()).head();
+            check(!doc->ops().canRedo() && changePatch(77),
+                  "open drag + open editor: edit live plug-in at tip with nothing to Redo");
+            check(!doc->ops().redo().ok && History(doc->store()).head() == headAtTip && patch(*doc, id) == 77,
+                  "open drag + open editor: no-op Redo leaves the open plug-in editor step unsettled");
+        }
+    }
     if (auto doc = start("copy-open.adi")) {
         const auto id = fixtureId(*doc);
         auto *plugin = live(*doc, id);

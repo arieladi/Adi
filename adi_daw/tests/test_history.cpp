@@ -957,6 +957,45 @@ void testUndoPastForkOnOlderBranchKeepsRedoLine() {
         "SELECT count(*) FROM adi_meta WHERE key='history.pending_redo." + std::to_string(c6.seqs.back()) + "'").getInt();
     check(compDetach.ok && compDetach.removedOps > 0 && tipStillInOps == 1 && staleTip == 0 && held,
           "compaction moves the detached tip and its before-image from pending Redo to the kept branch");
+
+    // Returning to a non-leaf step on an older branch and stepping back past the fork keeps that branch's Redo line.
+    auto s3 = project(sc / "p-nonleaf-older.adi");
+    if (!s3) return;
+    OpJournal j3(*s3);
+    History h3(*s3);
+    const auto n1 = j3.commit(mkTrack(21, "Base 1"));
+    const auto n2 = j3.commit(mkTrack(22, "Older Mid 2"));
+    const auto snapMid = h3.takeSnapshot("Older Mid", 100, 0);
+    const auto n3 = j3.commit(mkTrack(23, "Older Tip 3"));
+    check(n1.ok && n2.ok && snapMid.ok && n3.ok && h3.undo().ok && h3.undo().ok && h3.head() == n1.seqs.back(),
+          "non-leaf older branch: build 1 -> 2 -> 3 and undo back to 1");
+    const auto n4 = j3.commit(mkTrack(24, "Newer Sibling 4"));
+    check(n4.ok && h3.moveTo(n2.seqs.back()).ok && h3.head() == n2.seqs.back(),
+          "non-leaf older branch: fork 4 then jump to non-leaf step 2 on older branch");
+    check(h3.undo().ok && h3.head() == n1.seqs.back(),
+          "non-leaf older branch: undo from non-leaf step 2 past fork point back to step 1");
+    const auto nextFromNonLeaf = h3.nextRedo();
+    check(nextFromNonLeaf && nextFromNonLeaf->txnId == n2.txnId,
+          "non-leaf older branch: nextRedo() stays on step 2 rather than jumping to unrelated sibling 4");
+    const auto tlNonLeaf = h3.readTimeline();
+    bool midOnLine = false, tipOnLine = false, sibOnLine = false;
+    for (const auto& step : tlNonLeaf.steps) {
+        if (step.step.txnId == n2.txnId) midOnLine = step.onCurrentLine;
+        if (step.step.txnId == n3.txnId) tipOnLine = step.onCurrentLine;
+        if (step.step.txnId == n4.txnId) sibOnLine = step.onCurrentLine;
+    }
+    check(midOnLine && tipOnLine && !sibOnLine,
+          "non-leaf older branch: readTimeline() keeps steps 2 and 3 on the active Redo line");
+    check(h3.redo().ok && h3.head() == n2.seqs.back() && h3.redo().ok && h3.head() == n3.seqs.back(),
+          "non-leaf older branch: Redo walks cleanly back through step 2 to tip 3");
+    const int residualPending = s3->db().execAndGet(
+        "SELECT COUNT(*) FROM adi_meta WHERE key GLOB 'history.pending_redo.*'").getInt();
+    check(residualPending == 0, "non-leaf older branch: reaching tip 3 clears pending_redo");
+    check(h3.moveTo(n4.seqs.back()).ok && h3.revertToSnapshot(snapMid.id, 200).ok &&
+              h3.moveTo(n1.seqs.back()).ok && h3.nextRedo() && h3.nextRedo()->txnId == n2.txnId,
+          "non-leaf older branch: revertToSnapshot to non-leaf step 2 then moveTo(1) preserves Redo line 2 -> 3");
+    check(h3.redo().ok && h3.redo().ok && h3.head() == n3.seqs.back(),
+          "non-leaf older branch: Redo after snapshot revert and moveTo(1) returns to tip 3");
 }
 
 void testReadOnlyRefuses() {

@@ -1976,6 +1976,52 @@ void clipOwnedLaneDeletion() {
         check(History(*p.store).undo().ok && digestProject(*p.store).text==before,
               "and its Undo still restores every stored row");
     }
+    {
+        // Same-project copy/cut/paste and Move Material drop streams owned
+        // by the source clip's private lane even though captureClipTargets ran.
+        Project p;
+        auto& db=p.store->db();
+        db.exec("DELETE FROM clips WHERE id<>8");
+        check(OpJournal(*p.store).commit(lane(505,8)).ok,"a clip-owned lane is created for same-project copy tests");
+        db.exec("INSERT INTO automation_data(id,lane_id,clip_id,data) VALUES(605,505,8,X'00')");
+        const auto before=digestProject(*p.store).text;
+
+        const auto copied=clip_edit::copyClip(*p.store,8,48000);
+        check(copied.ok && copied.image.contains("clipTargets"),"copyClip captures clipTargets alongside clip-owned data");
+        const auto pasted=clip_edit::preparePaste(*p.store,copied,18,21,{0,5765760},48000);
+        check(pasted.ok && clip_edit::commitPrepared(*p.store,pasted).ok &&
+              db.execAndGet("SELECT COUNT(*) FROM automation_data WHERE clip_id=18").getInt()==0 &&
+              db.execAndGet("SELECT COUNT(*) FROM pragma_foreign_key_check").getInt()==0,
+              "same-project paste drops automation_data belonging to the source clip's owned lane");
+        check(OpJournal(*p.store).commit(deletion(8)).ok &&
+              db.execAndGet("SELECT COUNT(*) FROM automation_lanes WHERE id=505").getInt()==0 &&
+              db.execAndGet("SELECT COUNT(*) FROM pragma_foreign_key_check").getInt()==0,
+              "deleting the original after same-project paste leaves no dangling reference on the copy");
+        History history(*p.store);
+        check(history.undo().ok && history.undo().ok && digestProject(*p.store).text==before,
+              "Undo restores the clip and its owned lane after same-project copy/paste and delete");
+
+        const auto cut=clip_edit::prepareCutClip(*p.store,8,48000);
+        check(cut.edit.ok && clip_edit::commitPrepared(*p.store,cut.edit).ok,"cut clip with owned lane commits");
+        const auto repasted=clip_edit::preparePaste(*p.store,cut.copy,19,21,{0,5765760},48000);
+        check(repasted.ok && clip_edit::commitPrepared(*p.store,repasted).ok &&
+              db.execAndGet("SELECT COUNT(*) FROM clips WHERE id=19").getInt()==1 &&
+              db.execAndGet("SELECT COUNT(*) FROM automation_data WHERE clip_id=19").getInt()==0 &&
+              db.execAndGet("SELECT COUNT(*) FROM pragma_foreign_key_check").getInt()==0,
+              "pasting after Cut Clip succeeds without referencing the deleted owned lane");
+        check(history.undo().ok && history.undo().ok && digestProject(*p.store).text==before,
+              "Undo restores the clip and its owned lane after Cut and Paste");
+
+        const auto moved=clip_edit::prepareMoveRange(*p.store,{{21},{0,0},{0,5765760}},{0,5765760},
+                                                     edit_plan::Options{48000.0,{}});
+        check(moved.ok && clip_edit::commitPrepared(*p.store,moved).ok &&
+              db.execAndGet("SELECT COUNT(*) FROM clips WHERE track_id=21 AND pos_ticks=5765760").getInt()==1 &&
+              db.execAndGet("SELECT COUNT(*) FROM automation_data").getInt()==0 &&
+              db.execAndGet("SELECT COUNT(*) FROM pragma_foreign_key_check").getInt()==0,
+              "Move Material on a clip with an owned lane succeeds without foreign-key failure");
+        check(history.undo().ok && digestProject(*p.store).text==before,
+              "Undo restores the clip, owned lane and stream after Move Material");
+    }
 }
 
 void reusedMediaIds() {

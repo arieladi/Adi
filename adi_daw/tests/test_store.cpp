@@ -1477,6 +1477,128 @@ void testBuiltinRangeUpgradePreservesFreezeAndHistory() {
           "reopening leaves the upgraded value and history untouched");
 }
 
+void testBuiltinRangeUpgradeWhenLegacyRefOnlyInHistory() {
+    section("v1 built-in range upgrade catches undone legacy refs in history and snapshots");
+    Scratch s("builtin-range-undone-history");
+    const auto path = s / "v1-undone-echo.adi";
+    std::int64_t withEchoSnapId = 0;
+    constexpr double kV2FromHalf = 0.5 * (48.0 / 139.0) + (76.0 / 139.0);
+    {
+        StoreError err = StoreError::Ok;
+        auto store = Store::createNewProject(path, err);
+        check(store != nullptr, "create project with an undone v1 Echo");
+        if (!store) return;
+        OpJournal journal(*store);
+        OpRequest reg;
+        reg.opType = "pluginRef.register";
+        reg.payload = {{"id", 10}, {"row", {{"id", 10}, {"format", "internal"}, {"uid", "org.adidaw.builtin.echo"},
+                                            {"vendor", "ADI"}, {"name", "Echo"}, {"version", "1"},
+                                            {"subtype", "effect"}, {"path_hint", ""}, {"is_shell", 0},
+                                            {"shell_id", nullptr}}}};
+        OpRequest chain;
+        chain.opType = "chain.create";
+        chain.payload = {{"id", 10}, {"track", 2}, {"ord", 0}, {"name", "Devices"}};
+        OpRequest dev;
+        dev.opType = "device.insert";
+        dev.payload = {{"id", 10}, {"chain", 10}, {"ord", 0}, {"ref", 10}, {"name", "Echo"}, {"enabled", true}};
+        OpRequest param;
+        param.opType = "device.setParam";
+        param.payload = {{"dev", 10}, {"param", "13"}, {"norm", 0.5}};
+        const std::array<OpRequest, 4> insertEcho{reg, chain, dev, param};
+        check(journal.commit({insertEcho.data(), insertEcho.size()}).ok, "commit v1 Echo insertion and parameter edit");
+        const auto snap = History(*store).takeSnapshot("With v1 Echo", 1000, 0);
+        check(snap.ok, "snapshot the state containing v1 Echo");
+        withEchoSnapId = snap.id;
+        check(History(*store).undo().ok, "undo v1 Echo so live plugin_refs has no Echo row");
+        // Simulate an older v1 project saved while undone before pending_redo existed.
+        store->db().exec("DELETE FROM adi_meta WHERE key GLOB 'history.pending_redo.*'");
+        check(store->db().execAndGet("SELECT count(*) FROM plugin_refs WHERE id=10").getInt() == 0,
+              "live plugin_refs is empty before reopening");
+        store->close();
+    }
+    StoreError err = StoreError::Ok;
+    auto reopened = Store::open(path, err);
+    check(reopened != nullptr && err == StoreError::Ok, "reopen project with v1 Echo only in history");
+    if (!reopened) return;
+    check(!reopened->upgradeBackupPath().empty() && fs::is_regular_file(reopened->upgradeBackupPath()),
+          "rebasing history-only v1 Echo writes a safety copy");
+    check(reopened->db().execAndGet("SELECT count(*) FROM plugin_refs WHERE id=10").getInt() == 0,
+          "live state stays without Echo after open");
+    History history(*reopened);
+    check(!history.canRedo(), "incompatible v1 Redo delta is retired instead of replaying raw v1 values");
+    std::int64_t preservedRedoBranch = 0;
+    for (const auto& branch : history.branches())
+        if (!branch.isCurrent && branch.keptRedoStateHash) preservedRedoBranch = branch.id;
+    check(preservedRedoBranch != 0, "unnamed undone v1 Redo line is preserved as a kept branch");
+    const auto reverted = history.revertToSnapshot(withEchoSnapId, 2000, History::StoredRestore::SessionReloadPrepared);
+    check(reverted.ok &&
+              reopened->db().execAndGet("SELECT version FROM plugin_refs WHERE id=10").getString() == "2" &&
+              std::fabs(reopened->db().execAndGet(
+                            "SELECT normalized_value FROM plugin_params WHERE device_id=10 AND param_id='13'").getDouble() -
+                        kV2FromHalf) < 1e-9,
+          "reverting to snapshot with v1 Echo succeeds and lands on upgraded v2 values");
+    if (preservedRedoBranch != 0) {
+        check(history.restoreKeptRedo(preservedRedoBranch, History::StoredRestore::SessionReloadPrepared).ok &&
+                  reopened->db().execAndGet("SELECT version FROM plugin_refs WHERE id=10").getString() == "2" &&
+                  std::fabs(reopened->db().execAndGet(
+                                "SELECT normalized_value FROM plugin_params WHERE device_id=10 AND param_id='13'").getDouble() -
+                            kV2FromHalf) < 1e-9,
+              "restoring the preserved v1 Redo branch lands on upgraded v2 values");
+    }
+    check(checkProject(*reopened).clean(), "upgraded history-only v1 project passes checkProject()");
+    const auto headAfter = history.head();
+    reopened->close();
+    auto again = Store::open(path, err);
+    check(again != nullptr && again->upgradeBackupPath().empty() && History(*again).head() == headAfter,
+          "reopening a second time is a no-op");
+
+    // A same-root history jump that upgrades a legacy v1 checkpoint must enforce SessionReloadPrepared
+    // and report sessionReloadRequired instead of mutating live tables under an in-place move.
+    const auto sameRootPath = s / "v1-same-root-jump.adi";
+    auto sameRoot = Store::createNewProject(sameRootPath, err);
+    check(sameRoot != nullptr, "create compacted project for same-root v1 upgrade guard");
+    if (!sameRoot) return;
+    History sameHist(*sameRoot);
+    OpJournal sameJournal(*sameRoot);
+    OpRequest renameBase;
+    renameBase.opType = "project.setName";
+    renameBase.payload = {{"name", "Base"}};
+    check(sameJournal.commit(renameBase).ok, "commit initial edit before compaction");
+    UndoRetentionPolicy policy;
+    policy.maxTransactions = 1;
+    check(sameHist.setUndoRetentionPolicy(policy).ok, "compact once to establish a stored root");
+    OpRequest reg;
+    reg.opType = "pluginRef.register";
+    reg.payload = {{"id", 10}, {"row", {{"id", 10}, {"format", "internal"}, {"uid", "org.adidaw.builtin.echo"},
+                                        {"vendor", "ADI"}, {"name", "Echo"}, {"version", "1"},
+                                        {"subtype", "effect"}, {"path_hint", ""}, {"is_shell", 0},
+                                        {"shell_id", nullptr}}}};
+    OpRequest chain;
+    chain.opType = "chain.create";
+    chain.payload = {{"id", 10}, {"track", 2}, {"ord", 0}, {"name", "Devices"}};
+    OpRequest dev;
+    dev.opType = "device.insert";
+    dev.payload = {{"id", 10}, {"chain", 10}, {"ord", 0}, {"ref", 10}, {"name", "Echo"}, {"enabled", true}};
+    OpRequest param;
+    param.opType = "device.setParam";
+    param.payload = {{"dev", 10}, {"param", "13"}, {"norm", 0.5}};
+    const std::array<OpRequest, 4> insertV1{reg, chain, dev, param};
+    const auto v1Commit = sameJournal.commit({insertV1.data(), insertV1.size()});
+    check(v1Commit.ok && sameHist.undo().ok, "commit and undo v1 Echo on the stored root");
+    const auto headBeforeJump = sameHist.head();
+    const auto refusedJump = sameHist.moveTo(v1Commit.seqs.back(), 3000, History::StoredRestore::Refuse);
+    check(!refusedJump.ok && refusedJump.sessionReloadRequired && sameHist.head() == headBeforeJump &&
+              sameRoot->db().execAndGet("SELECT count(*) FROM plugin_refs WHERE id=10").getInt() == 0,
+          "same-root moveTo upgrading a v1 built-in refuses without SessionReloadPrepared and rolls back");
+    const auto preparedJump = sameHist.moveTo(v1Commit.seqs.back(), 3001, History::StoredRestore::SessionReloadPrepared);
+    check(preparedJump.ok && preparedJump.sessionReloadRequired &&
+              sameRoot->db().execAndGet("SELECT version FROM plugin_refs WHERE id=10").getString() == "2" &&
+              std::fabs(sameRoot->db().execAndGet(
+                            "SELECT normalized_value FROM plugin_params WHERE device_id=10 AND param_id='13'").getDouble() -
+                        kV2FromHalf) < 1e-9,
+          "same-root moveTo with SessionReloadPrepared succeeds, flags reload and lands on upgraded v2 values");
+}
+
 // SC-165: the probe of the row. A project with three of its pages zeroed (what a failing disk or a
 // broken copy leaves) used to open for writing and take an edit. It is refused, named as damaged, and
 // left exactly as it was.
@@ -1558,6 +1680,7 @@ int main() {
     testOpenSafetyHardening();
     testDamagedProjectIsRefused();
     testBuiltinRangeUpgradePreservesFreezeAndHistory();
+    testBuiltinRangeUpgradeWhenLegacyRefOnlyInHistory();
     testBuiltinUpgradeAfterCompaction();
     std::printf("\n%s -- %d checks, %d failure(s)\n", g_failures ? "FAILED" : "PASS", g_checks,
                 g_failures);
