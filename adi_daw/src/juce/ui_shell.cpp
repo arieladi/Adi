@@ -8147,17 +8147,23 @@ bool AdiRootComponent::transformAutomationRange(std::int64_t lane, const edit::A
         std::vector<std::uint64_t> remove;
         std::vector<engine::AutomationPointNode> points;
         const auto first = std::min(from, begin), last = std::max(to, end);
-        engine::AutomationPointNode resume{0, end, snapshot->tempo->bpmAt(last), 0.f, 0};
-        bool atEnd = false;
+        engine::AutomationPointNode resume{0, last, snapshot->tempo->bpmAt(last), 0.f, 0};
+        engine::AutomationPointNode pushBoundary{0, end, snapshot->tempo->bpmAt(to), 0.f, 0};
+        bool atLast = false, atTo = false;
         const bool clipAtZero = pushEarlier && leftShift < 0 && -leftShift < from;
         engine::AutomationPointNode cutZero{0, 0, clipAtZero ? snapshot->tempo->bpmAt(-leftShift) : 120., 0.f, 0};
         bool hasAuthoredBeforeCut = false, exactAtCut = false;
         for (auto point : snapshot->songTempo->envelopes.front()->points) {
-            if (end >= to && point.time < end) {
+            if (point.time < last) {
                 resume.curve = point.curve;
                 resume.tension = point.tension;
-            } else if (end >= to && point.time == end)
-                atEnd = true;
+            } else if (point.time == last)
+                atLast = true;
+            if (point.time < to) {
+                pushBoundary.curve = point.curve;
+                pushBoundary.tension = point.tension;
+            } else if (point.time == to)
+                atTo = true;
             if (clipAtZero && point.time <= -leftShift) {
                 cutZero.curve = point.curve;
                 cutZero.tension = point.tension;
@@ -8196,31 +8202,50 @@ bool AdiRootComponent::transformAutomationRange(std::int64_t lane, const edit::A
         }
         if (clipAtZero && !exactAtCut && (hasAuthoredBeforeCut || cutZero.curve != 0 || cutZero.value != 120.))
             points.push_back(cutZero);
+        const auto scaleValue = [&](double value, double phase, bool &ok) {
+            if (!transform.values)
+                return value;
+            const auto &v = *transform.values;
+            if (!(v.maximum > v.minimum)) {
+                ok = false;
+                return value;
+            }
+            const auto low = std::lerp(v.leftMinimum, v.rightMinimum, phase);
+            const auto high = std::lerp(v.leftMaximum, v.rightMaximum, phase);
+            const auto level = std::clamp((value - v.minimum) / (v.maximum - v.minimum), 0., 1.);
+            return std::clamp(std::lerp(low, high, level), kMinTempo, kMaxTempo);
+        };
+        bool valid = true;
+        double endValue = scaleValue(snapshot->tempo->bpmAt(to), 1., valid);
+        if (!valid)
+            return false;
         for (const auto &knot : tempoSpan(*snapshot, from, to)) {
             const auto &p = knot.point;
             const auto phase = static_cast<double>(p.time) / static_cast<double>(to - from);
             const auto offset = std::round(phase * static_cast<double>(end - begin));
-            if (offset >= static_cast<double>(end - begin))
+            const auto value = scaleValue(p.value, phase, valid);
+            if (!valid)
+                return false;
+            if (offset >= static_cast<double>(end - begin)) {
+                endValue = value;
                 continue;
-            const auto tick = begin + static_cast<std::int64_t>(offset);
-            auto value = p.value;
-            if (transform.values) {
-                const auto &v = *transform.values;
-                if (!(v.maximum > v.minimum))
-                    return false;
-                const auto low = std::lerp(v.leftMinimum, v.rightMinimum, phase);
-                const auto high = std::lerp(v.leftMaximum, v.rightMaximum, phase);
-                const auto level = std::clamp((value - v.minimum) / (v.maximum - v.minimum), 0., 1.);
-                value = std::clamp(std::lerp(low, high, level), kMinTempo, kMaxTempo);
             }
+            const auto tick = begin + static_cast<std::int64_t>(offset);
             if (p.time == 0 && !pushEarlier && first < begin)
                 points.push_back({0, first, value, 0.f, 0});
             if (!points.empty() && points.back().time == tick)
                 points.pop_back();
             points.push_back({0, tick, value, p.tension, p.curve});
         }
-        if (!transform.pushLater && !atEnd)
-            points.push_back(resume);
+        if (transform.pushLater) {
+            if (!atTo)
+                points.push_back(pushBoundary);
+        } else {
+            if (end < last)
+                points.push_back({0, end, endValue, 0.f, 0});
+            if (!atLast)
+                points.push_back(resume);
+        }
         return editSongTempo(std::move(points), std::move(remove), label);
     }
     auto prepared = edit::prepareAutomationTransform(submitter_.store(), lane, transform, editRate(), label,
