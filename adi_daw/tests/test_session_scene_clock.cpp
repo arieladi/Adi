@@ -84,7 +84,7 @@ struct Render {
     }
 };
 
-enum class ClockExit { Arrangement, Tempo, Meter, Stop, Freeze, External };
+enum class ClockExit { Arrangement, Tempo, Meter, Stop, Freeze, External, Seek, Loop, Click };
 void exercise(ClockExit action) {
     test::TempDirectory folder{"scene_clock", "project"};
     StoreError error{};
@@ -97,6 +97,12 @@ void exercise(ClockExit action) {
         "INSERT INTO time_signature_map(id,pos_ticks,numerator,denominator) VALUES(1,0,4,4);"
         "INSERT INTO scenes(id,ord,tempo_bpm,tempo_enabled,signature_numerator,signature_denominator,signature_enabled) "
         "VALUES(10,0,140,1,4,4,0),(20,1,125,0,7,8,1),(30,2,120,0,4,4,0);");
+    if (action == ClockExit::Click) {
+        OpRequest metronome;
+        metronome.opType = "transport.setMetronome";
+        metronome.payload = {{"on", true}};
+        require(OpJournal(*store).commit(metronome).ok, "enable the click during hand-back");
+    }
     ClockProbe device;
     Session session;
     session.setSourcesFor([&](std::int64_t track) {
@@ -178,7 +184,8 @@ void exercise(ClockExit action) {
         global.incarnation = incarnation;
         require(session.submitLaunchGesture(std::array{global}), "return during external sync");
         checkClock(111., 4, "SC-727: dropping the scene meter preserves an independent external tempo");
-    } else if (action == ClockExit::Arrangement) {
+    } else if (action == ClockExit::Arrangement || action == ClockExit::Seek ||
+               action == ClockExit::Loop || action == ClockExit::Click) {
         LaunchRequest stale;
         stale.kind = LaunchRequestKind::BackToArrangement;
         stale.incarnation = incarnation + 1;
@@ -190,10 +197,54 @@ void exercise(ClockExit action) {
         render.runThrough(session.transport().position() + blockSize);
         require(device.count == 3, "SC-727: returning one track leaves the global scene clock intact");
         back.payload.erase("track");
+        if (action == ClockExit::Click) render.runThrough(256000);
         const auto beat = currentBeat();
+        const auto sample = session.transport().position();
+        const auto rev = session.transport().revision();
+        constexpr auto pulse = quarter / 24;
+        const auto priorPulse = beat - beat % pulse;
+        const auto last = session.beginRender().sampleAtTick(priorPulse);
         require(OpJournal(*store).commit(back).ok, "return all tracks");
         sameBeat(beat, "SC-2046: global hand-back keeps the playhead beat within one sample");
+        const auto before = session.beginRender().sampleAtTick(priorPulse);
+        const auto after = session.beginRender().sampleAtTick(priorPulse + pulse);
+        const auto following = session.beginRender().sampleAtTick(priorPulse + 2 * pulse);
+        require(std::abs(before - last) <= 1 && before <= sample && after > sample &&
+                after - sample <= 1001 && std::abs(following - after - 1000) <= 1 &&
+                session.transport().revision() == rev,
+                "SC-2046: the 24 PPQN phase crosses the return without a missed or doubled pulse");
+        if (action == ClockExit::Click) {
+            // The 7/8 grid most recently clicked on the half-quarter. Switching
+            // grids between beats must not replay the previous 4/4 click.
+            const auto next = session.beginRender().sampleAtTick(12 * quarter);
+            const auto first = session.transport().position();
+            require(next > first + blockSize, "SC-2046: a partial beat remains before the next click");
+            unsigned onsets = 0;
+            while (session.transport().position() < next + blockSize) {
+                const auto start = session.transport().position();
+                render.runThrough(start);
+                for (std::size_t i = 0; i < render.left.size(); ++i) {
+                    const auto at = start + static_cast<std::int64_t>(i);
+                    if (std::abs(render.left[i]) <= 0.04f) continue;
+                    require(at >= next, "SC-2046: no doubled click when the scene meter retires");
+                    if (at < next + 40) ++onsets;
+                }
+            }
+            require(onsets > 0, "SC-2046: next authored beat has a click");
+        }
         checkClock(120., 4, "SC-727: global Back to Arrangement restores authored tempo and meter");
+        if (action == ClockExit::Seek || action == ClockExit::Loop) {
+            const auto target = session.beginRender().sampleAtTick(6 * quarter);
+            if (action == ClockExit::Seek) session.transport().locate(target);
+            else session.transport().editLoop(target, session.transport().position() + 100, true);
+            float* out[]{render.left.data(), render.right.data()};
+            session.process(AudioIo{out, nullptr, 2, 0, blockSize, render.stream});
+            const auto located = currentBeat();
+            (void)session.tick(6000);
+            sameBeat(located, "SC-2046: retiring a hand-back after a seek or loop keeps the located beat");
+            const auto earlier = session.beginRender().bpmAtTick(6 * quarter);
+            require(earlier == 120., "SC-2046: seek or loop retires the elapsed performed map");
+        }
     } else if (action == ClockExit::Stop || action == ClockExit::Freeze) {
         session.transport().play(false);
         float* out[]{render.left.data(), render.right.data()};
@@ -896,7 +947,8 @@ int main() {
         }
     };
     run("exercise", [] {
-        for (const auto action : {ClockExit::Arrangement, ClockExit::Tempo, ClockExit::Meter, ClockExit::Stop, ClockExit::Freeze, ClockExit::External})
+        for (const auto action : {ClockExit::Arrangement, ClockExit::Tempo, ClockExit::Meter, ClockExit::Stop, ClockExit::Freeze, ClockExit::External,
+                                  ClockExit::Seek, ClockExit::Loop, ClockExit::Click})
             exercise(action);
     });
     run("backToArrangementCancelsPendingClock", backToArrangementCancelsPendingClock);
