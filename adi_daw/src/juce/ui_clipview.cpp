@@ -2129,7 +2129,7 @@ NoteEditor::StretchPart NoteEditor::stretchPartAt(juce::Point<int> at) const {
     const int toA = std::abs(at.x - a), toB = std::abs(at.x - b);
     if (std::min(toA, toB) <= 5)
         return toB < toA ? StretchPart::End : StretchPart::Start;
-    return at.x > a && at.x < b ? StretchPart::Middle : StretchPart::None;
+    return at.x > a && at.x < b && span->second - span->first >= 2 ? StretchPart::Middle : StretchPart::None;
 }
 std::int64_t NoteEditor::stretchMap(std::int64_t songTick) const noexcept {
     switch (stretchPart_) {
@@ -2988,7 +2988,7 @@ void NoteEditor::mouseDown(const juce::MouseEvent &e) {
             const auto below = time.snap(grabbed, false), above = time.snap(grabbed, true);
             grabbed = grabbed - below <= above - grabbed ? below : above;
         }
-        stretchP_ = std::clamp(grabbed, span.first + 1, span.second - 1);
+        stretchP_ = span.second - span.first >= 2 ? std::clamp(grabbed, span.first + 1, span.second - 1) : span.first;
         stretchNow_ = part == StretchPart::Start ? span.first : part == StretchPart::End ? span.second : stretchP_;
         stretchPart_ = part;
         drag_ = Drag::Stretch;
@@ -3222,7 +3222,9 @@ void NoteEditor::updateDrag(const juce::MouseEvent &e, bool scroll) {
             const auto below = time.snap(raw, false), above = time.snap(raw, true);
             at = raw - below <= above - raw ? below : above;
         }
-        stretchNow_ = stretchPart_ == StretchPart::Middle ? std::clamp(at, stretchA_ + 1, stretchB_ - 1) : at;
+        stretchNow_ = stretchPart_ == StretchPart::Middle && stretchB_ - stretchA_ >= 2
+                          ? std::clamp(at, stretchA_ + 1, stretchB_ - 1)
+                          : at;
     } else if (drag_ == Drag::Zoom) {
         // Sideways scrolls; down zooms in and up out, around the pointer.
         time.pan(static_cast<double>(viewLast_.x - to_.x));
