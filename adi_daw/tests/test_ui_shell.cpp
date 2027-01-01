@@ -123,6 +123,8 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#elif JUCE_MAC
+#include <CoreFoundation/CoreFoundation.h>
 #endif
 namespace {
 thread_local bool audit = false;
@@ -13625,6 +13627,78 @@ void clipViewDeleteKeepsClip(AppCommands &commands, const std::filesystem::path 
         check(!deleteMenuActive() && sample.keyPressed(juce::KeyPress(juce::KeyPress::rightKey,
                   juce::ModifierKeys::commandModifier, 0)) && deleteMenuActive(),
               "SC-1725: keyboard selection enables Delete again");
+        struct DeleteMenuWatcher final : juce::ApplicationCommandManagerListener {
+            std::function<bool()> active;
+            int notifications = 0;
+            bool lastActive = false;
+            void applicationCommandInvoked(const juce::ApplicationCommandTarget::InvocationInfo &) override {}
+            void applicationCommandListChanged() override {
+                ++notifications;
+                lastActive = active();
+            }
+        } watcher;
+        watcher.active = deleteMenuActive;
+        const auto pumpStatus = [] {
+#if JUCE_MAC
+            while (CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0., static_cast<Boolean>(1)) == kCFRunLoopRunHandledSource) {}
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.005, static_cast<Boolean>(0));
+#elif JUCE_WINDOWS
+            MSG msg{};
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+#endif
+        };
+        commands.manager.addListener(&watcher);
+        pumpStatus();
+        const auto rulerSpot = juce::Point<float>{10.f, 4.f};
+        const int beforeRuler = watcher.notifications;
+        sample.mouseDown(pressAt(sample, rulerSpot, juce::ModifierKeys::leftButtonModifier));
+        sample.mouseUp(pressAt(sample, rulerSpot));
+        pumpStatus();
+#if JUCE_MAC || JUCE_WINDOWS
+        check(!deleteMenuActive() && watcher.notifications > beforeRuler && !watcher.lastActive,
+              "clicking the ruler clears Warp marker selection and notifies Delete status");
+#else
+        (void)beforeRuler;
+        check(!deleteMenuActive(), "clicking the ruler clears Warp marker selection");
+#endif
+        sample.mouseDown(pressAt(sample, start, juce::ModifierKeys::leftButtonModifier));
+        sample.mouseUp(dragAt(sample, start, waveAt(added[1].tick * 3 / 2)));
+        pumpStatus();
+#if JUCE_MAC || JUCE_WINDOWS
+        check(watcher.lastActive, "dragging a range containing a Warp marker notifies Delete enabled");
+#endif
+        const int beforeRangeDelete = watcher.notifications;
+        const bool deletedRange = sample.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey));
+        const bool inactiveBeforeFrame = !deleteMenuActive();
+        sample.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey));
+        pumpStatus();
+#if JUCE_MAC || JUCE_WINDOWS
+        check(deletedRange && inactiveBeforeFrame && root.error().empty() &&
+                  watcher.notifications > beforeRangeDelete && !watcher.lastActive,
+              "range delete disables Delete before the next frame without a stale second-Delete error");
+#else
+        (void)beforeRangeDelete;
+        check(deletedRange && inactiveBeforeFrame && root.error().empty(),
+              "range delete disables Delete before the next frame without a stale second-Delete error");
+#endif
+        root.frame();
+        pumpStatus();
+        const bool undoneRange = root.command(AppCommands::Undo);
+        pumpStatus();
+        const int beforeUndoFrame = watcher.notifications;
+        root.frame();
+        pumpStatus();
+#if JUCE_MAC || JUCE_WINDOWS
+        check(undoneRange && deleteMenuActive() && watcher.notifications > beforeUndoFrame && watcher.lastActive,
+              "Undo restoring Warp markers inside the range notifies Delete enabled on refresh");
+#else
+        (void)beforeUndoFrame;
+        check(undoneRange && deleteMenuActive(), "Undo restores Warp markers inside the range");
+#endif
+        commands.manager.removeListener(&watcher);
         sample.mouseDown(eventAt(added[1].tick));
         sample.mouseUp(eventAt(added[1].tick));
         root.frame();
@@ -24187,6 +24261,19 @@ void clipViewFields(AppCommands &commands, const std::filesystem::path &dir) {
           "SC-776: with Loop off, Set Length ends the preset loop here and switches it on");
     check(root.command(AppCommands::Undo), "undo Set Loop Length");
     root.frame();
+    {
+        geo.selection.insert = bar + beat;
+        const auto shortEnd = ClipWindow::of(details()).toSource(geo.selection.insert);
+        check(!details().loopEnabled && shortEnd > 0 && shortEnd < loopLengthOf(details()) &&
+                  panel.setFieldHere(Field::Length) && details().loopEnabled &&
+                  details().loopStartTicks == 0 && loopLengthOf(details()) == shortEnd &&
+                  undoIs("Set Loop Length"),
+              "with Loop off, Set Length before the preset loop length starts the loop at 0 and switches it on");
+        if (details().loopEnabled) {
+            check(root.command(AppCommands::Undo), "undo clamped Set Loop Length");
+            root.frame();
+        }
+    }
     // The Signature: typed, dragged by its denominator, refused when it is not one.
     check(panel.typeField(Field::Signature, "3/4") && panel.readings().signature == "3 / 4" && details().signature.local &&
               details().signature.numerator == 3 && undoIs("Change Clip Time Signature"),
@@ -29297,6 +29384,32 @@ void clipViewMulti(AppCommands &commands, const std::filesystem::path &dir) {
     root.frame();
     check(!panel.toggleLoop() && audioCount("SELECT COUNT(*) FROM clips WHERE id IN (13,14) AND loop_enabled=0"),
           "Loop is unavailable when a selected audio clip has Warp off");
+    {
+        using Field = ClipViewPanel::Field;
+        root.arrangement.selectClip(3, 14);
+        geo.selection.pickedClips = {11};
+        root.frame();
+        const auto mixedStart = submitter.nextUndo()->txnId;
+        check(panel.readings().start == "1. 1. 1" && panel.typeField(Field::Start, "1.2.1") &&
+                  panel.details()->startMarkerTicks == beat && panel.others().front().details.startMarkerTicks == beat &&
+                  submitter.nextUndo()->opCount == 2,
+              "unwarped audio selected before MIDI edits Start as musical position in one step");
+        if (submitter.nextUndo()->txnId != mixedStart)
+            check(root.command(AppCommands::Undo), "undo mixed unwarped audio and MIDI Start");
+        geo.selection.pickedClips = {13};
+        root.frame();
+        const auto mixedWarpStart = submitter.nextUndo()->txnId;
+        check(panel.readings().start == "1. 1. 1" && panel.typeField(Field::Start, "1.2.1") &&
+                  panel.details()->startMarkerTicks == beat && panel.others().front().details.startMarkerTicks == beat &&
+                  submitter.nextUndo()->opCount == 2,
+              "unwarped audio selected before warped audio edits Start as musical position in one step");
+        if (submitter.nextUndo()->txnId != mixedWarpStart)
+            check(root.command(AppCommands::Undo), "undo mixed unwarped and warped audio Start");
+        root.arrangement.selectClip(3, 13);
+        root.frame();
+        geo.selection.pickedClips = {14};
+        root.frame();
+    }
 
     // SC-208: Gain, Pitch, Detune and Time Signature act on every selected audio clip in one Undo step.
     {
@@ -29355,11 +29468,29 @@ void clipViewMulti(AppCommands &commands, const std::filesystem::path &dir) {
         };
         root.frame();
         escapeClipField(root, submitter, Field::Gain, 500.f);
-        dragBack(Field::Gain, 480.f, "adi-multi-gain.png");
+        dragBack(Field::Gain, 488.f, "adi-multi-gain.png");
         check(closeTo(gainOf(13), -118.) && closeTo(gainOf(14), -118.) && submitter.nextUndo()->opCount == 2,
               "SC-776: after touching minimum, Gain moves together before release");
         check(root.command(AppCommands::Undo) && closeTo(gainOf(13), 0.) && closeTo(gainOf(14), 2.),
               "SC-776: one Undo brings back the gain difference");
+        check(panel.clip() == 13 &&
+                  submitter.submit(op("clip.setGain", {{"id", 13}, {"gain", -118.}}, "Set Clip Gain")).ok,
+              "place only the primary clip near the Gain floor");
+        root.frame();
+        {
+            const auto at = panel.fieldBox(Field::Gain).getCentre().toFloat();
+            const auto to = at.translated(0.f, 8.f);
+            const ClipFieldGesture gesture(panel, at);
+            gesture.down();
+            gesture.drag(to);
+            gesture.up(to);
+            root.frame();
+        }
+        check(closeTo(gainOf(13), -120.) && closeTo(gainOf(14), 0.) && submitter.nextUndo()->opCount == 2,
+              "hitting the floor on only the primary clip keeps the secondary clip's relative Gain");
+        check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo) &&
+                  closeTo(gainOf(13), 0.) && closeTo(gainOf(14), 2.),
+              "restore the Gain baseline after partial-limit check");
         root.frame();
         dragUp(panel.fieldBox(Field::Gain).getCentre().toFloat());
         check(closeTo(gainOf(13), 2.) && closeTo(gainOf(14), 4.) && submitter.nextUndo()->opCount == 2,
@@ -29517,6 +29648,99 @@ void clipViewMulti(AppCommands &commands, const std::filesystem::path &dir) {
               "SC-219: switching the selection off restores streaming");
         check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo) && !inRam(13) && inRam(14),
               "SC-219: Undo restores the original mixed RAM selection");
+    }
+
+    // Resetting End, Position and Length across multiple clips uses each clip's own defaults.
+    {
+        using Field = ClipViewPanel::Field;
+        const auto deleteField = [&](Field field) {
+            const ClipFieldGesture gesture(panel, panel.fieldBox(field).getCentre().toFloat());
+            check(gesture.slider() != nullptr && gesture.slider()->keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)),
+                  "Delete reaches the focused Clip View field for multi-clip reset");
+            root.frame();
+        };
+        root.arrangement.selectClip(1, 11);
+        geo.selection.pickedClips = {12};
+        root.frame();
+        check(submitter.submit(std::vector<OpRequest>{
+                  op("clip.setStartMarker", {{"id", 11}, {"ticks", 0}}, "Set Clip Start"),
+                  op("clip.setEndMarker", {{"id", 11}, {"ticks", bar}}, "Set Clip End"),
+                  op("clip.setLoop", {{"id", 11}, {"on", true}, {"start", beat}, {"length", beat}}, "Activate Loop"),
+                  op("clip.setEndMarker", {{"id", 12}, {"ticks", 3 * bar}}, "Set Clip End"),
+                  op("clip.setStartMarker", {{"id", 12}, {"ticks", 2 * bar}}, "Set Clip Start"),
+                  op("clip.setEndMarker", {{"id", 12}, {"ticks", 3 * bar - beat}}, "Set Clip End"),
+                  op("clip.setLoop", {{"id", 12}, {"on", true}, {"start", 2 * bar + beat}, {"length", 2 * beat}}, "Activate Loop")}).ok,
+              "give two selected MIDI clips differing Start, End, Position and Length");
+        root.frame();
+        deleteField(Field::End);
+        check(endMarkerOf(*panel.details()) == 2 * bar && endMarkerOf(panel.others().front().details) == 4 * bar &&
+                  submitter.nextUndo()->opCount == 2,
+              "resetting End gives each selected MIDI clip its own default end in one Undo step");
+        deleteField(Field::Position);
+        check(panel.details()->loopStartTicks == 0 && panel.others().front().details.loopStartTicks == 2 * bar &&
+                  submitter.nextUndo()->opCount == 2,
+              "resetting Position puts each selected clip's loop at its own Start in one Undo step");
+        check(submitter.submit(op("clip.setEndMarker", {{"id", 11}, {"ticks", bar}}, "Set Clip End")).ok,
+              "shorten the primary clip's End before resetting multi-clip Length");
+        root.frame();
+        deleteField(Field::Length);
+        check(loopLengthOf(*panel.details()) == bar && loopLengthOf(panel.others().front().details) == 2 * bar &&
+                  submitter.nextUndo()->opCount == 2,
+              "resetting Length restores each selected clip's own loop span in one Undo step");
+
+        // Multi-clip audio End reset uses each clip's own source end, and Set Start/End from the
+        // Sample Editor insert marker converts source seconds across a tempo change.
+        root.arrangement.selectClip(3, 13);
+        geo.selection.pickedClips = {14};
+        db.exec("UPDATE audio_clips SET warp_enabled=0 WHERE clip_id IN (13,14)");
+        view.refresh(*store);
+        root.frame();
+        check(submitter.submit(std::vector<OpRequest>{
+                  op("audioClip.setTranspose", {{"id", 14}, {"semitones", 12.}}, "Set Clip Pitch"),
+                  op("clip.setStartMarker", {{"id", 13}, {"ticks", 0}}, "Set Clip Start"),
+                  op("clip.setStartMarker", {{"id", 14}, {"ticks", 0}}, "Set Clip Start"),
+                  op("clip.setEndMarker", {{"id", 13}, {"ticks", beat}}, "Set Clip End"),
+                  op("clip.setEndMarker", {{"id", 14}, {"ticks", beat}}, "Set Clip End")}).ok,
+              "shorten two unwarped audio clips with differing pitched source ends");
+        root.frame();
+        deleteField(Field::End);
+        check(endMarkerOf(*panel.details()) == 4 * beat && endMarkerOf(panel.others().front().details) == 2 * beat &&
+                  submitter.nextUndo()->opCount == 2,
+              "resetting End restores each selected audio clip to its own source end in one Undo step");
+
+        check(submitter.submit(op("audioClip.setTranspose", {{"id", 14}, {"semitones", 0.}}, "Set Clip Pitch")).ok,
+              "restore secondary audio clip pitch before tempo-change insert test");
+        {
+            SQLite::Statement tempo(db, "INSERT OR REPLACE INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,120,0),(?,60,0)");
+            tempo.bind(1, bar);
+            tempo.exec();
+        }
+        view.refresh(*store);
+        root.frame();
+        check(panel.setField(Field::Start, 0) && panel.setField(Field::End, 3 * beat),
+              "prepare two unwarped audio clips across a tempo change");
+        root.frame();
+        panel.sample.time.grid.snap = true;
+        panel.sample.time.grid.fixed = true;
+        panel.sample.time.grid.fixedQuarters = 1.;
+        const auto pickSample = [&](std::int64_t tick) {
+            const juce::Point<float> spot{static_cast<float>(panel.sample.time.x(tick)),
+                                          panel.sample.waveArea().getCentre().toFloat().y};
+            panel.sample.mouseDown(pressAt(panel.sample, spot, juce::ModifierKeys::leftButtonModifier));
+            panel.sample.mouseUp(pressAt(panel.sample, spot));
+        };
+        pickSample(beat);
+        check(panel.sample.insert() == beat, "place the Sample Editor insert marker at 0.5 s in the primary clip");
+        check(panel.setFieldHere(Field::Start) && panel.details()->startMarkerTicks == beat &&
+                  panel.others().front().details.startMarkerTicks == beat / 2 &&
+                  submitter.nextUndo()->opCount == 2,
+              "Set Start from the Sample Editor insert marker converts source seconds across a tempo change");
+        pickSample(2 * beat);
+        check(panel.sample.insert() == 2 * beat, "move the Sample Editor insert marker to 1.0 s in the primary clip");
+        check(panel.setFieldHere(Field::End) && endMarkerOf(*panel.details()) == 2 * beat &&
+                  endMarkerOf(panel.others().front().details) == beat &&
+                  submitter.nextUndo()->opCount == 2,
+              "Set End from the Sample Editor insert marker converts source seconds across a tempo change");
     }
 }
 // Live's time selection across tracks (manual 6.9): a drag across lanes reaches every track between,
@@ -54565,6 +54789,11 @@ void automationAdditionalLanes(AppCommands &commands, const std::filesystem::pat
         check(headers.keyPressed(juce::KeyPress(juce::KeyPress::leftKey)) && !root.automationLanesExpanded(track) &&
                   !geometry.foldedTracks.contains(track) && geometry.selection.track == track,
               "SC-778: Left from an extra lane folds its siblings and returns to the unfolded parent");
+        check(headers.keyPressed(juce::KeyPress(juce::KeyPress::leftKey)) && geometry.foldedTracks.contains(track),
+              "a second Left folds the track once its automation lanes are already folded");
+        check(headers.keyPressed(juce::KeyPress(juce::KeyPress::rightKey)) && !geometry.foldedTracks.contains(track) &&
+                  !root.automationLanesExpanded(track),
+              "Right on the folded track unfolds the track first");
         check(headers.keyPressed(juce::KeyPress(juce::KeyPress::rightKey)) && root.automationLanesExpanded(track),
               "SC-778: Right at the parent reveals the automation lanes");
         root.frame();
@@ -54682,6 +54911,18 @@ void groupAutomation(AppCommands &commands, const std::filesystem::path &dir) {
               std::abs(root.automationCurrent(cutoff) - .5) < 1.e-6 &&
               clickEnvelope(cutoff, 3 * textproj::kWhole),
           "the folded group's device Cutoff line writes its normalized breakpoint at the knob's default");
+    check(root.addAutomationLane(group, pan), "add an extra automation lane to the folded group track");
+    root.frame();
+    geometry.selection.track = group;
+    geometry.selection.toTrack = 0;
+    geometry.selection.picked.clear();
+    geometry.selection.clip = 0;
+    geometry.selection.pickedClips.clear();
+    geometry.selection.start = geometry.selection.end = 0;
+    check(root.automationLanesExpanded(group) && root.state().foldedGroups.contains(group) &&
+              root.arrangement.headers.keyPressed(juce::KeyPress(juce::KeyPress::rightKey)) &&
+              !root.state().foldedGroups.contains(group),
+          "Right unfolds a folded group track when its automation lanes are already expanded");
 }
 
 void automationBreakpointModifiers(AppCommands &commands, const std::filesystem::path &dir) {
@@ -54969,14 +55210,23 @@ void automationBreakpointDrags(AppCommands &commands, const std::filesystem::pat
           "dragging one selected breakpoint moves both by the same time offset");
     if (!undoGesture("one Undo restores both selected breakpoints"))
         return;
-    {
+    const auto countHalo = [&] {
         const auto restored = canvas.createComponentSnapshot({juce::roundToInt(first.x) - 8, juce::roundToInt(first.y) - 8, 16, 16});
         int halo = 0;
         for (int row = 0; row < restored.getHeight(); ++row)
             for (int col = 0; col < restored.getWidth(); ++col)
                 if (restored.getPixelAt(col, row) == look::accent && std::max(std::abs(col - 8), std::abs(row - 8)) >= 4)
                     ++halo;
-        check(halo > 0, "SC-778: Undo briefly highlights the restored breakpoint");
+        return halo;
+    };
+    check(countHalo() > 0, "SC-778: Undo briefly highlights the restored breakpoint");
+    if (root.submitEdit("track.delete", {{"id", track}}, "Delete Track")) {
+        root.frame();
+        if (!undoGesture("Undo restores the deleted automated track"))
+            return;
+        check(countHalo() > 0, "Undo also highlights restored breakpoints when the track itself comes back");
+    } else {
+        check(false, "delete automated track for Undo halo check");
     }
 
     canvas.clearAutomationSelection();
