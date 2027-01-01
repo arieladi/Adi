@@ -12605,7 +12605,6 @@ bool ArrangementCanvas::deleteSelectedHandle() {
         repaint();
         return true;
     }
-    const auto &sel = view.geometry.selection;
     // Delete with a fade's handle chosen deletes that fade (manual 6.8): to nothing, or back to the
     // 4 ms default fade while Create Fades on Clip Edges is on (ADR-0283 d9; off by default, ADR-0132 d6).
     if (selectedFade_) {
@@ -12614,11 +12613,17 @@ bool ArrangementCanvas::deleteSelectedHandle() {
         const auto h = *selectedFade_;
         selectedFade_.reset();
         const engine::ClipNode *clip = nullptr;
-        for (const auto &b : clipBodies())
-            if (b.clip->id == h.clip)
-                clip = b.clip;
-        const bool stillChosen = clip != nullptr && sel.clip == h.clip && !view.loopSelected && view.selectedLocator == 0 &&
-                                 view.selectedMeter < 0;
+        for (const auto &t : view.reader().tracks()) {
+            if (!t || !view.geometry.shown(t->id))
+                continue;
+            const auto found = std::ranges::find_if(t->clips, [&](const auto &c) { return c && c->id == h.clip; });
+            if (found != t->clips.end()) {
+                clip = found->get();
+                break;
+            }
+        }
+        const bool stillChosen = clip != nullptr && view.geometry.clipSelected(h.clip) && !view.loopSelected &&
+                                 view.selectedLocator == 0 && view.selectedMeter < 0;
         // With the switch on, a fade of no length is the default fade's too: Delete restores it.
         const bool edgeFades = stillChosen && edit_plan::capturePolicy(view.root.commandSettings()).edgeFades;
         if (stillChosen && (edgeFades || (h.in ? clip->fadeInTicks : clip->fadeOutTicks) > 0)) {
