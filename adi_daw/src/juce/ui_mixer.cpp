@@ -689,10 +689,14 @@ void MixerStrip::frame(bool changed, MixerPeakFrame *peaks) noexcept {
     }
     // A device put on a MIDI track or taken off it may give it an audio mixer or take it away.
     const auto devices = panel_.root.devices.publication ? panel_.root.devices.publication() : nullptr;
+    bool sendsChanged = false;
     if (changed || devices.get() != devices_) {
         devices_ = devices.get();
-        syncSends(devices.get());
+        const juce::Component::SafePointer<MixerStrip> alive(this);
+        sendsChanged = syncSends(devices.get());
+        if (!alive) return;
     }
+    const bool syncControls = changed || sendsChanged;
     if (changed) {
         // The Track Activator shows the track's number, its place in the arrangement's order,
         // as Live's (and as a # in its name does); the text changes only when it moves.
@@ -805,7 +809,21 @@ void MixerStrip::frame(bool changed, MixerPeakFrame *peaks) noexcept {
             repaint();
         }
     }
-    if (changed && t && !dragging_) {
+    if (syncControls && t && (!dragging_ || sendsChanged)) {
+        // Each send at its row's level, fully down without one; an off one dimmed, and its clicks
+        // go to the strip, which offers Enable Send.
+        const auto &rows = panel_.root.reader().sends();
+        for (std::size_t i = 0; i < sends_.size(); ++i) {
+            const auto *route = findSend(rows, track_, returns_[i]);
+            if (draggedSendReturn_ != returns_[i])
+                sends_[i]->setValue(std::clamp(sendLevel(route), kSendFloorDb, kSendTopDb), juce::dontSendNotification);
+            const bool on = adi::ui::sendOn(*t, route);
+            sendOn_[i] = static_cast<char>(on ? 1 : 0);
+            sends_[i]->setAlpha(on ? 1.f : .45f);
+            sends_[i]->setInterceptsMouseClicks(on, false);
+        }
+    }
+    if (syncControls && t && !dragging_) {
         volume.setValue(std::max(kFloorDb, static_cast<double>(t->volumeDb)),
                         juce::dontSendNotification);
         pan.setValue(t->pan, juce::dontSendNotification);
@@ -834,17 +852,6 @@ void MixerStrip::frame(bool changed, MixerPeakFrame *peaks) noexcept {
         if (static_cast<bool>(solo.getProperties()[kHalfLit]) != half) {
             solo.getProperties().set(kHalfLit, half);
             solo.repaint();
-        }
-        // Each send at its row's level, fully down without one; an off one dimmed, and its clicks
-        // go to the strip, which offers Enable Send.
-        const auto &rows = panel_.root.reader().sends();
-        for (std::size_t i = 0; i < sends_.size(); ++i) {
-            const auto *route = findSend(rows, track_, returns_[i]);
-            sends_[i]->setValue(std::clamp(sendLevel(route), kSendFloorDb, kSendTopDb), juce::dontSendNotification);
-            const bool on = adi::ui::sendOn(*t, route);
-            sendOn_[i] = static_cast<char>(on ? 1 : 0);
-            sends_[i]->setAlpha(on ? 1.f : .45f);
-            sends_[i]->setInterceptsMouseClicks(on, false);
         }
         // Pre/Post, lit while the return's sends tap after the fader: the return's own switch
         // (`TrackNode::returnSendTap`, #405), on its row and on Main's strip for each return in the
@@ -877,7 +884,7 @@ void MixerStrip::frame(bool changed, MixerPeakFrame *peaks) noexcept {
         followAutomation(t->volumeDb, t->pan);
     // Read each channel with relaxed loads. A strip bound before the session
     // had a strip for its track finds the meter on a refresh.
-    if (changed)
+    if (syncControls)
         resolveMeter();
     const double now = panel_.clock ? panel_.clock() : juce::Time::getMillisecondCounterHiRes() / 1000.;
     const bool firstFrame = lastFrame_ < 0;
@@ -2502,7 +2509,7 @@ void MixerStrip::mouseDown(const juce::MouseEvent &e) {
     else
         panel_.contextMenu(e.getScreenPosition());
 }
-void MixerStrip::syncSends(const std::vector<DevicePanelData> *devices) {
+bool MixerStrip::syncSends(const std::vector<DevicePanelData> *devices) {
     const auto &reader = panel_.root.reader();
     const auto *t = reader.findTrack(track_);
     // A track's knobs go to the top-level returns and its own groups' (DF-W33); Main's switches to
@@ -2529,11 +2536,26 @@ void MixerStrip::syncSends(const std::vector<DevicePanelData> *devices) {
     }
     if (sameLetters && order_ == returns_ && kind == kind_ && knobs == sends_.size() && switches == returnSwitches_.size() &&
         midi == midi_ && audio == audio_ && grouped == inGroup_)
-        return;
+        return false;
+    const bool lostAudioMixer = dragging_ && audio_ && !audio;
+    bool lostDraggedSend = false;
+    if (draggedSendReturn_) {
+        const auto oldAt = std::find(returns_.begin(), returns_.end(), *draggedSendReturn_);
+        const auto newAt = std::find(order_.begin(), order_.end(), *draggedSendReturn_);
+        const bool keptAtSameSlot = oldAt != returns_.end() && newAt != order_.end() &&
+            static_cast<std::size_t>(oldAt - returns_.begin()) == static_cast<std::size_t>(newAt - order_.begin()) &&
+            static_cast<std::size_t>(newAt - order_.begin()) < knobs;
+        lostDraggedSend = !keptAtSameSlot;
+    }
     kind_ = kind;
     midi_ = midi;
     audio_ = audio;
     inGroup_ = grouped;
+    if (lostAudioMixer || lostDraggedSend) {
+        const juce::Component::SafePointer<MixerStrip> alive(this);
+        abortDrag();
+        if (!alive) return false;
+    }
     returns_ = order_;
     sends_.resize(std::min(sends_.size(), knobs));
     while (sends_.size() < knobs)
@@ -2571,9 +2593,10 @@ void MixerStrip::syncSends(const std::vector<DevicePanelData> *devices) {
     // Each switch titled for its return's letter, which a rename or a move changes.
     for (std::size_t i = 0; i < returnSwitches_.size(); ++i)
         returnSwitches_[i]->setTitle("Pre/Post " + (i < letters_.size() ? letters_[i] : juce::String()));
-    sendOn_.assign(knobs, 1);
+    sendOn_.resize(knobs);
     resized();
     repaint();
+    return true;
 }
 void MixerStrip::throwPrePost(std::int64_t ret) {
     // From the CURRENT cell (ADR-0201): the return's own switch thrown, one op and one undo step,
@@ -2645,6 +2668,7 @@ std::unique_ptr<juce::Slider> MixerStrip::makeSend(std::size_t index) {
         if (control->isDiscreteEdit())
             return;
         cancelled_ = false;
+        draggedSendReturn_ = index < returns_.size() ? std::optional<std::int64_t>(returns_[index]) : std::nullopt;
         focusIfShowing(*this);
         const auto current = panel_.root.current();
         if (current && index < returns_.size())
@@ -2654,6 +2678,7 @@ std::unique_ptr<juce::Slider> MixerStrip::makeSend(std::size_t index) {
     };
     knob->onDragEnd = [this, index, control = knob.get()] {
         dragging_ = false;
+        draggedSendReturn_.reset();
         if (!control->isCancellingDrag() && (control->isDiscreteEdit() || !endLive()))
             commitSend(index);
     };
@@ -2724,6 +2749,33 @@ bool MixerStrip::cancelTitleDrag() {
         return false;
     panel_.previewTrackDrop(std::nullopt);
     return true;
+}
+void MixerStrip::abortDrag() {
+    const juce::Component::SafePointer<MixerStrip> alive(this);
+    const bool wasLive = std::exchange(live_, false);
+    cancelled_ = false;
+    draggedSendReturn_.reset();
+    resizeFrom_ = -1;
+    cancelTitleDrag();
+    if (wasLive && panel_.root.cancelMixerDrag)
+        panel_.root.cancelMixerDrag();
+    if (!alive)
+        return;
+    (void)volume.cancelValueDrag();
+    if (!alive) return;
+    (void)pan.cancelValueDrag();
+    if (!alive) return;
+    (void)delay.cancelValueDrag();
+    if (!alive) return;
+    (void)cueVolume.cancelValueDrag();
+    if (!alive) return;
+    for (auto &send : sends_)
+        if (auto *knob = dynamic_cast<ValueSlider *>(send.get())) {
+            (void)knob->cancelValueDrag();
+            if (!alive) return;
+        }
+    dragging_ = false;
+    cueDragging_ = false;
 }
 bool MixerStrip::keyPressed(const juce::KeyPress &key) {
     if (key == juce::KeyPress::escapeKey && cancelTitleDrag())
@@ -3596,9 +3648,24 @@ bool RackMixerStrip::keyPressed(const juce::KeyPress &key) {
         cancelled_ = true;
     return wasLive || stopped;
 }
+void RackMixerStrip::abortDrag() {
+    titleDrag_ = juce::var{};
+    const juce::Component::SafePointer<RackMixerStrip> alive(this);
+    const bool wasLive = std::exchange(live_, false);
+    cancelled_ = false;
+    if (wasLive && panel_.root.cancelMixerDrag)
+        panel_.root.cancelMixerDrag();
+    if (!alive)
+        return;
+    (void)volume.cancelValueDrag();
+    if (!alive) return;
+    (void)pan.cancelValueDrag();
+    if (!alive) return;
+    dragging_ = false;
+}
 void RackMixerStrip::bind(std::int64_t track, const engine::RackChainNode &node, int number, bool foldable,
                           bool showDrumIO, const DevicePanelData *routing) {
-    if (chain_ != node.id && dragging_) return;
+    if (chain_ != node.id && dragging()) return;
     if (chain_ != node.id || rack_ != node.rack) {
         levels_ = {};
         lastFrame_ = -1;
@@ -3786,17 +3853,43 @@ void MixerPanel::placeColumns() {
         if (!strip.isVisible()) strip.resized();
         strip.setVisible(true);
     };
+    const auto isDragging = [](const auto &strip) { return strip->dragging(); };
+    const bool anyStripDragging = std::any_of(strips_.begin(), strips_.end(), isDragging);
+    const bool anyChainDragging = std::any_of(chains_.begin(), chains_.end(), isDragging);
+    const auto reserveSlot = [&](auto &pool, std::size_t index, bool anyDragging, auto matches, auto make) -> auto & {
+        if (index == pool.size()) {
+            pool.push_back(make());
+            addChildComponent(*pool.back());
+        }
+        if (anyDragging) {
+            const auto firstSlot = std::next(pool.begin(), static_cast<std::ptrdiff_t>(index));
+            const auto active = std::find_if(firstSlot, pool.end(), [&](const auto &strip) {
+                return strip->dragging() && matches(*strip);
+            });
+            if (active != pool.end()) {
+                std::iter_swap(firstSlot, active);
+            } else if ((*firstSlot)->dragging()) {
+                const auto available = std::find_if_not(firstSlot, pool.end(), isDragging);
+                if (available == pool.end()) {
+                    pool.push_back(make());
+                    addChildComponent(*pool.back());
+                    std::swap(pool[index], pool.back());
+                } else {
+                    std::iter_swap(firstSlot, available);
+                }
+            }
+        }
+        return *pool[index];
+    };
     std::size_t n = 0, c = 0, column = 0;
     for (const auto t : tracks) {
         if (column >= end) break;
         const auto id = t.track->id;
         if (!geometry.inView(id)) continue;
         if (column >= first) {
-            if (n == strips_.size()) {
-                strips_.push_back(std::make_unique<MixerStrip>(*this));
-                addChildComponent(*strips_.back());
-            }
-            auto &s = *strips_[n++];
+            auto &s = reserveSlot(strips_, n++, anyStripDragging,
+                                  [id](const MixerStrip &strip) { return strip.track() == id; },
+                                  [this] { return std::make_unique<MixerStrip>(*this); });
             if (s.track() != id && !s.dragging()) s.bind(id);
             const auto &nodes = t.track->rackChains;
             const bool available = std::any_of(nodes.begin(), nodes.end(), [](const auto &node) {
@@ -3812,11 +3905,10 @@ void MixerPanel::placeColumns() {
         for (const auto &branch : it->second) {
             if (column >= end) break;
             if (column >= first) {
-                if (c == chains_.size()) {
-                    chains_.push_back(std::make_unique<RackMixerStrip>(*this));
-                    addChildComponent(*chains_.back());
-                }
-                auto &s = *chains_[c++];
+                const auto chainId = branch.node->id;
+                auto &s = reserveSlot(chains_, c++, anyChainDragging,
+                                      [chainId](const RackMixerStrip &strip) { return strip.chain() == chainId; },
+                                      [this] { return std::make_unique<RackMixerStrip>(*this); });
                 s.bind(id, *branch.node, branch.number, branch.foldable);
                 position(s, column);
             }
@@ -3824,9 +3916,11 @@ void MixerPanel::placeColumns() {
         }
     }
     for (; n < strips_.size(); ++n)
-        if (!strips_[n]->dragging()) strips_[n]->setVisible(false);
+        if (strips_[n]->dragging()) strips_[n]->setTopLeftPosition(-kStripWidth * 2, 0);
+        else strips_[n]->setVisible(false);
     for (; c < chains_.size(); ++c)
-        if (!chains_[c]->dragging()) chains_[c]->setVisible(false);
+        if (chains_[c]->dragging()) chains_[c]->setTopLeftPosition(-kStripWidth * 2, 0);
+        else chains_[c]->setVisible(false);
 }
 MixerPanel::TitleDrop MixerPanel::trackDropAt(int x, bool movingReturn) const {
     const auto &geometry = root.arrangement.geometry;
@@ -4049,6 +4143,18 @@ void MixerPanel::frame(bool changed, MixerPeakFrame *peaks) noexcept {
         // A deleted track's Peak Level goes with it, so an id used again starts at -Inf.
         for (auto at = peakLevels.begin(); at != peakLevels.end();)
             at = root.reader().findTrack(at->first) != nullptr ? std::next(at) : peakLevels.erase(at);
+        // Cancel any active drag whose track or rack chain was deleted before recycling strips.
+        for (auto &s : strips_)
+            if (s->dragging() && root.reader().findTrack(s->track()) == nullptr)
+                s->abortDrag();
+        for (auto &c : chains_) {
+            if (!c->dragging())
+                continue;
+            const auto *owner = root.reader().findTrack(c->track_);
+            if (!owner || std::none_of(owner->rackChains.begin(), owner->rackChains.end(),
+                                       [id = c->chain()](const auto &node) { return node.id == id; }))
+                c->abortDrag();
+        }
         place();
     }
     for (auto &s : strips_)

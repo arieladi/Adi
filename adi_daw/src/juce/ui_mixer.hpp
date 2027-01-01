@@ -116,7 +116,7 @@ class MixerStrip final : public juce::Component,
     bool hitTest(int x, int y) override;
     std::unique_ptr<juce::AccessibilityHandler> createAccessibilityHandler() override;
     std::int64_t track() const noexcept { return track_; }
-    bool dragging() const noexcept { return dragging_; }
+    bool dragging() const noexcept { return dragging_ || cueDragging_ || titleDrag_.has_value() || resizeFrom_ >= 0; }
     // What each meter column draws after the window's ballistics, in linear units.
     float peak(std::size_t channel) const noexcept { return levels_[channel].peak; }
     float rms(std::size_t channel) const noexcept { return levels_[channel].rms; }
@@ -308,8 +308,9 @@ class MixerStrip final : public juce::Component,
     // Live's MIDI meter on a track with no instrument, at the head of the meter's column.
     void paintMidiMeter(juce::Graphics &, juce::Rectangle<int>) const;
     // One knob per return, made or dropped when the returns or the track's devices change; then
-    // laid out. `devices` is the window's device publication, or null.
-    void syncSends(const std::vector<DevicePanelData> *devices);
+    // laid out. `devices` is the window's device publication, or null. Returns true when layout
+    // or knob count changed so callers can populate newly created send controls without a snapshot bump.
+    bool syncSends(const std::vector<DevicePanelData> *devices);
     std::unique_ptr<juce::Slider> makeSend(std::size_t index);
     // The sends' rows in the track controls: three to a row, from the row under volume and pan.
     int sendRows() const noexcept { return static_cast<int>((sends_.size() + 2) / 3); }
@@ -378,6 +379,8 @@ class MixerStrip final : public juce::Component,
     TrackRecordState record_; // the arm and monitoring last shown (MX-09)
     // A drag heard while it moves (MX-23): begun on the control's drag start, ended on its release.
     bool live_ = false, cancelled_ = false; // cancelled: Esc came before the release, which commits nothing
+    std::optional<std::int64_t> draggedSendReturn_;
+    void abortDrag();
     void beginLive(const ValueSlider &, gesture::ScalarKind, std::int64_t id, gesture::ScalarControlDomain,
                    const std::string &label);
     bool endLive();
@@ -439,13 +442,16 @@ class RackMixerStrip final : public juce::Component, public juce::DragAndDropTar
     void resized() override;
     void paint(juce::Graphics &) override;
     std::int64_t chain() const noexcept { return chain_; }
-    bool dragging() const noexcept { return dragging_; }
+    bool dragging() const noexcept { return dragging_ || !titleDrag_.isVoid(); }
+    void mouseUp(const juce::MouseEvent &) override { titleDrag_ = juce::var{}; }
     ValueSlider volume, pan;
     juce::TextButton active, solo{"S"};
 
   private:
     MixerPanel &panel_;
+    friend class MixerPanel;
     bool compact_, dragging_ = false, live_ = false, cancelled_ = false;
+    void abortDrag();
     double origin_ = 0;
     std::int64_t track_ = 0, rack_ = 0, chain_ = 0;
     struct DrumIO;

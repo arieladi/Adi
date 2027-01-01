@@ -117,7 +117,7 @@ class ValueSlider : public juce::Slider, private juce::Timer {
     void configureValueLabel();
     const settings::AppSettings *inputSettings() const;
     double proportionAt(juce::Point<float>) const;
-    double mouseDelta(juce::Point<float>) const;
+    double mouseDelta(juce::Point<float> point, juce::Point<float> screen) const;
 
     const settings::AppSettings *settings_ = nullptr;
     std::function<const settings::AppSettings &()> settingsSource_;
@@ -126,7 +126,7 @@ class ValueSlider : public juce::Slider, private juce::Timer {
     std::unique_ptr<ValueEntry> valueEntry_;
     std::unique_ptr<DragNotification> drag_;
     std::optional<juce::MouseInputSource> unboundedMouse_;
-    juce::Point<float> last_;
+    juce::Point<float> lastScreen_, downLocal_, downScreen_, downCentreScreen_;
     DragAxis axis_ = DragAxis::Horizontal;
     double step_ = 0., proportion_ = 0., rampFine_ = 1., dragStartValue_ = 0.;
     bool dragEscape_ = false, cancellingDrag_ = false;

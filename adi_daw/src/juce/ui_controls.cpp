@@ -267,7 +267,11 @@ void ValueSlider::mouseDown(const juce::MouseEvent &event) {
     labelEntry_ = editsEnabled_ && style != LinearBar && style != LinearBarVertical &&
                  label && label->getBounds().contains(event.getPosition());
     jumpTo_.reset();
-    last_ = event.position;
+    const auto origin = localPointToGlobal(juce::Point<int>{}).toFloat();
+    lastScreen_ = event.position + origin;
+    downLocal_ = event.position;
+    downScreen_ = lastScreen_;
+    downCentreScreen_ = getLocalBounds().toFloat().getCentre() + origin;
     proportion_ = valueToProportionOfLength(getValue());
     const auto *settings = inputSettings();
     penTablet_ = settings && settings->get("lookfeel.penTabletMode") == true;
@@ -312,12 +316,11 @@ double ValueSlider::proportionAt(juce::Point<float> point) const {
     const auto at = axis_ == DragAxis::Vertical ? point.y : point.x;
     return end == start ? proportion_ : std::clamp(static_cast<double>((at - start) / (end - start)), 0., 1.);
 }
-double ValueSlider::mouseDelta(juce::Point<float> point) const {
+double ValueSlider::mouseDelta(juce::Point<float> point, juce::Point<float> screen) const {
     if (positionalDrag_)
-        return proportionAt(point) - proportionAt(last_);
+        return proportionAt(point) - proportionAt(downLocal_ + (lastScreen_ - downScreen_));
     if (axis_ == DragAxis::Rotary) {
-        const auto centre = getLocalBounds().toFloat().getCentre();
-        const auto from = last_ - centre, to = point - centre;
+        const auto from = lastScreen_ - downCentreScreen_, to = screen - downCentreScreen_;
         if (from.getDistanceSquaredFromOrigin() < 1.f || to.getDistanceSquaredFromOrigin() < 1.f)
             return 0.;
         const auto angle = std::atan2(static_cast<double>(to.x), -static_cast<double>(to.y)) -
@@ -326,7 +329,7 @@ double ValueSlider::mouseDelta(juce::Point<float> point) const {
         const auto sweep = parameters.endAngleRadians - parameters.startAngleRadians;
         return sweep > 0.f ? std::remainder(angle, juce::MathConstants<double>::twoPi) / sweep : 0.;
     }
-    const auto offset = point - last_;
+    const auto offset = screen - lastScreen_;
     const auto pixels = axis_ == DragAxis::Vertical ? -offset.y :
                         axis_ == DragAxis::Horizontal ? offset.x : offset.x - offset.y;
     return static_cast<double>(pixels) / std::max(1, getMouseDragSensitivity());
@@ -386,22 +389,24 @@ void ValueSlider::applyDragProportion(double next) {
         setValue(value, juce::sendNotificationSync);
 }
 void ValueSlider::mouseDrag(const juce::MouseEvent &event) {
-    if (!pressed_ || !isEnabled() || !touchAccepted_ || event.position == last_)
+    const auto screen = event.position + localPointToGlobal(juce::Point<int>{}).toFloat();
+    if (!pressed_ || !isEnabled() || !touchAccepted_ || screen == lastScreen_)
         return;
     // A press becomes a drag once the pointer has really moved (the shared threshold): a slip of a
     // pixel on the first click of a double-click stays a click, so the double-click is one reset.
-    if (!moved_ && !movedPastSlop(event))
+    if (!moved_ && screen.getDistanceFrom(downScreen_) < kDragSlop)
         return;
     moved_ = true;
     const double fine = fineScale(event.mods);
+    const auto stableLocal = downLocal_ + (screen - downScreen_);
     if (rampTo_) {
-        rampTo_ = proportionAt(event.position);
+        rampTo_ = proportionAt(stableLocal);
         rampFine_ = fine;
-        last_ = event.position;
+        lastScreen_ = screen;
         return;
     }
-    const auto delta = mouseDelta(event.position) * fine;
-    last_ = event.position;
+    const auto delta = mouseDelta(stableLocal, screen) * fine;
+    lastScreen_ = screen;
     // Accumulate movement before JUCE quantizes the displayed value.
     const double base = jumpTo_ && fine == 1. ? *jumpTo_ : proportion_;
     jumpTo_.reset();
@@ -419,7 +424,8 @@ void ValueSlider::mouseUp(const juce::MouseEvent &event) {
     const SafePointer<ValueSlider> alive(this);
     // JUCE can send the last movement only on release, even before the first drag event.
     // Keep the same drag boundary and let mouseDrag enforce the click threshold.
-    if (event.mouseWasDraggedSinceMouseDown() || movedPastSlop(event))
+    const auto releaseScreen = event.position + localPointToGlobal(juce::Point<int>{}).toFloat();
+    if (event.mouseWasDraggedSinceMouseDown() || releaseScreen.getDistanceFrom(downScreen_) >= kDragSlop)
         ValueSlider::mouseDrag(event);
     if (!alive || !std::exchange(pressed_, false))
         return;
