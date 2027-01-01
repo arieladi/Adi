@@ -378,6 +378,24 @@ void plainWordsForUnreadable() {
     plain(broken,"damaged or cut short","a damaged WAV is said plainly");
     const auto missing=f.folder()/"gone.wav";
     plain(missing,"could not be read","a file that is gone is said plainly");
+    const auto emptyWithMeta=f.folder()/"empty-tagged.wav";
+    {
+        std::vector<unsigned char> b;
+        const auto putLe=[&b](std::uint32_t v,int n){for(int i=0;i<n;++i)b.push_back(static_cast<unsigned char>(v>>(8*i)));};
+        const auto tag=[&b](const char* t){b.insert(b.end(),t,t+4);};
+        tag("RIFF");putLe(88,4);tag("WAVE");
+        tag("fmt ");putLe(16,4);putLe(1,2);putLe(1,2);putLe(48000,4);putLe(96000,4);putLe(2,2);putLe(16,2);
+        tag("data");putLe(0,4);
+        tag("LIST");putLe(44,4);tag("INFO");tag("IART");putLe(32,4);
+        const char text[]="ADI Studio Metadata Description!";
+        b.insert(b.end(),text,text+32);
+        std::ofstream out(emptyWithMeta,std::ios::binary);
+        out.write(reinterpret_cast<const char*>(b.data()),static_cast<std::streamsize>(b.size()));
+    }
+    OpRequest emptyReq;
+    const auto emptyPrepared=media::prepareImport(s,emptyWithMeta,14,123,emptyReq,nullptr,{},true);
+    check(!emptyPrepared.ok && emptyReq.opType.empty(),
+          "header-only import refuses a finalized empty WAV with trailing LIST/INFO metadata");
 }
 void movedProjectKeepsExternalSample() {
     Fixture f;
