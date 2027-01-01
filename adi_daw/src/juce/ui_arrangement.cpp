@@ -6860,6 +6860,22 @@ std::vector<ArrangementCanvas::LaneBody> ArrangementCanvas::laneBodies() const {
     }
     return out;
 }
+std::vector<ArrangementCanvas::AutomationLaneKey> ArrangementCanvas::allAutomationLanes() const {
+    std::vector<AutomationLaneKey> out;
+    if (!view.root.automationMode())
+        return out;
+    const auto &geo = view.geometry;
+    for (const auto row : geo.rows(view.reader())) {
+        const auto id = row.track->id;
+        const int h = geo.heightFor(id);
+        if (h > 0 && !geo.foldedTracks.contains(id) && view.root.automationOverlayShown(id))
+            out.emplace_back(id, view.root.automationTarget(id));
+        if (geo.stackHeightFor(id) > h)
+            for (const auto &lane : view.root.additionalAutomationLanes(id))
+                out.emplace_back(id, lane.target);
+    }
+    return out;
+}
 namespace {
 // A value's height in a lane body, and back: the range's top at the body's top.
 float automationY(double value, const AutomationRange &r, float top, float bottom) {
@@ -8159,25 +8175,23 @@ bool ArrangementCanvas::automationLaneSelected(const LaneBody &body) const {
         return lane.first == body.track->id && lane.second == body.target;
     });
 }
-void ArrangementCanvas::rememberAutomationSelection(const std::vector<LaneBody> &bodies,
-                                                     std::size_t destination, bool restart) {
-    if (destination >= bodies.size())
+void ArrangementCanvas::rememberAutomationSelection(const AutomationLaneKey &destination, bool restart) {
+    const auto lanes = allAutomationLanes();
+    const auto to = std::find(lanes.begin(), lanes.end(), destination);
+    if (to == lanes.end())
         return;
-    const auto &to = bodies[destination];
     if (restart)
-        automationSelectionAnchor_.emplace(to.track->id, to.target);
+        automationSelectionAnchor_ = destination;
     if (!automationSelectionAnchor_)
         return;
-    const auto &anchor = *automationSelectionAnchor_;
-    const auto from = std::find_if(bodies.begin(), bodies.end(), [&](const auto &body) {
-        return body.track->id == anchor.first && body.target == anchor.second;
-    });
-    if (from == bodies.end())
+    const auto from = std::find(lanes.begin(), lanes.end(), *automationSelectionAnchor_);
+    if (from == lanes.end())
         return;
-    const auto first = static_cast<std::size_t>(from - bodies.begin());
+    const auto first = static_cast<std::size_t>(from - lanes.begin());
+    const auto last = static_cast<std::size_t>(to - lanes.begin());
     automationSelectionTargets_.clear();
-    for (std::size_t i = std::min(first,destination); i <= std::max(first,destination); ++i)
-        automationSelectionTargets_.emplace_back(bodies[i].track->id,bodies[i].target);
+    for (std::size_t i = std::min(first, last); i <= std::max(first, last); ++i)
+        automationSelectionTargets_.push_back(lanes[i]);
     automationSelection_ = view.geometry.selection;
 }
 bool ArrangementCanvas::automationSelectionDown(const juce::MouseEvent &e) {
@@ -8212,7 +8226,7 @@ bool ArrangementCanvas::automationSelectionDown(const juce::MouseEvent &e) {
         sel.insert = sel.start = sel.end = tick;
         sel.marked = true;
     }
-    rememberAutomationSelection(bodies,static_cast<std::size_t>(body-bodies.begin()),!extending);
+    rememberAutomationSelection({body->track->id, body->target}, !extending);
     if (!extending && !e.mods.isPopupMenu()) {
         if (body->top >= static_cast<float>(view.geometry.rowTop(view.reader(), track) + view.geometry.heightFor(track)))
             view.selectAutomationLane(track, body->target);
@@ -11514,7 +11528,7 @@ void ArrangementCanvas::updateLaneDrag(const juce::MouseEvent &e, bool scroll) {
                 if (over == bodies.end())
                     --over;
                 sel.toTrack = over->track->id == sel.track ? 0 : over->track->id;
-                rememberAutomationSelection(bodies, static_cast<std::size_t>(over - bodies.begin()), false);
+                rememberAutomationSelection({over->track->id, over->target}, false);
             }
         } else if (const auto *over = view.geometry.trackAt(view.reader(), e.y))
             sel.toTrack = over->id == sel.track ? 0 : over->id;

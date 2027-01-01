@@ -57571,13 +57571,24 @@ void automationRangeEdits(AppCommands &commands,const std::filesystem::path &dir
                     check(clipIntact(),
                           "Delete does not erase or trim clip 81 when extending automation selection from a covered track");
                     // Extending from Track 2 down into the pinned foot still includes tracks hidden behind the foot.
-                    const auto footBody = std::find_if(topBodies.begin(), topBodies.end(),
+                    check(root.command(AppCommands::Undo), "restore the covered automation point");
+                    canvas.clearAutomationSelection();
+                    geometry.scrollY = 0;
+                    root.frame();
+                    const auto restoredBodies = canvas.laneBodies();
+                    const auto footBody = std::find_if(restoredBodies.begin(), restoredBodies.end(),
                         [&](const auto &b) { return b.track->id == footTrack; });
-                    if (footBody != topBodies.end()) {
-                        const juce::Point<float> startSpot{static_cast<float>(geometry.x(bar / 2)) + 1.f, topBody->bottom - 4.f};
+                    const auto firstBody = std::find_if(restoredBodies.begin(), restoredBodies.end(),
+                        [](const auto &b) { return b.track->id == 2; });
+                    check(firstBody != restoredBodies.end() && footBody != restoredBodies.end(),
+                          "the upper lane and the pinned lane are both visible after Undo");
+                    if (firstBody != restoredBodies.end() && footBody != restoredBodies.end()) {
+                        const juce::Point<float> startSpot{static_cast<float>(geometry.x(bar / 2)) + 1.f, firstBody->bottom - 8.f};
                         canvas.mouseDown(pressAt(canvas, startSpot, juce::ModifierKeys::leftButtonModifier));
                         canvas.mouseUp(pressAt(canvas, startSpot));
-                        const juce::Point<float> footSpot{static_cast<float>(geometry.x(3 * bar / 2)) + 1.f, footBody->bottom - 4.f};
+                        check(canvas.hasAutomationSelection() && geometry.selection.track == 2,
+                              "the upper track anchors the downward selection");
+                        const juce::Point<float> footSpot{static_cast<float>(geometry.x(3 * bar / 2)) + 1.f, footBody->bottom - 8.f};
                         canvas.mouseDown(pressAt(canvas, footSpot, shiftLeft));
                         canvas.mouseUp(pressAt(canvas, footSpot));
                         const auto across = canvas.automationRangeLanes();

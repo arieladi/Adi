@@ -1356,3 +1356,4 @@ Faults and small gaps found by checking ADI against the Live 12 public manual (c
 | SC-1764 | Delete, Backspace and 0 on a take selection leave the main lane intact. | A | **Done on branch** | `src/juce/ui_arrangement.cpp`, `src/juce/ui_shell.cpp` | edit | 1 | `test_ui_shell.cpp` |
 | SC-1765 | Modified arrows move or extend an automation selection to a clip edge without selecting the clip. | A | **Done on branch** | `src/juce/ui_arrangement.cpp` | automation | 1 | `test_ui_shell.cpp` |
 | SC-1766 | Delete on a selected fade removes just that fade, including secondary clips and handles scrolled out of view. | A | **Done on branch** | `src/juce/ui_arrangement.cpp` | clips | 1 | `test_ui_shell.cpp` |
+| SC-1767 | Extending an automation selection includes tracks scrolled behind the pinned returns and Main. | A | **Done on branch** | `src/juce/ui_arrangement.cpp`, `src/juce/ui_arrangement.hpp` | automation | 1 | `test_ui_shell.cpp` |

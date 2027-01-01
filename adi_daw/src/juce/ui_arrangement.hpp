@@ -680,12 +680,13 @@ class ArrangementCanvas final : public juce::Component,
         bool cancelled = false;
     };
     std::optional<AutomationStroke> automationStroke_;
+    using AutomationLaneKey = std::pair<std::int64_t, AutomationTarget>;
+    std::vector<AutomationLaneKey> allAutomationLanes() const;
     bool automationSelectionDown(const juce::MouseEvent &);
-    void rememberAutomationSelection(const std::vector<LaneBody> &, std::size_t destination, bool restart);
+    void rememberAutomationSelection(const AutomationLaneKey &destination, bool restart);
     bool automationLaneSelected(const LaneBody &) const;
     bool automationPickIsCurrent(const AutomationPick &) const;
     std::optional<Selection> automationSelection_;
-    using AutomationLaneKey = std::pair<std::int64_t, AutomationTarget>;
     std::optional<AutomationLaneKey> automationSelectionAnchor_;
     std::vector<AutomationLaneKey> automationSelectionTargets_;
     enum class AutomationTransformHandle : std::uint8_t {
