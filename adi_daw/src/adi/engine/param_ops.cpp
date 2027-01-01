@@ -18,6 +18,7 @@
 
 #include <cmath>
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <deque>
 #include <limits>
@@ -90,6 +91,7 @@ struct ParameterInput final : gesture::Input {
     ParameterImage image;
     std::uint64_t ordinal=0;
     bool unchangedState=false;
+    std::array<bool,2> pairedMoved{true,true};
 };
 std::vector<Payload> parameterRows(const Store& store,std::int64_t device) {
     SQLite::Statement query(store.db(),"SELECT * FROM plugin_params WHERE device_id=? ORDER BY param_id");
@@ -438,6 +440,7 @@ struct ParamOps::Runtime::DeviceProducer final : gesture::Producer {
             };
             if(!wholeState) {
                 for(const auto& [endpoint,original]:origin->scalarRows) {
+                    if(!pairedParameter.empty() && !value->pairedMoved[endpoint==pairedParameter?std::size_t{1}:std::size_t{0}])continue;
                     const Payload key={{"device_id",baseline.deviceId},{"param_id",endpoint}};
                     const auto row=adi::detail::captureRowKey(const_cast<SQLite::Database&>(store.db()),"plugin_params",key);
                     if(row!=original)return {{gesture::Error::TargetConflict,"captured parameter row changed"},{}};
@@ -670,6 +673,7 @@ struct ParamOps::Runtime::Gesture {
     std::string parameter, pairedParameter;
     bool state=false,complete=false,cancelRequested=false,dirty=true,ui=false,explicitUi=false,unchangedState=false,recovery=false;
     bool captureForSave = false;
+    std::array<bool,2> pairedMoved{false,false};
     std::int64_t lastInputMs=0;
     std::uint64_t ordinal=0;
     ParameterImage input;
@@ -808,7 +812,8 @@ struct ParamOps::Runtime::DevicePresentation final : gesture::Presentation {
             if(!recovering && (marks.reserved!=marks.consumed || marks.fault))return result(gesture::PresentationState::Pending,"state signal snapshot is pending");
         }
         try {
-            if(!task->pairedParameter.empty() && !newer(task->parameter) && !newer(task->pairedParameter))
+            if(!task->pairedParameter.empty() && !newer(task->parameter) && !newer(task->pairedParameter) &&
+               task->pairedMoved[0] && task->pairedMoved[1])
                 return applyPair(*owner,attached,*instance,task->deviceId,{{
                     {task->parameter,image.parameters.at(task->parameter)},
                     {task->pairedParameter,image.parameters.at(task->pairedParameter)}}});
@@ -821,6 +826,7 @@ struct ParamOps::Runtime::DevicePresentation final : gesture::Presentation {
             }
             for(const auto& [parameter,value]:image.parameters) {
                 if(!task->contains(parameter) || instance->listeningOnlyParam(parameter))continue;
+                if(!task->pairedParameter.empty() && !task->pairedMoved[parameter==task->pairedParameter?std::size_t{1}:std::size_t{0}])continue;
                 if(newer(parameter))continue;
                 const auto index=Runtime::indexOf(*instance,parameter);
                 if(index<0) {
@@ -861,7 +867,9 @@ struct ParamOps::Runtime::DevicePresentation final : gesture::Presentation {
             const auto differs=[&](const std::string& endpoint) {
                 return std::fabs(value->image.parameters.at(endpoint)-task->input.parameters.at(endpoint))>tolerance;
             };
-            if(differs(task->parameter) || (!task->pairedParameter.empty() && differs(task->pairedParameter)))
+            const bool checkFirst=task->pairedParameter.empty() || task->pairedMoved[0];
+            const bool checkSecond=!task->pairedParameter.empty() && task->pairedMoved[1];
+            if((checkFirst && differs(task->parameter)) || (checkSecond && differs(task->pairedParameter)))
                 return result(gesture::PresentationState::Pending,"captured endpoint has a newer owned absolute input");
         }
         return apply(value->image,false);
@@ -1866,9 +1874,17 @@ bool ParamOps::Runtime::uiParameterPairEvent(std::int64_t id,const ParameterPair
         owner=task->owner;
     } else if(event==ParameterPairEvent::Value) {
         auto image=task->input;
-        for(const auto& [endpoint,value]:values)image.parameters.at(endpoint)=value;
+        auto moved=task->pairedMoved;
+        for(const auto& [endpoint,value]:values) {
+            if(task->input.parameters.at(endpoint)!=value)
+                moved[endpoint==task->pairedParameter?std::size_t{1}:std::size_t{0}]=true;
+            image.parameters.at(endpoint)=value;
+        }
+        const auto previousMoved=task->pairedMoved;
+        task->pairedMoved=moved;
         const auto presented=task->presentation->apply(image,false);
         if(presented.state!=gesture::PresentationState::Current) {
+            task->pairedMoved=previousMoved;
             task->status={gesture::Error::PreparationFailed,presented.message};
             return false;
         }
@@ -3108,6 +3124,7 @@ std::shared_ptr<ParamOps::Runtime::Gesture> ParamOps::Runtime::beginGesture(std:
                                                    pairedParameter.empty()?0.0:tolerance_,editorOpening != nullptr);
     if (state && snapshottingDevices_) producer->expected = attached.recorded;
     auto value=std::make_unique<ParameterInput>();value->image=task->input;value->ordinal=task->ordinal;value->unchangedState=task->unchangedState;
+    if(!pairedParameter.empty())value->pairedMoved=task->pairedMoved;
     gesture::Spec spec;spec.strategy=gesture::Strategy::LiveValues;
     if(state)spec.label=attached.name.empty()?std::string("Plugin state"):attached.name+": state";
     else if(!pairedParameter.empty())spec.label=task->input.pairLabel();
@@ -3192,6 +3209,7 @@ bool ParamOps::Runtime::capturePending(std::int64_t nowMs, bool finishOpen) {
         replay_->invalidate("device capture source changed; attach a reconciled Session before new input");return false;
     }
     bool ready=true;
+    std::vector<std::pair<std::int64_t,std::string>> overrides;
     for(auto& [id,attached]:devices_) {
         if(!attached.session || attached.sessionLife.expired() || !attached.inst)continue;
         attached.captureBlocked=false;
@@ -3261,6 +3279,9 @@ bool ParamOps::Runtime::capturePending(std::int64_t nowMs, bool finishOpen) {
                     if(nativeAutomation_(id,*descriptor,ParamEventKind::Value,activity.before,activity.after,task->owner))
                         task->nativeAutomation=true;
                 }
+                if(activity.kind==ParamActivityKind::Value && !task->nativeAutomation &&
+                   descriptor->automatable && !descriptor->missing)
+                    overrides.emplace_back(id,descriptor->id);
                 if(activity.kind==ParamActivityKind::Value || activity.kind==ParamActivityKind::End || activity.kind==ParamActivityKind::QuietEnd) {
                     task->input.parameters[descriptor->id]=activity.after;task->dirty=true;
                     const auto index=activity.event.paramIndex;
@@ -3367,6 +3388,12 @@ bool ParamOps::Runtime::capturePending(std::int64_t nowMs, bool finishOpen) {
             replay_->status.state=AppliedDeliveryState::Refused;replay_->status.error=error.what();
         }
     }
+    for(const auto& [deviceId,paramId]:overrides) {
+        const auto found=devices_.find(deviceId);
+        if(found!=devices_.end() && found->second.active && found->second.session &&
+           !found->second.sessionLife.expired())
+            (void)found->second.session->overrideDeviceAutomation(deviceId,paramId);
+    }
     return ready;
 }
 
@@ -3399,6 +3426,7 @@ void ParamOps::Runtime::advanceGestures(std::int64_t nowMs) {
         if(task->transaction && task->transaction->phase()!=CapturedSubmissionPhase::Offered)continue;
         if(task->dirty) {
             auto value=std::make_unique<ParameterInput>();value->image=task->input;value->ordinal=task->ordinal;value->unchangedState=task->unchangedState;
+            if(!task->pairedParameter.empty())value->pairedMoved=task->pairedMoved;
             const auto updated=task->session->update(std::move(value));task->status=updated.status;
             if(updated.status.ok())task->dirty=false;
         }
@@ -3415,6 +3443,7 @@ std::size_t ParamOps::Runtime::offerOne(std::vector<OpRequest>& out) {
         // refusal or existing offer still blocks the completed suffix.
         if(!task->complete || task->cancelRequested)continue;
         if(!task->session || task->dirty)return 0;
+        if(task->session->state()==gesture::State::Cancelling)return 0;
         if(task->transaction && task->transaction->phase()!=CapturedSubmissionPhase::Offered)return 0;
         auto offered=gesture::detail::offerCaptured(*task->session);task->status=offered.status;
         if(!offered.status.ok())return 0;
