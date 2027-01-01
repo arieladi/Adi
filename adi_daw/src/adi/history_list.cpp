@@ -168,6 +168,21 @@ History::Timeline History::readTimeline() const {
             throw std::runtime_error("checkpoint does not match the current line");
         const auto applied = transactions(result.headSeq);
         auto tip = result.headSeq;
+        if (const auto preferred = history_detail::activeRedoTip(db); preferred && nodes.contains(*preferred)) {
+            auto cur = std::optional<std::int64_t>(*preferred);
+            bool reachedHead = false;
+            while (cur) {
+                if (cur == result.headSeq) {
+                    reachedHead = true;
+                    break;
+                }
+                const auto it = nodes.find(*cur);
+                if (it == nodes.end()) break;
+                cur = it->second.parent;
+            }
+            if (reachedHead || (!result.headSeq && !cur && !stored))
+                tip = *preferred;
+        }
         for (;;) {
             const auto child = newestChild.find(tip);
             if (child == newestChild.end()) break;

@@ -28,6 +28,9 @@ struct WarpR3Source {
 /// each occurrence. The callback reads published PCM pages; it never enters R3.
 class WarpR3Pages {
 public:
+    /// Both playback and loop displays must check every marker against the audible tempo range.
+    [[nodiscard]] static bool supportsRatios(std::span<const WarpMarker>, double minFramesPerTick,
+                                             double maxFramesPerTick) noexcept;
     enum class InputClock { Source, Prepared };
     WarpR3Pages(const audio::WarpRenderPlan&, std::uint32_t sourceRate,
                 std::uint16_t channels, std::span<const WarpMarker>,

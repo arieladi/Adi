@@ -273,6 +273,28 @@ std::string schemeName(media::FileIdentityScheme scheme) {
     }
     refuse("unsupported file identity namespace");
 }
+Json encodeFileIdentity(const media::FileIdentity& id) {
+    return {{"scheme", schemeName(id.scheme)}, {"volume", id.volume}, {"file", id.file}, {"fileHigh", id.fileHigh}};
+}
+media::FileIdentity decodeFileIdentity(const Json& id) {
+    fields(id, {"scheme", "volume", "file", "fileHigh"});
+    media::FileIdentity identity;
+    identity.volume = unsignedInteger(id.at("volume"));
+    identity.file = unsignedInteger(id.at("file"));
+    identity.fileHigh = unsignedInteger(id.at("fileHigh"));
+    const auto scheme = textField(id.at("scheme"));
+    if (scheme == "posix")
+        identity.scheme = media::FileIdentityScheme::Posix;
+    else if (scheme == "windows128")
+        identity.scheme = media::FileIdentityScheme::Windows128;
+    else if (scheme == "windows64")
+        identity.scheme = media::FileIdentityScheme::WindowsLegacy64;
+    else
+        refuse("unsupported file identity namespace");
+    if (identity.scheme != media::FileIdentityScheme::Windows128 && identity.fileHigh != 0)
+        refuse("invalid high half of a recording file identity");
+    return identity;
+}
 void validate(const TakePlan& plan) {
     if (!hexId(plan.recordingId))
         refuse("invalid recording ID");
@@ -341,8 +363,7 @@ Json encode(const TakePlan& plan) {
         const auto& target = plan.targets[i];
         const auto& id = plan.identities[i];
         value["targets"].push_back({{"trackId", target.trackId}, {"channels", target.channels},
-            {"file", takeName(i)}, {"identity", {{"scheme", schemeName(id.scheme)},
-            {"volume", id.volume}, {"file", id.file}, {"fileHigh", id.fileHigh}}},
+            {"file", takeName(i)}, {"identity", encodeFileIdentity(id)},
             {"placementOffsetSamples", target.placementOffsetSamples ? Json(*target.placementOffsetSamples) : Json(nullptr)}});
     }
     if (plan.loop)
@@ -427,23 +448,8 @@ TakePlan decode(const Json& value) {
                 refuse("invalid input channel");
             target.channels.push_back(static_cast<std::uint32_t>(number));
         }
-        const auto& id = item.at("identity");
-        fields(id, {"scheme", "volume", "file", "fileHigh"});
-        media::FileIdentity identity;
-        identity.volume = unsignedInteger(id.at("volume"));
-        identity.file = unsignedInteger(id.at("file"));
-        identity.fileHigh = unsignedInteger(id.at("fileHigh"));
-        const auto scheme = textField(id.at("scheme"));
-        if (scheme == "posix")
-            identity.scheme = media::FileIdentityScheme::Posix;
-        else if (scheme == "windows128")
-            identity.scheme = media::FileIdentityScheme::Windows128;
-        else if (scheme == "windows64")
-            identity.scheme = media::FileIdentityScheme::WindowsLegacy64;
-        else
-            refuse("unsupported file identity namespace");
         plan.targets.push_back(std::move(target));
-        plan.identities.push_back(identity);
+        plan.identities.push_back(decodeFileIdentity(item.at("identity")));
     }
     const auto& loop = value.at("loop");
     if (!loop.is_null()) {
@@ -559,8 +565,10 @@ LaunchSession& launchSession() {
 #else
         const auto pid=static_cast<std::uint64_t>(::getpid());
 #endif
-        const auto started=std::chrono::duration_cast<std::chrono::seconds>(
+        // Older readers require a nonnegative start time.
+        const auto seconds=std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
+        const auto started=std::max<std::int64_t>(0,static_cast<std::int64_t>(seconds));
         (void)publish(directory,"session.json",{{"schema",1},{"pid",pid},{"started",started}});
         return LaunchSession{directory,marker};
     }();
@@ -571,13 +579,20 @@ std::string registrationName(std::string_view id) {
 }
 }
 
-std::string registerLaunchTake(const fs::path& directory,const TakePlan& plan) {
+std::string registerLaunchTake(const fs::path& directory,const TakePlan& plan,
+                               std::optional<media::FileIdentity> untitledSource) {
     ownerOnly();
     if(!hexId(plan.recordingId))refuse("invalid launch recording ID");
     const auto capture=checkedDirectory(directory);
     const auto name=registrationName(plan.recordingId);
-    return publish(launchSession().directory,name.c_str(),{{"schema",1},{"recordingId",plan.recordingId},
-        {"directory",media::pathUtf8(capture)}});
+    // SC-743. Only an unnamed song needs the second launch registration version.
+    // Neither the song nor the take plan carries this application state.
+    Json record{{"schema",1},{"recordingId",plan.recordingId},{"directory",media::pathUtf8(capture)}};
+    if(untitledSource) {
+        record["schema"]=2;
+        record["untitledSource"]=encodeFileIdentity(*untitledSource);
+    }
+    return publish(launchSession().directory,name.c_str(),record);
 }
 void forgetLaunchTake(std::string_view id) noexcept {
     if(audio::onAudioThread || !hexId(id))return;
@@ -616,17 +631,24 @@ std::vector<LaunchTake> findLaunchTakes() {
             fields(header,{"schema","pid","started"});
             if(unsignedInteger(header.at("schema"))!=1 || unsignedInteger(header.at("pid"))==0)
                 continue;
-            (void)unsignedInteger(header.at("started"));
+            // Sessions written before a clock correction can predate the epoch.
+            (void)offsetInteger(header.at("started"));
             for(const auto& registration:fs::directory_iterator(directory)) {
                 try {
                     const auto leaf=media::pathUtf8(registration.path().filename());
                     if(!leaf.starts_with(registrationPrefix) || !leaf.ends_with(".json"))
                         continue;
                     const auto record=parse(readText(registration.path()));
-                    fields(record,{"schema","recordingId","directory"});
+                    const auto schema=unsignedInteger(record.at("schema"));
+                    std::optional<media::FileIdentity> untitledSource;
+                    if(schema==1) {
+                        fields(record,{"schema","recordingId","directory"});
+                    } else if(schema==2) {
+                        fields(record,{"schema","recordingId","directory","untitledSource"});
+                        untitledSource=decodeFileIdentity(record.at("untitledSource"));
+                    } else continue;
                     const auto id=textField(record.at("recordingId"));
-                    if(unsignedInteger(record.at("schema"))!=1 || !hexId(id) ||
-                       leaf!=registrationName(id) || seen.contains(id))
+                    if(!hexId(id) || leaf!=registrationName(id) || seen.contains(id))
                         continue;
                     const auto target=media::pathFromUtf8(textField(record.at("directory"),65536));
                     auto take=openInactive(target);
@@ -646,6 +668,8 @@ std::vector<LaunchTake> findLaunchTakes() {
                     const bool hasMidi=take.plan.midi.has_value() && hasRecoverableMidi(target,id);
                     if(!hasAudio && !hasMidi)continue;
                     auto& item=result.emplace_back(LaunchTake{target,take.plan.sourceProject,take.plan.projectUuid,id,{}});
+                    item.hasAudio=hasAudio;
+                    item.untitledSource=untitledSource;
                     for(const auto& track:take.plan.targets)item.tracks.push_back(track.trackId);
                     if(hasMidi) {
                         for(const auto& mt:take.plan.midi->tracks)
@@ -818,7 +842,7 @@ MidiOwnedTake beginMidiTake(const AudioRecordingSpec& spec, const fs::path& work
         refuse("cannot reserve private MIDI recording directory");
     try {
         auto plan = begin(spec, owned, projectUuid);
-        auto launchWarning = registerLaunchTake(owned, plan.plan);
+        auto launchWarning = registerLaunchTake(owned, plan.plan, spec.untitledSource);
         if (!launchWarning.empty())
             plan.warning = std::move(launchWarning);
         return {std::move(plan), std::move(owned)};

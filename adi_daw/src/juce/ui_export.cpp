@@ -6,6 +6,7 @@
 #include "ui_controls.hpp"
 #include "ui_controlbar.hpp"
 #include "ui_look.hpp"
+#include "ui_place.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -1308,6 +1309,10 @@ AudioExportWindow::AudioExportWindow(std::unique_ptr<ExportPage> page, juce::Com
 void AudioExportWindow::closeButtonPressed() {
     if (onClose)
         onClose();
+}
+void AudioExportWindow::parentSizeChanged() {
+    DialogWindow::parentSizeChanged();
+    keepReachable(*this, false);
 }
 bool AudioExportWindow::keyPressed(const juce::KeyPress &key) {
     if (key == juce::KeyPress::escapeKey) {

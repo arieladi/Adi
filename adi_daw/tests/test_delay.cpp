@@ -90,6 +90,43 @@ void timing() {
     d.set(D::LeftOffset, 0);
     out = render(d, in);
     check(out[960] == 1, "Stereo Link follows right-channel edits");
+
+    // Ascending full-parameter replay (loadbang / reopen / export): Link arrives after Left and Right.
+    {
+        D snapshot;
+        clean(snapshot);
+        snapshot.set(D::LeftSync, 1);
+        snapshot.set(D::RightSync, 1);
+        snapshot.set(D::LeftNotes, 3);
+        snapshot.set(D::RightNotes, 4);
+        snapshot.set(D::Link, 1);
+        snapshot.tempo(120);
+        snapshot.prepare(48000);
+        std::vector<float> imp(30000), l(30000), r(30000);
+        imp[0] = 1;
+        snapshot.process(imp.data(), imp.data(), l.data(), r.data(), imp.size());
+        check(l[18000] == 1 && r[18000] == 1 && l[24000] == 0,
+              "linked ascending snapshot plays LeftNotes (3/16), not stale RightNotes (4/16)");
+    }
+    {
+        D unlinked;
+        clean(unlinked);
+        unlinked.set(D::LeftMs, 10);
+        unlinked.set(D::RightMs, 30);
+        unlinked.set(D::Link, 0);
+        unlinked.prepare(48000);
+        std::vector<float> imp(4096), l(4096), r(4096);
+        imp[0] = 1;
+        unlinked.process(imp.data(), imp.data(), l.data(), r.data(), imp.size());
+        check(l[480] == 1 && r[1440] == 1,
+              "unlinked ascending snapshot preserves independent LeftMs and RightMs");
+        unlinked.set(D::Link, 1);
+        unlinked.set(D::Link, 0);
+        unlinked.prepare(48000);
+        unlinked.process(imp.data(), imp.data(), l.data(), r.data(), imp.size());
+        check(l[480] == 1 && r[1440] == 1,
+              "toggling Link on then off restores independent RightMs for Undo");
+    }
 }
 void feedback() {
     D d;

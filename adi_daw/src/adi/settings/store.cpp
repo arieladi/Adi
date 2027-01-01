@@ -18,8 +18,15 @@
 #include <memory>
 #include <stdexcept>
 #include <system_error>
+#include <thread>
 #if defined(_WIN32)
-#include <share.h>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #endif
 
 namespace adi::settings {
@@ -68,12 +75,39 @@ bool newerSchema(const Value& doc) {
     return version->get<std::int64_t>() > kSettingsSchema;
 }
 
-bool readText(const std::filesystem::path& p, std::string& out) {
+bool readText(const std::filesystem::path& p, std::string& out, bool* busy = nullptr) {
+    if (busy) *busy = false;
 #if defined(_WIN32)
-    auto* file = _wfsopen(p.c_str(), L"rb", _SH_DENYNO);
+    const auto sharingError = [](DWORD err) noexcept {
+        return err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION;
+    };
+    struct CloseHandleGuard {
+        HANDLE handle = INVALID_HANDLE_VALUE;
+        ~CloseHandleGuard() {
+            if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+        }
+    };
+    CloseHandleGuard in{CreateFileW(p.c_str(), GENERIC_READ,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                    OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr)};
+    if (in.handle == INVALID_HANDLE_VALUE) {
+        if (busy) *busy = sharingError(GetLastError());
+        return false;
+    }
+    out.clear();
+    std::array<char, 4096> block{};
+    for (;;) {
+        DWORD count = 0;
+        if (!ReadFile(in.handle, block.data(), static_cast<DWORD>(block.size()), &count, nullptr)) {
+            if (busy) *busy = sharingError(GetLastError());
+            return false;
+        }
+        if (count == 0) break;
+        out.append(block.data(), static_cast<std::size_t>(count));
+    }
+    return true;
 #else
     auto* file = std::fopen(p.c_str(), "rb");
-#endif
     // A deleter type, not decltype(&std::fclose): glibc declares fclose with attributes that GCC
     // drops from a template argument (-Wignored-attributes).
     struct CloseFile { void operator()(std::FILE* f) const noexcept { std::fclose(f); } };
@@ -89,6 +123,7 @@ bool readText(const std::filesystem::path& p, std::string& out) {
     // A locked later range can look like EOF through the MSVC filebuf. The
     // stream error flag keeps a readable prefix from becoming a save baseline.
     return std::feof(in.get()) && !std::ferror(in.get());
+#endif
 }
 
 // Each save owns its staging name even when two instances write side by side.
@@ -121,7 +156,8 @@ private:
     std::filesystem::path folder_, file_;
 };
 
-std::optional<std::string> readSettingsSnapshot(const std::filesystem::path& file) {
+std::optional<std::string> readSettingsSnapshot(const std::filesystem::path& file, bool* busy = nullptr) {
+    if (busy) *busy = false;
     std::error_code error;
     const auto status = std::filesystem::symlink_status(file, error);
     if (error == std::errc::no_such_file_or_directory)
@@ -131,7 +167,7 @@ std::optional<std::string> readSettingsSnapshot(const std::filesystem::path& fil
     if (!std::filesystem::is_regular_file(status))
         throw std::runtime_error("cannot inspect the settings destination");
     std::string text;
-    if (!readText(file, text)) throw std::runtime_error("cannot read the settings destination");
+    if (!readText(file, text, busy)) throw std::runtime_error("cannot read the settings destination");
     return text;
 }
 
@@ -147,6 +183,20 @@ Value readSettingsDocument(const std::optional<std::string>& snapshot, appdata::
     if (doc.contains("app") && doc.at("app") != appdata::displayName(app))
         throw std::runtime_error("the settings destination belongs to another application");
     return doc;
+}
+
+// Each map entry belongs to one command, port, device or display. Replay just
+// this instance's edits onto the latest file, including explicit removals.
+void mergeObjectEntry(Value& target, const Value& base, const Value& local) {
+    if (!target.is_object())
+        target = Value::object();
+    for (const auto& [sub, val] : local.items())
+        if (!base.contains(sub) || base.at(sub) != val)
+            target[sub] = val;
+    if (base.is_object())
+        for (auto it = base.begin(); it != base.end(); ++it)
+            if (!local.contains(it.key()))
+                target.erase(it.key());
 }
 
 void writeSettingsStage(const SettingsStage& stage, std::string_view bytes) {
@@ -206,7 +256,10 @@ AppSettings::AppSettings(appdata::App app, std::filesystem::path file)
     if (object && newerSchema(doc)) {
         // Read familiar values when available. The rest of a newer document
         // may have a different shape and belongs to the writing version.
-        if (hasValues) values_ = doc.at("values");
+        if (hasValues) {
+            values_ = doc.at("values");
+            baseValues_ = values_;
+        }
         status_ = LoadStatus::NewerSchema;
         return;
     }
@@ -222,6 +275,7 @@ AppSettings::AppSettings(appdata::App app, std::filesystem::path file)
         return;
     }
     values_ = doc.at("values");
+    baseValues_ = values_;
     status_ = LoadStatus::Loaded;
 }
 
@@ -282,77 +336,130 @@ void AppSettings::resetPage(const std::string& page, const ChangeContext& who) {
     }
 }
 
-bool AppSettings::save(std::string& why, SaveRename rename) {
+bool AppSettings::save(std::string& why, SaveRename rename, SaveWait wait) {
     if (file_.empty()) { why = "this machine gives no settings folder"; return false; }
     if (status_ == LoadStatus::NewerSchema) { why = kNewerSchemaReadOnly; return false; }
     if (status_ == LoadStatus::ForeignApp) {
         why = file_.string() + " belongs to another application and is not overwritten";
         return false;
     }
-    try {
-        const auto destination = std::filesystem::absolute(file_);
-        std::filesystem::create_directories(destination.parent_path());
-        const auto previous = readSettingsSnapshot(destination);
-        auto doc = readSettingsDocument(previous, app_);
-        doc["schema"] = kSettingsSchema;
-        doc["app"] = appdata::displayName(app_);
-        auto& merged = doc.at("values");
-        if (!previous) merged = values_;
-        for (const auto& key : pendingKeys_) {
-            const auto value = values_.find(key);
-            if (value == values_.end()) merged.erase(key);
-            else merged[key] = *value;
-        }
-        if (auto ports = merged.find("midi.ports"); ports != merged.end())
-            limitMidiDelays(*ports);
-        SettingsStage stage(destination.parent_path());
-        writeSettingsStage(stage, doc.dump(2) + '\n');
-        std::string backupWarning;
-        media::ReplaceHooks hooks;
-        hooks.rename = rename;
-        const auto confirmPrevious = [&](const std::filesystem::path& target) -> std::error_code {
-            if (readSettingsSnapshot(target) != previous)
-                throw std::runtime_error("settings changed during save; retry");
-            return {};
-        };
-        hooks.validateFallback = confirmPrevious;
-        hooks.validateTarget = [&](const std::filesystem::path& target) -> std::error_code {
-            (void)confirmPrevious(target);
-            if (!previous) return {};
-            auto backup = target;
-            backup += ".bak";
-            SettingsStage backupStage(target.parent_path());
-            writeSettingsStage(backupStage, *previous);
-            media::ReplaceHooks backupHooks;
-            backupHooks.rename = rename;
-            auto saved = media::replaceFile(backupStage.file(), backup, std::move(backupHooks),
-                                            media::ReplacePolicy::PortableSettings);
-            if (saved.status != media::PublishStatus::published)
-                throw std::runtime_error("cannot save the previous settings: " + saved.error);
-            backupWarning = std::move(saved.warning);
-            if (readSettingsSnapshot(target) != previous)
-                throw std::runtime_error("settings changed during backup; retry");
-            return {};
-        };
-        auto published = media::replaceFile(stage.file(), destination, std::move(hooks),
-                                            media::ReplacePolicy::PortableSettings);
-        if (published.status != media::PublishStatus::published) {
-            why = std::move(published.error);
+    constexpr int kMaxAttempts = 10;
+    const auto backoff = [&](int attempt) {
+        const unsigned delay = static_cast<unsigned>(std::min(50, 10 << std::min(attempt, 4)));
+        if (wait) wait(delay);
+        else std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+    };
+    for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+        bool snapshotBusy = false;
+        try {
+            const auto destination = std::filesystem::absolute(file_);
+            std::filesystem::create_directories(destination.parent_path());
+            const auto previous = readSettingsSnapshot(destination, &snapshotBusy);
+            auto doc = readSettingsDocument(previous, app_);
+            doc["schema"] = kSettingsSchema;
+            doc["app"] = appdata::displayName(app_);
+            auto& merged = doc.at("values");
+            if (!previous) merged = values_;
+            // Normalize the on-disk copy just like the copy loaded by this instance.
+            if (auto ports = merged.find("midi.ports"); ports != merged.end())
+                limitMidiDelays(*ports);
+            for (const auto& key : pendingKeys_) {
+                const auto value = values_.find(key);
+                if (value == values_.end()) {
+                    merged.erase(key);
+                    continue;
+                }
+                const auto* setting = find(key);
+                if (setting && (setting->type == Type::Record || setting->type == Type::Table)) {
+                    const auto base = baseValues_.find(key);
+                    const Value empty = Value::object();
+                    mergeObjectEntry(merged[key], base == baseValues_.end() ? empty : *base, *value);
+                    if (!validate(*setting, merged.at(key), why))
+                        return false;
+                } else {
+                    merged[key] = *value;
+                }
+            }
+            SettingsStage stage(destination.parent_path());
+            writeSettingsStage(stage, doc.dump(2) + '\n');
+            std::string backupWarning;
+            bool conflict = false;
+            bool backupBusy = false;
+            media::ReplaceHooks hooks;
+            hooks.rename = rename;
+            const auto confirmPrevious = [&](const std::filesystem::path& target) -> std::error_code {
+                if (readSettingsSnapshot(target, &snapshotBusy) != previous) {
+                    conflict = true;
+                    throw std::runtime_error("settings changed during save; retry");
+                }
+                return {};
+            };
+            hooks.validateFallback = confirmPrevious;
+            hooks.validateTarget = [&](const std::filesystem::path& target) -> std::error_code {
+                (void)confirmPrevious(target);
+                if (!previous) return {};
+                auto backup = target;
+                backup += ".bak";
+                SettingsStage backupStage(target.parent_path());
+                writeSettingsStage(backupStage, *previous);
+                media::ReplaceHooks backupHooks;
+                backupHooks.rename = rename;
+                auto saved = media::replaceFile(backupStage.file(), backup, std::move(backupHooks),
+                                                media::ReplacePolicy::PortableSettings);
+                if (saved.status != media::PublishStatus::published) {
+                    backupBusy = saved.busy;
+                    throw std::runtime_error("cannot save the previous settings: " + saved.error);
+                }
+                backupWarning = std::move(saved.warning);
+                if (readSettingsSnapshot(target, &snapshotBusy) != previous) {
+                    conflict = true;
+                    throw std::runtime_error("settings changed during backup; retry");
+                }
+                return {};
+            };
+            auto published = media::replaceFile(stage.file(), destination, std::move(hooks),
+                                                media::ReplacePolicy::PortableSettings);
+            if (published.status != media::PublishStatus::published) {
+                bool changed = conflict;
+                if (!changed) {
+                    bool recheckBusy = false;
+                    try {
+                        changed = readSettingsSnapshot(destination, &recheckBusy) != previous;
+                    } catch (const std::exception&) {
+                        snapshotBusy = snapshotBusy || recheckBusy;
+                        if (!published.busy && !backupBusy && !snapshotBusy)
+                            throw;
+                    }
+                    snapshotBusy = snapshotBusy || recheckBusy;
+                }
+                const bool retryable = changed || published.busy || backupBusy || snapshotBusy;
+                if (retryable && attempt + 1 < kMaxAttempts) {
+                    if (!changed) backoff(attempt);
+                    continue;
+                }
+                why = std::move(published.error);
+                return false;
+            }
+            values_ = std::move(merged);
+            baseValues_ = values_;
+            pendingKeys_.clear();
+            why = std::move(published.warning);
+            if (!backupWarning.empty()) {
+                if (!why.empty()) why += '\n';
+                why += "settings backup: " + backupWarning;
+            }
+            if (appliesDawCachePreferences_) applyDawCachePreferences(*this);
+            return true;
+        } catch (const std::exception& error) {
+            if (snapshotBusy && attempt + 1 < kMaxAttempts) {
+                backoff(attempt);
+                continue;
+            }
+            why = error.what();
             return false;
         }
-        values_ = std::move(merged);
-        pendingKeys_.clear();
-        why = std::move(published.warning);
-        if (!backupWarning.empty()) {
-            if (!why.empty()) why += '\n';
-            why += "settings backup: " + backupWarning;
-        }
-        if (appliesDawCachePreferences_) applyDawCachePreferences(*this);
-        return true;
-    } catch (const std::exception& error) {
-        why = error.what();
-        return false;
     }
+    return false;
 }
 
 std::filesystem::path AppSettings::changeLogFile() const {

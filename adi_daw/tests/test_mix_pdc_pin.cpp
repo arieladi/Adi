@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <new>
+#include <thread>
 
 namespace {thread_local bool realtime=false;thread_local unsigned allocations=0,deallocations=0;}
 // Every form of operator new and delete is replaced, each new freed by its own delete: a suite that
@@ -186,6 +187,99 @@ void staggeredHistory(Precision precision){
           "ready history is retained until peers fill and whole plan commits at next boundary");
     f.render(64,576,101);check(f.latent.applied==31,"staggered readiness makes bounded progress without arbitrary drain");
 }
+void uncompensatedOfflineRetap(Precision precision) {
+    Source srcA, srcB;
+    Latched latA, latAfter, latB;
+    SumNode out;
+    Graph graph;
+    latA.reported = 12; latA.applied = 12;
+    latAfter.reported = 4; latAfter.applied = 4;
+    latB.reported = 20; latB.applied = 20;
+    graph.setChannels(1);
+    graph.setPrecision(precision);
+    graph.setDelayCompensation(false);
+    graph.setLatencyHeadroom(128);
+    const auto a0 = graph.addNode(srcA), a1 = graph.addNode(latA), a2 = graph.addNode(latAfter);
+    const auto b0 = graph.addNode(srcB), b1 = graph.addNode(latB), sum = graph.addNode(out);
+    graph.connect(a0, a1); graph.connect(a1, a2); graph.connect(a2, sum);
+    graph.connect(b0, b1); graph.connect(b1, sum);
+    graph.setOutput(sum);
+    graph.prepare(48000, 64);
+    check(graph.ok(), "uncompensated offline retap fixture prepares");
+    check(graph.outputLatencyOf(sum) == 20 &&
+              graph.offlineOutputLatencyOf(a1) == 12 &&
+              graph.offlineOutputLatencyOf(a2) == 16 &&
+              graph.offlineOutputLatencyOf(b1) == 20 &&
+              graph.offlineOutputLatencyOf(sum) == 16,
+          "initial uncompensated offlineOutputLatencyOf tracks serial chain and shortest parallel branch");
+    std::array<float, 64> audio{};
+    std::array<double, 64> wide{};
+    auto render = [&](int count, std::int64_t timeline, std::uint64_t physical) {
+        float* p = audio.data();
+        double* q = wide.data();
+        TransportInfo transport;
+        transport.playing = true;
+        transport.timelineSample = timeline;
+        AudioIo io;
+        io.out = &p; io.out64 = &q; io.numOut = 1; io.frames = count;
+        io.transport = &transport; io.renderBlock = physical;
+        RT rt;
+        graph.process(io);
+    };
+    for (int i = 0; i < 8; ++i)
+        render(64, static_cast<std::int64_t>(i) * 64, static_cast<std::uint64_t>(i + 1));
+    render(17, 512, 100);
+    latA.reported = 30;
+    latB.reported = 40;
+    check(graph.retapLatency(), "uncompensated retap widening both branches fits dry-delay headroom");
+    { RT rt; graph.pinPhysicalPdc(100); }
+    check(graph.offlineOutputLatencyOf(a2) == 16 && graph.offlineOutputLatencyOf(sum) == 16,
+          "offlineOutputLatencyOf stays pinned to the active generation within the physical callback");
+    GraphPdcTestAccess::stallApplied(graph);
+    check(!graph.offlineOutputLatencyOf(sum).has_value(),
+          "incomplete audio latency publication returns empty offlineOutputLatencyOf");
+    GraphPdcTestAccess::finishApplied(graph);
+    { RT rt; graph.pinPhysicalPdc(101); }
+    check(graph.outputLatencyOf(sum) == 40 &&
+              graph.offlineOutputLatencyOf(a2) == 34 &&
+              graph.offlineOutputLatencyOf(sum) == 34,
+          "next callback updates the earliest arrival for serial downstream nodes and the sum");
+    render(64, 576, 101);
+    latB.reported = 5;
+    check(graph.retapLatency(), "uncompensated retap shortening parallel branch fits");
+    { RT rt; graph.pinPhysicalPdc(102); }
+    check(graph.outputLatencyOf(sum) == 34 &&
+              graph.offlineOutputLatencyOf(a2) == 34 &&
+              graph.offlineOutputLatencyOf(b1) == 5 &&
+              graph.offlineOutputLatencyOf(sum) == 5,
+          "offlineOutputLatencyOf follows a newly shorter parallel branch while outputLatencyOf tracks max");
+
+    // Both valid generations total 34. Mixing arrival and own delay from
+    // different generations would transiently report 16 or 52.
+    std::atomic<bool> reading{false}, done{false};
+    bool coherent = true;
+    std::thread reader([&] {
+        do {
+            const auto value = graph.offlineOutputLatencyOf(a2);
+            if (value && *value != 34) coherent = false;
+            reading.store(true, std::memory_order_release);
+        } while (!done.load(std::memory_order_acquire));
+    });
+    while (!reading.load(std::memory_order_acquire)) std::this_thread::yield();
+    bool applied = true;
+    for (std::uint64_t block = 103; block < 359; ++block) {
+        const int first = block % 2 == 0 ? 30 : 12;
+        latA.reported = first;
+        latAfter.reported = 34 - first;
+        if (!graph.retapLatency()) applied = false;
+        { RT rt; graph.pinPhysicalPdc(block); }
+        if (graph.offlineOutputLatencyOf(a1) != first || graph.offlineOutputLatencyOf(a2) != 34)
+            applied = false;
+    }
+    done.store(true, std::memory_order_release);
+    reader.join();
+    check(applied && coherent, "a concurrent offline reader never sees a torn chain latency");
+}
 void hostBoundary(){
     Source source;Latched latent;GraphHost host;host.setLatencyHeadroom(128);
     adi::rows::Model model;adi::rows::Track track;track.id=1;track.kind="audio";
@@ -203,7 +297,7 @@ void hostBoundary(){
           "Host constructor pins ready plan before pre-process latency query and child acknowledgement");
 }
 }
-int main(){for(auto p:{Precision::Float32,Precision::Float64}){splitPin(p);stalledAndLatest(p);growth(p);eventPlan(p);staggeredHistory(p);}standalone();
+int main(){for(auto p:{Precision::Float32,Precision::Float64}){splitPin(p);stalledAndLatest(p);growth(p);eventPlan(p);staggeredHistory(p);uncompensatedOfflineRetap(p);}standalone();
     hostBoundary();
     check(allocations==0&&deallocations==0,"all pinned callback paths allocate/free zero objects");
     std::printf("PDC physical pin: %d checks, %d failures\n",checks,failures);return failures?1:0;}

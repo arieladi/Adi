@@ -160,6 +160,79 @@ void midiControllers() {
           "a filled Sampler layer inherits pitch and modulation from when the slot was empty");
     check(heard[159] == 348.f / 4096 && heard[224] == 0.f,
           "a new Sampler layer inherits sustain and releases at pedal up");
+
+    for (const auto command : {120u, 123u}) {
+        const engine::Event stop[]{
+            {0, engine::EventType::NoteOn, 3, 60, 1, 0, 1},
+            {8, cc, 3, 0, 0, 64, 1},
+            {16, engine::EventType::NoteOff, 3, 60, 1, 0, 0},
+            {32, cc, 3, 0, 0, command, 0},
+        };
+        SlotArray slots{};
+        slots[2] = {prepared.get(), 1};
+        const auto sound = renderSlots(d, 128, stop, [&](int, SlotArray &active) { active = slots; });
+        check(sound[31] > 0.f && (command == 120 ? sound[32] == 0.f : sound[32] > 0.f) &&
+                  sound[96] == 0.f, "Sampler cuts All Sound Off immediately and fades All Notes Off");
+
+        // A full layer queue must not lose the release and keep a voice alive.
+        const auto capacity = std::max(S::kEventCapacity,
+            static_cast<std::size_t>(engine::Graph::deriveEventCapacity(48000, 64, 32)));
+        std::vector<engine::Event> full(capacity + 2, {0, cc, 3, 0, 0, 1, 0});
+        full.back() = stop[3];
+        std::array<float, 64> l{}, r{};
+        float *out[]{l.data(), r.data()};
+        engine::NodeIo io{};
+        io.out = out;
+        io.channels = 2;
+        io.frames = 64;
+        io.events = {stop, 1};
+        d.processSlots(io, slots);
+        check(l.back() > 0.f, "Sampler is sounding before a full queue");
+        io.events = {full.data(), static_cast<std::int32_t>(full.size())};
+        d.processSlots(io, slots);
+        io.events = {};
+        d.processSlots(io, slots);
+        check(std::all_of(l.begin(), l.end(), [](float v) { return v == 0.f; }),
+              "Sampler retires sounding voices when an all-off event cannot fit");
+    }
+    // A full layer queue must also not orphan a master-sustained voice when an MCM zone shrink arrives.
+    {
+        const auto capacity = std::max(S::kEventCapacity,
+            static_cast<std::size_t>(engine::Graph::deriveEventCapacity(48000, 64, 32)));
+        const engine::Event sustain[]{
+            {0, cc, 0, 0, 0, 101, 0},
+            {0, cc, 0, 0, 0, 100, 6. / 127.},
+            {0, cc, 0, 0, 0, 6, 7. / 127.},
+            {0, engine::EventType::NoteOn, 2, 60, 2, 0, 1},
+            {4, cc, 0, 0, 0, 64, 1},
+            {8, engine::EventType::NoteOff, 2, 60, 2, 0, 0},
+        };
+        SlotArray slots{};
+        slots[2] = {prepared.get(), 1};
+        std::array<float, 64> l{}, r{};
+        float *out[]{l.data(), r.data()};
+        engine::NodeIo io{};
+        io.out = out;
+        io.channels = 2;
+        io.frames = 64;
+        io.events = {sustain, 6};
+        d.processSlots(io, slots);
+        check(l.back() > 0.f, "Sampler member ch 2 is sustained by MCM master ch 0 before queue overflow");
+        std::vector<engine::Event> full(capacity + 2, {0, cc, 3, 0, 0, 1, 0});
+        // Data Entry for a different RPN cannot release any note.
+        full.front() = {0, cc, 0, 0, 0, 100, 0};
+        full.back() = {0, cc, 0, 0, 0, 6, 0};
+        io.events = {full.data(), static_cast<std::int32_t>(full.size())};
+        d.processSlots(io, slots);
+        check(l.back() > 0.f, "Sampler ignores overflow of unrelated Data Entry");
+        full[full.size() - 2] = {0, cc, 0, 0, 0, 100, 6. / 127.};
+        io.events = {full.data(), static_cast<std::int32_t>(full.size())};
+        d.processSlots(io, slots);
+        io.events = {};
+        d.processSlots(io, slots);
+        check(std::all_of(l.begin(), l.end(), [](float v) { return v == 0.f; }),
+              "Sampler retires master-sustained voices when an MCM zone disable overflows the layer queue");
+    }
 }
 void slotMode() {
     using S = device::Sampler;

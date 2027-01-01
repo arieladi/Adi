@@ -168,7 +168,8 @@ public:
     /// Owner-only borrowed clock from the last driver adoption. Valid until
     /// the owner collects retired graphs or destroys this host.
     [[nodiscard]] const GraphTransportState* adoptedTransportState() const noexcept;
-    /// Audio thread, after process: latency of the graph that actually ran.
+    /// Audio thread after process. Compensation applied by the graph that
+    /// ran, zero when disabled. Graph::latencySamples retains physical delay.
     [[nodiscard]] std::int32_t renderedLatency() const noexcept;
     /// Single audio reader, after process and before the next process. Protected
     /// by the same publication as the graph that actually ran; no refcounting.
@@ -278,6 +279,7 @@ public:
         RenderBlock& operator=(const RenderBlock&) = delete;
         [[nodiscard]] bool valid() const noexcept;
         [[nodiscard]] std::uint64_t generation() const noexcept;
+        /// Compensation pinned for this block, zero when disabled.
         [[nodiscard]] std::int32_t latencySamples() const noexcept;
         [[nodiscard]] const GraphTransportState* transportState() const noexcept;
         void mixExternalOutputs(const AudioIo& io) const noexcept {

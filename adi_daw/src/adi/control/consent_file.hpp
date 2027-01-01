@@ -28,7 +28,8 @@ inline constexpr std::size_t kConsentFileMaxBytes = 256 * 1024;
 [[nodiscard]] bool writeConsentFile(const std::filesystem::path&, std::string_view);
 
 /// Run a read-modify-write under the stable sibling lock across processes.
-/// Acquiring a busy or unsafe lock fails closed and does not call the action.
+/// Wait up to two seconds for contention. Unsafe locks, reentry and timeouts
+/// fail closed without calling the action.
 [[nodiscard]] bool withConsentFileLock(const std::filesystem::path&, const std::function<void()>&);
 
 enum class PrivateFileStatus { Missing, Private, Unavailable };

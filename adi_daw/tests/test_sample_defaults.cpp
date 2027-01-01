@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/sample_defaults.hpp"
+#include "adi/clip_modulation.hpp"
+#include "clip_modulation_fixture.hpp"
 #include "adi/material_commands.hpp"
 #include "adi/library/index.hpp"
 #include "adi/audio/wav_file.hpp"
@@ -209,6 +211,77 @@ void atomicRecall() {
     {SQLite::Database native(media::pathUtf8(libraryPath),SQLite::OPEN_READONLY);SQLite::Statement get(native,"SELECT payload FROM annotations WHERE hash=?");get.bind(1,captured.hash);check(get.executeStep() && get.getColumn(0).getString()==text,"failed future-data recall preserves the original opaque annotation bytes");}
     auto legacy=clip_edit::prepareImportAudio(*other.store,other.options(source.source()),48000);check(legacy.edit.ok && clip_edit::commitMaterial(*other.store,legacy).ok && other.store->db().execAndGet("SELECT src_start_frames=0 AND src_len_frames=96000 FROM audio_clips").getInt()==1,"explicit import without a library retains the established original-source workflow");
 }
+void envelopeDefaults() {
+    Project source, target;
+    original(source, true);
+    auto& db = source.store->db();
+    test::applyClipModulation(db);
+    std::string error;
+    auto index = library::Index::open(source.temp.path()/"library.sqlite", error, false);
+    if (!index) throw std::runtime_error(error);
+    const auto savedGain = db.execAndGet("SELECT gain_db FROM clips WHERE id=7").getDouble();
+    check(clip_edit::saveSampleDefaults(*source.store, 7, 48000, *index, error) == library::SampleSettingsProblem::None,
+          "SC-217: a clip without envelopes still saves with the staged table present");
+    db.exec("UPDATE clips SET gain_db=-12 WHERE id=7");
+    clip_mod::Envelope envelope;
+    envelope.end = envelope.length = 2*q;
+    envelope.points = {{0, 0, 0, 0, 0, 0, 1}, {q, 1, 0, 0, 0, 0, 2}};
+    for (const auto lane : {clip_mod::Offset, clip_mod::Gain}) {
+        OpRequest op;
+        op.opType = "audioClip.setEnvelope";
+        op.payload = clip_mod::edit(7, lane, envelope);
+        check(OpJournal(*source.store).commit(op).ok, "SC-217: draw an envelope before Save Default Clip");
+        error.clear();
+        check(clip_edit::saveSampleDefaults(*source.store, 7, 48000, *index, error) == library::SampleSettingsProblem::Invalid &&
+                  error.find("envelope") != std::string::npos,
+              "SC-217: name the envelopes that Save Default Clip cannot keep, with one or several lanes");
+    }
+    auto drop = clip_edit::prepareImportAudio(*target.store, target.options(source.source()), 48000, index.get());
+    check(drop.edit.ok && clip_edit::commitMaterial(*target.store, drop).ok &&
+              std::abs(target.store->db().execAndGet("SELECT gain_db FROM clips WHERE id=7").getDouble() - savedGain) < 1e-9,
+          "SC-217: a new drop recalls the previous default after a refused envelope save");
+}
+void sessionRamDefaults() {
+    // Pre-1.34 songs store Session clip RAM mode in clip_launch.ram_mode without a clip_ram table.
+    Project source, target;
+    original(source, true);
+    auto& db = source.store->db();
+    OpRequest scene;
+    scene.opType = "scene.create";
+    scene.payload = {{"id", 1}, {"ord", 0}, {"name", "Scene 1"}};
+    OpRequest assign;
+    assign.opType = "session.setSlotClip";
+    assign.payload = {{"track", 1}, {"scene", 1}, {"clip", 7}};
+    check(OpJournal(*source.store).commit(scene).ok && OpJournal(*source.store).commit(assign).ok,
+          "SC-2012: place audio clip in a Session slot without the staged clip_ram table");
+    std::string error;
+    auto index = library::Index::open(source.temp.path()/"library.sqlite", error, false);
+    if (!index) throw std::runtime_error(error);
+    const auto savedGain = db.execAndGet("SELECT gain_db FROM clips WHERE id=7").getDouble();
+    check(clip_edit::saveSampleDefaults(*source.store, 7, 48000, *index, error) == library::SampleSettingsProblem::None,
+          "SC-2012: a Session clip with RAM off still saves defaults");
+    db.exec("UPDATE clips SET gain_db=-12 WHERE id=7");
+    OpRequest ram;
+    ram.opType = "session.setLaunchSettings";
+    ram.payload = {{"clip", 7}, {"ram", true}};
+    check(OpJournal(*source.store).commit(ram).ok && !db.tableExists("clip_ram") &&
+              db.execAndGet("SELECT ram_mode FROM clip_launch WHERE clip_id=7").getInt() == 1,
+          "SC-2012: enable RAM mode in clip_launch without clip_ram table");
+    error.clear();
+    check(clip_edit::saveSampleDefaults(*source.store, 7, 48000, *index, error) == library::SampleSettingsProblem::Invalid &&
+              error.find("RAM") != std::string::npos,
+          "SC-2012: Save Default Clip refuses Session RAM mode stored in clip_launch");
+    StoreError openError{};
+    auto readonly = Store::open(source.store->path(), openError, true);
+    error.clear();
+    check(readonly && clip_edit::saveSampleDefaults(*readonly, 7, 48000, *index, error) == library::SampleSettingsProblem::Invalid &&
+              error.find("RAM") != std::string::npos,
+          "SC-2012: Save Default Clip refuses Session RAM mode on a read-only song too");
+    auto drop = clip_edit::prepareImportAudio(*target.store, target.options(source.source()), 48000, index.get());
+    check(drop.edit.ok && clip_edit::commitMaterial(*target.store, drop).ok &&
+              std::abs(target.store->db().execAndGet("SELECT gain_db FROM clips WHERE id=7").getDouble() - savedGain) < 1e-9,
+          "SC-2012: a new drop recalls the earlier default after refusing Session RAM mode");
+}
 void warpOnlyValues() {
     // 1.30: a saved default would drop these without a word, so it says no and keeps the old one.
     Project source;original(source,true);auto& db=source.store->db();
@@ -281,4 +354,4 @@ void unwarpedTransposed() {
     }
 }
 }
-int main(){try{ordinary();warped();warpOnlyValues();unwarpedTransposed();loopsAndMarkers();pinnedEndAndSignedTrim();signedTrimRounding();guards();atomicRecall();}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{ordinary();warped();envelopeDefaults();sessionRamDefaults();warpOnlyValues();unwarpedTransposed();loopsAndMarkers();pinnedEndAndSignedTrim();signedTrimRounding();guards();atomicRecall();}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
