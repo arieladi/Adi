@@ -39875,7 +39875,7 @@ void clipWarpSwitchWithOnsets(AppCommands &commands, const std::filesystem::path
             const auto colourAt = [&](std::int64_t tick) {
                 return quiet.getPixelAt(juce::roundToInt(sample.time.x(tick)), bandY);
             };
-            check(colourAt(beat) == look::textBright && colourAt(3 * beat) == look::accent,
+            check(colourAt(beat) == look::band.contrasting() && colourAt(3 * beat) == look::accent,
                   "SC-1728: only the Warp marker inside the deletion range is highlighted");
             const auto fittedScale = sample.time.scale;
             const bool fitted = key('h');
@@ -39929,6 +39929,28 @@ void clipWarpSwitchWithOnsets(AppCommands &commands, const std::filesystem::path
                   "SC-770: Backspace preserves the marker outside the range");
             if (markers() != result) {
                 check(root.command(AppCommands::Undo), "SC-770: Undo Backspace");
+                root.frame();
+            }
+            range(0, 0);
+            // The physical W and H positions emit Cyrillic letters.
+            // Keep the editor and its marker selection across both fit commands.
+            const auto cyrillic = [&](int letter) {
+                return sample.keyPressed(juce::KeyPress(letter, 0, static_cast<juce::juce_wchar>(letter)));
+            };
+            const auto beforeFit = History(document->store()).head();
+            check(key(right, selectMarker) && key(right, selectMarker) && key(left, selectMarker) &&
+                      sample.hasSelectedWarpMarker(), "non-Latin layout: arrows choose the first movable marker");
+            sample.time.zoom(2., 100.);
+            check(cyrillic(0x0446) && sample.time.left == 0. && sample.time.scale == fittedScale &&
+                      cyrillic(0x0440) && sample.hasSelectedWarpMarker() &&
+                      History(document->store()).head() == beforeFit,
+                  "non-Latin layout: W and H fit the sample without losing the marker or editing");
+            const bool deletedMarker = key(juce::KeyPress::deleteKey);
+            root.frame();
+            check(deletedMarker && markers() == std::vector<WarpMarker>{result.front(), result[2], result.back()} &&
+                      panel.node() && panel.node()->id == id, "non-Latin layout: Delete removes only the selected marker");
+            if (markers() != result) {
+                check(root.command(AppCommands::Undo), "Undo the single marker deletion");
                 root.frame();
             }
             range(0, 0);
@@ -40035,7 +40057,7 @@ void clipWarpSwitchWithOnsets(AppCommands &commands, const std::filesystem::path
                 sample.mouseDrag(release);
                 const auto movedTo = shown + sample.time.tick(release.x) - sample.time.tick(press.x);
                 const auto preview = picture("adi-reverse-drag.png");
-                check(preview.getPixelAt(point(movedTo).roundToInt().x, bandY) == look::textBright && markers() == authored,
+                check(preview.getPixelAt(point(movedTo).roundToInt().x, bandY) == look::band.contrasting() && markers() == authored,
                       "SC-764: the preview follows the pointer before release");
                 sample.mouseUp(release);
                 root.frame();
@@ -57444,8 +57466,8 @@ void automationBreakpointDrags(AppCommands &commands, const std::filesystem::pat
           "dragging one selected breakpoint moves both by the same time offset");
     if (!undoGesture("one Undo restores both selected breakpoints"))
         return;
-    const auto countHalo = [&] {
-        const auto restored = canvas.createComponentSnapshot({juce::roundToInt(first.x) - 8, juce::roundToInt(first.y) - 8, 16, 16});
+    const auto haloAt = [&](juce::Point<float> at) {
+        const auto restored = canvas.createComponentSnapshot({juce::roundToInt(at.x) - 8, juce::roundToInt(at.y) - 8, 16, 16});
         int halo = 0;
         for (int row = 0; row < restored.getHeight(); ++row)
             for (int col = 0; col < restored.getWidth(); ++col)
@@ -57453,6 +57475,7 @@ void automationBreakpointDrags(AppCommands &commands, const std::filesystem::pat
                     ++halo;
         return halo;
     };
+    const auto countHalo = [&] { return haloAt(first); };
     check(countHalo() > 0, "SC-778: Undo briefly highlights the restored breakpoint");
     if (root.submitEdit("track.delete", {{"id", track}}, "Delete Track")) {
         root.frame();
@@ -57462,6 +57485,29 @@ void automationBreakpointDrags(AppCommands &commands, const std::filesystem::pat
     } else {
         check(false, "delete automated track for Undo halo check");
     }
+
+    // Only the first point has a committed move. Undo while
+    // holding the second point must discard that preview through mouse-up.
+    canvas.clearAutomationSelection();
+    const auto movedOne = first.translated(18.f, 0.f);
+    press(first);
+    drag(first, movedOne);
+    release(first, movedOne);
+    const auto oneMoved = readPoints();
+    check(oneMoved.size() == 2 && oneMoved[0].time != original[0].time && oneMoved[1] == original[1],
+          "commit only the first breakpoint before the interrupted drag");
+    canvas.clearAutomationSelection();
+    const auto held = second.translated(24.f, -6.f);
+    press(second);
+    drag(second, held);
+    check(canvas.automationValueReadout().isNotEmpty() && readPoints() == oneMoved,
+          "the second breakpoint is being dragged without a commit");
+    const bool undone = commands.key(juce::KeyPress('z', juce::ModifierKeys::commandModifier, 0), root);
+    check(undone && undoStep() == baseline && readPoints() == original && haloAt(first) > 0 && haloAt(second) == 0,
+          "Undo during a drag pulses only the breakpoint restored by the committed step");
+    release(second, held);
+    check(undoStep() == baseline && readPoints() == original && canvas.automationValueReadout().isEmpty(),
+          "mouse-up after Undo neither keeps the dragged point nor commits a new step");
 
     canvas.clearAutomationSelection();
     const juce::Point<float> middle{(first.x + second.x) / 2, (first.y + second.y) / 2};

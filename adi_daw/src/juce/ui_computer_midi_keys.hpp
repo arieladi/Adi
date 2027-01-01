@@ -110,6 +110,10 @@ inline juce::KeyPress stripShiftForDigit(const juce::KeyPress &key) noexcept {
 }
 
 inline int computerMidiToggleKey(int physical, int keyCode) noexcept {
+    // The input clock reports the held letter in the original layout.
+    // shortcutKeyDown also checks the corresponding physical key on Windows.
+    if (keyCode > 127 && keyCode <= 0xffff && nonLatinPhysicalLetter(static_cast<juce::juce_wchar>(keyCode)))
+        return keyCode;
     return physical != 0 ? physical : keyCode;
 }
 

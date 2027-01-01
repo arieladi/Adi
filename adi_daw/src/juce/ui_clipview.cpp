@@ -5248,13 +5248,11 @@ bool SampleEditor::keyPressed(const juce::KeyPress &key) {
     const auto *mappings = panel.root.commands().manager.getKeyMappings();
     const auto k = mappings->findCommandForKeyPress(shortcut) ? shortcut : nonLatinShortcutFallback(shortcut);
     const auto mapped = mappings->findCommandForKeyPress(k);
-    if ((mapped == AppCommands::DeleteTrack || k == juce::KeyPress::deleteKey || k == juce::KeyPress::backspaceKey) &&
-        deleteWarpMarker())
+    // Delete belongs to the editor even with no marker selected. Honour a remapped command.
+    if (mapped == AppCommands::DeleteTrack) {
+        (void)deleteWarpMarker();
         return true;
-    // SC-682: Delete is the editor's while it has the keyboard, as in the Note Editor. With no Warp
-    // marker chosen it does nothing, and never deletes the open clip.
-    if (mapped == AppCommands::DeleteTrack)
-        return true;
+    }
     const auto code = k.getKeyCode();
     const auto mods = k.getModifiers();
     if ((code == juce::KeyPress::leftKey || code == juce::KeyPress::rightKey) &&
