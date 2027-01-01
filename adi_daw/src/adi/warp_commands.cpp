@@ -89,15 +89,19 @@ long double mapExact(std::span<const WarpMarker> markers,long double value,
 // An edit that rewrites the map moves 1.1.1 to the tick where its source
 // frame now plays. A reversed clip counts its ticks from the other end. A
 // 1.1.1 already past the end names no sound: it takes the last tick that
-// Set 1.1.1 Here allows.
+// Set 1.1.1 Here allows. A 1.1.1 whose map tick is at or before keepThrough
+// keeps that map tick: Warp From Here leaves the music before its point alone.
 void followBeatOrigin(SQLite::Database& db,edit::RowEdits& plan,std::int64_t clipId,
-                      std::span<const WarpMarker> before,std::span<const WarpMarker> after,bool reverse) {
+                      std::span<const WarpMarker> before,std::span<const WarpMarker> after,bool reverse,
+                      std::int64_t keepThrough=-1) {
     if(std::ranges::equal(before,after))return;
     const auto oldEnd=before.back().tick,newEnd=after.back().tick;
     moveBeatOrigin(db,plan,clipId,[&](std::int64_t origin) {
         const auto last=std::max<std::int64_t>(0,newEnd-1);
         if(origin>=oldEnd)return last;
-        const auto frame=mapExact(before,static_cast<long double>(reverse?oldEnd-origin:origin),
+        const auto mapTick=reverse?oldEnd-origin:origin;
+        if(mapTick<=keepThrough)return std::clamp<std::int64_t>(reverse?newEnd-mapTick:mapTick,0,last);
+        const auto frame=mapExact(before,static_cast<long double>(mapTick),
                                   &WarpMarker::tick,&WarpMarker::sourceFrame);
         const auto tick=std::llround(mapExact(after,frame,&WarpMarker::sourceFrame,&WarpMarker::tick));
         return std::clamp<std::int64_t>(reverse?newEnd-tick:tick,0,last);
@@ -836,7 +840,9 @@ PreparedEdit prepareWarpFromHere(Store& store,std::int64_t clipId,std::int64_t s
                 const auto moved=mapPosition(markers,frame,&WarpMarker::sourceFrame,&WarpMarker::tick);
                 return std::min(moved,newEnd-1);
             };
-            // 1.1.1 follows its sound in prepareWarpMapEdit, which also counts a reversed clip from the other end.
+            // A 1.1.1 at or before the point keeps its tick; after it, 1.1.1
+            // follows its sound. A reversed clip counts from the other end.
+            followBeatOrigin(store.db(),plan,clipId,oldMarkers,markers,integer(source,"reverse")!=0,startTick);
             if(newEnd>=oldEnd)return;
 
             // Playback rounds both edges on the source clock. Even a
@@ -922,7 +928,7 @@ PreparedEdit prepareWarpFromHere(Store& store,std::int64_t clipId,std::int64_t s
                 if(changed)plan.set("clip_warp_fade_domains",clipId,std::move(domain));
             }
             plan.set("clips",clipId,root);
-        });
+        },true,BeatOrigin::Own);
 }
 PreparedEdit prepareWarpAsLoop(Store& store,std::int64_t clipId,std::optional<WarpLoopSelection> selection,
                               std::int64_t lengthTicks,double referenceRate) {

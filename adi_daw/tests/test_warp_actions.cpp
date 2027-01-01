@@ -836,6 +836,31 @@ void beatOriginStaysOnItsSound() {
         probe.stays(edit,changes?"Warp From Here":"Warp From Here (Straight)");
         if(edit.ok && !probe.history.undo().ok){check(false,"undo Warp From Here");return;}
     }
+    // Warp From Here leaves the music before its point alone: a 1.1.1 at or
+    // before the point keeps its tick, even where the new anchor is rounded
+    // to a whole source frame, so Quantize after Warp From Here at 1.1.1 has
+    // nothing to move.
+    {
+        Fixture g(false);OriginProbe kept{g};
+        if(!apply(g,clip_edit::prepareSetWarp(*g.store,7,warp,48000),"warp a second clip at 120 BPM"))return;
+        for(const auto at:{WarpMarker{11025,q/2},WarpMarker{22050,q},WarpMarker{33075,3*q/2}})
+            if(!apply(g,clip_edit::prepareWarpMarkerEdit(*g.store,7,clip_edit::WarpMarkerChange::Add,at,48000),
+                      "seed an interior Warp marker on the second clip"))return;
+        if(!apply(g,clip_edit::prepareBeatOrigin(*g.store,7,q/4,48000),"set 1.1.1 before the Warp From Here points"))return;
+        const auto origin=kept.origin();
+        for(const auto& [from,where]:{std::pair{q/2,"on a marker"},std::pair{3*q/8,"between markers"},std::pair{q/4,"at 1.1.1"}}) {
+            const auto label=std::string("Warp 60 BPM From Here ")+where;
+            if(!apply(g,clip_edit::prepareWarpFromHere(*g.store,7,from,{},straight,48000),label.c_str()))return;
+            if(kept.origin()!=origin)std::printf("%s: 1.1.1 %lld -> %lld\n",label.c_str(),
+                static_cast<long long>(origin),static_cast<long long>(kept.origin()));
+            check(kept.origin()==origin,(label+": a 1.1.1 at or before the point keeps its tick").c_str());
+            if(from==q/4) {
+                const auto quantize=clip_edit::prepareQuantizeWarpMarkers(*g.store,7,q/4,48000,{});
+                check(quantize.ok && quantize.requests.empty(),"Quantize after Warp From Here at 1.1.1 has nothing to move");
+            }
+            if(!kept.history.undo().ok || kept.origin()!=origin){check(false,"undo Warp From Here on the second clip");return;}
+        }
+    }
     // The probe that found the gap: 1.1.1 near the end, and Warp From Here
     // shortens the map to end before it.
     if(!apply(f,clip_edit::prepareBeatOrigin(*f.store,7,7*q/4,48000),"set 1.1.1 near the end of the sample"))return;
