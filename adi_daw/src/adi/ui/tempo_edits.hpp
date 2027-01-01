@@ -15,8 +15,8 @@ namespace adi::ui {
 // Live Set"; it "displays values for both the coarse tempo in BPM and the fine tempo in hundredths of
 // a BPM". Typed, it sets the tempo in force at the play location, one undo step, through
 // `project.insertTempoEvent` and `project.removeTempoEvent`, from the snapshot the command lands on
-// (ADR-0201). Where a tempo change is in force there, that change takes the value (its curve kept):
-// ADI's reading until the tempo's automation (manual 26.9.1) is built. Else the start's tempo: the
+// (ADR-0201). Inside a ramp, insert at the playhead with the outgoing curve. On a marker or
+// during a step, update the active marker. For the start's tempo, the
 // snapshot shows an implicit 120 BPM there when the project stores none, so a 120 there may be
 // either, and `startStored` says what the caller knows or tries (`tempoSurelyStored`).
 inline constexpr double kMinTempo = 20, kMaxTempo = 999;
@@ -60,12 +60,15 @@ inline TempoEdit setTempoAt(const std::vector<engine::TempoEvent> &events, std::
         if (events[i].posTicks <= at)
             in = i;
     const engine::TempoEvent now = events.empty() ? engine::TempoEvent{} : events[in];
-    if (std::abs(now.bpm - *bpm) < .005)
+    const bool insideRamp = now.curve != 0 && now.posTicks < at && in + 1 < events.size();
+    const auto current = insideRamp ? engine::TempoMap{{now, events[in + 1]}}.bpmAt(at) : now.bpm;
+    if (std::abs(current - *bpm) < .005)
         return edit;
-    if (in != 0 || startStored)
+    if (!insideRamp && (in != 0 || startStored))
         edit.ops.push_back(track_edits_detail::op("project.removeTempoEvent", {{"pos", now.posTicks}}, label));
     edit.ops.push_back(track_edits_detail::op("project.insertTempoEvent",
-                                              {{"pos", now.posTicks}, {"bpm", *bpm}, {"curve", now.curve}}, label));
+                                              {{"pos", insideRamp ? at : now.posTicks}, {"bpm", *bpm},
+                                               {"curve", now.curve}, {"tension", now.tension}}, label));
     return edit;
 }
 // The start's tempo is surely stored when it is not the implicit 120 BPM jump.
