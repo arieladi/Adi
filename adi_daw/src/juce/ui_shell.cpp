@@ -8450,7 +8450,11 @@ bool AdiRootComponent::restoreHistory(const std::function<History::Result()> &re
         return false;
     clipView.cancelTool();
     mixViewPanel.stack.cancelInteractions();
-    devices.cancelFunctionInteractions();
+    devices.cancelDrags();
+    transport.cancelDrags();
+    grooves.cancelDrags();
+    mixer.cancelDrags();
+    mixerView.cancelDrags();
     arrangement.cancelDrags();
     clipView.cancelDrags();
     if (!settleHeldEdits())
@@ -9228,7 +9232,11 @@ bool AdiRootComponent::command(int id) {
             return true;
         }
         mixViewPanel.stack.cancelInteractions();
-        devices.cancelFunctionInteractions();
+        devices.cancelDrags();
+        transport.cancelDrags();
+        grooves.cancelDrags();
+        mixer.cancelDrags();
+        mixerView.cancelDrags();
         arrangement.cancelDrags();
         clipView.cancelDrags();
     }

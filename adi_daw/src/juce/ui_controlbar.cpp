@@ -1391,4 +1391,9 @@ void TransportBar::beginSignatureEdit() {
     beginFieldEdit(signature, juce::String(meter.numerator) + "/" + juce::String(meter.denominator),
                    [this](const std::string &t) { return root_.setMeterAtPlay(t); });
 }
+void TransportBar::cancelDrags() {
+    for (auto *field : {&tempo, &signature, &position, &loopStart, &loopLength})
+        field->cancelValueDrag();
+    grooveAmount.cancelValueDrag();
+}
 } // namespace adi::ui

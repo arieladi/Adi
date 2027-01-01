@@ -1953,17 +1953,13 @@ void DevicePanelView::cancelHeldControls() {
         for (auto &slider : colorCab_->design) slider.cancelValueDrag();
     endFunctionParameter(engine::ParamEventKind::Cancel);
 }
-void DevicePanelView::cancelInteractions() {
-    // A native menu may complete after this panel was hidden and shown again. Its old action
-    // and completion must neither mutate this target nor end a newly acquired capture.
-    ++menuEpoch_;
+void DevicePanelView::cancelDrags() {
+    parameterReorder_.reset();
     dragTarget_.reset();
     draggedDevices_.clear();
     selectOnRelease_ = false;
     startedDeviceDrag_ = false;
     const auto safe = SafePointer<DevicePanelView>(this);
-    if (configuring && data && data->plugin) closeConfigure();
-    if (!safe) return;
     endBuiltinGraph(true);
     if (!safe) return;
     if (hostedXY_) hostedXY_->finish(true);
@@ -1972,6 +1968,15 @@ void DevicePanelView::cancelInteractions() {
     finishEqEdit(true);
     if (!safe) return;
     cancelHeldControls();
+}
+void DevicePanelView::cancelInteractions() {
+    // A native menu may complete after this panel was hidden and shown again. Its old action
+    // and completion must neither mutate this target nor end a newly acquired capture.
+    ++menuEpoch_;
+    const auto safe = SafePointer<DevicePanelView>(this);
+    if (configuring && data && data->plugin) closeConfigure();
+    if (!safe) return;
+    cancelDrags();
     if (!safe) return;
     endRename(false);
     if (!safe) return;
@@ -4322,6 +4327,13 @@ bool DeviceChainStrip::dropFunction(DevicePanelView &source, std::optional<std::
         return false;
     origin->dragTarget_.reset();
     return destination->moveFunction(captured, track, before);
+}
+void DeviceChainStrip::cancelDrags() {
+    const auto safe = SafePointer<DeviceChainStrip>(this);
+    cancelFunctionInteractions();
+    for (std::size_t i = 0; safe && i < panels.size(); ++i)
+        if (!panels[i]->nativeFunction())
+            panels[i]->cancelDrags();
 }
 void DeviceChainStrip::cancelFunctionInteractions() {
     ++addMenuEpoch_;

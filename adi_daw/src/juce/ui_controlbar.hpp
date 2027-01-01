@@ -130,6 +130,7 @@ class TransportBar final : public juce::Component {
     std::function<void(juce::PopupMenu)> onCpuMenu;
     // Navigate's Control Bar (§41.4.1.1): the focus returns to the control that last had it.
     void focus();
+    void cancelDrags();
     // Live's Tempo and Time Signature fields (manual 9.1.1, 6.5): a click opens a field over one,
     // holding the value shown; Enter sets it at the play location (a value refused keeps the field
     // open, the Status Bar saying why), Esc or a click elsewhere closes it.
