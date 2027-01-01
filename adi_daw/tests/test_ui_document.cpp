@@ -16858,6 +16858,8 @@ void writeProtectedProject(const std::filesystem::path &dir) {
     fs::create_directory(saved.parent_path());
     check(doc->saveAs(saved) && !doc->store().readOnly() && doc->ops().submit(rename).ok && doc->synchronise(),
           "write-protected: Save As gives an editable project");
+    check(doc->capturePluginState(), "write-protected: the saved copy can capture device state on Close");
+    check(doc->takeSnapshot("After Save As", 1'000'000, 0).ok, "write-protected: the saved copy can take a snapshot");
 }
 // An older song whose safety copy cannot be saved opens read-only; the notice says why and what helps.
 void projectWithoutSafetyCopy(const std::filesystem::path &dir) {
@@ -16903,6 +16905,8 @@ void projectWithoutSafetyCopy(const std::filesystem::path &dir) {
     fs::create_directory(saved.parent_path());
     check(doc->saveAs(saved) && !doc->store().readOnly() && doc->ops().submit(rename).ok && doc->synchronise(),
           "no safety copy: Save As gives an editable project");
+    check(doc->capturePluginState(), "no safety copy: the saved copy can capture device state on Close");
+    check(doc->takeSnapshot("After Save As", 1'000'000, 0).ok, "no safety copy: the saved copy can take a snapshot");
 }
 void closeChecksCheckpoint(const std::filesystem::path &dir) {
     for (const bool busy : {false, true}) {
