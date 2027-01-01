@@ -4820,6 +4820,8 @@ std::vector<automation::NativeSpliceKnot> tempoSpan(const engine::Snapshot &snap
         } else
             result.push_back({{point.time - begin, point.value, point.tension, point.curve, 0, 0, 0}, {}});
     }
+    if (end > begin)
+        result.push_back({{end - begin, snapshot.tempo->bpmAt(end), 0.f, 0, 0, 0, 0}, {}});
     return result;
 }
 } // namespace
@@ -7996,10 +7998,26 @@ bool AdiRootComponent::replaceAutomationRange(std::int64_t lane, std::int64_t be
             } else if (old.time == end)
                 atEnd = true;
         }
+        std::optional<double> endValue;
         for (const auto &knot : knots) {
             const auto &p = knot.point;
-            if (p.time >= begin && p.time < end)
+            if (p.time == end) {
+                endValue = p.value;
+                continue;
+            }
+            if (p.time >= begin && p.time < end) {
+                if (!points.empty() && points.back().time == p.time)
+                    points.pop_back();
                 points.push_back({0, p.time, p.value, p.tension, p.curve});
+            }
+        }
+        if (endValue && !points.empty() && points.back().curve != 0 && *endValue != resume.value) {
+            if (end - 1 > points.back().time)
+                points.push_back({0, end - 1, *endValue, 0.f, 0});
+            else {
+                points.back().curve = 0;
+                points.back().tension = 0.f;
+            }
         }
         if (!atEnd)
             points.push_back(resume);
