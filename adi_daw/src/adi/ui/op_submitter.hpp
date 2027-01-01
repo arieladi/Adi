@@ -216,6 +216,7 @@ public:
 
     History::Result redo() {
         if (store_.exportInProgress()) return exportRefusal<History::Result>();
+        if (!History(store_).canRedo()) return History(store_).redo();
         History::Result refused;
         if (prepareRedo_ && !prepareRedo_(refused.error)) return refused;
         auto r = History(store_).redo();

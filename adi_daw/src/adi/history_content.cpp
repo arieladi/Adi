@@ -181,10 +181,21 @@ std::optional<std::string> keptRedoStateHash(SQLite::Database& db, std::int64_t 
 bool hasPendingRedoTip(SQLite::Database& db, std::int64_t tip) {
     return redoStateHash(db, pendingRedoKey(tip)).has_value();
 }
-std::optional<PendingRedoTip> capturePendingRedoTip(Store& store, std::optional<std::int64_t> tip) {
+std::optional<PendingRedoTip> capturePendingRedoTip(Store& store, std::optional<std::int64_t> tip, bool atTip) {
     if (!tip) return {};
+    auto& db = store.db();
+    if (hasPendingRedoTip(db, *tip)) return {};
     try {
-        return PendingRedoTip{*tip, checkpointState(store)};
+        if (atTip)
+            return PendingRedoTip{*tip, checkpointState(store), std::nullopt};
+        SQLite::Statement kept(db,
+            "SELECT m.value FROM op_branches b JOIN adi_meta m ON m.key='history.kept_redo.' || b.id "
+            "JOIN history_state_manifests h ON h.hash=m.value "
+            "WHERE b.is_current=0 AND b.head_seq=? LIMIT 1");
+        kept.bind(1, *tip);
+        if (kept.executeStep())
+            return PendingRedoTip{*tip, Payload{}, kept.getColumn(0).getString()};
+        return PendingRedoTip{*tip, checkpointAt(store, *tip), std::nullopt};
     } catch (const std::exception&) {
         return {};
     }
@@ -192,7 +203,7 @@ std::optional<PendingRedoTip> capturePendingRedoTip(Store& store, std::optional<
 void recordPendingRedoTip(SQLite::Database& db, const std::optional<PendingRedoTip>& tip) {
     if (!tip) return;
     optionalRedoUpdate(db, [&] {
-        const auto hash = storeCheckpointContent(db, tip->state);
+        const auto hash = tip->stateHash ? *tip->stateHash : storeCheckpointContent(db, tip->state);
         SQLite::Statement record(db, "INSERT INTO adi_meta(key,value) VALUES(?,?) "
                                      "ON CONFLICT(key) DO UPDATE SET value=excluded.value");
         record.bind(1, pendingRedoKey(tip->seq));

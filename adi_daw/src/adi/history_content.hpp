@@ -11,8 +11,9 @@ inline constexpr std::string_view kRestoreRedoOp = "history.restoreState";
 struct PendingRedoTip {
     std::int64_t seq;
     Payload state;
+    std::optional<std::string> stateHash;
 };
-std::optional<PendingRedoTip> capturePendingRedoTip(Store&, std::optional<std::int64_t> tip);
+std::optional<PendingRedoTip> capturePendingRedoTip(Store&, std::optional<std::int64_t> tip, bool atTip = true);
 void recordPendingRedoTip(SQLite::Database&, const std::optional<PendingRedoTip>&);
 bool hasPendingRedoTip(SQLite::Database&, std::int64_t tip);
 void finishPendingRedoTip(SQLite::Database&, std::int64_t tip);

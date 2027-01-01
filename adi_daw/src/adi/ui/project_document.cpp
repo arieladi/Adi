@@ -1155,21 +1155,31 @@ ProjectDocument::ProjectDocument(std::unique_ptr<Store> s, std::string name)
         const auto shown = view_.current();
         return shown ? shownTrackName(SnapshotReader(shown), id) : std::string{};
     };
-    ops_.prepareProjectUndo([this](std::string &reason) {
+    const auto allowNavigation = [this](std::string &reason) {
+        const auto guard = gesture::detail::beginNavigation(*store_);
+        if (guard.status.ok()) return true;
+        reason = guard.status.message;
+        return false;
+    };
+    ops_.prepareProjectUndo([this, allowNavigation](std::string &reason) {
         if (!freezeStepAllowed(false, reason)) return false;
+        if (!allowNavigation(reason)) return false;
         if (settlePluginEditors()) return true;
         reason = error_;
         return false;
     });
-    ops_.prepareProjectRedo([this](std::string &reason) {
+    ops_.prepareProjectRedo([this, allowNavigation](std::string &reason) {
         if (!freezeStepAllowed(true, reason)) return false;
+        if (!allowNavigation(reason)) return false;
         if (settlePluginEditors()) return true;
         reason = error_;
         return false;
     });
     ops_.prepareProjectHistoryJump(
-        [this](std::optional<std::int64_t> targetSeq, std::optional<std::int64_t> snapshotId, std::string &reason) {
+        [this, allowNavigation](std::optional<std::int64_t> targetSeq, std::optional<std::int64_t> snapshotId,
+                                std::string &reason) {
             if (!freezeHistoryJumpAllowed(targetSeq, snapshotId, reason)) return false;
+            if (!allowNavigation(reason)) return false;
             if (settlePluginEditors()) return true;
             reason = error_;
             return false;
