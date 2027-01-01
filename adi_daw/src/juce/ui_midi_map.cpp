@@ -2,13 +2,16 @@
 // SC-59. The mapping surface and its Browser live with one document. The
 // processor hands off plain MIDI values, never callbacks into this component.
 #include "ui_shell.hpp"
+#include "ui_decimal.hpp"
 #include "ui_look.hpp"
 #include "adi/row_ids.hpp"
 #include "adi/ui/controller_move.hpp"
 #include "adi/ui/send_edits.hpp"
 #include "adi/ui/tempo_edits.hpp"
+#include <algorithm>
 #include <array>
-#include <charconv>
+#include <cmath>
+#include <ranges>
 
 namespace adi::ui {
 namespace {
@@ -739,15 +742,13 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
         field.setBounds(rect.withWidth(widthOfNumber) + rows.getPosition());
         field.onReturnKey = [this, key, item, expected = head] {
             auto text = field.getText().trim().trimCharactersAtEnd("%").trim().toStdString();
-            double number = 0;
-            const auto *last = text.data() + text.size();
-            const auto read = std::from_chars(text.data(), last, number);
-            if (read.ec != std::errc{} || read.ptr != last || !std::isfinite(number) || number < 0. || number > 100.) {
+            const auto number = decimal::parse(text);
+            if (!number || *number < 0. || *number > 100.) {
                 root.say("Enter a percentage from 0 to 100.");
                 return;
             }
             auto b = item.binding;
-            b[key] = number / 100.;
+            b[key] = *number / 100.;
             field.setVisible(false);
             updateRange(item, std::move(b), expected);
         };

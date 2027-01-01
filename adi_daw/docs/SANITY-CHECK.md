@@ -1368,3 +1368,4 @@ Faults and small gaps found by checking ADI against the Live 12 public manual (c
 | SC-1806 | Selected audio clips share Warp and Warp Mode edits in one Undo step. The controls show mixed states and hide single-clip Source BPM. | B | **Done on branch** | `src/juce/ui_clipview.cpp`, `src/juce/ui_clipview.hpp` | clips | 2 | `test_ui_shell.cpp` |
 | SC-1807 | Both Note Stretch markers remain visible in the strip above the key tracks. | B | **Done on branch** | `src/juce/ui_clipview.cpp` | clips | 2 | `test_ui_shell.cpp` |
 | SC-1808 | Alt on Windows or Command on Mac bypasses the grid when trimming notes. | C | **Done on branch** | `src/juce/ui_clipview.cpp`, `src/juce/ui_clipview.hpp` | midi | 3 | `test_ui_shell.cpp` |
+| SC-1809 | MIDI Map accepts percentage entries on systems without floating-point character conversion support. | C | **Done on branch** | `src/juce/ui_clipview.cpp`, `src/juce/ui_midi_map.cpp` | window | 3 | Build `adi_ui_shell_tests` |

@@ -23,6 +23,7 @@
 #include <map>
 #include <unordered_set>
 #include <numeric>
+#include <ranges>
 #include <span>
 #include <string_view>
 #include <utility>
