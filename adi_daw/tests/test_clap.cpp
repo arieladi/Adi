@@ -2135,6 +2135,42 @@ void testBundleSearchIsRecursive() {
 
 }
 
+void testResolveClapBundleBinary() {
+    section("macOS CLAP bundle resolution honours Info.plist CFBundleExecutable");
+    test::TempDirectory tmp("clap_bundle", "macos");
+    const auto bundle = tmp.path() / "Renamed Plugin.CLAP";
+    std::filesystem::create_directories(bundle / "Contents" / "MacOS");
+    {
+        std::ofstream plist(bundle / "Contents" / "Info.plist", std::ios::binary);
+        plist << "<?xml version=\"1.0\"?><plist><dict>"
+                 "<!-- <key>CFBundleExecutable</key><string>Decoy</string> -->"
+                 "<key>CFBundleExecutable</key>\n  <string>Real &amp; &#x42;inary</string>"
+                 "</dict></plist>";
+        std::ofstream bin(bundle / "Contents" / "MacOS" / "Real & Binary", std::ios::binary);
+        bin << "macho";
+    }
+    const auto u8Bundle = bundle.u8string();
+    const std::string bundleStr(u8Bundle.begin(), u8Bundle.end());
+    check(resolveClapBundleBinary(bundleStr + "/") == bundleStr + "/Contents/MacOS/Real & Binary",
+          "resolveClapBundleBinary honours CFBundleExecutable, XML comments/entities, trailing slash, and .CLAP case");
+
+    const auto emptyTag = tmp.path() / "Fallback.clap";
+    std::filesystem::create_directories(emptyTag / "Contents" / "MacOS");
+    {
+        std::ofstream plist(emptyTag / "Contents" / "Info.plist", std::ios::binary);
+        plist << "<?xml version=\"1.0\"?><plist><dict>"
+                 "<key>CFBundleExecutable</key><string/>"
+                 "<key>CFBundleName</key><string>WrongNextTag</string>"
+                 "</dict></plist>";
+        std::ofstream bin(emptyTag / "Contents" / "MacOS" / "OnlyMachO", std::ios::binary);
+        bin << "macho";
+    }
+    const auto u8Fallback = emptyTag.u8string();
+    const std::string fallbackStr(u8Fallback.begin(), u8Fallback.end());
+    check(resolveClapBundleBinary(fallbackStr) == fallbackStr + "/Contents/MacOS/OnlyMachO",
+          "resolveClapBundleBinary ignores empty <string/> without skipping to later keys and falls back to single Mach-O");
+}
+
 void testClapHostWithoutAnyPlugin() {
     section("ClapHost -- the parts that need no plugin installed");
 
@@ -4591,6 +4627,7 @@ int main() {
     testOrdinaryControllerPorts();
     testTheHostSaysWhichDialectsItSpeaks();
     testBundleSearchIsRecursive();
+    testResolveClapBundleBinary();
     testClapHostWithoutAnyPlugin();
     testAnExtensionWithNullMembers();
     testTheBusLayoutIsAsked();

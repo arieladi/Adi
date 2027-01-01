@@ -30,8 +30,11 @@
 #  include <dlfcn.h>
 #endif
 
+#include <cctype>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <system_error>
 
 namespace adi::device {
@@ -387,9 +390,11 @@ bool everyPortTakes64(const clap_plugin_t* plugin) {
     const auto* ports = static_cast<const clap_plugin_audio_ports_t*>(
         plugin->get_extension(plugin, CLAP_EXT_AUDIO_PORTS));
     if (ports == nullptr || ports->count == nullptr || ports->get == nullptr) return false;
+    constexpr std::uint32_t kMaxClapPorts = 64;
     std::uint32_t outputs = 0;
     for (bool isInput : {true, false}) {
         const std::uint32_t n = ports->count(plugin, isInput);
+        if (n > kMaxClapPorts) return false;
         if (!isInput) outputs = n;
         for (std::uint32_t i = 0; i < n; ++i) {
             clap_audio_port_info_t info{};
@@ -506,6 +511,14 @@ void ClapDevice::rescanParams() {
     params_.clear();
     paramIds_.clear();
     readParamsInto(params_, paramIds_);
+    syncMissingFlags();
+}
+
+void ClapDevice::syncMissingFlags() {
+    missingParams_ = std::make_unique<std::atomic<std::uint8_t>[]>(params_.size());
+    missingParamsCount_ = params_.size();
+    for (std::size_t i = 0; i < params_.size(); ++i)
+        missingParams_[i].store(params_[i].missing ? 1u : 0u, std::memory_order_relaxed);
 }
 
 void ClapDevice::rescanParamsPreservingIndices() {
@@ -527,6 +540,7 @@ void ClapDevice::rescanParamsPreservingIndices() {
     //   - an id we have never seen is appended, at a new index.
     // A parameter that comes back finds its own index, and its automation
     // with it.
+    const ReactivationGate::Hold hold(gate_);
     std::vector<ParamDescriptor> fresh;
     std::vector<clap_id> freshIds;
     readParamsInto(fresh, freshIds);
@@ -549,6 +563,7 @@ void ClapDevice::rescanParamsPreservingIndices() {
         params_.push_back(std::move(fresh[j]));
         paramIds_.push_back(freshIds[j]);
     }
+    syncMissingFlags();
 }
 
 void ClapDevice::readParamsInto(std::vector<ParamDescriptor>& out,
@@ -748,9 +763,18 @@ struct VecOut {
     std::vector<std::uint8_t>* v = nullptr;
 
     static std::int64_t write(const clap_ostream_t* s, const void* buf, std::uint64_t n) {
+        if (s == nullptr || s->ctx == nullptr || (n > 0 && buf == nullptr)) return -1;
+        if (n == 0) return 0;
+        if (n > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+            n > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
+            return -1;
         auto* self = static_cast<VecOut*>(s->ctx);
         const auto* p = static_cast<const std::uint8_t*>(buf);
-        self->v->insert(self->v->end(), p, p + n);
+        try {
+            self->v->insert(self->v->end(), p, p + static_cast<std::size_t>(n));
+        } catch (...) {
+            return -1;
+        }
         return static_cast<std::int64_t>(n);
     }
     explicit VecOut(std::vector<std::uint8_t>& out) : v(&out) {
@@ -766,12 +790,15 @@ struct VecIn {
     std::size_t pos = 0;
 
     static std::int64_t read(const clap_istream_t* s, void* buf, std::uint64_t n) {
+        if (s == nullptr || s->ctx == nullptr || (n > 0 && buf == nullptr)) return -1;
         auto* self = static_cast<VecIn*>(s->ctx);
         const std::size_t left = self->v->size() - self->pos;
-        const std::size_t take = static_cast<std::size_t>(n) < left
-                                   ? static_cast<std::size_t>(n) : left;
-        std::memcpy(buf, self->v->data() + self->pos, take);
-        self->pos += take;
+        const std::uint64_t take64 = std::min<std::uint64_t>(n, static_cast<std::uint64_t>(left));
+        const std::size_t take = static_cast<std::size_t>(take64);
+        if (take > 0) {
+            std::memcpy(buf, self->v->data() + self->pos, take);
+            self->pos += take;
+        }
         return static_cast<std::int64_t>(take);
     }
     explicit VecIn(const std::vector<std::uint8_t>& in) : v(&in) {
@@ -911,7 +938,12 @@ void ClapDevice::pumpMainThread() {
             (c.flags & (CLAP_PARAM_CLEAR_ALL | CLAP_PARAM_CLEAR_AUTOMATIONS)) != 0;
         if (!stopsAutomation) continue;     // MODULATIONS alone: not ours
         const std::int32_t i = indexOfParam(c.id);
-        if (i >= 0) params_[static_cast<std::size_t>(i)].missing = true;
+        if (i >= 0) {
+            const auto idx = static_cast<std::size_t>(i);
+            params_[idx].missing = true;
+            if (idx < missingParamsCount_)
+                missingParams_[idx].store(1u, std::memory_order_release);
+        }
     }
 
     const std::uint64_t want = glue_->flushRequests();
@@ -973,7 +1005,10 @@ bool ClapDevice::addressesAMissingParam(const engine::Event& e) const noexcept {
     if (e.type != engine::EventType::ParamValue &&
         e.type != engine::EventType::ParamMod) return false;
     const std::int32_t i = indexOfParam(static_cast<clap_id>(e.paramId));
-    return i >= 0 && params_[static_cast<std::size_t>(i)].missing;
+    if (i < 0) return false;
+    const auto idx = static_cast<std::size_t>(i);
+    return idx < missingParamsCount_ &&
+           missingParams_[idx].load(std::memory_order_acquire) != 0;
 }
 
 std::string ClapDevice::paramText(const std::string& paramId,
@@ -1127,6 +1162,7 @@ void ClapDevice::prepare(double sampleRate, std::int32_t maxFrames) {
     // down. Restored after a bisecting `cp` quietly reverted them -- which
     // is its own lesson about restoring from a snapshot taken mid-edit.
     if (plugin_ == nullptr || plugin_->activate == nullptr) return;
+    if (!std::isfinite(sampleRate) || sampleRate <= 0.0 || maxFrames <= 0) return;
 
     // ALREADY RUNNING AND NOTHING CHANGED: DO NOTHING.
     //
@@ -1181,6 +1217,7 @@ void ClapDevice::prepare(double sampleRate, std::int32_t maxFrames) {
     if (activated_) {
         stopClapProcessing(plugin_, processing_);
         if (plugin_->deactivate != nullptr) plugin_->deactivate(plugin_);
+        activated_ = false;
     }
     if (requestedOffline_ != preparedOffline_ && plugin_->get_extension != nullptr) {
         const auto* render = static_cast<const clap_plugin_render_t*>(
@@ -1227,12 +1264,34 @@ void ClapDevice::prepare(double sampleRate, std::int32_t maxFrames) {
     };
 
     if (ports != nullptr && ports->count != nullptr && ports->get != nullptr) {
+        constexpr std::uint32_t kMaxClapPorts = 64;
+        constexpr std::uint32_t kMaxClapPortChannels = 64;
+        constexpr std::uint32_t kMaxClapTotalChannels = 4096;
         for (bool isInput : {true, false}) {
             const std::uint32_t n = ports->count(plugin_, isInput);
+            std::uint32_t totalChans = 0;
+            if (n > kMaxClapPorts) {
+                inBuses_.clear();
+                outBuses_.clear();
+                outputPorts_.clear();
+                inBufs_.clear();
+                outBufs_.clear();
+                return;
+            }
             for (std::uint32_t i = 0; i < n; ++i) {
                 clap_audio_port_info_t info{};
                 const bool found = ports->get(plugin_, i, isInput, &info);
+                if (found && (info.channel_count > kMaxClapPortChannels ||
+                              info.channel_count > kMaxClapTotalChannels - totalChans)) {
+                    inBuses_.clear();
+                    outBuses_.clear();
+                    outputPorts_.clear();
+                    inBufs_.clear();
+                    outBufs_.clear();
+                    return;
+                }
                 const auto chans = found ? static_cast<std::int32_t>(info.channel_count) : channels_;
+                totalChans += static_cast<std::uint32_t>(chans > 0 ? chans : 0);
                 addBus(isInput ? inBuses_ : outBuses_, chans);
                 if (!isInput && i > 0 && instrument_ && found && chans > 0 && info.id != CLAP_INVALID_ID) {
                     outBuses_.back().port = info.id;
@@ -1389,7 +1448,8 @@ void ClapDevice::flushPendingParams() {
     // audio block. Inactive flush belongs to this message thread (params.h).
     auto read = pendingRead_.load(std::memory_order_relaxed);
     const auto end = pendingWrite_.load(std::memory_order_acquire);
-    if (read != end && paramsExt_ && paramsExt_->flush) {
+    if (read == end) return;
+    if (paramsExt_ && paramsExt_->flush) {
         ClapEventList remaining;
         remaining.reserve(256);
         while (read != end) {
@@ -1399,8 +1459,12 @@ void ClapDevice::flushPendingParams() {
             remaining.add(event);
             read = read+1 == pending_.size() ? 0 : read+1;
         }
-        paramsExt_->flush(plugin_,remaining.inputEvents(),&outEvents_);
-        pendingRead_.store(read,std::memory_order_release);
+        if (glue_ != nullptr) glue_->muteStateSignals();
+        paramsExt_->flush(plugin_, remaining.inputEvents(), &outEvents_);
+        if (glue_ != nullptr) glue_->unmuteStateSignals();
+        pendingRead_.store(read, std::memory_order_release);
+    } else {
+        pendingRead_.store(end, std::memory_order_release);
     }
 }
 
@@ -1441,14 +1505,15 @@ bool ClapDevice::outPush(const clap_output_events_t* list, const clap_event_head
                                  midi.data[1], -1, midi.data[2] / 127.);
         }
     }
-    if (h->type == CLAP_EVENT_PARAM_GESTURE_BEGIN || h->type == CLAP_EVENT_PARAM_GESTURE_END) {
+    if ((h->type == CLAP_EVENT_PARAM_GESTURE_BEGIN || h->type == CLAP_EVENT_PARAM_GESTURE_END) &&
+        h->size >= sizeof(clap_event_param_gesture_t)) {
         const auto* g = reinterpret_cast<const clap_event_param_gesture_t*>(h);
         const std::int32_t i = self->indexOfParam(g->param_id);
         if (i >= 0)
             self->broadcastParam(i, h->type == CLAP_EVENT_PARAM_GESTURE_BEGIN
                                         ? engine::ParamEventKind::Begin
                                         : engine::ParamEventKind::End, 0.0);
-    } else if (h->type == CLAP_EVENT_PARAM_VALUE) {
+    } else if (h->type == CLAP_EVENT_PARAM_VALUE && h->size >= sizeof(clap_event_param_value_t)) {
         const auto* v = reinterpret_cast<const clap_event_param_value_t*>(h);
         const std::int32_t i = self->indexOfParam(v->param_id);
         if (i >= 0) {
@@ -1751,30 +1816,164 @@ void ClapDevice::process(const engine::NodeIo& io) noexcept {
 
 namespace {
 
+bool endsWithClapIgnoreCase(const std::string& s) noexcept {
+    constexpr const char suffix[] = ".clap";
+    if (s.size() <= 5) return false;
+    const std::size_t start = s.size() - 5;
+    for (std::size_t i = 0; i < 5; ++i) {
+        if (std::tolower(static_cast<unsigned char>(s[start + i])) !=
+            static_cast<unsigned char>(suffix[i]))
+            return false;
+    }
+    return true;
+}
+
+std::string decodeXmlEntities(const std::string& raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (std::size_t i = 0; i < raw.size();) {
+        if (raw[i] == '&') {
+            if (raw.compare(i, 5, "&amp;") == 0) { out.push_back('&'); i += 5; continue; }
+            if (raw.compare(i, 4, "&lt;") == 0) { out.push_back('<'); i += 4; continue; }
+            if (raw.compare(i, 4, "&gt;") == 0) { out.push_back('>'); i += 4; continue; }
+            if (raw.compare(i, 6, "&quot;") == 0) { out.push_back('"'); i += 6; continue; }
+            if (raw.compare(i, 6, "&apos;") == 0) { out.push_back('\''); i += 6; continue; }
+            if (i + 3 < raw.size() && raw[i + 1] == '#') {
+                const std::size_t semi = raw.find(';', i + 2);
+                if (semi != std::string::npos && semi - i <= 10) {
+                    const bool hex = raw[i + 2] == 'x' || raw[i + 2] == 'X';
+                    const std::size_t digitsStart = hex ? i + 3 : i + 2;
+                    std::uint32_t cp = 0;
+                    bool valid = digitsStart < semi;
+                    for (std::size_t k = digitsStart; k < semi && valid; ++k) {
+                        const unsigned char ch = static_cast<unsigned char>(raw[k]);
+                        std::uint32_t d = 0;
+                        if (ch >= '0' && ch <= '9') d = static_cast<std::uint32_t>(ch - '0');
+                        else if (hex && ch >= 'a' && ch <= 'f') d = 10u + static_cast<std::uint32_t>(ch - 'a');
+                        else if (hex && ch >= 'A' && ch <= 'F') d = 10u + static_cast<std::uint32_t>(ch - 'A');
+                        else { valid = false; break; }
+                        cp = cp * (hex ? 16u : 10u) + d;
+                        if (cp > 0x10FFFFu) valid = false;
+                    }
+                    if (valid && cp >= 0x20u && (cp < 0xD800u || cp > 0xDFFFu)) {
+                        if (cp < 0x80u) {
+                            out.push_back(static_cast<char>(cp));
+                        } else if (cp < 0x800u) {
+                            out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+                            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                        } else if (cp < 0x10000u) {
+                            out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+                            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+                            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                        } else {
+                            out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+                            out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+                            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+                            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                        }
+                        i = semi + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push_back(raw[i++]);
+    }
+    return out;
+}
+
+std::string plistBundleExecutable(const std::filesystem::path& plistPath) {
+    std::ifstream in(plistPath, std::ios::binary);
+    if (!in) return {};
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    for (std::size_t start = text.find("<!--"); start != std::string::npos; start = text.find("<!--", start)) {
+        const std::size_t finish = text.find("-->", start + 4);
+        if (finish == std::string::npos) {
+            text.erase(start);
+            break;
+        }
+        text.erase(start, (finish + 3) - start);
+    }
+    constexpr const char keyTag[] = "<key>CFBundleExecutable</key>";
+    const std::size_t keyPos = text.find(keyTag);
+    if (keyPos == std::string::npos) return {};
+    std::size_t next = keyPos + sizeof(keyTag) - 1;
+    while (next < text.size() && std::isspace(static_cast<unsigned char>(text[next]))) ++next;
+    if (text.compare(next, 8, "<string>") != 0) return {};
+    const std::size_t valStart = next + 8;
+    const std::size_t strClose = text.find("</string>", valStart);
+    if (strClose == std::string::npos || strClose <= valStart) return {};
+    std::string exec = decodeXmlEntities(text.substr(valStart, strClose - valStart));
+    while (!exec.empty() && std::isspace(static_cast<unsigned char>(exec.front()))) exec.erase(exec.begin());
+    while (!exec.empty() && std::isspace(static_cast<unsigned char>(exec.back()))) exec.pop_back();
+    if (exec.empty() || exec == "." || exec == ".." ||
+        exec.find('/') != std::string::npos || exec.find('\\') != std::string::npos)
+        return {};
+    return exec;
+}
+
 /// Where the loadable object lives inside what the user points us at.
 ///
 /// On macOS a .clap is a BUNDLE -- a directory -- and the library is at
-/// Contents/MacOS/<name>. Passing the directory to dlopen fails with a
-/// message about a file that is not a Mach-O, which reads like a corrupt
-/// plugin rather than like the wrong path.
+/// Contents/MacOS/<CFBundleExecutable>. Passing the directory to dlopen fails
+/// with a message about a file that is not a Mach-O, and assuming the binary
+/// always matches the `.clap` folder name fails whenever Info.plist names a
+/// different executable or the bundle was renamed/symlinked.
 std::string resolveLoadPath(const std::string& path) {
-    // Only macOS wraps a .clap in a bundle. On Windows and Linux the .clap
-    // IS the loadable file, so it is handed through unchanged -- which is
-    // what the #if below leaves happening.
 #if defined(__APPLE__)
-    const std::string suffix = ".clap";
-    if (path.size() > suffix.size() &&
-        path.compare(path.size() - suffix.size(), suffix.size(), suffix) == 0) {
-        std::size_t slash = path.find_last_of('/');
-        std::string leaf = (slash == std::string::npos) ? path : path.substr(slash + 1);
-        leaf = leaf.substr(0, leaf.size() - suffix.size());
-        return path + "/Contents/MacOS/" + leaf;
-    }
-#endif
+    return resolveClapBundleBinary(path);
+#else
     return path;
+#endif
 }
 
 }  // namespace
+
+std::string resolveClapBundleBinary(const std::string& bundlePath) {
+    std::string trimmed = bundlePath;
+    while (trimmed.size() > 1 && (trimmed.back() == '/' || trimmed.back() == '\\'))
+        trimmed.pop_back();
+    if (!endsWithClapIgnoreCase(trimmed)) return bundlePath;
+
+    const std::size_t slash = trimmed.find_last_of("/\\");
+    const std::string leaf = (slash == std::string::npos) ? trimmed : trimmed.substr(slash + 1);
+    const std::string stem = leaf.substr(0, leaf.size() - 5);
+
+    std::error_code ec;
+    try {
+        const std::filesystem::path root(std::u8string(trimmed.begin(), trimmed.end()));
+        const std::filesystem::path macosDir = root / "Contents" / "MacOS";
+        if (const std::string exec = plistBundleExecutable(root / "Contents" / "Info.plist"); !exec.empty()) {
+            const std::filesystem::path candidate = macosDir / std::filesystem::path(std::u8string(exec.begin(), exec.end()));
+            if (std::filesystem::is_regular_file(candidate, ec) && !ec)
+                return trimmed + "/Contents/MacOS/" + exec;
+        }
+        const std::filesystem::path stemCandidate = macosDir / std::filesystem::path(std::u8string(stem.begin(), stem.end()));
+        if (std::filesystem::is_regular_file(stemCandidate, ec) && !ec)
+            return trimmed + "/Contents/MacOS/" + stem;
+
+        // Binary plist fallback: if Contents/MacOS contains one regular file, use it.
+        ec.clear();
+        if (std::filesystem::is_directory(macosDir, ec) && !ec) {
+            std::string only;
+            int count = 0;
+            for (const auto& entry : std::filesystem::directory_iterator(macosDir, ec)) {
+                if (ec) break;
+                std::error_code entryEc;
+                if (entry.is_regular_file(entryEc) && !entryEc) {
+                    const auto u8 = entry.path().filename().u8string();
+                    only.assign(u8.begin(), u8.end());
+                    ++count;
+                    if (count > 1) break;
+                }
+            }
+            if (count == 1 && !only.empty()) return trimmed + "/Contents/MacOS/" + only;
+        }
+    } catch (const std::filesystem::filesystem_error&) {
+        return trimmed + "/Contents/MacOS/" + stem;
+    }
+    return trimmed + "/Contents/MacOS/" + stem;
+}
 
 ClapLibrary::~ClapLibrary() { close(); }
 
@@ -1817,6 +2016,12 @@ bool ClapLibrary::open(const std::string& path, std::string& error) {
         close();
         return false;
     }
+    if (entry_->init == nullptr || entry_->get_factory == nullptr) {
+        error = "incomplete clap_entry table";
+        entry_ = nullptr;
+        close();
+        return false;
+    }
     // init() takes the bundle path, NOT the library inside it: a plugin
     // finds its own resources relative to what it is handed, and handing it
     // Contents/MacOS means its factory presets are two directories away.
@@ -1831,7 +2036,7 @@ bool ClapLibrary::open(const std::string& path, std::string& error) {
         entry_->get_factory(CLAP_PLUGIN_FACTORY_ID));
     if (factory_ == nullptr) {
         error = "no plugin factory";
-        entry_->deinit();
+        if (entry_->deinit != nullptr) entry_->deinit();
         entry_ = nullptr;
         close();
         return false;
@@ -1842,7 +2047,10 @@ bool ClapLibrary::open(const std::string& path, std::string& error) {
 void ClapLibrary::close() {
     // deinit BEFORE dlclose, and both after every plugin is destroyed. The
     // other order calls a destructor through a pointer into unmapped memory.
-    if (entry_ != nullptr) { entry_->deinit(); entry_ = nullptr; }
+    if (entry_ != nullptr) {
+        if (entry_->deinit != nullptr) entry_->deinit();
+        entry_ = nullptr;
+    }
     factory_ = nullptr;
     if (lib_ != nullptr) {
 #if defined(_WIN32)
@@ -1855,20 +2063,28 @@ void ClapLibrary::close() {
 }
 
 std::uint32_t ClapLibrary::pluginCount() const noexcept {
-    return factory_ != nullptr ? factory_->get_plugin_count(factory_) : 0;
+    return (factory_ != nullptr && factory_->get_plugin_count != nullptr)
+               ? factory_->get_plugin_count(factory_)
+               : 0;
 }
 
 const clap_plugin_descriptor_t* ClapLibrary::descriptorAt(std::uint32_t i) const noexcept {
-    if (factory_ == nullptr || i >= pluginCount()) return nullptr;
+    if (factory_ == nullptr || factory_->get_plugin_descriptor == nullptr || i >= pluginCount())
+        return nullptr;
     return factory_->get_plugin_descriptor(factory_, i);
 }
 
 const clap_plugin_t* ClapLibrary::create(const clap_host_t* host,
                                          const char* pluginId) const {
-    if (factory_ == nullptr || host == nullptr || pluginId == nullptr) return nullptr;
+    if (factory_ == nullptr || factory_->create_plugin == nullptr ||
+        host == nullptr || pluginId == nullptr)
+        return nullptr;
     const clap_plugin_t* p = factory_->create_plugin(factory_, host, pluginId);
     if (p == nullptr) return nullptr;
-    if (!p->init(p)) { p->destroy(p); return nullptr; }
+    if (p->init == nullptr || !p->init(p)) {
+        if (p->destroy != nullptr) p->destroy(p);
+        return nullptr;
+    }
     return p;
 }
 
@@ -1913,10 +2129,12 @@ ClapHostGlue::ClapHostGlue() {
     hostStateExt_.mark_dirty     = &ClapHostGlue::stateMarkDirty;
     presetLoadExt_.on_error      = &ClapHostGlue::presetLoadError;
     presetLoadExt_.loaded        = &ClapHostGlue::presetLoaded;
+    for (std::size_t i = 0; i < kOffThreadClearCap; ++i)
+        offThreadClears_[i].seq.store(i, std::memory_order_relaxed);
 }
 
 const void* ClapHostGlue::getExtension(const clap_host_t* h, const char* id) {
-    if (h == nullptr || id == nullptr) return nullptr;
+    if (h == nullptr || h->host_data == nullptr || id == nullptr) return nullptr;
     auto* self = static_cast<ClapHostGlue*>(h->host_data);
     if (std::strcmp(id, CLAP_EXT_LATENCY) == 0)     return &self->latencyExt_;
     if (std::strcmp(id, CLAP_EXT_AUDIO_PORTS) == 0) return &self->portsExt_;
@@ -1936,6 +2154,7 @@ const void* ClapHostGlue::getExtension(const clap_host_t* h, const char* id) {
 }
 
 bool ClapHostGlue::isMainThread(const clap_host_t* host) {
+    if (host == nullptr || host->host_data == nullptr) return false;
     const auto* self = static_cast<const ClapHostGlue*>(host->host_data);
     return std::this_thread::get_id() == self->ownerThread_;
 }
@@ -1965,6 +2184,7 @@ void ClapHostGlue::latencyChanged(const clap_host_t* h) {
     // debounces and calls retapLatency (ADR-0082). A subsequent
     // request_restart() still needs prepare() (deactivate/activate), so
     // latency.changed() must not explain it away.
+    if (h == nullptr || h->host_data == nullptr) return;
     auto* self = static_cast<ClapHostGlue*>(h->host_data);
     self->latencyChanges_.fetch_add(1, std::memory_order_release);
 }
@@ -1973,6 +2193,7 @@ void ClapHostGlue::portsRescan(const clap_host_t* h, std::uint32_t flags) {
     // THE EXPENSIVE PATH, and only for the flags that actually change shape.
     // NAMES and FLAGS are cosmetic; CHANNEL_COUNT, PORT_TYPE, IN_PLACE_PAIR
     // and LIST change what the graph is wired to, and no tap move fixes that.
+    if (h == nullptr || h->host_data == nullptr) return;
     constexpr std::uint32_t kShape =
         CLAP_AUDIO_PORTS_RESCAN_CHANNEL_COUNT | CLAP_AUDIO_PORTS_RESCAN_PORT_TYPE |
         CLAP_AUDIO_PORTS_RESCAN_IN_PLACE_PAIR | CLAP_AUDIO_PORTS_RESCAN_LIST;
@@ -1989,13 +2210,15 @@ void ClapHostGlue::noteRescan(const clap_host_t* h, std::uint32_t flags) {
     // RESCAN_ALL means the ports -- and so the dialects -- may have changed;
     // it is legal only while the plugin is inactive, and a device re-reads
     // them when it next activates. NAMES is cosmetic.
+    if (h == nullptr || h->host_data == nullptr) return;
     if ((flags & CLAP_NOTE_PORTS_RESCAN_ALL) != 0)
         static_cast<ClapHostGlue*>(h->host_data)
             ->noteRescans_.fetch_add(1, std::memory_order_release);
 }
 
 void ClapHostGlue::stateSignal() noexcept {
-    if (muteDepth_ > 0) mutedStateSignals_.fetch_add(1, std::memory_order_release);
+    if (std::this_thread::get_id() == ownerThread_ && muteDepth_ > 0)
+        mutedStateSignals_.fetch_add(1, std::memory_order_release);
     else if(stateDevice_) {
         auto signal=stateDevice_->beginStateSignal();
         stateSignals_.fetch_add(1, std::memory_order_release);
@@ -2009,7 +2232,7 @@ void ClapHostGlue::paramsRescan(const clap_host_t* h, clap_param_rescan_flags fl
     // message thread, at its next drain. The parameter LIST is not re-read
     // here -- ALL is legal only while the plugin is deactivated, and a
     // re-read under a live glue would move every index it holds.
-    if (h == nullptr) return;
+    if (h == nullptr || h->host_data == nullptr) return;
     auto* self = static_cast<ClapHostGlue*>(h->host_data);
     if ((flags & (CLAP_PARAM_RESCAN_VALUES | CLAP_PARAM_RESCAN_ALL)) != 0)
         self->stateSignal();
@@ -2032,34 +2255,71 @@ void ClapHostGlue::paramsClear(const clap_host_t* h, clap_id id,
     // RECORDED, NOT ACTED ON, because the response belongs to the device that
     // owns the parameter list. params.h annotates this `[main-thread]`, so
     // the plain vector is legal.
-    if (h == nullptr) return;
+    if (h == nullptr || h->host_data == nullptr) return;
     auto* self = static_cast<ClapHostGlue*>(h->host_data);
-    self->clears_.push_back(ClearRequest{id, flags});
+    if (std::this_thread::get_id() == self->ownerThread_) {
+        self->clears_.push_back(ClearRequest{id, flags});
+        return;
+    }
+    // Wrong-thread caller (including an audio thread): lock-free bounded MPSC
+    // publish without heap allocation so it never races takeClearRequests().
+    std::uint64_t pos = self->offThreadClearWrite_.load(std::memory_order_relaxed);
+    for (;;) {
+        auto& slot = self->offThreadClears_[static_cast<std::size_t>(pos & (kOffThreadClearCap - 1))];
+        const std::uint64_t seq = slot.seq.load(std::memory_order_acquire);
+        const std::int64_t diff = static_cast<std::int64_t>(seq) - static_cast<std::int64_t>(pos);
+        if (diff == 0) {
+            if (self->offThreadClearWrite_.compare_exchange_weak(
+                    pos, pos + 1, std::memory_order_relaxed)) {
+                slot.id = id;
+                slot.flags = flags;
+                slot.seq.store(pos + 1, std::memory_order_release);
+                return;
+            }
+        } else if (diff < 0) {
+            return;
+        } else {
+            pos = self->offThreadClearWrite_.load(std::memory_order_relaxed);
+        }
+    }
 }
 
 std::vector<ClapHostGlue::ClearRequest> ClapHostGlue::takeClearRequests() {
     std::vector<ClearRequest> out;
     out.swap(clears_);
+    for (;;) {
+        auto& slot = offThreadClears_[static_cast<std::size_t>(offThreadClearRead_ & (kOffThreadClearCap - 1))];
+        const std::uint64_t seq = slot.seq.load(std::memory_order_acquire);
+        if (seq != offThreadClearRead_ + 1) break;
+        out.push_back(ClearRequest{slot.id, slot.flags});
+        slot.seq.store(offThreadClearRead_ + kOffThreadClearCap, std::memory_order_release);
+        ++offThreadClearRead_;
+    }
     return out;
 }
 
 void ClapHostGlue::paramsRequestFlush(const clap_host_t* h) {
-    if (h == nullptr) return;
+    if (h == nullptr || h->host_data == nullptr) return;
     static_cast<ClapHostGlue*>(h->host_data)
         ->flushRequests_.fetch_add(1, std::memory_order_release);
 }
 
 void ClapHostGlue::presetLoadError(const clap_host_t* h, std::uint32_t, const char*, const char*, std::int32_t,
                                    const char* message) {
-    if (h == nullptr) return;
-    static_cast<ClapHostGlue*>(h->host_data)->presetError_ =
+    if (h == nullptr || h->host_data == nullptr) return;
+    auto* self = static_cast<ClapHostGlue*>(h->host_data);
+    if (std::this_thread::get_id() != self->ownerThread_) {
+        self->offThreadPresetError_.store(true, std::memory_order_release);
+        return;
+    }
+    self->presetError_ =
         message != nullptr && *message != 0 ? message : "the plug-in could not load the preset";
 }
 
 void ClapHostGlue::presetLoaded(const clap_host_t*, std::uint32_t, const char*, const char*) {}
 
 void ClapHostGlue::stateMarkDirty(const clap_host_t* h) {
-    if (h == nullptr) return;
+    if (h == nullptr || h->host_data == nullptr) return;
     static_cast<ClapHostGlue*>(h->host_data)->stateSignal();
 }
 
@@ -2091,6 +2351,7 @@ void ClapHostGlue::requestRestart(const clap_host_t* h) {
     // REPORT AND RETURN. This is ADR-0066's rule arriving from the other
     // format: the plugin may call this from any thread, and rebuilding a
     // graph on that thread while it waits is the bug that ADR exists to stop.
+    if (h == nullptr || h->host_data == nullptr) return;
     auto* self = static_cast<ClapHostGlue*>(h->host_data);
     self->restarts_.fetch_add(1, std::memory_order_acq_rel);
 
@@ -2103,10 +2364,12 @@ void ClapHostGlue::requestRestart(const clap_host_t* h) {
         self->unexplained_.fetch_add(1, std::memory_order_release);
 }
 void ClapHostGlue::requestProcess(const clap_host_t* h) {
+    if (h == nullptr || h->host_data == nullptr) return;
     static_cast<ClapHostGlue*>(h->host_data)->processes_.fetch_add(
         1, std::memory_order_release);
 }
 void ClapHostGlue::requestCallback(const clap_host_t* h) {
+    if (h == nullptr || h->host_data == nullptr) return;
     static_cast<ClapHostGlue*>(h->host_data)->callbacks_.fetch_add(
         1, std::memory_order_release);
 }

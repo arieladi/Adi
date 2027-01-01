@@ -165,25 +165,30 @@ void ClapHostGlue::enableGuiRequests(bool enabled,bool hosted) noexcept {
     guiEnabled_.store(enabled,std::memory_order_release);
 }
 void ClapHostGlue::guiHints(const clap_host_t* host) {
+    if(host==nullptr || host->host_data==nullptr)return;
     auto* self=static_cast<ClapHostGlue*>(host->host_data);
     if(self->guiEnabled_.load(std::memory_order_acquire))self->guiHints_.store(true,std::memory_order_release);
 }
 bool ClapHostGlue::guiResize(const clap_host_t* host,std::uint32_t width,std::uint32_t height) {
+    if(host==nullptr || host->host_data==nullptr)return false;
     auto* self=static_cast<ClapHostGlue*>(host->host_data);
     if(!self->guiEnabled_.load(std::memory_order_acquire) || !self->guiHosted_.load(std::memory_order_acquire) || !validSize(width,height))return false;
     self->guiSize_.store((static_cast<std::uint64_t>(width)<<32)|height,std::memory_order_release);return true;
 }
 bool ClapHostGlue::guiShow(const clap_host_t* host) {
+    if(host==nullptr || host->host_data==nullptr)return false;
     auto* self=static_cast<ClapHostGlue*>(host->host_data);
     if(!self->guiEnabled_.load(std::memory_order_acquire))return false;
     self->guiVisibility_.store(1,std::memory_order_release);return true;
 }
 bool ClapHostGlue::guiHide(const clap_host_t* host) {
+    if(host==nullptr || host->host_data==nullptr)return false;
     auto* self=static_cast<ClapHostGlue*>(host->host_data);
     if(!self->guiEnabled_.load(std::memory_order_acquire))return false;
     self->guiVisibility_.store(2,std::memory_order_release);return true;
 }
 void ClapHostGlue::guiClosed(const clap_host_t* host,bool) {
+    if(host==nullptr || host->host_data==nullptr)return;
     auto* self=static_cast<ClapHostGlue*>(host->host_data);
     if(self->guiEnabled_.load(std::memory_order_acquire))self->guiClosed_.store(true,std::memory_order_release);
 }
