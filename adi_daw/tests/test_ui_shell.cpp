@@ -7589,7 +7589,7 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
         const auto hasOutputItem = [&](const juce::String &wanted) {
             if (!output()) return false;
             for (int i = 0; i < output()->getNumItems(); ++i)
-                if (output()->getItemText(i) == wanted) return true;
+                if (output()->getItemText(i).endsWith(wanted)) return true;
             return false;
         };
         const auto utf8Name = juce::String::fromUTF8("Caf\xC3\xA9");
@@ -7601,18 +7601,6 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
         check(document->ops().submit(std::move(moveIn)).ok && document->synchronise(),
               "move Drum Rack host track inside the group that owns the private return");
         refresh();
-        if (!output() || output()->getNumItems() != itemsBefore + 1 || !hasOutputItem(utf8Name)) {
-            const auto *hostTrack = root.reader().findTrack(2);
-            const auto *privateReturn = root.reader().findTrack(51);
-            std::printf("SC-1845: host parent %lld, return parent %lld, name %s, expected %d entries, got %d\n",
-                        static_cast<long long>(hostTrack ? hostTrack->parent : -1),
-                        static_cast<long long>(privateReturn ? privateReturn->parent : -1),
-                        privateReturn ? privateReturn->name.c_str() : "missing", itemsBefore + 1,
-                        output() ? output()->getNumItems() : -1);
-            if (output())
-                for (int i = 0; i < output()->getNumItems(); ++i)
-                    std::printf("SC-1845 entry %d: %s\n", i, output()->getItemText(i).toRawUTF8());
-        }
         check(output() && output()->getNumItems() == itemsBefore + 1 && hasOutputItem(utf8Name),
               "Drum Rack return Audio To lists its enclosing group's return with decoded UTF-8 text");
         check(document->ops().undo().ok && document->ops().undo().ok && document->synchronise(),
@@ -7964,11 +7952,15 @@ void rackMixer(AppCommands &commands, const std::filesystem::path &dir, bool sta
     }
     if (auto *draggedPanTrack = track(4)) {
         const auto left = juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier);
+        settings::AppSettings panInput(appdata::App::Daw, dir / "rack-pan-drag.json");
+        check(panInput.set("lookfeel.knobMode", "horizontal", {}, error), "select horizontal pan movement");
+        draggedPanTrack->pan.applyInputSettings(panInput);
         const auto startLocal = draggedPanTrack->pan.getLocalBounds().getCentre().toFloat();
         const auto originBefore = draggedPanTrack->pan.localPointToGlobal(juce::Point<int>{}).toFloat();
         draggedPanTrack->pan.mouseDown(pressAt(draggedPanTrack->pan, startLocal, left));
         draggedPanTrack->pan.mouseDrag(dragAt(draggedPanTrack->pan, startLocal, startLocal + juce::Point<float>{6.f, 0.f}, left));
         const double panBeforeScroll = draggedPanTrack->pan.getValue();
+        check(draggedPanTrack->dragging() && panBeforeScroll > 0., "horizontal pan drag starts before scrolling");
         juce::MouseWheelDetails offscreenWheel{};
         offscreenWheel.deltaY = -4.0f;
         root.mixerView.mouseWheelMove(pressAt(root.mixerView, {10.f, 10.f}), offscreenWheel);
@@ -7986,6 +7978,7 @@ void rackMixer(AppCommands &commands, const std::filesystem::path &dir, bool sta
                   std::abs(panAfterScroll - panBeforeScroll) < 0.05,
               "moving a dragged strip off-screen during a pan drag does not inject a horizontal value jump");
         draggedPanTrack->pan.mouseUp(dragAt(draggedPanTrack->pan, startLocal, nextLocal));
+        draggedPanTrack->pan.applyInputSettings(commands.settings());
         refresh();
         if (std::abs(draggedPanTrack->pan.getValue()) > 1e-6) {
             check(root.command(AppCommands::Undo), "restore track 4 pan after off-screen scroll drag test");

@@ -137,19 +137,18 @@ void names() {
         write(distinct.root / media::pathFromUtf8("\xEF\xAC\x81" "le.wav"), "ligature");
         write(distinct.root / "file.wav", "ascii");
         const auto distinctScan = distinct.scan();
-        // Some volumes alias Unicode spellings on write. Count the physical
-        // files the fixture actually created, before comparing with the index.
-        std::size_t physical = 0;
-        for (const auto &entry : fs::directory_iterator(distinct.root))
-            if (entry.path().extension() == ".wav") {
-                std::printf("SC-1833 on disk: %s\n", media::pathUtf8(entry.path().filename()).c_str());
-                ++physical;
-            }
-        if (!distinctScan.ok || physical != 6 || distinctScan.files != physical || distinct.index->entries().size() != physical)
+        // A volume may already alias a pair on write. Every distinct on-disk
+        // file must still have a row, including both spellings wherever supported.
+        const auto distinctPair = [&](const char *one, const char *two) -> std::size_t {
+            return fs::equivalent(distinct.root / media::pathFromUtf8(one), distinct.root / media::pathFromUtf8(two)) ? 1 : 2;
+        };
+        const auto physical = distinctPair("Stra\xC3\x9F" "e.wav", "Strasse.wav") +
+                              distinctPair("\xC4\xB0.wav", "i.wav") + distinctPair("\xEF\xAC\x81" "le.wav", "file.wav");
+        if (!distinctScan.ok || distinctScan.files != physical || distinct.index->entries().size() != physical)
             std::printf("SC-1833: %zu physical, %llu scanned, %zu indexed, %s\n", physical,
                         static_cast<unsigned long long>(distinctScan.files), distinct.index->entries().size(),
                         distinctScan.error.c_str());
-        check(physical >= 3 && distinctScan.ok && distinctScan.files == physical && distinct.index->entries().size() == physical,
+        check(distinctScan.ok && distinctScan.files == physical && distinct.index->entries().size() == physical,
               "case-insensitive scan keeps distinct German, Turkish and ligature filenames instead of aborting");
     }
     {
