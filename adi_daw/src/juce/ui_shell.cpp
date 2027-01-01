@@ -1374,7 +1374,7 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         info.setActive(active_ != nullptr && active_->arrangement.selectedLocator != 0);
         break;
     case EditInfoText:
-        info.setActive(active_ && (active_->arrangement.selectedLocator != 0 ||
+        info.setActive(active_ && !active_->editStore().readOnly() && (active_->arrangement.selectedLocator != 0 ||
             (active_->hasObjectInfo() && (active_->devices.focusedDevice() ||
              active_->arrangement.geometry.selection.clip != 0 || active_->arrangement.geometry.selection.track != 0))));
         break;
@@ -1409,6 +1409,7 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         break;
     case DeleteAutomation:
         info.addDefaultKeypress(juce::KeyPress::backspaceKey, cmd);
+        info.addDefaultKeypress(juce::KeyPress::deleteKey, cmd);
         info.setActive(active_ != nullptr && active_->canDeleteShownAutomation());
         break;
     case ComputerMidiKeyboard:
@@ -1760,7 +1761,7 @@ bool AppCommands::key(const juce::KeyPress &pressed, AdiRootComponent &root, boo
         mappings->findCommandForKeyPress(juce::KeyPress('m', pressed.getModifiers(), 0)) == ComputerMidiKeyboard)
         id = ComputerMidiKeyboard;
     if (id == ComputerMidiKeyboard)
-        return allowComputerMidi && root.pressComputerMidiToggle(physical);
+        return allowComputerMidi && root.pressComputerMidiToggle(computerMidiToggleKey(physical, pressed.getKeyCode()));
     // SC-368: a user-assigned key taps once per press, even if the keyboard repeats.
     if (id == TapTempo) {
         if (root.tapKey_ == key.getKeyCode() && root.input.down(key.getKeyCode()))
@@ -1777,10 +1778,10 @@ bool AppCommands::key(const juce::KeyPress &pressed, AdiRootComponent &root, boo
             return root.command(id);
     }
     if ((id == CompareSwitch || id == CompareCopy) &&
-        (!root.devices.comparisonTarget() || (root.transport.keyboard.getToggleState() && key == juce::KeyPress('p'))))
+        (!root.devices.comparisonTarget() || (root.transport.keyboard.getToggleState() && pressed == juce::KeyPress('p'))))
         return false;
     if (id == HotSwap && (!root.devices.hasHotSwapContext() ||
-                         (root.transport.keyboard.getToggleState() && key == juce::KeyPress('q'))))
+                         (root.transport.keyboard.getToggleState() && pressed == juce::KeyPress('q'))))
         return false;
     if (id >= ToggleFavorite && id <= ToggleCollectionGray)
         return false;
@@ -1794,9 +1795,9 @@ bool AppCommands::key(const juce::KeyPress &pressed, AdiRootComponent &root, boo
     if (id == SwitchDetailView && tabMovesFocus_ &&
         key == juce::KeyPress(juce::KeyPress::tabKey, juce::ModifierKeys::shiftModifier, 0))
         return false;
-    // F, G and K are the Note Editor's own keys: it takes them itself while it has the keyboard.
-    // A key that comes here was pressed elsewhere, where they are no command's.
-    if (id >= FoldToNotes && id <= HighlightScales)
+    // Fold to Notes, Fold to Scale and Highlight Scales only act on keys while the Note Editor
+    // has context; outside it, their keys do not fold or highlight notes.
+    if (id >= FoldToNotes && id <= HighlightScales && !root.noteEditorHasContext())
         return false;
     if ((id == GroupTracks || id == UngroupTracks) && !root.trackGroupingContext())
         return false;
@@ -2556,7 +2557,7 @@ bool AdiRootComponent::insertDevice(const std::string &uid, std::int64_t track, 
 }
 std::string AdiRootComponent::pluginWindowKey(std::int64_t device) { return "plugin:" + std::to_string(device); }
 bool AdiRootComponent::pluginWindowOpen(std::int64_t device) const {
-    return pluginHost != nullptr && pluginHost->contains(pluginWindowKey(device));
+    return pluginHost != nullptr && pluginHost->live(pluginWindowKey(device));
 }
 void AdiRootComponent::enablementChanged() {
     if (pluginHost)
@@ -2582,14 +2583,18 @@ bool AdiRootComponent::togglePluginWindow(std::int64_t device, bool several) {
     if (pluginHost == nullptr || !pluginEditor)
         return fail("Plug-in windows open in the application.");
     const auto key = pluginWindowKey(device);
-    if (pluginHost->contains(key)) {
-        pluginHost->close(key);
-        return true;
+    const auto safe = juce::Component::SafePointer<AdiRootComponent>(this);
+    auto *host = pluginHost;
+    if (host->contains(key)) {
+        const bool wasLive = host->live(key);
+        host->close(key);
+        if (!safe || pluginHost != host)
+            return false;
+        if (wasLive || host->contains(key))
+            return wasLive;
     }
     if (openingPluginWindow_)
         return false;
-    const auto safe = juce::Component::SafePointer<AdiRootComponent>(this);
-    auto *host = pluginHost;
     openingPluginWindow_ = true;
     const juce::ScopeGuard opening{[safe] {
         if (safe)
@@ -2644,7 +2649,7 @@ bool AdiRootComponent::togglePluginWindow(std::int64_t device, bool several) {
         }
     };
     const bool opened = host->openView(key, device, std::move(editor.view), std::move(onFrame), false, title,
-                                       resizable, std::exchange(editor.onClose, {}));
+                                       resizable, std::exchange(editor.onClose, {}), std::move(editor.alive));
     if (!safe || pluginHost != host)
         return false;
     if (!opened)
@@ -2676,7 +2681,7 @@ void AdiRootComponent::followPluginWindows() {
                 known = d->plugin;
         if (known || --autoOpenFrames_ <= 0) {
             const auto device = std::exchange(autoOpen_, 0);
-            if (known && pluginHost != nullptr && !pluginHost->contains(pluginWindowKey(device)))
+            if (known && pluginHost != nullptr && !pluginHost->live(pluginWindowKey(device)))
                 togglePluginWindow(device, false); // one with no editor says so, as its wrench would
         }
     }
@@ -2690,6 +2695,8 @@ void AdiRootComponent::followPluginWindows() {
     const auto feed = devices.publication ? devices.publication() : nullptr;
     const auto selected = arrangement.geometry.selection.track;
     for (const auto &key : keys) {
+        if (!pluginHost->live(key))
+            continue;
         const auto id = std::stoll(key.substr(7));
         std::int64_t track = 0;
         if (feed)
@@ -2782,6 +2789,9 @@ void AdiRootComponent::frame() noexcept {
         }
         if (arrangement.selectedLocator != 0 && (playing != playing_ || !playing))
             arrangement.repaint(arrangement.topButton(ArrangementView::TopButton::Set).getSmallestIntegerContainer());
+        // SC-1741: the output rate can switch a loop between streamed and prepared playback.
+        if (rate != sampleRate_)
+            dirty_.mark(DirtySet::Content);
         sampleRate_ = rate;
         playing_ = playing;
         position_ = position;
@@ -2956,11 +2966,13 @@ bool AdiRootComponent::hasObjectInfo() const {
 bool AdiRootComponent::editObjectInfo(const std::string &kind, std::int64_t id) {
     if (!hasObjectInfo() || !id)
         return false;
-    if (infoEditor_.isVisible() && !finishObjectInfo(true))
+    if (submitter_.store().readOnly())
+        return fail("This project is read-only. Use Save As to keep your changes.");
+    if (!commitInfoText())
         return false;
     if (infoArea_.isEmpty() && !command(AppCommands::ToggleInfoView))
         return false;
-    if (infoArea_.isEmpty())
+    if (infoEditor_.getBounds().isEmpty())
         return fail("Open the Info View to edit Info Text.");
     editedOwner_ = {kind, id};
     const auto snapshot = current();
@@ -2990,19 +3002,24 @@ bool infoOwnerExists(Store &store, const engine::Snapshot::InfoOwner &owner) {
 }
 } // namespace
 bool AdiRootComponent::finishObjectInfo(bool commit) {
-    const auto owner = std::exchange(editedOwner_, engine::Snapshot::InfoOwner{});
+    auto owner = std::exchange(editedOwner_, engine::Snapshot::InfoOwner{});
     if (!owner.second)
         return true;
-    const auto text = infoEditor_.getText();
-    if (commit && text != originalInfo_ &&
-        !submitEdits({track_edits_detail::op("info.setText",
-            {{"kind", owner.first}, {"id", owner.second}, {"text", text.toStdString()}}, "Edit Info Text")})) {
-        if (infoOwnerExists(submitter_.store(), owner)) {
-            editedOwner_ = owner;
-            return false;
+    try {
+        const auto text = infoEditor_.getText();
+        if (commit && text != originalInfo_ &&
+            !submitEdits({track_edits_detail::op("info.setText",
+                {{"kind", owner.first}, {"id", owner.second}, {"text", text.toStdString()}}, "Edit Info Text")})) {
+            if (infoOwnerExists(submitter_.store(), owner)) {
+                editedOwner_ = std::move(owner);
+                return false;
+            }
+            // Undo or another edit removed the object while its box was open.
+            say("This object no longer exists. Its Info Text was not saved.");
         }
-        // Undo or another edit removed the object while its box was open. Nothing can take this note.
-        say("This object no longer exists. Its Info Text was not saved.");
+    } catch (...) {
+        editedOwner_ = std::move(owner);
+        throw;
     }
     infoEditor_.setVisible(false);
     return true;
@@ -3160,6 +3177,22 @@ void AdiRootComponent::resized() {
     mixViewArea_ = fullMix ? mixViewDock_ : juce::Rectangle<int>{};
     transport.mix.setToggleState(state_.mixView, juce::dontSendNotification);
     transport.arrangementPage.setToggleState(!state_.mixView, juce::dontSendNotification);
+    // Another window or a resize can hide the editor during frame(). Keep a failed
+    // draft for reopening and suppress the second commit that focus loss would cause.
+    const auto hideInfoEditor = [&]() noexcept {
+        if (!infoEditor_.isVisible())
+            return;
+        try {
+            (void)commitInfoText();
+        } catch (...) {}
+        if (infoEditor_.isVisible()) {
+            auto onBlur = std::exchange(infoEditor_.onFocusLost, nullptr);
+            try {
+                infoEditor_.setVisible(false);
+            } catch (...) {}
+            infoEditor_.onFocusLost = std::move(onBlur);
+        }
+    };
     if (fullMix) {
         status.mixerToggle.setToggleState(false, juce::dontSendNotification);
         status.clipToggle.setToggleState(false, juce::dontSendNotification);
@@ -3169,6 +3202,7 @@ void AdiRootComponent::resized() {
             child->setVisible(false);
         browserArea_ = mixerArea_ = mixerViewArea_ = {};
         clipArea_ = deviceArea_ = infoArea_ = {};
+        hideInfoEditor();
         infoEditor_.setBounds({});
         infoSpectrum.setBounds({});
         if (mixViewPanel.getParentComponent() == this) {
@@ -3247,8 +3281,12 @@ void AdiRootComponent::resized() {
     }
     infoEditor_.setBounds(infoArea_.reduced(look::border));
     infoSpectrum.setBounds(infoArea_.reduced(look::border));
-    if (infoArea_.isEmpty())
+    if (infoEditor_.getBounds().isEmpty()) {
+        hideInfoEditor();
         infoSpectrum.setVisible(false);
+    } else if (editedOwner_.second != 0 && !infoEditor_.isVisible()) {
+        infoEditor_.setVisible(true);
+    }
     const int browserColumn = browserHidden ? 0 : bw;
     const int detailX = browserLeft ? gap + browserColumn : gap;
     const int detailWidth = std::max(0, w - browserColumn - 2 * gap);
@@ -3583,11 +3621,10 @@ bool AdiRootComponent::playComputerMidiKey(const juce::KeyPress &key) {
     return true;
 }
 juce::KeyPress AdiRootComponent::computerMidiShortcut(const juce::KeyPress &key) const {
-    if (computerMidiEnabled_ && key.getModifiers().getRawFlags() == juce::ModifierKeys::shiftModifier &&
-        ComputerMidiKeyboard::recognizes(computerMidiKeyCode(key)) &&
-        commands_.manager.getKeyMappings()->findCommandForKeyPress(key) == 0 && canUseComputerMidiKeys())
-        return juce::KeyPress(key.getKeyCode());
-    return key;
+    if (!computerMidiEnabled_ || key.getModifiers().getRawFlags() != juce::ModifierKeys::shiftModifier ||
+        commands_.manager.getKeyMappings()->findCommandForKeyPress(key) != 0 || !canUseComputerMidiKeys())
+        return key;
+    return computerMidiShiftedKey(key, computerMidiKeyCode(key));
 }
 bool AdiRootComponent::pressComputerMidiToggle(int key) {
     if (!canUseComputerMidiKeys())
@@ -3868,6 +3905,8 @@ std::int64_t AdiRootComponent::analysisTrack(const SnapshotReader &snapshot, boo
     return 0;
 }
 bool AdiRootComponent::setMixView(bool open, bool detached) {
+    if (open && !detached && !commitInfoText())
+        return false;
     const bool wasOpen = state_.mixView, wasDetached = state_.mixViewDetached;
     const int oldTab = state_.mixViewTab;
     const auto focusMembers = open && !wasOpen ? MixFocus::soloedChannels(SnapshotReader(current()))
@@ -3892,6 +3931,11 @@ bool AdiRootComponent::setMixView(bool open, bool detached) {
     if (wasOpen != open || wasDetached != detached) {
         mixViewPanel.song.cancelSeek();
         mixViewPanel.stack.cancelInteractions(); devices.cancelFunctionInteractions();
+    }
+    if (open && !detached) {
+        if (!alive) return false;
+        arrangement.clearHiddenTakeState();
+        if (!alive) return false;
     }
     mixViewPanel.stack.suspendParameters(!open || (!detached && devices.parametersSuspended()));
     resized();
@@ -5610,6 +5654,8 @@ bool AdiRootComponent::fail(std::string message) {
 bool AdiRootComponent::toggle(Panel p) {
     const auto previous = state_.panels;
     const auto *g = state_.panels.find(p);
+    if (p == Panel::Browser && !g->collapsed && !commitInfoText())
+        return false;
     if (auto refusal = state_.panels.setCollapsed(p, !g->collapsed, getWidth()))
         return fail(refusal.message);
     if (!persist()) {
@@ -5990,10 +6036,9 @@ bool AdiRootComponent::canQuantizeArrangement() const noexcept {
                (std::ranges::any_of(track->clips, selectedMidi) || std::ranges::any_of(track->takeClips, selectedMidi));
     });
 }
-bool AdiRootComponent::quantizeArrangement() {
+bool AdiRootComponent::quantizeArrangement(QuantizeSettings settings) {
     if (!canQuantizeArrangement())
         return fail("Select a MIDI clip or its notes to use Quantize.");
-    const auto settings = clipView.quantizeSettings();
     const auto grid = clipView.quantizeGrid(true);
     std::vector<OpRequest> batch;
     for (const auto id : arrangement.geometry.selectedClips()) {
@@ -6406,6 +6451,15 @@ bool AdiRootComponent::groupTracks(bool ungroup, std::int64_t group) {
                                                  RowIds(submitter_.store().db()).next("tracks"));
     if (!edit.refusal.empty())
         return fail(std::move(edit.refusal));
+    if (ungroup) {
+        settleRemoteMidi();
+        std::string error;
+        const std::array<std::int64_t, 1> removed{id};
+        const bool ok = beforeUngroupTrack ? beforeUngroupTrack(id, error)
+                                           : (!beforeDeleteTrack || beforeDeleteTrack(removed, error));
+        if (!ok)
+            return fail(std::move(error));
+    }
     // A new group's own colour in the same step (ADR-0211 d2); ungrouping creates none.
     colourNewTrack(submitter_.store().db(), edit.ops, [this](std::int64_t t) { return arrangement.colourIndex(t); });
     if (!submitRoutingEdits(std::move(edit.ops)))
@@ -6447,6 +6501,8 @@ void AdiRootComponent::selectClip(std::int64_t clip) {
         if (t)
             for (const auto &c : t->clips)
                 if (c->id == clip) {
+                    arrangement.releaseTakeSelection();
+                    arrangement.takeHeaderTarget.reset();
                     auto &sel = arrangement.geometry.selection;
                     sel.track = t->id;
                     sel.toTrack = 0;
@@ -6459,6 +6515,81 @@ void AdiRootComponent::selectClip(std::int64_t clip) {
                     publishSelection();
                     return;
                 }
+    for (const auto &t : now->tracks)
+        if (t)
+            for (const auto &c : t->takeClips)
+                if (c && c->id == clip && c->laneId && *c->laneId != 0) {
+                    auto &geo = arrangement.geometry;
+                    auto &sel = geo.selection;
+                    sel.track = t->id;
+                    sel.toTrack = 0;
+                    sel.picked.clear();
+                    sel.clip = 0;
+                    sel.pickedClips.clear();
+                    sel.start = c->posTicks;
+                    sel.end = c->posTicks + c->lengthTicks;
+                    const bool supported = ArrangementView::supportsTakeLanes(t.get());
+                    if (supported) {
+                        geo.shownTakeLanes.insert(t->id);
+                        if (geo.foldedTracks.erase(t->id) != 0) {
+                            state_.foldedTracks = geo.foldedTracks;
+                            deferPersist(false);
+                        }
+                    }
+                    arrangement.takeHeaderTarget.reset();
+                    const auto lanes = geo.takeLanes(*t);
+                    const auto lane = std::ranges::find(lanes, *c->laneId, &engine::TakeLaneNode::id);
+                    if (supported && lane != lanes.end() && !(state_.mixView && !state_.mixViewDetached)) {
+                        arrangement.takeSelection = ArrangementView::TakeSelection{
+                            t->id, *c->laneId, c->posTicks, c->posTicks + c->lengthTicks};
+                        if (geo.lanesHeight > 0) {
+                            const SnapshotReader next(now);
+                            geo.reveal(next, t->id);
+                            const int rowTop = geo.rowTop(next, t->id);
+                            if (rowTop >= 0) {
+                                const int laneCount = static_cast<int>(lane - lanes.begin()) + 1;
+                                const int bottom = rowTop + geo.stackHeightFor(t->id) +
+                                                   laneCount * ArrangementGeometry::takeLaneHeight;
+                                geo.scrollY = std::min(geo.scrollY + std::max(0, bottom - geo.footTop(next)),
+                                                       geo.maxScroll(next));
+                            }
+                        }
+                    } else {
+                        arrangement.takeSelection.reset();
+                    }
+                    arrangement.locate();
+                    dirty_.mark(DirtySet::Layout | DirtySet::Status);
+                    publishSelection();
+                    return;
+                }
+}
+void AdiRootComponent::selectLandedClips(std::span<const std::int64_t> clips) {
+    if (clips.empty())
+        return;
+    if (const auto now = view_.current(); now && clips.size() > 1) {
+        auto &geo = arrangement.geometry;
+        const auto others = clips.subspan(1);
+        bool revealed = false, unfolded = false;
+        for (const auto &t : now->tracks) {
+            if (!ArrangementView::supportsTakeLanes(t.get()))
+                continue;
+            if (!std::ranges::any_of(t->takeClips, [others](const auto &c) {
+                    return c && c->laneId && *c->laneId != 0 && std::ranges::find(others, c->id) != others.end();
+                }))
+                continue;
+            if (geo.shownTakeLanes.insert(t->id).second)
+                revealed = true;
+            if (geo.foldedTracks.erase(t->id) != 0)
+                unfolded = true;
+        }
+        if (unfolded) {
+            state_.foldedTracks = geo.foldedTracks;
+            deferPersist(false);
+        }
+        if (revealed || unfolded)
+            dirty_.mark(DirtySet::Layout | DirtySet::Status);
+    }
+    selectClip(clips.front());
 }
 TrackRecordState AdiRootComponent::recordState(std::int64_t track) const {
     return ::adi::ui::recordState(recordStates_, track);
@@ -6924,10 +7055,20 @@ bool AdiRootComponent::beginArrangementRecording(std::int64_t takeStart, bool ro
     if (!startRecording(insertTick, rolling, midiOverdub()))
         return false;
     setRecordPending(false);
-    // The armed audio tracks' lanes show the take as it grows.
-    if (!capturingAudioTake || capturingAudioTake())
-        if (const auto *current = reader().get())
-            arrangement.beginLiveTake(takeStart, armedTracks(current->tracks, freshRecordStates()).audio);
+    if (const auto *current = reader().get()) {
+        const auto armed = armedTracks(current->tracks, freshRecordStates());
+        const auto clearUiAudition = [this](const std::vector<std::int64_t> &tracks) {
+            for (const auto id : tracks)
+                if (const auto active = arrangement.auditionedTakes.find(id);
+                    active != arrangement.auditionedTakes.end())
+                    arrangement.toggleTakeAudition(id, active->second);
+        };
+        clearUiAudition(armed.audio);
+        clearUiAudition(armed.midi);
+        // The armed audio tracks' lanes show the take as it grows.
+        if (!capturingAudioTake || capturingAudioTake())
+            arrangement.beginLiveTake(takeStart, armed.audio);
+    }
     // A recording start plays the transport: the same op Play writes, so the history's transport state
     // agrees.
     if (!rolling) {
@@ -7791,6 +7932,69 @@ bool AdiRootComponent::replaceAutomationRange(std::int64_t lane, std::int64_t be
         return fail(std::move(edit.error));
     return edited(submitter_.submit(std::move(edit.requests)));
 }
+bool AdiRootComponent::moveAutomationRange(std::int64_t lane, std::int64_t sourceBegin, std::int64_t sourceEnd,
+                                           std::int64_t begin, std::int64_t end,
+                                           std::span<const automation::NativeSpliceKnot> knots, const char *label) {
+    if (sourceBegin == begin && sourceEnd == end)
+        return replaceAutomationRange(lane, begin, end, knots, label);
+    const auto current = view_.current();
+    if (current && current->songTempo && lane == current->songTempo->id) {
+        if (!current->tempo || knots.empty() || sourceBegin < 0 || sourceEnd <= sourceBegin ||
+            begin < 0 || end <= begin)
+            return false;
+        std::vector<std::uint64_t> remove;
+        std::map<std::int64_t, engine::AutomationPointNode> placed;
+        engine::AutomationPointNode resumeEnd{0, end, current->tempo->bpmAt(end), 0.f, 0};
+        engine::AutomationPointNode resumeSource{0, sourceEnd, current->tempo->bpmAt(sourceEnd), 0.f, 0};
+        bool atEnd = false, atSourceEnd = false;
+        for (const auto &old : current->songTempo->envelopes.front()->points) {
+            if (old.time < end) {
+                resumeEnd.curve = old.curve;
+                resumeEnd.tension = old.tension;
+            } else if (old.time == end)
+                atEnd = true;
+            if (old.time < sourceEnd) {
+                resumeSource.curve = old.curve;
+                resumeSource.tension = old.tension;
+            } else if (old.time == sourceEnd)
+                atSourceEnd = true;
+            if (old.id && ((old.time >= sourceBegin && old.time < sourceEnd) ||
+                           (old.time >= begin && old.time < end)))
+                remove.push_back(old.id);
+        }
+        const double beforeVal = current->tempo->bpmAt(sourceBegin);
+        const double afterVal = resumeSource.value;
+        if (sourceBegin < begin || sourceBegin >= end)
+            placed[sourceBegin] = {0, sourceBegin, beforeVal, 0.f, 1};
+        if ((sourceEnd < begin || sourceEnd >= end) && !atSourceEnd)
+            placed[sourceEnd] = resumeSource;
+        if (end > sourceBegin && end < sourceEnd) {
+            const double phase = static_cast<double>(end - sourceBegin) / static_cast<double>(sourceEnd - sourceBegin);
+            resumeEnd = {0, end, std::lerp(beforeVal, afterVal, phase), 0.f, 1};
+            atEnd = false;
+        }
+        for (const auto &knot : knots) {
+            const auto &p = knot.point;
+            if (p.time >= begin && p.time < end)
+                placed[p.time] = {0, p.time, p.value, p.tension, p.curve};
+        }
+        if (!atEnd && !placed.contains(end))
+            placed[end] = resumeEnd;
+        std::vector<engine::AutomationPointNode> points;
+        points.reserve(placed.size());
+        for (auto &[tick, point] : placed) {
+            (void)tick;
+            points.push_back(point);
+        }
+        return editSongTempo(std::move(points), std::move(remove), label);
+    }
+    auto edit = automation::prepareEnvelopeMove(submitter_.store(), lane, sourceBegin, sourceEnd, begin, end, knots,
+                                                editRate(), automation::kSplicePointBudget, label, session_.advisory(),
+                                                true);
+    if (!edit.ok)
+        return fail(std::move(edit.error));
+    return edited(submitter_.submit(std::move(edit.requests)));
+}
 bool AdiRootComponent::insertAutomationKnot(std::int64_t track, const AutomationTarget &target, std::int64_t tick) {
     const auto current = view_.current();
     if (current == nullptr || current->findTrack(track) == nullptr)
@@ -7858,18 +8062,49 @@ bool AdiRootComponent::transformAutomationRange(std::int64_t lane, const edit::A
         const auto begin = transform.destinationBegin, end = transform.destinationEnd;
         if (from < 0 || begin < 0 || to <= from || end <= begin)
             return false;
+        const auto leftShift = begin - from;
+        const bool pushEarlier = transform.pushLater && leftShift != 0;
         const auto delta = end - to;
         std::vector<std::uint64_t> remove;
         std::vector<engine::AutomationPointNode> points;
         const auto first = std::min(from, begin), last = std::max(to, end);
         engine::AutomationPointNode resume{0, end, snapshot->tempo->bpmAt(last), 0.f, 0};
         bool atEnd = false;
+        const bool clipAtZero = pushEarlier && leftShift < 0 && -leftShift < from;
+        engine::AutomationPointNode cutZero{0, 0, clipAtZero ? snapshot->tempo->bpmAt(-leftShift) : 120., 0.f, 0};
+        bool hasAuthoredBeforeCut = false, exactAtCut = false;
         for (auto point : snapshot->songTempo->envelopes.front()->points) {
             if (end >= to && point.time < end) {
                 resume.curve = point.curve;
                 resume.tension = point.tension;
             } else if (end >= to && point.time == end)
                 atEnd = true;
+            if (clipAtZero && point.time <= -leftShift) {
+                cutZero.curve = point.curve;
+                cutZero.tension = point.tension;
+                if (point.id)
+                    hasAuthoredBeforeCut = true;
+                if (point.time == -leftShift)
+                    exactAtCut = true;
+            }
+            if (pushEarlier && point.time < from) {
+                if (!point.id)
+                    continue;
+                if (leftShift > 0) {
+                    if (point.time > std::numeric_limits<std::int64_t>::max() - leftShift)
+                        return false;
+                    if (point.time == 0)
+                        points.push_back({0, 0, point.value, 0.f, 0});
+                    point.time += leftShift;
+                    points.push_back(point);
+                } else if (point.time < -leftShift) {
+                    remove.push_back(point.id);
+                } else {
+                    point.time += leftShift;
+                    points.push_back(point);
+                }
+                continue;
+            }
             if (point.time < first || !point.id)
                 continue;
             if (transform.pushLater && point.time >= to) {
@@ -7880,6 +8115,8 @@ bool AdiRootComponent::transformAutomationRange(std::int64_t lane, const edit::A
             } else if (point.time < last)
                 remove.push_back(point.id);
         }
+        if (clipAtZero && !exactAtCut && (hasAuthoredBeforeCut || cutZero.curve != 0 || cutZero.value != 120.))
+            points.push_back(cutZero);
         for (const auto &knot : tempoSpan(*snapshot, from, to)) {
             const auto &p = knot.point;
             const auto phase = static_cast<double>(p.time) / static_cast<double>(to - from);
@@ -7897,7 +8134,7 @@ bool AdiRootComponent::transformAutomationRange(std::int64_t lane, const edit::A
                 const auto level = std::clamp((value - v.minimum) / (v.maximum - v.minimum), 0., 1.);
                 value = std::clamp(std::lerp(low, high, level), kMinTempo, kMaxTempo);
             }
-            if (p.time == 0 && first < begin)
+            if (p.time == 0 && !pushEarlier && first < begin)
                 points.push_back({0, first, value, 0.f, 0});
             if (!points.empty() && points.back().time == tick)
                 points.pop_back();
@@ -7916,7 +8153,7 @@ bool AdiRootComponent::transformAutomationRange(std::int64_t lane, const edit::A
 bool AdiRootComponent::drawAutomationStroke(std::int64_t track, const AutomationTarget &target,
                                            std::int64_t begin, std::int64_t end,
                                            const std::map<std::int64_t, double> &points, bool stepped,
-                                           std::uint64_t generation) {
+                                           std::uint64_t generation, const std::set<std::int64_t> &held) {
     const auto current = view_.committed();
     if (!automationMode_ || !current || !current->tempo || !current->findTrack(track) ||
         generation != view_.committedGeneration() || !automationTargetShown(track, target))
@@ -7934,7 +8171,7 @@ bool AdiRootComponent::drawAutomationStroke(std::int64_t track, const Automation
     std::vector<automation::NativeSpliceKnot> drawn;
     // SC-550: keep one bend wherever it stays within 4% of the drawn lane height. On a fader
     // that height follows the same meter scale as playback (SC-513).
-    if (curve == 1 && points.size() > 2) {
+    if (curve == 1 && held.empty() && points.size() > 2) {
         const auto range = automationRange(target);
         struct Sample { std::int64_t tick; double value, height; };
         std::vector<Sample> samples;
@@ -7980,8 +8217,10 @@ bool AdiRootComponent::drawAutomationStroke(std::int64_t track, const Automation
         }
         drawn.push_back({{samples.back().tick, samples.back().value, 0.f, curve, 0, 0, 0}, {}});
     } else {
-        for (const auto &[tick, value] : points)
-            drawn.push_back({{tick, valueAt(value), 0.f, curve, 0, 0, 0}, {}});
+        for (const auto &[tick, value] : points) {
+            const auto kind = held.contains(tick) ? std::uint8_t{0} : curve;
+            drawn.push_back({{tick, valueAt(value), 0.f, kind, 0, 0, 0}, {}});
+        }
     }
     if (env.lane) {
         // A mouse click at a close zoom can span less than one rendered
@@ -8010,7 +8249,7 @@ bool AdiRootComponent::drawAutomationStroke(std::int64_t track, const Automation
         addPoint(0, base, 0);
     for (const auto &knot : drawn)
         addPoint(knot.point.time, knot.point.value, knot.point.curve, knot.point.tension);
-    if (curve != 0 && points.rbegin()->first < end - 1)
+    if (drawn.back().point.curve != 0 && points.rbegin()->first < end - 1)
         addPoint(end - 1, valueAt(points.rbegin()->second), 0);
     addPoint(end, base, 0);
     auto create = automation::createLane(automationLaneSpec(target, base, lane));
@@ -8985,7 +9224,7 @@ bool AdiRootComponent::command(int id) {
             if (id == AppCommands::Redo) return false;
             return clipView.cancelMarkerDrag();
         }
-        if (clipView.hasToolPreview()) {
+        if (!takingBackOwnStep_ && clipView.hasToolPreview()) {
             if (id == AppCommands::Redo) return false;
             clipView.cancelTool();
             return true;
@@ -9038,12 +9277,12 @@ bool AdiRootComponent::command(int id) {
         clipView.envelopes.hasKeyboardFocus(true) && id == AppCommands::DeleteTrack)
         return clipView.envelopes.deleteSelectedBreakpoint();
     if (id == AppCommands::Quantize)
-        return quantizeArrangement();
+        return quantizeArrangement(clipView.quantizeSettings());
     if (id == AppCommands::QuantizeSettings) {
         if (!canQuantizeArrangement())
             return fail("Select a MIDI clip or its notes to use Quantize.");
-        return clipView.showQuantizeSettings([safe = SafePointer<AdiRootComponent>(this)] {
-            return safe != nullptr && safe->quantizeArrangement();
+        return clipView.showQuantizeSettings([safe = SafePointer<AdiRootComponent>(this)](QuantizeSettings settings) {
+            return safe != nullptr && safe->quantizeArrangement(settings);
         });
     }
     // The editor's switches, from a menu, whenever it is on screen; the Clip View's full height
@@ -9570,6 +9809,8 @@ bool AdiRootComponent::command(int id) {
             return false;
         const bool shown = commands_.infoView();
         const bool showInfo = reopening || !shown;
+        if (!showInfo && !commitInfoText())
+            return false;
         std::string why;
         if (showInfo != shown && !commands_.setInfoView(showInfo, why)) {
             if (reopening)
@@ -9703,9 +9944,8 @@ bool AdiRootComponent::command(int id) {
             return deleteLocator(arrangement.selectedLocator);
         if (arrangement.selectedMeter >= 0)
             return deleteMeter(arrangement.selectedMeter);
-        if (arrangement.canvas.hasKeyboardFocus(true) &&
-            (arrangement.canvas.selectedFade() || (automationMode() && arrangement.canvas.chosenAutomationPoint())))
-            return arrangement.canvas.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey));
+        if (arrangement.canvas.hasKeyboardFocus(true) && arrangement.canvas.deleteSelectedHandle())
+            return true;
         if (const auto &sel = arrangement.geometry.selection; sel.clip != 0 || sel.start != sel.end)
             return arrangement.canvas.editMaterialSelection(false);
         if (arrangement.canvas.hasKeyboardFocus(true))
@@ -9846,6 +10086,8 @@ bool AdiRootComponent::command(int id) {
     case AppCommands::DeleteLocator:
         return deleteLocator(arrangement.selectedLocator);
     case AppCommands::EditInfoText:
+        if (submitter_.store().readOnly())
+            return fail("This project is read-only. Use Save As to keep your changes.");
         if (arrangement.selectedLocator != 0)
             return arrangement.scrub.beginLocatorEdit(arrangement.selectedLocator, true);
         if (const auto device = devices.focusedDevice())
@@ -10169,6 +10411,31 @@ bool isTestLaunch(const juce::String &commandLine) {
         if (t == "--smoke-output" || t == "--control-test")
             return true;
     return false;
+}
+juce::File forwardedLaunch(const juce::String &commandLine, const juce::File &directory,
+                           std::initializer_list<juce::Component::SafePointer<juce::Component>> windows) {
+    if (isTestLaunch(commandLine))
+        return {};
+    // Raising one window can dismiss another. Check each safe pointer at use,
+    // with the current modal last so it remains above the windows it blocks.
+    for (const auto &safe : windows) {
+        auto *window = safe.getComponent();
+        if (!window)
+            continue;
+        auto *doc = dynamic_cast<juce::DocumentWindow *>(window);
+        if (doc && doc->isMinimised())
+            doc->setMinimised(false);
+        if (safe && safe->isVisible())
+            safe->toFront(true);
+    }
+    for (const auto &argument : launchArguments(commandLine))
+        if (!argument.startsWithChar('-')) {
+            const auto file = directory.getChildFile(argument);
+            if (file.existsAsFile())
+                return file;
+            break;
+        }
+    return {};
 }
 int windowRenderer(const juce::StringArray &engines, bool accelerated) {
     if (accelerated)

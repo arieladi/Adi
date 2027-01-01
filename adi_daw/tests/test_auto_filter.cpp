@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "test_groups.hpp"
 #include "adi/dsp/auto_filter.hpp"
+#include "high_rate_tone.hpp"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -483,6 +484,35 @@ void controlSweep() {
     }, check);
 }
 
+static void highSampleRate() {
+    {
+        // Switch from dry input to a silent external sidechain. The control
+        // crossfade must last five milliseconds even above 384 kHz.
+        C filter;
+        filter.set(C::Mix, 0);
+        filter.set(C::External, 1);
+        filter.set(C::SCMix, 100);
+        filter.set(C::SCFilter, 0);
+        filter.prepare(768000);
+        const std::vector<float> input(3841, 1.f);
+        (void)render(filter, input);
+        filter.set(C::SCListen, 1);
+        const auto transition = render(filter, input);
+        check(transition.front() == 1.f && transition[1920] == .5f && transition[3840] == 0.f,
+              "Auto Filter Listen fades to the external input over 3840 samples at 768 kHz");
+    }
+    {
+        C af;
+        af.set(C::Type, C::LP);
+        af.set(C::Slope, C::TwentyFour);
+        af.set(C::Frequency, 1000);
+        af.prepare(768000);
+        const double at2k = adi::test::tailRms(render(af, adi::test::tone768(2000, 0.25)));
+        const double ref = 0.25 / std::sqrt(2.0);
+        check(at2k < ref * 0.2, "Auto Filter 768 kHz 1 kHz 24 dB LP cuts 2 kHz cleanly instead of shifting cutoff to 2 kHz");
+    }
+}
+
 int main(int argc, char **argv) {
     adi::test::Groups groups(argc, argv, checks);
     groups.run("controls", "controlSweep", controlSweep);
@@ -494,6 +524,7 @@ int main(int argc, char **argv) {
     groups.run("tails", "drivenCircuits", drivenCircuits);
     groups.run("response", "modulation", modulation);
     groups.run("response", "liveDefaultParity", liveDefaultParity);
+    groups.run("response", "highSampleRate", highSampleRate);
     if (!groups.complete()) return 2;
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

@@ -6,11 +6,13 @@
 #include "adi/engine/sample_preview.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/history.hpp"
+#include "adi/row_ids.hpp"
 #include "adi/store.hpp"
 #include "adi/textproj.hpp"
 #include "temp_directory.hpp"
 #include "older_minor_fixture.hpp"
 #include "adi/track_audio_output.hpp"
+#include "session_layer_net.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <array>
 #include <algorithm>
@@ -29,6 +31,8 @@
 #include <limits>
 #include <memory>
 #include <span>
+#include <stdexcept>
+#include <string>
 #include <vector>
 namespace {std::atomic<long> allocations{0};std::atomic<bool> countAllocations{false};}
 // Every form of operator new and delete is replaced, each new freed by its own delete: a suite that
@@ -37,6 +41,16 @@ namespace {std::atomic<long> allocations{0};std::atomic<bool> countAllocations{f
 #include "replace_operator_new.hpp"
 void adi::test::countReplacedNew() noexcept {
     if(countAllocations.load(std::memory_order_relaxed))allocations.fetch_add(1,std::memory_order_relaxed);
+}
+namespace adi::engine {
+struct GraphPdcTestAccess {
+    static void retry(Session& owner) { owner.presentationPending_ = true; }
+    static void stallApplied(Graph& g) { g.appliedLatencySequence_.fetch_add(1, std::memory_order_acq_rel); }
+    static void finishApplied(Graph& g) { g.appliedLatencySequence_.fetch_add(1, std::memory_order_release); }
+    static void setAllSlotLatencies(Graph& g, std::int32_t value) {
+        for (auto& cell : g.slotLatency_) cell.store(value, std::memory_order_release);
+    }
+};
 }
 namespace {
 using namespace adi;using namespace adi::engine;
@@ -54,12 +68,17 @@ struct Tone final:Node {
 };
 struct Effect final:device::DeviceInstance {
     device::DeviceIdentity identity_;double gain;int delay;std::int64_t& frames;
+    std::atomic<std::uint64_t> latency{0}, shape{0};
+    bool failPrepare = false;
     std::array<std::array<double,512>,2> history{};int head=0;
     Effect(double g,int d,std::int64_t& f):gain(g),delay(d),frames(f){}
     const device::DeviceIdentity& identity() const noexcept override{return identity_;}
     bool loaded() const noexcept override{return true;}
     bool processesDouble() const noexcept override{return true;}
+    void prepare(double, std::int32_t) override { if (failPrepare) throw std::runtime_error("dynamic prepare refused"); }
     std::int32_t latencySamples() const noexcept override{return delay;}
+    std::uint64_t latencyEpoch() const noexcept override{return latency.load(std::memory_order_acquire);}
+    std::uint64_t shapeEpoch() const noexcept override{return shape.load(std::memory_order_acquire);}
     void process(const NodeIo& io) noexcept override {
         for(int i=0;i<io.frames;++i){for(int c=0;c<io.channels;++c){
             const int at=io.blockOffset+i;const double x=io.wide()?(io.in64?io.in64[c][at]:0):(io.in?static_cast<double>(io.in[c][at]):0);
@@ -93,6 +112,164 @@ struct Fixture {
         return session.load(*store,[this](const DeviceRequest& request,std::string&){return std::make_unique<Effect>(request.device->id==2?2.0:0.1,request.device->id==9?masterDelay:0,request.device->id==2?refFrames:masterFrames);},spec);}
     void process(Block& b){session.process(b.io);}
 };
+// ADR-0269 d10. Even with saved controls, neither an edit nor its inverse
+// may depend on the monitor state. Exercise the registered handlers alone.
+void checkTrackHandler(Fixture& f, const char* op, const Payload& payload) {
+    auto& db = f.store->db();
+    SQLite::Transaction rollback(db);
+    const auto* descriptor = OpRegistry::instance().find(op);
+    OpContext context{*f.store, db};
+    std::string error;
+    Payload inverse;
+    test::SessionLayerNet net(*f.store);
+    net.arm(op);
+    const bool ok = descriptor && descriptor->buildInverse(context, payload, inverse, error) &&
+                    descriptor->apply(context, payload, error);
+    net.disarm();
+    check(ok, "track edit and inverse preparation succeed with saved monitoring");
+    auto touches = net.touches(op);
+    if (std::string_view(op) == "track.delete") {
+        touches.erase("delete session_state");
+        touches.erase("read session_state key"); // manual Arm cleanup
+    }
+    check(touches.empty(), "track handlers leave Cue controls outside the undoable edit");
+}
+void deletedCueAndReferenceTracks() {
+    Fixture f;
+    const auto tempId = RowIds(f.store->db()).next("tracks");
+    check(tempId == 10 && f.op("track.create", {{"id", tempId}, {"kind", "audio"}, {"name", "Temp"}}),
+          "create a track at the highest track id");
+    check(f.op("mixer.setMainOutput", {{"first", 2}}) &&
+              f.op("cue.setOutput", {{"first", 4}}) &&
+              f.op("cue.setVolume", {{"db", -6.0}}) &&
+              f.op("mixer.setSoloInPlace", {{"on", false}}) &&
+              f.op("cue.setMode", {{"on", true}}) &&
+              f.op("cue.setTrack", {{"id", 1}, {"on", true}}) &&
+              f.op("cue.setTrack", {{"id", tempId}, {"on", true}}) &&
+              f.op("cue.setReference", {{"on", true}, {"id", tempId}}),
+          "cue and reference the highest track id alongside custom output settings");
+    checkTrackHandler(f, "track.delete", {{"id", tempId}});
+    check(f.op("track.delete", {{"id", tempId}}), "delete the cued and referenced track");
+    const auto afterDelete = readCueSettings(*f.store);
+    check(afterDelete.selectedTracks == std::vector<std::int64_t>{1} &&
+              !afterDelete.referenceOn && afterDelete.referenceTrack == 0 &&
+              afterDelete.firstMainOutputChannel == 2 && afterDelete.firstOutputChannel == 4 &&
+              afterDelete.volumeDb == -6.0 && afterDelete.cueMode && !afterDelete.soloInPlace,
+          "deleting a track removes its cue and reference ids while keeping surviving monitor settings");
+    check(History(*f.store).undo().ok && readCueSettings(*f.store) == afterDelete,
+          "Undo restores the track without arming its old Cue or Reference");
+    check(f.op("cue.setTrack", {{"id", tempId}, {"on", true}}) &&
+              f.op("cue.setVolume", {{"db", -3.0}}) && History(*f.store).redo().ok,
+          "Redo still deletes the track after independent Cue changes");
+    const auto afterRedo = readCueSettings(*f.store);
+    check(afterRedo.selectedTracks == std::vector<std::int64_t>{1} && afterRedo.volumeDb == -3.0,
+          "Redo drops just the deleted monitor target and keeps the newer Cue volume");
+    const auto reusedId = RowIds(f.store->db()).next("tracks");
+    check(reusedId == tempId && f.op("track.create", {{"id", reusedId}, {"kind", "audio"}, {"name", "Fresh"}}),
+          "the next created track reuses the deleted highest track id");
+    const auto afterRecreate = readCueSettings(*f.store);
+    check(afterRecreate.selectedTracks == std::vector<std::int64_t>{1} &&
+              !afterRecreate.referenceOn && afterRecreate.referenceTrack == 0,
+          "a newly created track that reuses the deleted id is neither auto-cued nor hijacked as reference");
+
+    const auto groupId = RowIds(f.store->db()).next("tracks");
+    check(f.op("track.create", {{"id", groupId}, {"kind", "group"}, {"name", "Bus"}}), "create a group");
+    const auto childId = RowIds(f.store->db()).next("tracks");
+    check(f.op("track.create", {{"id", childId}, {"kind", "audio"}, {"name", "Child"}, {"parent", groupId}}) &&
+              f.op("cue.setTrack", {{"id", childId}, {"on", true}}) &&
+              f.op("track.delete", {{"id", groupId}}),
+          "delete a group containing a cued child track");
+    check(readCueSettings(*f.store).selectedTracks == std::vector<std::int64_t>{1},
+          "deleting a group removes cued descendant ids from cue.controls");
+
+    f.store->db().exec(R"(INSERT OR REPLACE INTO session_state(key,value) VALUES('cue.controls',
+        '{"cue":true,"sip":false,"first":4,"main_first":2,"db":-6,"reference":999,"reference_on":true,"selected":[1,999]}'))");
+    const auto sanitized = readCueSettings(*f.store);
+    check(sanitized.selectedTracks == std::vector<std::int64_t>{1} &&
+              !sanitized.referenceOn && sanitized.referenceTrack == 0 &&
+              sanitized.firstMainOutputChannel == 2 && sanitized.firstOutputChannel == 4 &&
+              sanitized.volumeDb == -6.0 && sanitized.cueMode && !sanitized.soloInPlace,
+          "reading legacy cue.controls with stale ids preserves output, volume and surviving cue state");
+
+    f.store->db().exec(R"(UPDATE session_state SET value=
+        '{"cue":true,"sip":false,"output_ref":"ext:mono:2","main_output_ref":"ext:stereo:4","db":-6,"reference":1,"reference_on":true,"selected":[1,2],"extra":123}'
+        WHERE key='cue.controls')");
+    check(f.op("track.delete", {{"id", 1}}), "delete the selected reference with mono cue output");
+    const auto stored = Payload::parse(f.store->db().execAndGet("SELECT value FROM session_state WHERE key='cue.controls'").getString());
+    check(stored.at("selected") == Payload::array({2}) && stored.at("reference") == 0 && !stored.at("reference_on").get<bool>() &&
+              stored.at("output_ref") == "ext:mono:2" && stored.at("main_output_ref") == "ext:stereo:4" && stored.at("extra") == 123,
+          "clean only deleted track references and keep staged destinations and extra fields");
+}
+void deletedReferenceRole() {
+    Fixture roleFix;
+    roleFix.store->db().exec("ALTER TABLE tracks ADD COLUMN role TEXT;");
+    check(roleFix.op("track.setRole", {{"id", 2}, {"role", "reference"}}) &&
+              roleFix.op("cue.setReference", {{"on", true}}) &&
+              readCueSettings(*roleFix.store).referenceOn &&
+              readCueSettings(*roleFix.store).referenceTrack == 2,
+          "role-based reference track activates cleanly");
+    checkTrackHandler(roleFix, "track.setRole", {{"id", 2}, {"role", nullptr}});
+    check(roleFix.op("track.setRole", {{"id", 2}, {"role", nullptr}}),
+          "clear the reference role through track.setRole");
+    const auto afterRoleClear = readCueSettings(*roleFix.store);
+    check(!afterRoleClear.referenceOn && afterRoleClear.referenceTrack == 0 &&
+              roleFix.op("track.setRole", {{"id", 1}, {"role", "reference"}}) &&
+              !readCueSettings(*roleFix.store).referenceOn &&
+              readCueSettings(*roleFix.store).referenceTrack == 1,
+          "clearing tracks.role clears stored reference_on so a later reference track is not silently enabled");
+}
+void restoredCheckpointReconcilesCueTargets() {
+    Fixture f;
+    const auto tempId = RowIds(f.store->db()).next("tracks");
+    check(tempId == 10 &&
+              f.op("track.rename", {{"id", 1}, {"name", "Kept"}}) &&
+              History(*f.store).undo().ok &&
+              f.op("track.create", {{"id", tempId}, {"kind", "audio"}, {"name", "Temp"}}),
+          "fork after Undo to record a kept Redo checkpoint without the new track");
+    std::int64_t keptBranch = 0;
+    for (const auto& branch : History(*f.store).branches())
+        if (branch.keptRedoStateHash) { keptBranch = branch.id; break; }
+    check(keptBranch > 0 &&
+              f.op("cue.setTrack", {{"id", 1}, {"on", true}}) &&
+              f.op("cue.setTrack", {{"id", tempId}, {"on", true}}) &&
+              f.op("cue.setReference", {{"on", true}, {"id", tempId}}),
+          "cue and reference the forked track before restoring the kept Redo checkpoint");
+    const auto restored = History(*f.store).restoreKeptRedo(keptBranch, History::StoredRestore::SessionReloadPrepared);
+    check(restored.ok, "restoring the kept Redo checkpoint succeeds");
+    const auto afterRestore = readCueSettings(*f.store);
+    check(afterRestore.selectedTracks == std::vector<std::int64_t>{1} &&
+              !afterRestore.referenceOn && afterRestore.referenceTrack == 0,
+          "restoring a checkpoint removes missing track ids from cue.controls");
+    const auto reusedId = RowIds(f.store->db()).next("tracks");
+    check(reusedId == tempId && f.op("track.create", {{"id", reusedId}, {"kind", "audio"}, {"name", "Fresh"}}),
+          "creating a track after checkpoint restore reuses the removed track id");
+    const auto afterReuse = readCueSettings(*f.store);
+    check(afterReuse.selectedTracks == std::vector<std::int64_t>{1} &&
+              !afterReuse.referenceOn && afterReuse.referenceTrack == 0,
+          "a new track reusing a pre-checkpoint id is neither auto-cued nor hijacked as reference");
+
+    Fixture roleFix;
+    roleFix.store->db().exec("ALTER TABLE tracks ADD COLUMN role TEXT;");
+    check(roleFix.op("track.rename", {{"id", 1}, {"name", "Kept"}}) &&
+              History(*roleFix.store).undo().ok &&
+              roleFix.op("track.setRole", {{"id", 2}, {"role", "reference"}}) &&
+              roleFix.op("cue.setReference", {{"on", true}}) &&
+              readCueSettings(*roleFix.store).referenceOn &&
+              readCueSettings(*roleFix.store).referenceTrack == 2,
+          "role-based reference activates on the forked line");
+    std::int64_t roleBranch = 0;
+    for (const auto& branch : History(*roleFix.store).branches())
+        if (branch.keptRedoStateHash) { roleBranch = branch.id; break; }
+    check(roleBranch > 0 &&
+              History(*roleFix.store).restoreKeptRedo(roleBranch, History::StoredRestore::SessionReloadPrepared).ok,
+          "restore the kept Redo checkpoint where no track has role='reference'");
+    const auto afterRoleRestore = readCueSettings(*roleFix.store);
+    check(!afterRoleRestore.referenceOn && afterRoleRestore.referenceTrack == 0 &&
+              roleFix.op("track.setRole", {{"id", 1}, {"role", "reference"}}) &&
+              !readCueSettings(*roleFix.store).referenceOn &&
+              readCueSettings(*roleFix.store).referenceTrack == 1,
+          "restoring a checkpoint without tracks.role='reference' clears reference_on before another track gets the role");
+}
 void settings() {
     Fixture f;const auto initial=SnapshotBuilder::fromStore(*f.store);
     check(!initial->cue.cueMode && initial->cue.soloInPlace && initial->cue.volumeDb==0,"Cue defaults match saved Solo/SIP and unity cue volume");
@@ -1111,6 +1288,148 @@ void inactiveBits() {
     check(std::bit_cast<std::uint32_t>(b.narrow[0][0])==0x80000000u && std::bit_cast<std::uint64_t>(b.wide[0][0])==0x8000000000000000ull,
           "inactive monitoring preserves negative-zero output bits");
 }
+void dynamicRebuildAndRetapSyncCueTapsAndProblems() {
+    // 1. In-place latency retap (no rebuild): ScopeTap latency and CueMonitor warmup update once audio applies pinPhysicalPdc.
+    {
+        Fixture f;
+        f.effects(40);
+        check(f.op("cue.setReference", {{"on", true}, {"id", 2}}),
+              "in-place retap configures cold reference before load");
+        check(f.load(), "in-place retap fixture loads");
+        auto tap = f.session.openScope(9, 1.0, ScopePoint::PostFader);
+        check(tap && tap->latency() == 40, "in-place retap scope starts at 40 latency");
+        auto* mainFx = dynamic_cast<Effect*>(f.session.instanceFor(9));
+        check(mainFx != nullptr, "in-place retap resolves Main FX");
+        if (mainFx && tap) {
+            const auto rebuildsBefore = f.session.devices().stats().rebuilds;
+            mainFx->delay = 100;
+            mainFx->latency.fetch_add(1, std::memory_order_release);
+            f.session.tick(0);
+            check(f.session.tick(100), "in-place latency change triggers a retap");
+            check(f.session.devices().stats().rebuilds == rebuildsBefore,
+                  "in-place latency change stays a retap without rebuilding the graph");
+            check(tap->latency() == 40, "a requested retap does not change scope timing before audio adoption");
+            Block tiny(16);
+            f.process(tiny); // audio thread applies pinPhysicalPdc and advances appliedLatencySequence before initial 40-sample warmup ends
+            f.session.tick(150);
+            check(tap->latency() == 100,
+                  "in-place retap updates ScopeTap latency after audio thread applies PDC plan");
+            Block after(512);
+            f.process(after);
+            check(after.wide[0][83] == 0.0 &&
+                  near(after.wide[0][84], 0.0125 * (239.0 / 240) + 1.0 / 240) &&
+                  near(after.wide[0][323], 1.0),
+                  "in-place retap republishes CueMonitor reference warmup delay without rebuilding");
+        }
+    }
+
+    // 2. Dynamic plug-in rebuild updates ScopeTap latency and CueMonitor warmup, and failed rebuilds surface.
+    {
+        Fixture f;
+        f.effects(0);
+        check(f.load(), "dynamic rebuild fixture loads");
+        auto tap = f.session.openScope(9, 1.0, ScopePoint::PostFader);
+        check(tap && tap->latency() == 0, "Main scope tap starts at 0 latency");
+        Block b;
+        f.process(b);
+        check(f.op("cue.setReference", {{"on", true}, {"id", 2}}), "engage cold reference at 0 initial latency");
+
+        auto* mainFx = dynamic_cast<Effect*>(f.session.instanceFor(9));
+        check(mainFx != nullptr, "live Main FX instance resolved");
+        if (mainFx && tap) {
+            mainFx->delay = 100;
+            mainFx->shape.fetch_add(1, std::memory_order_release);
+            f.session.tick(0);
+            f.session.tick(100);
+            check(tap->latency() == 100, "dynamic plug-in rebuild updates ScopeTap latency");
+            f.process(b);
+            check(std::all_of(b.wide[0].begin(), b.wide[0].begin() + 100, [](double v) { return near(v, 0.0125); }) &&
+                  near(b.wide[0][100], 0.0125 * (239.0 / 240) + 1.0 / 240),
+                  "dynamic plug-in rebuild republishes CueMonitor reference warmup delay");
+
+            mainFx->failPrepare = true;
+            mainFx->shape.fetch_add(1, std::memory_order_release);
+            f.session.tick(200);
+            f.session.tick(300);
+            const auto& probs = f.session.problems();
+            check(std::any_of(probs.begin(), probs.end(), [](const std::string& p) {
+                      return p.find("graph rebuild failed") != std::string::npos;
+                  }),
+                  "failed dynamic plug-in rebuild surfaces in Session::problems()");
+            mainFx->failPrepare = false;
+            mainFx->shape.fetch_add(1, std::memory_order_release);
+            f.session.tick(400);
+            f.session.tick(500);
+            const auto& repaired = f.session.problems();
+            check(std::none_of(repaired.begin(), repaired.end(), [](const std::string& p) {
+                      return p.find("graph rebuild failed") != std::string::npos;
+                  }),
+                  "a successful rebuild clears the earlier dynamic plug-in error");
+        }
+    }
+
+    // 3. Same-tick retap application + failed dynamic rebuild still refreshes Session::problems().
+    {
+        Fixture sameTick;
+        sameTick.effects(0);
+        check(sameTick.load(), "same-tick retap+failure fixture loads");
+        auto sameTap = sameTick.session.openScope(9, 1.0, ScopePoint::PostFader);
+        check(sameTap && sameTap->latency() == 0, "same-tick scope starts at 0 latency");
+        Block sb;
+        sameTick.process(sb);
+        auto* fx = dynamic_cast<Effect*>(sameTick.session.instanceFor(9));
+        check(fx != nullptr, "same-tick fixture resolves Main FX");
+        if (fx && sameTap) {
+            fx->delay = 40;
+            fx->latency.fetch_add(1, std::memory_order_release);
+            sameTick.session.tick(0);
+            check(sameTick.session.tick(100), "same-tick fixture schedules in-place retap");
+            fx->failPrepare = true;
+            fx->shape.fetch_add(1, std::memory_order_release);
+            sameTick.session.tick(200);
+            // The old zero-delay dry path had no stored history. One callback
+            // primes it and the next adopts the plan, both before the owner tick.
+            const auto* graph = sameTick.session.graph().currentGraph();
+            sameTick.process(sb);
+            check(graph && graph->latencySamples() == 0, "the first callback fills the zero-delay path");
+            sameTick.process(sb);
+            check(graph && graph->latencySamples() == 40, "audio applies the retap before the failing owner tick");
+            sameTick.session.tick(300);
+            check(sameTap->latency() == 40,
+                  "same-tick retap+failure still syncs ScopeTap latency for the applied retap");
+            const auto& sameProbs = sameTick.session.problems();
+            check(std::any_of(sameProbs.begin(), sameProbs.end(), [](const std::string& p) {
+                      return p.find("graph rebuild failed") != std::string::npos;
+                  }),
+                  "same-tick retap+failure surfaces failed dynamic rebuild in Session::problems()");
+        }
+    }
+
+    // 4. An odd appliedLatencySequence must not publish torn ScopeTap latencies before retrying on tick.
+    {
+        Fixture torn;
+        torn.effects(40);
+        check(torn.load(), "odd-sequence fixture loads");
+        auto tornTap = torn.session.openScope(9, 1.0, ScopePoint::PostFader);
+        check(tornTap && tornTap->latency() == 40, "odd-sequence scope starts at 40 latency");
+        Graph* tornGraph = torn.session.graph().currentGraph();
+        check(tornGraph != nullptr, "odd-sequence fixture has an active graph");
+        if (tornTap && tornGraph) {
+            GraphPdcTestAccess::stallApplied(*tornGraph);
+            GraphPdcTestAccess::setAllSlotLatencies(*tornGraph, 100);
+            GraphPdcTestAccess::retry(torn.session);
+            torn.session.tick(0);
+            check(torn.session.graph().currentGraph() == tornGraph,
+                  "presentation retry keeps the graph that is publishing its latency");
+            check(tornTap->latency() == 40,
+                  "odd appliedLatencySequence does not publish half-written ScopeTap latencies");
+            GraphPdcTestAccess::finishApplied(*tornGraph);
+            torn.session.tick(100);
+            check(tornTap->latency() == 140,
+                  "owner tick publishes the synced ScopeTap latency once appliedLatencySequence turns even");
+        }
+    }
+}
 void coldReference() {
     Fixture f;f.effects(100);check(f.load(),"cold reference with delayed Main loads");Block b;f.process(b);
     check(f.op("cue.setReference",{{"on",true},{"id",2}}),"select and engage a new reference while the project plays");f.process(b);
@@ -1135,5 +1454,5 @@ void allocation() {
 }
 
 }
-int main(){try{settings();for (const bool mono : {false,true}) {trackExternalOutput(Precision::Float32, mono);trackExternalOutput(Precision::Float64, mono);}referenceSwap(Precision::Float32);referenceSwap(Precision::Float64);soloAndCue();compensatedAndClick();metronomeLevel();samplePreview();sparseCueOutput();metronomeOptions();automationOnlyRecordingClick();compensatedPunchClick();locateOutsideMidiPunchSilencesClick();formatChangeClearsPendingRecordingClick();offline();offlineCueModeIgnoresHiddenSolo();selectionAndRole();defaultRole();for(auto precision:{Precision::Float32,Precision::Float64}) { mainListening(precision,false); mainListening(precision,true); }filterListenLifecycle();automationLifetime();automationPlays();monitorDestinations();hardwareMainOut();inactiveBits();coldReference();allocation();}
+int main(){try{settings();deletedCueAndReferenceTracks();deletedReferenceRole();restoredCheckpointReconcilesCueTargets();for (const bool mono : {false,true}) {trackExternalOutput(Precision::Float32, mono);trackExternalOutput(Precision::Float64, mono);}referenceSwap(Precision::Float32);referenceSwap(Precision::Float64);soloAndCue();compensatedAndClick();metronomeLevel();samplePreview();sparseCueOutput();metronomeOptions();automationOnlyRecordingClick();compensatedPunchClick();locateOutsideMidiPunchSilencesClick();formatChangeClearsPendingRecordingClick();offline();offlineCueModeIgnoresHiddenSolo();selectionAndRole();defaultRole();for(auto precision:{Precision::Float32,Precision::Float64}) { mainListening(precision,false); mainListening(precision,true); }filterListenLifecycle();automationLifetime();automationPlays();monitorDestinations();hardwareMainOut();inactiveBits();coldReference();dynamicRebuildAndRetapSyncCueTapsAndProblems();allocation();}
     catch(const std::exception& e){check(false,e.what());}std::printf("%s -- %d checks, %d failure(s)\n",failures?"FAIL":"PASS",checks,failures);return failures?1:0;}

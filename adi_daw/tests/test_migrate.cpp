@@ -20,6 +20,7 @@
 #include "adi/clip_warp_settings.hpp"
 #include "adi/edit_rows.hpp"
 #include "adi/engine/launch_store.hpp"
+#include "adi/engine/launcher.hpp"
 #include "adi/engine/plan.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/history.hpp"
@@ -3068,6 +3069,63 @@ void testUpgradeOnAFullDisk() {
     }
 }
 
+void testSaveAsUpgradeActivatesSessionLaunch() {
+    section("Save As upgrading a read-only 1.24 song activates Session launch without reopen");
+    adi::test::TempDirectory temp("migrate", "saveas-session");
+    adi::test::TempDirectory elsewhere("migrate", "saveas-session-dest");
+    const auto song = temp.path() / "pre-session.adi";
+    {
+        SQLite::Database old(media::pathUtf8(song), SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
+        old.exec("PRAGMA page_size = 4096");
+        old.exec(readFile(fs::path(ADI_SCHEMA_HISTORY_DIR) / "schema-1.24.sql"));
+        old.exec("INSERT INTO project(id,name) VALUES(1,'Pre-Session Save As');"
+                 "INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120.0);"
+                 "INSERT INTO time_signature_map(pos_ticks,numerator,denominator) VALUES(0,4,4);"
+                 "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'midi','Keys',0),(9,'master','Main',1);"
+                 "INSERT INTO mixer_strip(track_id,volume_db,pan) VALUES(1,0,0),(9,0,0);"
+                 "INSERT INTO clips(id,track_id,kind,name,pos_ticks,length_ticks) VALUES(41,1,'midi','Loop',0,23063040);");
+    }
+    StoreError error{};
+    std::unique_ptr<Store> opened;
+    {
+        FullDisk disk{media::pathUtf8(temp.path().filename()), false};
+        const ScopedFullDisk full(disk);
+        opened = Store::open(song, error);
+    }
+    check(opened && error == StoreError::Ok && opened->readOnly() && opened->schemaMinor() == 24 &&
+              !opened->db().tableExists("clip_slots") && !opened->upgradeRefusal().empty(),
+          "the 1.24 song opens read-only with TEMP clip_slots");
+    if (!opened) return;
+    engine::Session session;
+    engine::SessionSpec spec;
+    spec.maxFrames = 64;
+    check(session.load(*opened, {}, spec) && session.launchIncarnation() == 0,
+          "Session loads the read-only 1.24 song cleanly before Save As: " + session.error());
+    const auto saved = opened->saveAs(elsewhere.path() / "Upgraded.adi");
+    check(saved.ok && !opened->readOnly() && opened->schemaMinor() == kSchemaMinor &&
+              opened->db().tableExists("clip_slots"),
+          "Save As upgrades the copy to the current schema: " + saved.error);
+    check(session.refresh(*opened), "Session refreshes onto the upgraded copy: " + session.error());
+    check(OpJournal(*opened).commit(sessionOp("scene.create", {{"id", 10}, {"ord", 0}})).ok &&
+              OpJournal(*opened).commit(sessionOp("session.setSlotClip", {{"track", 1}, {"scene", 10}, {"clip", 41}})).ok,
+          "add a Session scene and assign MIDI clip 41 to slot (1,10) on the upgraded copy");
+    check(session.refresh(*opened), "Session refreshes after adding Session rows: " + session.error());
+    const auto stamp = session.launchIncarnation();
+    check(stamp != 0, "Save As upgrade exposes a live Session launch incarnation without reopen");
+    check(OpJournal(*opened).commit(sessionOp("session.launchScene", {{"scene", 10}, {"incarnation", stamp}})).ok,
+          "commit an audited Session scene launch on the upgraded copy");
+    session.transport().play();
+    std::array<float, 64> left{}, right{};
+    float* out[]{left.data(), right.data()};
+    engine::AudioIo io{out, nullptr, 2, 0, 64, 0};
+    session.process(io);
+    std::array<engine::LaunchTrackStatus, 2> status{};
+    engine::LaunchStatusHeader header{};
+    check(session.readLaunchStatus(status, header) && header.trackCount == 1 &&
+              status[0].track == 1 && status[0].clip == 41 && status[0].scene == 10,
+          "audited Session launch actually starts clip 41 on the upgraded copy without reopen");
+}
+
 int runAll(int argc, char **argv) {
     test::Groups groups(argc, argv, g_checks);
     std::printf("adi_migrate_tests -- ADR-0144, SPEC 11\n\n");
@@ -3113,6 +3171,7 @@ int runAll(int argc, char **argv) {
     groups.run("warp", "testSafetyCopyFlush", testSafetyCopyFlush);
     groups.run("warp", "testUpgradeOnAFullDisk", testUpgradeOnAFullDisk);
     groups.run("files", "testReadOnlySaveAs", testReadOnlySaveAs);
+    groups.run("session", "testSaveAsUpgradeActivatesSessionLaunch", testSaveAsUpgradeActivatesSessionLaunch);
     if (!groups.complete()) return 2;
     std::printf("\n%s -- %d checks, %d failure(s)\n", g_failures ? "FAILED" : "PASS", g_checks,
                 g_failures);

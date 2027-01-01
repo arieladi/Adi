@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "test_groups.hpp"
 #include "wait_for_event.hpp"
+#include "clip_ram_fixture.hpp"
 #include "midi_destinations_fixture.hpp"
 #include "older_minor_fixture.hpp"
 #include "adi/audio/wav_file.hpp"
@@ -25,6 +26,7 @@
 #include "adi/media/publish_file.hpp"
 #include "adi/project_backup.hpp"
 #include "adi/recording_commands.hpp"
+#include "adi/take_lane_ops.hpp"
 #include "adi/scan_process.hpp"
 #include "adi/render/heavy_job.hpp"
 #include "adi/render/queue.hpp"
@@ -34,6 +36,7 @@
 #include "adi/ui/plugin_hold_off.hpp"
 #include "adi/ui/project_backup_schedule.hpp"
 #include "adi/ui/project_document.hpp"
+#include "adi/ui/midi_input_feed.hpp"
 #include "adi/ui/recording_edits.hpp"
 #include "adi/ui/arrangement_geometry.hpp"
 #include "adi/ui/automation_mode.hpp"
@@ -873,7 +876,7 @@ void phaseNudgeDuringPlayback(const std::filesystem::path &path) {
           "SC-358 doc: authored tempo_map and Undo history remain untouched after all nudges");
 }
 
-void keptRedoReload(const std::filesystem::path &path) {
+void keptRedoReload(const std::filesystem::path &path, bool firstSave) {
     std::string error;
     auto document = ui::ProjectDocument::open(path, true, {}, error);
     check(document != nullptr, "ADR-0269 d11: open a project for the kept Redo reload");
@@ -956,6 +959,15 @@ void keptRedoReload(const std::filesystem::path &path) {
               "ADR-0269 d11: history navigation preflights reload before undoing any later edits");
     } else {
         check(false, "ADR-0269 d11: add a step after the restore");
+    }
+    if (firstSave) {
+        const auto saved = path.parent_path() / "saved-after-history" / "Kept.adi";
+        std::filesystem::create_directories(saved.parent_path());
+        check(document->saveAs(saved, true), "SC-1736: first Save succeeds after stored history reload");
+        document.reset();
+        check(!std::filesystem::exists(path) && std::filesystem::is_regular_file(saved),
+              "SC-1736: reload keeps the right to retire the same provisional song on first Save");
+        return;
     }
     if (!document->ops().undo().ok || !document->synchronise())
         throw std::runtime_error("could not return to the restored head");
@@ -1309,6 +1321,63 @@ void slowProjectOpen(const std::filesystem::path &dir) {
     stale.reset();
     check(trace.ownerOnly && trace.created > 0 && trace.destroyed == trace.created,
           "a stale candidate releases all of its devices on the owner");
+
+    // Reopening the same project file skips redundant reloads while allowing read-only and held-off
+    // reopens, and keeps Undo working across handoff writes on the same file.
+    {
+        const auto sameFile = dir / "same-project-reopen.adi";
+        std::string openError;
+        auto doc1 = ui::ProjectDocument::open(sameFile, true, {}, openError);
+        check(doc1 != nullptr, "create project for same-file reopen handoff");
+        if (doc1) {
+            check(ui::ProjectDocument::isAlreadyOpen(sameFile, false, false, sameFile, false),
+                  "reopening the same writable project with no held-off plug-ins is recognised before export interruption");
+            check(!ui::ProjectDocument::isAlreadyOpen(sameFile, true, false, sameFile, false),
+                  "a read-only open project is still allowed to reopen once made writable");
+            check(!ui::ProjectDocument::isAlreadyOpen(sameFile, false, true, sameFile, false),
+                  "a project with held-off plug-ins is still allowed to reopen");
+            check(!ui::ProjectDocument::isAlreadyOpen(sameFile, false, false, sameFile, true),
+                  "creating a new project is never treated as already open");
+            auto renameTrack = [](std::string name) {
+                OpRequest req;
+                req.opType = "track.rename";
+                req.payload = {{"id", 4}, {"name", std::move(name)}};
+                req.label = "Rename Track";
+                return req;
+            };
+            check(doc1->ops().submit(renameTrack("Before Reopen")).ok && doc1->synchronise(),
+                  "commit an initial edit before reopening the same file");
+            auto reopenJob = ui::ProjectDocument::startOpen(sameFile, false, {});
+            while (reopenJob && active(*reopenJob))
+                reopenJob->advance();
+            auto doc2 = reopenJob ? reopenJob->takeDocument() : nullptr;
+            check(doc2 != nullptr, "replacement document reaches ready before outgoing handoff");
+            if (doc2) {
+                // Outgoing document settles Info Text / plug-in state / recording onto the same file during install().
+                check(doc1->ops().submit(renameTrack("Settled On Handoff")).ok && doc1->synchronise(),
+                      "outgoing document commits handoff write to the same file");
+                check(doc2->adoptWindowHistory(*doc1), "installed replacement adopts handoff writes");
+                doc1.reset();
+                doc2->tick(500);
+                const auto snapshot = doc2->view().current();
+                const auto *t4 = snapshot ? snapshot->findTrack(4) : nullptr;
+                check(t4 && t4->name == "Settled On Handoff" && doc2->view().storeCurrent(doc2->store()),
+                      "replacement view immediately reflects the outgoing document's handoff write");
+                check(doc2->ops().canUndo() && doc2->ops().undo().ok && doc2->synchronise(),
+                      "Undo remains available across the outgoing document's handoff write");
+                const auto undone = doc2->view().current();
+                const auto *t4Undone = undone ? undone->findTrack(4) : nullptr;
+                check(t4Undone && t4Undone->name == "Before Reopen",
+                      "Undo reverts the handoff write cleanly");
+                auto nextWindow = ui::ProjectDocument::open(sameFile, false, {}, openError);
+                StoreError issue{};
+                auto other = Store::open(sameFile, issue);
+                check(nextWindow && other && OpJournal(*other).commit(renameTrack("Outside Edit")).ok &&
+                          nextWindow->adoptWindowHistory(*doc2) && !nextWindow->ops().canUndo(),
+                      "SC-921: another writer during handoff still blocks Undo at the outside edit");
+            }
+        }
+    }
 }
 
 void backgroundWorkersOpenReadOnly(const std::filesystem::path &dir) {
@@ -2021,6 +2090,51 @@ void heldOffAfterACrash(const std::filesystem::path &dir) {
     holdOff->scope = ui::PluginHoldOff::Scope::None;
     check(document->wakeMissingPlugins() == 1 && session.entryFor(4) && !session.entryFor(4)->placeholder,
           "held off: Load All loads Crashy too");
+
+    // Two live ADI instances must not mistake each other's active startup/load for a crash.
+    {
+        const auto multiDir = dir / "multi-instance-guard";
+        const auto sharedMarker = multiDir / "loading-project.json";
+        const auto song = multiDir / "SongA.adi";
+        auto first = std::make_unique<ui::LoadingGuard>(sharedMarker, true);
+        check(first->beginStartup().empty(), "multi-instance: first launch sees no prior crash");
+        first->step("song", "SongA.adi");
+        first->arm(song);
+        first->loading("clap", "test.crashy", "Crashy");
+        {
+            ui::LoadingGuard second(sharedMarker, true);
+            check(second.beginStartup().empty(),
+                  "multi-instance: second live instance does not report the first instance's load as a crash");
+            check(!ui::LoadingGuard::read(sharedMarker, song),
+                  "multi-instance: second live instance does not hold off plug-ins while the first is still loading");
+            second.started();
+            second.arm(song);
+            second.loading("clap", "test.other", "Other");
+            ui::LoadingGuard::clear(sharedMarker, song);
+            second.disarm();
+        }
+        // Destroy the first guard without disarming or finishing startup to simulate a hard crash.
+        first.reset();
+        ui::LoadingGuard recovery(sharedMarker, true);
+        const auto notice = recovery.beginStartup();
+        check(notice.find("Crashy") != std::string::npos && notice.find("SongA.adi") != std::string::npos,
+              "multi-instance: once the first instance crashes, the next launch reports its crash notice");
+        const auto abandoned = ui::LoadingGuard::read(sharedMarker, song);
+        check(abandoned && ui::LoadingGuard::names(*abandoned, song) && abandoned->uid == "test.crashy",
+              "multi-instance: a crashed instance's song still triggers plug-in hold-off");
+        const auto other = multiDir / "SongB.adi";
+        {
+            ui::LoadingGuard legacy(sharedMarker);
+            legacy.arm(other);
+        }
+        ui::LoadingGuard::clear(sharedMarker, song);
+        check(ui::LoadingGuard::read(sharedMarker, other).has_value(),
+              "multi-instance: recovery leaves a different song's legacy marker intact");
+        ui::LoadingGuard::clear(sharedMarker, other);
+        check(!ui::LoadingGuard::read(sharedMarker, song),
+              "multi-instance: clearing after held-off recovery removes the abandoned marker");
+        recovery.started();
+    }
 }
 
 // SC-325: the expression route remembered for a plug-in is the one its next instance starts with, on the
@@ -2285,6 +2399,50 @@ void deviceRangeEdits(const std::filesystem::path &file) {
     check(refreshed.size() >= 2 && document->removeDevices(std::span<const ui::DevicePanelData>(refreshed).first(2)) &&
               order(source) == std::vector<std::int64_t>{sourceOrder[2]} && undo() && order(source) == sourceOrder,
           "SC-288: one Delete removes the range and one Undo restores it");
+
+    // Multi-selecting a Rack alongside an ordinary device must support Copy, Paste, Move, Cut and Delete,
+    // while still refusing an expired runtime token on a non-rack device.
+    check(document->insertBuiltin("org.adidaw.rack.audio-effect", source, sourceOrder.front()),
+          "SC-288: insert Audio Effect Rack beside ordinary effects");
+    const auto withRack = panels(source);
+    const auto withRackOrder = order(source);
+    if (withRack.size() < 2 || !withRack[0].rack) {
+        check(false, "SC-288: Rack appears in the published chain");
+        return;
+    }
+    std::array rackPair{withRack[0], withRack[1]};
+    std::vector<DeviceCopy> rackClipboard;
+    check(document->copyDevices(rackPair, rackClipboard) && rackClipboard.size() == 2 &&
+              document->pasteDevices(rackClipboard, destination, other[0].id) && order(destination).size() == 3 &&
+              undo() && order(destination) == destinationOrder,
+          ("SC-288: Copy and Paste work on a multi-selection including a Rack: " + document->error()).c_str());
+    check(document->moveDevices(rackPair, destination, other[0].id) &&
+              order(destination) == std::vector<std::int64_t>{withRackOrder[0], withRackOrder[1], other[0].id} &&
+              undo() && order(source) == withRackOrder && order(destination) == destinationOrder,
+          ("SC-288: Move works on a multi-selection including a Rack: " + document->error()).c_str());
+    const auto afterMoveUndo = panels(source);
+    check(afterMoveUndo.size() >= 2 &&
+              document->removeDevices(std::span<const ui::DevicePanelData>(afterMoveUndo).first(2)) &&
+              order(source).size() == withRackOrder.size() - 2 && undo() && order(source) == withRackOrder,
+          ("SC-288: Delete works on a multi-selection including a Rack: " + document->error()).c_str());
+    const auto afterDeleteUndo = panels(source);
+    rackClipboard.clear();
+    check(afterDeleteUndo.size() >= 2 &&
+              document->copyDevices(std::span<const ui::DevicePanelData>(afterDeleteUndo).first(2), rackClipboard, true) &&
+              rackClipboard.size() == 2 && order(source).size() == withRackOrder.size() - 2 &&
+              undo() && order(source) == withRackOrder,
+          "SC-1322: one Cut and Undo cover a rack and a sibling");
+    auto forgedNonRack = panels(source);
+    if (forgedNonRack.size() < 3 || forgedNonRack[1].rack || forgedNonRack[2].rack) {
+        check(false, "SC-1322: expected the two ordinary effects after the restored rack");
+        return;
+    }
+    forgedNonRack[1].runtime = {};
+    forgedNonRack[1].rack = true;
+    std::array bad{forgedNonRack[1], forgedNonRack[2]};
+    check(!document->copyDevices(bad, rackClipboard) && !document->removeDevices(bad) &&
+              !document->moveDevices(bad, destination, other[0].id) && order(source) == withRackOrder,
+          "SC-1322: a claimed rack flag cannot make an expired effect current");
 }
 void extractRackChain(const std::filesystem::path &dir) {
     std::string error;
@@ -3280,6 +3438,35 @@ void colorDeviceUndo(const std::filesystem::path &dir) {
         const auto both = head();
         check(cabBank(Compare::Copy) && cabBank(Compare::Switch) && sampleState() == otherSample && head() == both,
               "SC-298: copying B to A includes its sample and leaves the equal switch out of Undo");
+
+        // SC-1262. A still holds the colour just copied from B. Replace B's
+        // sample and retire the operations that kept A's stream in the pool.
+        auto &store = document->store();
+        const auto savedHash = store.db().execAndGet(
+            "SELECT state_hash FROM plugin_state WHERE stream_role='sample:1' AND device_id=" +
+            std::to_string(cabId)).getString();
+        check(store.getStateBlob(savedHash).has_value() && document->assignSample(cabId, 1, first, 11),
+              "SC-1262: replace the stored B sample after copying it to A");
+        const auto replacement = sampleState();
+        for (const char *name : {"First change", "Second change"}) {
+            OpRequest rename;
+            rename.opType = "project.setName";
+            rename.payload = {{"name", name}};
+            check(document->ops().submit(rename).ok && document->synchronise(),
+                  "SC-1262: advance beyond the sample replacement");
+        }
+        UndoRetentionPolicy small;
+        small.maxTransactions = 1;
+        const auto compact = History(store).setUndoRetentionPolicy(small);
+        check(compact.ok && compact.removedOps > 0 && !store.getStateBlob(savedHash),
+              "SC-1262: compaction removed A's sample from the project pool");
+        check(History(store).setUndoRetentionPolicy({}).ok, "SC-1262: allow new Undo steps");
+        const bool restored = cabBank(Compare::Switch);
+        check(restored && replacement != otherSample && sampleState() == otherSample && store.getStateBlob(savedHash),
+              "SC-1262: A restores its sample and stored bytes after compaction");
+        check(restored && navigate(true) && sampleState() == replacement &&
+                  navigate(false) && sampleState() == otherSample,
+              "SC-1262: Undo and Redo still switch both live samples");
     }
     document->release();
 #else
@@ -3924,6 +4111,122 @@ void pluginWindowStateUndo(const std::filesystem::path &dir) {
             check(false, "HI-07: open a real document editor state scope before Undo");
         }
     }
+    if (auto doc = start("redo-jump-snap-open.adi")) {
+        const auto id = fixtureId(*doc);
+        const auto changePatch = [&](std::uint8_t value) {
+            auto *instance = live(*doc, id);
+            if (!instance) return false;
+            instance->patch = value;
+            return true;
+        };
+        // The document delivers pending live state on the next tick, as in the Undo helper above.
+        const auto navigate = [&](const History::Result &result) {
+            const bool ok = result.ok && doc->synchronise();
+            doc->tick(1);
+            if (!ok) std::printf("SC-1264 navigation failed: %s\n", result.error.c_str());
+            return ok;
+        };
+        const auto snapBefore = doc->takeSnapshot("Baseline Patch 1", 100, 0);
+        OpRequest rename1;
+        rename1.opType = "project.setName";
+        rename1.payload = {{"name", "Step One"}};
+        const auto step1 = doc->ops().submit(rename1);
+        check(live(*doc, id) && snapBefore.ok && step1.ok && doc->synchronise(),
+              "settle open editor: prepare snapshot and step 1");
+        if (live(*doc, id) && snapBefore.ok && step1.ok) {
+            const auto seq1 = History(doc->store()).head();
+            OpRequest rename2;
+            rename2.opType = "project.setName";
+            rename2.payload = {{"name", "Step Two"}};
+            check(doc->ops().submit(rename2).ok && doc->synchronise() && begin(*doc, id),
+                  "settle open editor: commit step 2 and open editor");
+            // 1. In-memory Undo History jump (restoreHistoryHead) settles open editor edit instead of leaking it.
+            check(changePatch(37), "SC-1264: edit the current live plug-in instance");
+            check(navigate(doc->ops().restoreHistoryHead(seq1, 200)) && patch(*doc, id) == 1,
+                  "settle open editor: restoreHistoryHead settles open editor and restores step 1 patch");
+            check(redo(*doc) && redo(*doc) && patch(*doc, id) == 37,
+                  "settle open editor: Redo after jump replays Step Two and recovers the settled open-editor edit");
+            // 2. In-memory Snapshot revert (revertSnapshot) settles open editor edit cleanly.
+            check(changePatch(48), "SC-1264: edit the current live plug-in instance");
+            check(navigate(doc->ops().revertSnapshot(snapBefore.id, 300)) && patch(*doc, id) == 1,
+                  "settle open editor: revertSnapshot settles open editor and restores snapshot patch 1");
+            // 3. OpSubmitter::restore(txnId) settles open editor edit and re-reads forked timeline cleanly.
+            check(navigate(doc->ops().restoreHistoryHead(seq1, 400)),
+                  "settle open editor: return to step 1 before testing Redo and restore(txnId)");
+            const auto redoBeforeEdit = doc->ops().nextRedo();
+            check(redoBeforeEdit.has_value(), "settle open editor: step 1 has an available Redo step");
+            check(changePatch(59), "SC-1264: edit the current live plug-in instance");
+            const auto redoBlocked = doc->ops().redo();
+            check(!redoBlocked.ok && patch(*doc, id) == 59 && doc->synchronise(),
+                  "settle open editor: Redo keeps the open editor change to patch 59");
+            if (redoBeforeEdit) {
+                check(changePatch(63), "SC-1264: edit the current live plug-in instance");
+                check(navigate(doc->ops().restore(redoBeforeEdit->txnId)) && patch(*doc, id) == 1,
+                      "settle open editor: OpSubmitter::restore settles open editor and switches cleanly to forked target");
+            }
+        }
+    }
+    if (auto doc = start("open-drag-open-editor.adi")) {
+        const auto id = fixtureId(*doc);
+        const auto changePatch = [&](std::uint8_t value) {
+            auto *instance = live(*doc, id);
+            if (!instance) return false;
+            instance->patch = value;
+            return true;
+        };
+        const auto snapBefore = doc->takeSnapshot("Open Drag Baseline", 100, 0);
+        OpRequest rename1;
+        rename1.opType = "project.setName";
+        rename1.payload = {{"name", "Before Drag"}};
+        const auto step1 = doc->ops().submit(rename1);
+        OpRequest rename2;
+        rename2.opType = "project.setName";
+        rename2.payload = {{"name", "Redo Target"}};
+        const auto step2 = doc->ops().submit(rename2);
+        check(live(*doc, id) && snapBefore.ok && step1.ok && step2.ok && undo(*doc) && begin(*doc, id),
+              "open drag + open editor: prepare redoable history with an open plug-in editor");
+        if (live(*doc, id) && snapBefore.ok && step1.ok && step2.ok) {
+            const auto headBefore = History(doc->store()).head();
+            const auto redoBefore = doc->ops().nextRedo();
+            check(redoBefore.has_value() && changePatch(71),
+                  "open drag + open editor: make an unsettled plug-in editor change while Redo is available");
+            const gesture::RelativeScalarSelection fader{gesture::ScalarKind::TrackVolume, track, {}, {-70, 6, -150}};
+            check(doc->beginMixerDrag(fader, -12, "Change Track Volume") &&
+                      doc->view().current()->findTrack(track)->volumeDb == -12,
+                  "open drag + open editor: open a live mixer fader drag");
+            const auto rUndo = doc->ops().undo();
+            const auto rRedo = doc->ops().redo();
+            const auto rHead = doc->ops().restoreHistoryHead(headBefore, 500);
+            const auto rSnap = doc->ops().revertSnapshot(snapBefore.id, 600);
+            const auto rStep = doc->ops().restore(redoBefore->txnId);
+            const auto redoAfter = doc->ops().nextRedo();
+            check(!rUndo.ok && !rRedo.ok && !rHead.ok && !rSnap.ok && !rStep.ok &&
+                      History(doc->store()).head() == headBefore && redoAfter &&
+                      redoAfter->txnId == redoBefore->txnId && patch(*doc, id) == 71 &&
+                      doc->view().current()->findTrack(track)->volumeDb == -12,
+                  "open drag + open editor: history navigation refuses before settling editor, preserving Redo and drag preview");
+            check(doc->endMixerDrag() && doc->synchronise(), "open drag + open editor: release mixer drag");
+
+            // An open device parameter drag must also refuse history navigation without being forcibly committed.
+            const auto headBeforeKnob = History(doc->store()).head();
+            check(doc->parameterGesture(id, "cutoff", engine::ParamEventKind::Begin, 0.5) &&
+                      doc->parameterGesture(id, "cutoff", engine::ParamEventKind::Value, 0.8),
+                  "open drag + open editor: open a device knob drag while editor window is open");
+            check(!doc->ops().undo().ok && !doc->ops().restoreHistoryHead(headBeforeKnob, 700).ok &&
+                      History(doc->store()).head() == headBeforeKnob && !doc->pendingParameterGestures().empty(),
+                  "open drag + open editor: history navigation refuses without forcibly finishing the open knob drag");
+            check(doc->parameterGesture(id, "cutoff", engine::ParamEventKind::End, 0.8) &&
+                      doc->settleParameters() && doc->synchronise(),
+                  "open drag + open editor: finish the device knob drag cleanly");
+
+            // No-op Redo at the tip of history must not split an open plug-in editor's window step.
+            const auto headAtTip = History(doc->store()).head();
+            check(!doc->ops().canRedo() && changePatch(77),
+                  "open drag + open editor: edit live plug-in at tip with nothing to Redo");
+            check(!doc->ops().redo().ok && History(doc->store()).head() == headAtTip && patch(*doc, id) == 77,
+                  "open drag + open editor: no-op Redo leaves the open plug-in editor step unsettled");
+        }
+    }
     if (auto doc = start("copy-open.adi")) {
         const auto id = fixtureId(*doc);
         auto *plugin = live(*doc, id);
@@ -4029,6 +4332,196 @@ void pluginWindowStateUndo(const std::filesystem::path &dir) {
                   "HI-07: the host-visible gesture is still independently undone once");
         } else {
             check(false, "HI-07: open an editor with a chunk that also carries a host-visible control");
+        }
+    }
+    // Read the journalled chunk immediately. As in undo() and redo(), give the
+    // live device one normal owner tick to process the state change.
+    const auto savedEditorPatch = [](ui::ProjectDocument &doc, std::int64_t id) {
+        SQLite::Statement row(doc.store().db(), "SELECT b.data FROM plugin_state p JOIN state_blobs b ON "
+                                                "b.hash_blake3=p.state_hash WHERE p.device_id=? AND p.stream_role='chunk'");
+        row.bind(1, id);
+        if (!row.executeStep()) return -1;
+        const auto data = row.getColumn(0);
+        return data.getBytes() ? static_cast<int>(*static_cast<const std::uint8_t *>(data.getBlob())) : -1;
+    };
+    if (auto doc = start("revert-snapshot-open.adi")) {
+        const auto id = fixtureId(*doc);
+        auto *plugin = live(*doc, id);
+        const auto snap = doc->takeSnapshot("Baseline", 100, 0);
+        if (plugin && snap.ok && begin(*doc, id)) {
+            plugin->patch = 18;
+            const auto reverted = doc->ops().revertSnapshot(snap.id, 200);
+            check(reverted.ok, "HI-07: accept the snapshot prepared before the editor opened");
+            check(!reverted.sessionReloadRequired, "HI-07: the baseline snapshot needs no editor overlay reload");
+            check(reverted.opsApplied > 0, "HI-07: the captured plug-in edit is reverted");
+            check(doc->synchronise(), "HI-07: synchronise the snapshot");
+            check(savedEditorPatch(*doc, id) == 1, "HI-07: the snapshot restored the saved patch");
+            doc->tick(1);
+            check(patch(*doc, id) == 1, "HI-07: the snapshot restored the original live patch");
+            check(History(doc->store()).nextRedo() && redo(*doc) && patch(*doc, id) == 18,
+                  "HI-07: the edit before Snapshot Revert is redoable");
+        } else {
+            check(false, "HI-07: open an editor after taking a baseline snapshot");
+        }
+    }
+    if (auto doc = start("restore-redo-step-open.adi")) {
+        const auto id = fixtureId(*doc);
+        auto *plugin = live(*doc, id);
+        if (plugin && begin(*doc, id)) {
+            plugin->patch = 12;
+            check(end(*doc, id) && patch(*doc, id) == 12, "SC-2017: commit patch 12 for restore() test");
+            const auto redoStep = History(doc->store()).nextUndo();
+            check(redoStep && undo(*doc) && patch(*doc, id) == 1, "SC-2017: undo patch 12 onto redo line");
+            const auto stepsBefore = doc->ops().timeline().steps.size();
+            if (redoStep && begin(*doc, id) && live(*doc, id)) {
+                live(*doc, id)->patch = 29;
+                const auto restored = doc->ops().restore(redoStep->txnId);
+                check(restored.ok && doc->synchronise(),
+                      "SC-2017: restore() reaches a redo step even after settling an open editor forks it");
+                doc->tick(1);
+                check(patch(*doc, id) == 12 && doc->ops().timeline().steps.size() == stepsBefore + 1,
+                      "SC-2017: restore() loads the target redo patch while retaining the settled open-editor step");
+            } else {
+                check(false, "SC-2017: open editor before restore()");
+            }
+        } else {
+            check(false, "SC-2017: prepare undone patch before restore()");
+        }
+    }
+    if (auto doc = start("history-jump-open.adi")) {
+        const auto id = fixtureId(*doc);
+        auto *plugin = live(*doc, id);
+        const auto before = History(doc->store()).head();
+        if (plugin && begin(*doc, id)) {
+            plugin->patch = 12;
+            check(end(*doc, id) && patch(*doc, id) == 12, "HI-07: commit first patch before history jump");
+            const auto steps = doc->ops().timeline().steps.size();
+            if (begin(*doc, id) && live(*doc, id)) {
+                live(*doc, id)->patch = 27;
+                const auto jumped = doc->ops().restoreHistoryHead(before, 300);
+                check(jumped.ok, "HI-07: jump to the head before both patch changes");
+                check(doc->synchronise(), "HI-07: synchronise the history jump");
+                check(savedEditorPatch(*doc, id) == 1, "HI-07: history jump restored the saved patch");
+                check(History(doc->store()).head() == before, "HI-07: history jump reaches the requested head");
+                check(doc->ops().timeline().steps.size() == steps + 1,
+                      "HI-07: history retains the previously unannounced editor step");
+                doc->tick(1);
+                check(patch(*doc, id) == 1, "HI-07: history jump loads the original live patch");
+                check(redo(*doc) && patch(*doc, id) == 12 &&
+                          redo(*doc) && patch(*doc, id) == 27,
+                      "HI-07: both the closed and open editor steps can be redone after the jump");
+            } else {
+                check(false, "HI-07: reopen editor before history jump");
+            }
+        } else {
+            check(false, "HI-07: prepare first patch before history jump");
+        }
+    }
+    {
+        const auto replaceLoader = [](const engine::DeviceRequest &rq, std::string &)
+            -> std::unique_ptr<device::DeviceInstance> {
+            if (!rq.ref) return nullptr;
+            if (rq.ref->uid == "test.same-id-replace-x" || rq.ref->uid == "test.same-id-replace-y")
+                return std::make_unique<SilentStateKnobs>();
+            return nullptr;
+        };
+        const auto path = dir / "same-id-editor-reset.adi";
+        std::string err;
+        rows::PluginRef refX;
+        refX.format = "clap"; refX.uid = "test.same-id-replace-x"; refX.name = "Plug-in X"; refX.subtype = "effect";
+        rows::PluginRef refY;
+        refY.format = "clap"; refY.uid = "test.same-id-replace-y"; refY.name = "Plug-in Y"; refY.subtype = "effect";
+        std::int64_t reusedId = 0;
+        std::optional<std::int64_t> stepWithX;
+        if (auto first = ui::ProjectDocument::open(path, true, replaceLoader, err)) {
+            check(first->insertPlugin(refX, track) && first->capturePluginState(),
+                  "SC-2015: insert Plug-in X for same-ID editor reset test");
+            if (const auto panel = first->parameterFeed().current(); panel && !panel->empty())
+                reusedId = panel->front().id;
+            OpRequest rename;
+            rename.opType = "track.rename";
+            rename.payload = {{"id", track}, {"name", "With X"}};
+            check(reusedId > 0 && first->ops().submit(rename).ok && first->synchronise(),
+                  "SC-2015: record a step after Plug-in X");
+            stepWithX = History(first->store()).head();
+            check(first->deviceAction("device.remove", {{"id", reusedId}}),
+                  "SC-2015: remove Plug-in X before reopening");
+        }
+        auto second = ui::ProjectDocument::open(path, false, replaceLoader, err);
+        if (second && reusedId > 0 && stepWithX) {
+            check(second->insertPlugin(refY, track), "SC-2015: insert Plug-in Y reusing the same numeric device ID");
+            std::int64_t idY = 0;
+            if (const auto panel = second->parameterFeed().current(); panel && !panel->empty())
+                idY = panel->front().id;
+            if (auto *py = live(*second, idY)) py->patch = 7;
+            check(idY == reusedId && second->capturePluginState() && begin(*second, idY) &&
+                      second->hasPluginEditorState(idY),
+                  "SC-2015: track open editor on Plug-in Y with patch 7");
+            const auto jumped = second->ops().restoreHistoryHead(stepWithX, 500);
+            check(jumped.ok && second->synchronise(), "SC-2015: History Jump replaces Plug-in Y with Plug-in X");
+            second->tick(1);
+            const auto *entry = second->session().entryFor(reusedId);
+            check(entry && entry->resolvedUid == refX.uid && !second->hasPluginEditorState(reusedId) &&
+                      patch(*second, reusedId) == 1,
+                  "SC-2015: same-ID replacement clears Plug-in Y's editor state from Plug-in X");
+            check(undo(*second) && patch(*second, reusedId) == 1 && redo(*second) && patch(*second, reusedId) == 1,
+                  "SC-2015: Undo and Redo after same-ID replacement never load Plug-in Y's patch into Plug-in X");
+        } else {
+            check(false, "SC-2015: reopen project for same-ID editor reset test");
+        }
+    }
+    if (auto doc = start("redo-open.adi")) {
+        const auto id = fixtureId(*doc);
+        auto *plugin = live(*doc, id);
+        if (plugin && begin(*doc, id)) {
+            plugin->patch = 12;
+            check(end(*doc, id) && undo(*doc) && patch(*doc, id) == 1, "HI-07: create redo line for open editor");
+            if (begin(*doc, id) && live(*doc, id)) {
+                live(*doc, id)->patch = 29;
+                const auto redone = doc->ops().redo();
+                check(!redone.ok && doc->synchronise() && patch(*doc, id) == 29,
+                      "HI-07: Redo keeps the new patch in the open editor");
+            } else {
+                check(false, "HI-07: open editor before Redo");
+            }
+        } else {
+            check(false, "HI-07: prepare undone patch before Redo");
+        }
+    }
+    if (auto doc = start("redo-two-open-refuse.adi")) {
+        auto id1 = fixtureId(*doc);
+        check(doc->insertPlugin(ref, track) && doc->capturePluginState(),
+              "SC-2014: insert second plug-in for multi-editor refusal staging");
+        std::int64_t id2 = 0;
+        if (const auto panel = doc->parameterFeed().current()) {
+            for (const auto &item : *panel)
+                if (item.track == track && item.name == ref.name && item.id != id1) id2 = item.id;
+        }
+        if (id1 > id2) std::swap(id1, id2);
+        OpRequest rename;
+        rename.opType = "track.rename";
+        rename.payload = {{"id", track}, {"name", "Redo target"}};
+        const bool haveRedo = id1 > 0 && id2 > 0 && doc->ops().submit(rename).ok && doc->synchronise() && undo(*doc);
+        const auto headBefore = History(doc->store()).head();
+        const auto redoBefore = History(doc->store()).nextRedo();
+        if (haveRedo && redoBefore && begin(*doc, id1) && begin(*doc, id2) && live(*doc, id1) && live(*doc, id2)) {
+            live(*doc, id1)->patch = 18;
+            live(*doc, id2)->refuseSave = true;
+            check(!doc->ops().redo().ok && History(doc->store()).head() == headBefore &&
+                      History(doc->store()).nextRedo() &&
+                      History(doc->store()).nextRedo()->txnId == redoBefore->txnId,
+                  "SC-2014: refused Redo when a second open editor cannot save does not commit the first or wipe Redo");
+            check(!doc->ops().undo().ok && History(doc->store()).head() == headBefore,
+                  "SC-2014: refused Undo when a second open editor cannot save leaves history unchanged");
+            check(!doc->ops().restoreHistoryHead(headBefore, 400).ok && History(doc->store()).head() == headBefore &&
+                      History(doc->store()).nextRedo() &&
+                      History(doc->store()).nextRedo()->txnId == redoBefore->txnId,
+                  "SC-2014: refused History Jump when a second open editor cannot save preserves head and Redo");
+            live(*doc, id2)->refuseSave = false;
+            check(undo(*doc) && patch(*doc, id1) == 1 && History(doc->store()).head() == headBefore,
+                  "SC-2014: once the second plug-in saves again, Undo settles and reverts the first open editor cleanly");
+        } else {
+            check(false, "SC-2014: open two editors over a live redo line");
         }
     }
 }
@@ -4270,6 +4763,41 @@ void devicePresetRoundTrip(const std::filesystem::path &dir) {
           "a single Undo removes the loaded preset and its device");
     check(target->ops().redo().ok && target->synchronise() && samePreset(),
           "a single Redo restores the stored parameters and embedded sample on that device");
+    check(renderNote(*target) == expectedAudio, "replayed preset is active after Redo");
+    target->tick(1);
+    // Duplicate in place would add a second instrument to one chain. Paste
+    // onto the other MIDI track in the same project instead.
+    DeviceCopy copied;
+    constexpr std::int64_t destination = 3;
+    const bool pasted = target->copyDevice(loaded, copied) && target->pasteDevice(copied, destination, {});
+    check(pasted, pasted ? "copy a portable preset to the second MIDI track" : target->error().c_str());
+    if (pasted) {
+        const auto pastedId = target->store().db().execAndGet(
+            "SELECT d.id FROM devices d JOIN device_chains c ON c.id=d.chain_id WHERE c.track_id=3").getInt64();
+        const auto available = [&] {
+            const auto view = target->view().current();
+            return std::any_of(view->sampleSlots.begin(), view->sampleSlots.end(), [&](const auto &slot) {
+                return slot && slot->deviceId == pastedId && slot->slot == 1 && !slot->empty && !slot->missing &&
+                       !slot->mediaId && !slot->filePresent;
+            });
+        };
+        {
+            SQLite::Statement hintRow(target->store().db(),
+                                      "SELECT format_hint FROM plugin_state WHERE device_id=? AND stream_role='sample:1'");
+            hintRow.bind(1, pastedId);
+            check(hintRow.executeStep() && hintRow.getColumn(0).getString() == device::kPresetSampleStateHint,
+                  "a pasted embedded sample keeps its portable preset format hint");
+        }
+        const auto *pastedDevice = target->session().instanceFor(pastedId);
+        check(available(), "a pasted embedded sample is available without an external source file");
+        const auto *loadedDevice = target->session().instanceFor(loaded);
+        const auto sampleBytes = loadedDevice ? loadedDevice->saveState("sample:1") : std::vector<std::uint8_t>{};
+        check(pastedDevice && !sampleBytes.empty() && pastedDevice->saveState("sample:1") == sampleBytes,
+              "the pasted instrument has the original sample bytes");
+        check(target->ops().undo().ok && target->synchronise() && !available() &&
+                  target->ops().redo().ok && target->synchronise() && available(),
+              "Undo and Redo remove and restore the pasted embedded sample");
+    }
     target->release();
 
     auto recall = ui::ProjectDocument::open(dir / "preset-hot-swap.adi", true, device::withBuiltinDevices(), error);
@@ -4814,6 +5342,108 @@ void lowHighPreset(const std::filesystem::path &dir) {
     song->stopRecording();
 }
 
+void migratedBuiltinPresets(const std::filesystem::path &dir) {
+    const auto *echoInfo = findBuiltin("org.adidaw.builtin.echo");
+    const auto *shifterInfo = findBuiltin("org.adidaw.builtin.shifter");
+    const auto *reverbInfo = findBuiltin("org.adidaw.builtin.reverb");
+    const auto *reduxInfo = findBuiltin("org.adidaw.builtin.redux");
+    const auto *filterInfo = findBuiltin("org.adidaw.builtin.auto-filter");
+    if (!echoInfo || !echoInfo->available || !shifterInfo || !shifterInfo->available ||
+        !reverbInfo || !reverbInfo->available || !reduxInfo || !reduxInfo->available ||
+        !filterInfo || !filterInfo->available)
+        return;
+    std::string error;
+    auto song = ui::ProjectDocument::open(dir / "migrated-presets.adi", true, device::withBuiltinDevices(), error);
+    if (!song) { check(false, "open song for legacy built-in preset migration"); return; }
+    const auto toBytes = [](const Payload &value) {
+        const auto cbor = Payload::to_cbor(value);
+        std::vector<std::byte> out(cbor.size());
+        for (std::size_t i = 0; i < cbor.size(); ++i) out[i] = static_cast<std::byte>(cbor[i]);
+        return out;
+    };
+    // Legacy Echo preset (mappingVersion 1): Input 0 dB was norm 0.5 in [-24, +24]; v2 is (0+100)/139.
+    {
+        preset::Preset legacy;
+        legacy.device = {"internal", "org.adidaw.builtin.echo", {}};
+        legacy.name = legacy.deviceName = "Echo";
+        legacy.parameters = {{"13", 0.5}, {"15", 50.0 / 95.0}};
+        legacy.state = {{"state", toBytes({{"version", 1}, {"uid", "org.adidaw.builtin.echo"},
+                                           {"params", {{"13", 0.5}, {"15", 50.0 / 95.0}}}})}};
+        const auto id = song->loadDevicePreset(legacy, 4, {});
+        const auto *inst = id ? song->session().instanceFor(id) : nullptr;
+        check(inst && std::abs(inst->getParam("13").real) < 1e-3 &&
+                  std::abs(inst->getParam("15").real - 50.0) < 1e-2,
+              "legacy Echo preset keeps 0 dB Input and 50 % Feedback instead of clobbering to -30.5 dB / 78.9 %");
+    }
+    // Legacy Shifter preset (mappingVersion 1): Pitch Coarse +12 st was norm 0.625 in [-48, +48]; v2 is 0.75 in [-24, +24].
+    {
+        preset::Preset legacy;
+        legacy.device = {"internal", "org.adidaw.builtin.shifter", {}};
+        legacy.name = legacy.deviceName = "Shifter";
+        legacy.parameters = {{"1", 0.0}, {"2", 0.625}};
+        legacy.state = {{"state", toBytes({{"version", 1}, {"uid", "org.adidaw.builtin.shifter"},
+                                           {"params", {{"1", 0.0}, {"2", 0.625}}}})}};
+        const auto id = song->loadDevicePreset(legacy, 4, {});
+        const auto *inst = id ? song->session().instanceFor(id) : nullptr;
+        check(inst && std::abs(inst->getParam("2").real - 12.0) < 1e-3,
+              "legacy Shifter preset keeps +12 st instead of clobbering to +6 st");
+        legacy.parameters["2"] = .25;
+        const auto edited = song->loadDevicePreset(legacy, 4, {});
+        const auto *overrideDevice = edited ? song->session().instanceFor(edited) : nullptr;
+        check(overrideDevice && std::abs(overrideDevice->getParam("2").real + 12.) < 1e-3,
+              "a deliberate parameter override still takes precedence over the saved state");
+    }
+    // Legacy v1 Reverb preset: Reflect 0 dB was norm 60/66 in [-60, +6]; v2 is 120/126 in [-120, +6].
+    {
+        const double oldZeroDb = 60.0 / 66.0;
+        preset::Preset legacy;
+        legacy.device = {"internal", "org.adidaw.builtin.reverb", {}};
+        legacy.name = legacy.deviceName = "Reverb";
+        legacy.parameters = {{"29", oldZeroDb}, {"30", oldZeroDb}};
+        legacy.state = {{"state", toBytes({{"version", 1}, {"uid", "org.adidaw.builtin.reverb"},
+                                           {"parameterVersion", 1},
+                                           {"params", {{"29", oldZeroDb}, {"30", oldZeroDb}}},
+                                           {"real", {{"29", 0.0}, {"30", 0.0}}}})}};
+        const auto id = song->loadDevicePreset(legacy, 4, {});
+        const auto *inst = id ? song->session().instanceFor(id) : nullptr;
+        check(inst && std::abs(inst->getParam("29").real) < 1e-3 &&
+                  std::abs(inst->getParam("30").real) < 1e-3,
+              "legacy v1 Reverb preset keeps 0 dB Reflect and Diffuse instead of dropping -5.45 dB");
+    }
+    {
+        preset::Preset legacy;
+        legacy.device = {"internal", "org.adidaw.builtin.redux", {}};
+        legacy.name = legacy.deviceName = "Redux";
+        const double rate = std::log(7800. / 20.) / std::log(48000. / 20.);
+        legacy.parameters = {{"1", rate}, {"3", 6. / 23.}};
+        legacy.state = {{"state", toBytes({{"version", 1}, {"uid", legacy.device.uid},
+                                           {"params", {{"1", rate}, {"3", 6. / 23.}}}})}};
+        const auto id = song->loadDevicePreset(legacy, 4, {});
+        const auto *inst = id ? song->session().instanceFor(id) : nullptr;
+        check(inst && std::abs(inst->getParam("1").real - 7800.) < 1. &&
+                  std::abs(inst->getParam("3").real - 7.) < 1e-4,
+              "legacy Redux preserves the 7800 Hz rate and seven bits");
+    }
+    {
+        preset::Preset legacy;
+        legacy.device = {"internal", "org.adidaw.builtin.auto-filter", {}};
+        legacy.name = legacy.deviceName = "Auto Filter";
+        legacy.parameters = {{"1", 6. / 9.}, {"2", 1. / 3.}};
+        legacy.state = {{"state", toBytes({{"version", 1}, {"uid", legacy.device.uid},
+                                           {"params", {{"1", 6. / 9.}, {"2", 1. / 3.}}}})}};
+        const auto id = song->loadDevicePreset(legacy, 4, {});
+        const auto *inst = id ? song->session().instanceFor(id) : nullptr;
+        check(inst && std::abs(inst->getParam("1").normalized - .6) < 1e-6 &&
+                  inst->getParam("2").normalized == 0.,
+              "legacy Auto Filter converts Type once and keeps the 12 dB slope");
+        SQLite::Statement stored(song->store().db(),
+            "SELECT normalized_value FROM plugin_params WHERE device_id=? AND param_id='2'");
+        stored.bind(1, id);
+        check(stored.executeStep() && stored.getColumn(0).getDouble() == 0.,
+              "the saved slope uses the new two-choice position for 12 dB");
+    }
+}
+
 void chainFilterTypes(const std::filesystem::path &dir) {
     if (const auto *info = findBuiltin("org.adidaw.builtin.auto-filter"); !info || !info->available) return;
     const auto path = dir / "rack-filters.adi";
@@ -5072,6 +5702,105 @@ void rackChainPresets(const std::filesystem::path &dir) {
     check(target->loadDevicePreset(values, 4, other) == other && intact() == 2 &&
               target->ops().undo().ok && target->synchronise() && intact() == 1,
           "SC-308: load into the selected matching rack as a second chain with fresh IDs");
+}
+
+void mixFunctionPresetsAndTrackDefaults(const std::filesystem::path &dir) {
+    using ui::ProjectDocument;
+    const auto library = dir / "mix-function-preset-library";
+    const auto path = dir / "mix-function-preset-source.adi";
+    std::string error;
+    auto source = ProjectDocument::open(path, true, device::withBuiltinDevices(), error);
+    if (!source) { check(false, "mix preset source opens"); return; }
+    source->devicePresetLibrary = [library] { return library; };
+    const bool ready = source->insertBuiltin("org.adidaw.rack.audio-effect", 4, {}) &&
+                       source->addMixFunction(mix::Function::Eq, 4) &&
+                       source->addMixFunction(mix::Function::Limiter, 4);
+    check(ready, ("insert rack, EQ and Limiter into the source: " + source->error()).c_str());
+    if (!ready) return;
+    const auto rackId = source->store().db().execAndGet(
+        "SELECT id FROM devices WHERE is_rack=1 AND rack_kind='audio_effect'").getInt64();
+    const auto eqId = source->store().db().execAndGet(
+        "SELECT d.id FROM devices d JOIN plugin_refs p ON p.id=d.plugin_ref_id WHERE p.uid='org.adidaw.mix.eq'").getInt64();
+    {
+        OpRequest addChain;
+        addChain.opType = "chain.create";
+        addChain.payload = {{"id", 500}, {"device", rackId}, {"ord", 0}, {"name", "Mix Chain"}};
+        OpRequest moveEq;
+        moveEq.opType = "device.move";
+        moveEq.payload = {{"id", eqId}, {"chain", 500}, {"ord", 0}};
+        check(source->ops().submit(std::vector<OpRequest>{addChain, moveEq}).ok && source->synchronise(),
+              "move native EQ into Audio Effect Rack chain");
+    }
+    source->tick(0);
+    const auto feed = source->parameterFeed().current();
+    const auto rack = std::ranges::find(*feed, rackId, &ui::DevicePanelData::id);
+    std::filesystem::path savedChain;
+    const bool chainSaved = rack != feed->end() &&
+                            source->saveChainPreset(*rack, 500, library, "EQ Chain", savedChain);
+    check(chainSaved, ("save rack chain preset containing native EQ: " + source->error()).c_str());
+    const bool defaultSaved = source->saveTrackDefault(4);
+    check(defaultSaved, ("save default audio track containing native EQ and Limiter: " + source->error()).c_str());
+    if (!chainSaved || !defaultSaved) return;
+    source.reset();
+
+    auto target = ProjectDocument::open(dir / "mix-function-preset-target.adi", true, device::withBuiltinDevices(), error);
+    if (!target) { check(false, "mix preset target opens"); return; }
+    target->devicePresetLibrary = [library] { return library; };
+    auto &db = target->store().db();
+    const auto chainPreset = preset::read(savedChain);
+    if (chainPreset.chains.size() != 1 || chainPreset.chains.front().devices.size() != 1) {
+        check(false, "saved mix preset has one chain containing one EQ");
+        return;
+    }
+    const auto loadedRack = target->loadDevicePreset(chainPreset, 4, {});
+    check(loadedRack > 0 &&
+              db.execAndGet("SELECT count(*) FROM devices d JOIN plugin_refs p ON p.id=d.plugin_ref_id "
+                            "WHERE p.format='internal' AND p.uid='org.adidaw.mix.eq'").getInt() == 1,
+          ("rack chain preset containing native EQ loads cleanly: " + target->error()).c_str());
+    check(target->loadDevicePreset(chainPreset, 4, loadedRack) == 0 &&
+              db.execAndGet("SELECT count(*) FROM devices d JOIN plugin_refs p ON p.id=d.plugin_ref_id "
+                            "WHERE p.format='internal' AND p.uid='org.adidaw.mix.eq'").getInt() == 1,
+          "loading a second chain preset with the same native Mix View function on one channel is refused");
+    check(target->ops().undo().ok && target->synchronise() &&
+              db.execAndGet("SELECT count(*) FROM devices").getInt() == 0,
+          "one Undo removes the loaded rack chain preset and its native function");
+
+    auto edit = ui::insertTrack(target->view().current()->tracks, 4, false, nullptr, 60);
+    const auto created = target->submitNewTrack(std::move(edit.ops));
+    check(created.ok && target->synchronise() &&
+              db.execAndGet("SELECT count(*) FROM devices d JOIN plugin_refs p ON p.id=d.plugin_ref_id "
+                            "WHERE p.format='internal' AND p.uid IN ('org.adidaw.mix.eq','org.adidaw.mix.limiter')").getInt() == 2,
+          ("new audio track loads saved default containing native Mix View functions: " + created.error).c_str());
+    check(target->ops().undo().ok && target->synchronise() && !target->view().current()->findTrack(60),
+          "one Undo removes the new track and its default native Mix View functions");
+
+    // The second EQ is in another rack. Neither pending chain exists in the database yet.
+    preset::writeTrackDefault(library, false, {{chainPreset, true}, {chainPreset, true}});
+    auto duplicate = ui::insertTrack(target->view().current()->tracks, 4, false, nullptr, 62);
+    const auto duplicateTrack = target->submitNewTrack(std::move(duplicate.ops));
+    check(!duplicateTrack.ok && db.execAndGet("SELECT count(*) FROM tracks WHERE id=62").getInt() == 0 &&
+              db.execAndGet("SELECT count(*) FROM devices").getInt() == 0,
+          "duplicate native functions across nested racks are refused before any track or device is created");
+
+    // Unavailable cores must be refused without partial edits.
+    preset::Preset deesserPreset;
+    deesserPreset.device = {"internal", "org.adidaw.mix.deesser", std::nullopt};
+    deesserPreset.name = deesserPreset.deviceName = "De-esser";
+    preset::Preset unintegratedChain = chainPreset;
+    unintegratedChain.chains.front().devices.front().name = "De-esser";
+    unintegratedChain.chains.front().devices.front().preset = deesserPreset;
+    check(target->loadDevicePreset(unintegratedChain, 4, {}) == 0 &&
+              db.execAndGet("SELECT count(*) FROM devices").getInt() == 0,
+          "chain preset referencing an unintegrated Mix View core is refused without creating placeholders");
+    preset::Preset gatePreset;
+    gatePreset.device = {"internal", "org.adidaw.mix.gate", std::nullopt};
+    gatePreset.name = gatePreset.deviceName = "Gate";
+    preset::writeTrackDefault(library, false, {{gatePreset, true}});
+    auto refusedEdit = ui::insertTrack(target->view().current()->tracks, 4, false, nullptr, 61);
+    const auto refusedTrack = target->submitNewTrack(std::move(refusedEdit.ops));
+    check(!refusedTrack.ok && !target->view().current()->findTrack(61) &&
+              db.execAndGet("SELECT count(*) FROM devices").getInt() == 0,
+          "track default referencing an unintegrated Mix View core is refused with no partial track");
 }
 
 void trackRackDefaults(const std::filesystem::path &dir) {
@@ -5728,11 +6457,27 @@ void importWithChoices(const std::filesystem::path &dir) {
     gain.payload = {{"id", original}, {"gain", -7.0}};
     check(doc->ops().submit(std::move(gain)).ok, "set the sample's own gain before saving defaults");
     doc->synchronise();
+    test::applyClipRamSchema(doc->store());
     const auto defaultsPath = dir / "import-sample-defaults.sqlite";
     const auto beforeSave = doc->ops().nextUndo();
     check(doc->saveSampleDefaults(original, defaultsPath) && beforeSave && doc->ops().nextUndo() &&
               beforeSave->txnId == doc->ops().nextUndo()->txnId,
           "saving authored defaults writes to the Library without adding project history");
+    // Change a saved value too. Both drops below must still get the earlier -7 dB.
+    OpRequest changeGain;
+    changeGain.opType = "clip.setGain";
+    changeGain.payload = {{"id", original}, {"gain", -12.0}};
+    check(doc->ops().submit(std::move(changeGain)).ok, "SC-219: change gain after saving the default");
+    OpRequest ram;
+    ram.opType = "audioClip.setRam";
+    ram.payload = {{"id", original}, {"ram", true}};
+    check(doc->ops().submit(std::move(ram)).ok, "SC-219: turn on RAM for the original clip");
+    doc->synchronise();
+    check(!doc->saveSampleDefaults(original, defaultsPath) && doc->error().find("RAM") != std::string::npos,
+          "SC-219: Save Default Clip explains that it cannot keep RAM mode");
+    check(doc->ops().undo().ok && doc->store().db().execAndGet("SELECT count(*) FROM clip_ram").getInt() == 0,
+          "SC-219: refusing Save Default Clip leaves RAM as the next Undo");
+    doc->synchronise();
     job = doc->materialJob(wav.string(), audioTrack, 8 * halfBeat, warp, 1'700'000'000'000'006);
     job.defaultsIndex = defaultsPath;
     prepared = ui::ProjectDocument::prepareMaterial(job);
@@ -7830,6 +8575,128 @@ void loopRecord(const std::filesystem::path &dir, bool retimeBeforeLanding = fal
     check(completed.startSample == 100 && completed.sourceStartFrame == 56 && completed.frames == 32 &&
               partial.startSample == 100 && partial.sourceStartFrame == 88 && partial.frames == 24,
           "SC-27: the live waveform uses wrapped pass bounds and cumulative file offsets");
+}
+void recordClearsTakeAudition(const std::filesystem::path &dir) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "record-audition.adi", true, {}, error);
+    check(doc != nullptr, "open a project to test recording while auditioning a take lane");
+    if (!doc)
+        return;
+    std::vector<OpRequest> setup(2);
+    setup[0].opType = "track.create";
+    setup[0].payload = {{"id", 20}, {"kind", "audio"}, {"name", "Unarmed"}};
+    setup[1].opType = "track.setArm";
+    setup[1].payload = {{"id", 4}, {"armed", true}};
+    if (!doc->ops().submit(setup).ok)
+        throw std::runtime_error("could not set up armed and unarmed audio tracks");
+    if (!doc->ops().submit({createTakeLane(doc->store(), 31, 4, "Lane"),
+                            createTakeLane(doc->store(), 32, 20, "Lane")}).ok ||
+        !doc->synchronise())
+        throw std::runtime_error("could not create take lanes before recording");
+    constexpr int blockFrames = 64;
+    doc->prepare(48000, blockFrames);
+    check(doc->session().auditionTakeLane(doc->store(), 4, 31) &&
+              doc->session().auditionTakeLane(doc->store(), 20, 32) &&
+              doc->session().auditionedTakeLane(4) == 31 && doc->session().auditionedTakeLane(20) == 32,
+          "audition take lanes on both the armed and unarmed audio tracks");
+    const bool started = doc->startRecording(0, 1, false, 0);
+    check(started && doc->recording() && !doc->session().auditionedTakeLane(4) &&
+              doc->session().auditionedTakeLane(20) == 32,
+          "starting recording clears take audition on the armed track while keeping unarmed audition");
+    if (!started) {
+        doc->release();
+        return;
+    }
+    std::array<float, blockFrames> input{}, left{}, right{};
+    const float *inputs[]{input.data()};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io;
+    io.in = inputs;
+    io.numIn = 1;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = blockFrames;
+    input.fill(0.25f);
+    for (int frame = 0; frame < 8 * blockFrames; frame += blockFrames) {
+        io.streamTimeSamples = frame;
+        doc->process(io);
+    }
+    doc->release();
+    const bool settled = doc->settleRecording();
+    const auto landed = doc->takeLanded();
+    check(settled && landed && landed->ok && !doc->session().auditionedTakeLane(4) &&
+              doc->session().auditionedTakeLane(20) == 32,
+          "after landing the new take, playback stays on the main lane for the recorded track");
+    {
+        std::string warpedError;
+        auto warpedDoc = ui::ProjectDocument::open(dir / "record-audition-delay.adi", true, {}, warpedError);
+        check(warpedDoc != nullptr, "open a project to verify recording delay after clearing warped take audition");
+        if (warpedDoc) {
+            const auto warpedPath = dir / "warped-take.wav";
+            {
+                std::vector<float> samples(48000, 0.25f);
+                audio::WavWriter writer(warpedPath, 48000, 1, audio::WavFormat::Float32);
+                writer.write(samples.data(), 48000);
+                writer.close();
+            }
+            OpRequest importOp;
+            const auto imported = media::prepareImport(warpedDoc->store(), warpedPath, 1, 0, importOp);
+            OpRequest armTrack;
+            armTrack.opType = "track.setArm";
+            armTrack.payload = {{"id", 4}, {"armed", true}};
+            std::vector<OpRequest> warpedSetup;
+            warpedSetup.push_back(std::move(importOp));
+            warpedSetup.push_back(std::move(armTrack));
+            warpedSetup.push_back(createTakeLane(warpedDoc->store(), 41, 4, "Warped Take"));
+            check(imported.ok && warpedDoc->ops().submit(std::move(warpedSetup)).ok,
+                  "prepare armed track and take lane for warped audition latency check");
+            const std::array<WarpMarker, 2> markers{{{0, 0}, {48000, 2 * textproj::kPPQ}}};
+            const auto warp = audio::writeWarpMap(markers, 48000);
+            check(static_cast<bool>(warp), "build warp map for warped take audition latency check");
+            warpedDoc->store().db().exec(
+                "INSERT INTO clips(id,track_id,lane_id,kind,name,time_base,pos_ticks,length_ticks) "
+                "VALUES(90,4,41,'audio','Warped',0,0,11531520);"
+                "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames,warp_enabled,warp_mode) "
+                "VALUES(90," + std::to_string(imported.mediaId) + ",0,48000,1,'complex')");
+            SQLite::Statement attachWarp(warpedDoc->store().db(),
+                                         "UPDATE audio_clips SET warp_markers=? WHERE clip_id=90");
+            attachWarp.bind(1, warp.bytes.data(), static_cast<int>(warp.bytes.size()));
+            attachWarp.exec();
+            warpedDoc->view().refresh(warpedDoc->store());
+            check(warpedDoc->synchronise(), "synchronise warped take fixture");
+            warpedDoc->prepare(48000, blockFrames);
+            check(warpedDoc->session().auditionTakeLane(warpedDoc->store(), 4, 41),
+                  "audition complex-warped take lane introducing graph latency");
+            const auto *beforeGraph = warpedDoc->session().graph().currentGraph();
+            const auto auditionLatency = beforeGraph ? beforeGraph->latencySamples() : 0;
+            check(auditionLatency > 0, "complex-warped take lane introduces non-zero graph latency while auditioned");
+            const bool warpedStarted = warpedDoc->startRecording(0, 1, false, 0);
+            const auto *afterGraph = warpedDoc->session().graph().currentGraph();
+            check(warpedStarted && afterGraph && afterGraph->latencySamples() == 0,
+                  "clearing the warped take audition restores zero main-lane graph latency before recording");
+            if (warpedStarted) {
+                for (int frame = 0; frame < 8 * blockFrames; frame += blockFrames) {
+                    io.streamTimeSamples = frame;
+                    warpedDoc->process(io);
+                }
+                warpedDoc->release();
+                const bool warpedSettled = warpedDoc->settleRecording();
+                const auto warpedLanded = warpedDoc->takeLanded();
+                std::int64_t landedOffset = -1;
+                if (warpedLanded && warpedLanded->ok && !warpedLanded->clips.empty()) {
+                    SQLite::Statement row(warpedDoc->store().db(),
+                                          "SELECT src_start_frames FROM audio_clips WHERE clip_id=?");
+                    row.bind(1, warpedLanded->clips.front());
+                    if (row.executeStep())
+                        landedOffset = row.getColumn(0).getInt64();
+                }
+                check(warpedSettled && warpedLanded && warpedLanded->ok && landedOffset == 0,
+                      "recording after clearing a delayed take audition uses post-clear zero song delay");
+            } else {
+                warpedDoc->release();
+            }
+        }
+    }
 }
 // A loop recording is corrected for the device's round trip, as a linear take is (SC-22). What the
 // player heard at a moment of a pass reaches the input the round trip later, so each pass's take
@@ -10220,6 +11087,202 @@ void arrangementMidiAutoTiming(const std::filesystem::path &path, bool overdub) 
 }
 // SC-50. Both tracks receive the same key. The release was played before the wrap but
 // reaches the instrument just after it. Monitor Off records the played time, In the heard time.
+void lateMonitoredMidi(const std::filesystem::path &path) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(path, true,
+        [](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
+            if (request.ref->uid == "record.test.keys")
+                return std::make_unique<SurfaceKnobs>(0, engine::EventFlow::Consume);
+            return nullptr;
+        }, error);
+    if (!doc) throw std::runtime_error(error);
+    const auto set = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        return doc->ops().submit(request).ok;
+    };
+    doc->store().db().exec("INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES"
+                           "(31,'clap','record.test.keys','Keys','instrument')");
+    check(set("chain.create", {{"id", 20}, {"track", 2}, {"ord", 0}, {"name", "Devices"}}) &&
+              set("device.insert", {{"id", 21}, {"chain", 20}, {"ord", 0}, {"ref", 31}, {"name", "Keys"}, {"latency", 0}}) &&
+              set("track.setArm", {{"id", 2}, {"armed", true}}) &&
+              set("track.setArm", {{"id", 3}, {"armed", true}}) &&
+              set("track.setRecordQuantize", {{"id", 2}, {"on", false}}) &&
+              set("track.setRecordQuantize", {{"id", 3}, {"on", false}}) &&
+              set("track.setMonitorMode", {{"id", 2}, {"mode", 1}}) &&
+              set("track.setMonitorMode", {{"id", 3}, {"mode", 0}}) && doc->synchronise(),
+          "SC-761: record the same port with Monitor In and Off");
+    doc->prepare(48000, 100);
+    if (!doc->startRecording(0, 0, false)) throw std::runtime_error(doc->error());
+    std::array<float, 100> left{}, right{};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io{outputs, nullptr, 2, 0, 100, 0};
+    const auto block = [&] {
+        doc->process(io);
+        io.streamTimeSamples += io.frames;
+        doc->tick(io.streamTimeSamples);
+    };
+    block();
+    block();
+    block();
+    auto feed = std::make_unique<ui::MidiInputFeed>();
+    ui::MidiInputFeed::Ring port;
+    const std::array sources{ui::MidiInputFeed::Source{&port, 0, true, false, false, 1}};
+    feed->publish(sources);
+    // The driver delivers three late events and one on time in the same callback.
+    const auto wire = [&](int sample, std::uint8_t key, bool on) {
+        ui::MidiPortEvent event;
+        event.timeMs = 1000. + (sample - 300) / 48.;
+        event.size = 3;
+        event.bytes = {static_cast<std::uint8_t>(on ? 0x90 : 0x80), key, 90};
+        return port.push(event);
+    };
+    check(wire(75, 60, true) && wire(125, 60, false) && wire(150, 64, true) && wire(250, 64, false),
+          "SC-761: feed two timestamped notes");
+    std::array<std::int64_t, 4> schedule{};
+    std::size_t count = 0;
+    feed->pump(io.streamTimeSamples, io.frames, 48000, 1000.,
+               [&](std::int64_t sample, const engine::Event &event, std::int64_t input,
+                   std::uint64_t key, std::int64_t lateFrames) noexcept {
+                   if (count >= schedule.size()) return false;
+                   schedule[count++] = sample;
+                   return doc->session().enqueueMidiInput(sample, event, input, key, lateFrames);
+               });
+    check(count == 4 && schedule == std::array<std::int64_t, 4>{300, 300, 300, 350},
+          "SC-761: live playback stays inside the current block and keeps wire order");
+    block();
+    const auto ticks = [](int sample) { return sample * textproj::kPPQ / 24000; };
+    const auto preview = doc->liveMidiTakes();
+    check(preview.size() == 2, "SC-761: both takes are visible during recording");
+    for (const auto &take : preview) {
+        const int delay = take.track == 2 ? 100 : 0;
+        check(take.notes.size() == 2 && take.notes[0].start == ticks(75 + delay) &&
+                  take.notes[0].end == ticks(125 + delay) && take.notes[1].start == ticks(150 + delay) &&
+                  take.notes[1].end == ticks(250 + delay),
+              take.track == 2 ? "SC-761: monitored preview keeps the original spacing plus one buffer"
+                              : "SC-761: unmonitored preview retains raw port timestamps");
+    }
+    doc->stopRecording();
+    block();
+    doc->release();
+    check(doc->settleRecording(), "SC-761: late MIDI recording settles");
+    const auto landed = doc->takeLanded();
+    check(landed && landed->ok && landed->clips.size() == 2, "SC-761: both MIDI tracks land");
+    if (!landed || !landed->ok) return;
+    for (const auto id : landed->clips) {
+        const auto clip = engine::readClipDetails(doc->store(), id, true, true).clip;
+        if (!clip) throw std::runtime_error("read late MIDI clip");
+        const int delay = clip->trackId == 2 ? 100 : 0;
+        check(clip->notes.size() == 2 && clip->notes[0].startTicks == ticks(75 + delay) &&
+                  clip->notes[0].durationTicks == ticks(50) && clip->notes[1].startTicks == ticks(150 + delay) &&
+                  clip->notes[1].durationTicks == ticks(100),
+              delay != 0 ? "SC-761: monitored clip keeps both late attacks and durations"
+                         : "SC-761: Monitor Off records both physical attacks and durations");
+    }
+    // Pre-start late monitored releases and CCs whose monitored time precedes recording start are dropped.
+    {
+        std::string preError;
+        auto preDoc = ui::ProjectDocument::open(path.parent_path() / "late-monitored-prestart.adi", true,
+            [](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
+                if (request.ref->uid == "record.test.keys")
+                    return std::make_unique<SurfaceKnobs>(0, engine::EventFlow::Consume);
+                return nullptr;
+            }, preError);
+        if (!preDoc) throw std::runtime_error(preError);
+        const auto preSet = [&](const char *type, Payload payload) {
+            OpRequest request;
+            request.opType = type;
+            request.payload = std::move(payload);
+            return preDoc->ops().submit(request).ok;
+        };
+        preDoc->store().db().exec("INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES"
+                                  "(31,'clap','record.test.keys','Keys','instrument')");
+        check(preSet("chain.create", {{"id", 20}, {"track", 2}, {"ord", 0}, {"name", "Devices"}}) &&
+                  preSet("device.insert", {{"id", 21}, {"chain", 20}, {"ord", 0}, {"ref", 31}, {"name", "Keys"}, {"latency", 0}}) &&
+                  preSet("track.setArm", {{"id", 2}, {"armed", true}}) &&
+                  preSet("track.setArm", {{"id", 3}, {"armed", true}}) &&
+                  preSet("track.setRecordQuantize", {{"id", 2}, {"on", false}}) &&
+                  preSet("track.setRecordQuantize", {{"id", 3}, {"on", false}}) &&
+                  preSet("track.setMonitorMode", {{"id", 2}, {"mode", 1}}) &&
+                  preSet("track.setMonitorMode", {{"id", 3}, {"mode", 0}}) && preDoc->synchronise(),
+              "SC-2007: open tracks for pre-start late monitored MIDI");
+        preDoc->prepare(48000, 100);
+        std::array<float, 100> preLeft{}, preRight{};
+        float *preOutputs[]{preLeft.data(), preRight.data()};
+        engine::AudioIo preIo{preOutputs, nullptr, 2, 0, 100, 0};
+        const auto preBlock = [&] {
+            preDoc->process(preIo);
+            preIo.streamTimeSamples += preIo.frames;
+            preDoc->tick(preIo.streamTimeSamples);
+        };
+        auto preFeed = std::make_unique<ui::MidiInputFeed>();
+        ui::MidiInputFeed::Ring prePort;
+        const std::array preSources{ui::MidiInputFeed::Source{&prePort, 0, true, false, false, 1}};
+        preFeed->publish(preSources);
+        const auto pushBytes = [&](int sample, std::array<std::uint8_t, 3> bytes) {
+            ui::MidiPortEvent event;
+            event.timeMs = 1000. + sample / 48.;
+            event.size = 3;
+            event.bytes = bytes;
+            return prePort.push(event);
+        };
+        const auto pumpAt = [&](int blockSample) {
+            return preFeed->pump(preIo.streamTimeSamples, preIo.frames, 48000, 1000. + blockSample / 48.,
+                                 [&](std::int64_t sample, const engine::Event &event, std::int64_t input,
+                                     std::uint64_t key, std::int64_t lateFrames) noexcept {
+                                     return preDoc->session().enqueueMidiInput(sample, event, input, key, lateFrames);
+                                 });
+        };
+        // Hold key 60 before recording starts at stream sample 300.
+        check(pushBytes(0, {0x90, 60, 90}) && pumpAt(0) == 1, "SC-2007: hold key 60 before Record");
+        preBlock();
+        preBlock();
+        preBlock();
+        if (!preDoc->startRecording(0, 0, false)) throw std::runtime_error(preDoc->error());
+        // Deliver late pre-start events at block [300, 400):
+        // - key 60 (held before Record) released at intended 250 (< 300): dropped on both tracks
+        // - key 62 played 175..275 (< 300): dropped on both tracks
+        // - CC 64 at intended 275 (< 300): ignored on both tracks
+        // - key 64 pressed at intended 250 (< 300) and released at intended 350 (>= 300): kept on Monitor In
+        check(pushBytes(75, {0x90, 62, 90}) && pushBytes(150, {0x80, 60, 0}) &&
+                  pushBytes(150, {0x90, 64, 90}) && pushBytes(175, {0x80, 62, 0}) &&
+                  pushBytes(175, {0xb0, 64, 127}) && pushBytes(250, {0x80, 64, 0}) &&
+                  pumpAt(300) == 6,
+              "SC-2007: deliver late pre-start notes and CC at Record start");
+        preBlock();
+        // One on-time note in [400, 500) so Monitor Off also lands a clip.
+        check(pushBytes(325, {0x90, 67, 90}) && pushBytes(375, {0x80, 67, 0}) && pumpAt(400) == 2,
+              "SC-2007: deliver an on-time note after Record start");
+        preBlock();
+        preDoc->stopRecording();
+        preBlock();
+        preDoc->release();
+        check(preDoc->settleRecording(), "SC-2007: pre-start late monitored recording settles");
+        const auto preLanded = preDoc->takeLanded();
+        check(preLanded && preLanded->ok && preLanded->clips.size() == 2,
+              "SC-2007: both tracks land without spurious pre-start events");
+        if (preLanded && preLanded->ok) {
+            for (const auto id : preLanded->clips) {
+                const auto clip = engine::readClipDetails(preDoc->store(), id, true, true).clip;
+                const auto lanes = controllers::readLanes(preDoc->store(), id);
+                if (!clip) throw std::runtime_error("read pre-start late MIDI clip");
+                check(lanes.ok && lanes.lanes.empty(),
+                      "SC-2007: late CC before Record start is ignored on both monitored and unmonitored tracks");
+                if (clip->trackId == 2)
+                    check(clip->notes.size() == 2 && clip->notes[0].key == 64 &&
+                              clip->notes[0].startTicks == 0 && clip->notes[0].durationTicks == ticks(50) &&
+                              clip->notes[1].key == 67 && clip->notes[1].startTicks == ticks(125) &&
+                              clip->notes[1].durationTicks == ticks(50),
+                          "SC-2007: Monitor In drops notes finished before Record and keeps notes held across it");
+                else
+                    check(clip->notes.size() == 1 && clip->notes[0].key == 67 &&
+                              clip->notes[0].startTicks == ticks(25) && clip->notes[0].durationTicks == ticks(50),
+                          "SC-2007: Monitor Off drops every note released before Record");
+            }
+        }
+    }
+}
 void arrangementMidiReleaseTiming(const std::filesystem::path &path) {
     std::string error;
     auto doc = ui::ProjectDocument::open(path, true,
@@ -10310,6 +11373,79 @@ void arrangementMidiReleaseTiming(const std::filesystem::path &path) {
               }),
               monitored ? "SC-239: monitored expression keeps its heard offset across the wrap"
                         : "SC-239: bend, pressure and slide stay where played before the wrap");
+    }
+}
+void lateMonitoredMidiAcrossDropout(const std::filesystem::path &path) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(path, true,
+        [](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
+            if (request.ref->uid == "record.test.keys")
+                return std::make_unique<SurfaceKnobs>(0, engine::EventFlow::Consume);
+            return nullptr;
+        }, error);
+    if (!doc) throw std::runtime_error(error);
+    const auto set = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        return doc->ops().submit(request).ok;
+    };
+    doc->store().db().exec("INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES"
+                           "(31,'clap','record.test.keys','Keys','instrument')");
+    check(set("chain.create", {{"id", 20}, {"track", 2}, {"ord", 0}, {"name", "Devices"}}) &&
+              set("device.insert", {{"id", 21}, {"chain", 20}, {"ord", 0}, {"ref", 31}, {"name", "Keys"}, {"latency", 0}}) &&
+              set("track.setArm", {{"id", 2}, {"armed", true}}) &&
+              set("track.setArm", {{"id", 3}, {"armed", true}}) &&
+              set("track.setRecordQuantize", {{"id", 2}, {"on", false}}) &&
+              set("track.setRecordQuantize", {{"id", 3}, {"on", false}}) &&
+              set("track.setMonitorMode", {{"id", 2}, {"mode", 1}}) &&
+              set("track.setMonitorMode", {{"id", 3}, {"mode", 0}}) && doc->synchronise(),
+          "SC-2008: arm Monitor In and Monitor Off tracks across a dropout");
+    doc->prepare(48000, 100);
+    if (!doc->startRecording(0, 0, false)) throw std::runtime_error(doc->error());
+    std::array<float, 100> left{}, right{};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io{outputs, nullptr, 2, 0, 100, 0};
+    const auto block = [&] {
+        doc->process(io);
+        io.streamTimeSamples += io.frames;
+        doc->tick(io.streamTimeSamples);
+    };
+    block();
+    block();
+    using engine::EventType;
+    check(doc->session().enqueueMidiInput(225, {0, EventType::NoteOn, 0, 60, 1, 0, 90 / 127.0}, 125) &&
+              doc->session().enqueueMidiInput(275, {0, EventType::NoteOff, 0, 60, 1, 0, 0.}, 175),
+          "SC-2008: queue a monitored note scheduled inside the dropped block");
+    doc->processDropout(io.streamTimeSamples, io.frames);
+    io.streamTimeSamples += io.frames;
+    doc->tick(io.streamTimeSamples);
+    block();
+    const auto ticks = [](int sample) { return sample * textproj::kPPQ / 24000; };
+    const auto preview = doc->liveMidiTakes();
+    check(preview.size() == 2, "SC-2008: both takes stay visible after the dropout");
+    for (const auto &take : preview) {
+        const int delay = take.track == 2 ? 100 : 0;
+        check(take.notes.size() == 1 && take.notes[0].start == ticks(125 + delay) &&
+                  take.notes[0].end == ticks(175 + delay),
+              take.track == 2 ? "SC-2008: monitored preview keeps scheduled timing when render clamps after a dropout"
+                              : "SC-2008: unmonitored preview keeps played timing across a dropout");
+    }
+    doc->stopRecording();
+    block();
+    doc->release();
+    check(doc->settleRecording(), "SC-2008: post-dropout monitored take settles");
+    const auto landed = doc->takeLanded();
+    check(landed && landed->ok && landed->clips.size() == 2, "SC-2008: both tracks land across a dropout");
+    if (!landed || !landed->ok) return;
+    for (const auto id : landed->clips) {
+        const auto clip = engine::readClipDetails(doc->store(), id, true, true).clip;
+        if (!clip) throw std::runtime_error("read post-dropout MIDI clip");
+        const int delay = clip->trackId == 2 ? 100 : 0;
+        check(clip->notes.size() == 1 && clip->notes[0].startTicks == ticks(125 + delay) &&
+                  clip->notes[0].durationTicks == ticks(50),
+              delay != 0 ? "SC-2008: monitored clip preserves scheduled start and duration across a dropout"
+                         : "SC-2008: unmonitored clip preserves played start and duration across a dropout");
     }
 }
 void arrangementMidiLoopRecord(const std::filesystem::path &path, bool mixed) {
@@ -14044,7 +15180,10 @@ void waveformLoopRepeats(const std::filesystem::path &dir) {
     check(frameIs(7, 0, 100) && frameIs(7, beat, 24100), "the initial material plays into the loop");
     check(frameIs(7, 2 * beat, 24100) && frameIs(7, 5 * beat / 2, 36100),
           "the warped waveform repeats the loop's own source region");
-    check(frameIs(7, 7 * beat / 2, 24100), "a tempo change after the first repeat follows playback's rendered loop clock");
+    // SC-728: at beat three the tempo halves. Each later pass still lasts one beat.
+    check(frameIs(7, 7 * beat / 2, 36100) && frameIs(7, 4 * beat, 24100),
+          "SC-728: halfway through the slower beat is halfway through the warped loop");
+    check(frameIs(8, 13 * beat / 4, 12100), "SC-728: an unwarped loop keeps repeating in seconds after the tempo change");
     check(frameIs(8, 5 * beat / 2, 12100), "the legacy unwarped waveform repeats its physical loop bounds");
     if (const auto *track = snapshot->findTrack(21); track && !track->clips.empty() && track->clips.front()->audio) {
         const auto &clip = *track->clips.front();
@@ -14056,15 +15195,91 @@ void waveformLoopRepeats(const std::filesystem::path &dir) {
               "the boundary pixel reads only the source tail and head it plays and marks the repeat");
         check(!map.framesAcross(3 * beat / 2, 7 * beat / 4).repeats,
               "pixels away from a loop boundary have no repeat mark");
+        auto complex = clip;
+        complex.audio->warpMode = "complex";
+        const auto complexFrame = [&] {
+            return ui::ClipSourceMap(complex, snapshot->tempo.get(), 48000).frameAt(7 * beat / 2);
+        };
+        const auto forward = complexFrame();
+        complex.audio->reverse = true;
+        const auto prepared = complexFrame();
+        check(forward && near(*forward, 36100) && prepared && near(*prepared, 72099),
+              "SC-728: a forward Complex loop streams in ticks, a reversed render keeps its physical loop");
+        complex.audio->reverse = false;
+        for (const auto *name : {"complex", "complexPro", "tones"}) {
+            complex.audio->warpMode = name;
+            complex.audio->transposeSemis = 12.;
+            const auto limit = complexFrame();
+            complex.audio->transposeSemis = 14.;
+            const ui::ClipSourceMap outside(complex, snapshot->tempo.get(), 48000);
+            const auto wrapped = outside.frameAt(7 * beat / 2);
+            check(limit && near(*limit, 36100) && wrapped && near(*wrapped, 24100) &&
+                      outside.framesAcross(13 * beat / 4, 15 * beat / 4).repeats,
+                  "SC-1740: a pitch ratio of two streams but a higher ratio puts a physical seam at beat 3.5");
+        }
+        complex.audio->transposeSemis = 0.;
+        complex.audio->warpMode = "complex";
+        auto changed = *snapshot->tempo;
+        const auto changedFrame = [&] {
+            return ui::ClipSourceMap(complex, &changed, 48000).frameAt(7 * beat / 2);
+        };
+        changed.events.back().bpm = 55.;
+        const auto slow = changedFrame();
+        changed.events.back().bpm = 250.;
+        const auto fast = changedFrame();
+        check(slow && near(*slow, 100. + 24000. * 12. / 11.) && fast && near(*fast, 24100. + 24000. * .24),
+              "SC-1740: both stretch limits use the prepared clock across the tempo change");
+        auto resampled = complex;
+        const std::array resampledMarkers{WarpMarker{0, 0}, WarpMarker{88200, 4 * beat}};
+        resampled.audio->sourceLengthFrames = 88200;
+        resampled.audio->mediaInfo->sampleRate = 44100;
+        resampled.audio->warpMarkers = audio::writeWarpMap(resampledMarkers, 88200).bytes;
+        resampled.posTicks = resampled.contentOffsetTicks = 7 * beat / 2;
+        const auto firstFrame = ui::ClipSourceMap(resampled, snapshot->tempo.get(), 44100, 48000).frameAt(resampled.posTicks);
+        check(firstFrame && near(*firstFrame, 22150),
+              "SC-1741: the first curve point of a split 44.1 kHz loop at 48 kHz follows the prepared clock");
+        complex.audio->formantShift = 37.;
+        const auto shifted = complexFrame();
+        complex.audio->formantShift = 0.;
+        complex.audio->mediaInfo->channels = 65;
+        const auto manyChannels = complexFrame();
+        check(shifted && near(*shifted, 24100) && manyChannels && near(*manyChannels, 24100),
+              "SC-1740: unsupported formant or channel count falls back to the physical loop");
+        complex.audio->mediaInfo->channels = 1;
+        complex.audio->warpMode = "future_mode";
+        const auto unknown = complexFrame();
+        check(unknown && near(*unknown, 24100), "SC-1740: an unknown mode cannot select a streaming clock");
+        const auto middle = map.framesAcross(13 * beat / 4, 15 * beat / 4);
+        check(!middle.repeats && near(middle.first.from, 30100) && near(middle.first.to, 42100),
+              "SC-728: waveform, volume and fade previews have no false seam halfway through a slower beat");
+        const auto wrap = map.framesAcross(15 * beat / 4, 17 * beat / 4);
+        check(wrap.repeats && near(wrap.first.from, 42100) && near(wrap.first.to, 48100) &&
+                  near(wrap.second.from, 24100) && near(wrap.second.to, 30100),
+              "SC-728: the slower repeat notch straddles the same source tail and head");
+        const auto ruler = map.repeatedPositionAt(7 * beat / 2);
+        check(ruler && ruler->warpTicks && near(*ruler->warpTicks, 1.5 * beat) && near(ruler->seconds, .75),
+              "SC-728: the repeated source ruler reports both the beat and its original seconds");
+        const auto range = map.repeatedRangeAcross(7 * beat / 2, 4 * beat);
+        check(range && range->from && range->from->warpTicks && near(*range->from->warpTicks, 1.5 * beat) &&
+                  range->to.warpTicks && near(*range->to.warpTicks, 2. * beat),
+              "SC-728: a selection ending exactly at the seam stops at the loop end");
+        const auto across = map.repeatedRangeAcross(15 * beat / 4, 17 * beat / 4);
+        check(across && across->from && across->from->warpTicks && near(*across->from->warpTicks, beat) &&
+                  across->to.warpTicks && near(*across->to.warpTicks, 2. * beat),
+              "SC-728: selection over a wrap fits both ends of the loop");
     } else {
         check(false, "find waveform source ranges in the arrangement snapshot");
     }
+    db.exec("INSERT INTO tempo_map(pos_ticks,bpm) VALUES(23063040,240)");
+    snapshot = engine::SnapshotBuilder::fromStore(*store, *snapshot, {}, false);
+    check(frameIs(7, 9 * beat / 2, 36100) && frameIs(7, 5 * beat, 24100),
+          "SC-728: a later acceleration still draws one loop per beat");
     db.exec("UPDATE clips SET content_offset_ticks=20180160,pos_ticks=20180160 WHERE id=7");
     snapshot = engine::SnapshotBuilder::fromStore(*store, *snapshot, {}, false);
-    check(frameIs(7, 7 * beat / 2, 24100), "the first pixel of a clip split at a repeat keeps its loop source position");
+    check(frameIs(7, 7 * beat / 2, 36100), "SC-728: the first pixel of a clip split at a repeat keeps its loop source position");
     db.exec("UPDATE audio_clips SET reverse=1 WHERE clip_id=7");
     snapshot = engine::SnapshotBuilder::fromStore(*store, *snapshot, {}, false);
-    check(frameIs(7, 7 * beat / 2, 72099), "reversing a repeat reflects its source frame inside the file window");
+    check(frameIs(7, 7 * beat / 2, 60099), "SC-728: reversing a repeat reflects its source frame inside the file window");
     db.exec("UPDATE clip_playback_details SET loop_end_ns=3000000000 WHERE clip_id=8;"
             "UPDATE clips SET content_offset_ticks=46126080 WHERE id=8");
     snapshot = engine::SnapshotBuilder::fromStore(*store, *snapshot, {}, false);
@@ -15675,6 +16890,20 @@ void outsideWhenQuiet(const std::filesystem::path &dir) {
         check(pair.follows("cutoff", 0.8) && pair.savesCleanly(),
               "a quiet device catches up without another database change");
     }
+    {
+        SharedWindows pair(dir / "busy-retry-format-change.adi");
+        auto *device = pair.instance(*pair.first);
+        device->pending = device->getParam("gain");
+        pair.turn(*pair.other, "cutoff", 0.8);
+        pair.first->tick(200);
+        check(device->pending && pair.follows("cutoff", 0.5),
+              "busy control defers outside edit before a format change");
+        device->processPending();
+        check(pair.first->session().setPrecision(engine::Precision::Float64),
+              "same-instance format change advances the runtime token before retry");
+        check(pair.savesCleanly() && pair.follows("cutoff", 0.8),
+              "Save retries a deferred outside edit immediately after a format change");
+    }
 }
 
 void outsideBuiltinSample(const std::filesystem::path &dir) {
@@ -15940,15 +17169,44 @@ void outsideFirstUndo(const std::filesystem::path &dir) {
               "state loads before the subsequent parameter refusal");
         pair.instance(*pair.first)->refuseParam.clear();
         pair.turn(*pair.other, "cutoff", 0.7);
+        pair.turn(*pair.other, "gain", 0.8);
         pair.first->tick(200);
-        check(pair.instance(*pair.first)->patch == 9 && pair.follows("cutoff", 0.7) && pair.savesCleanly(),
+        check(pair.instance(*pair.first)->patch == 9 && pair.follows("cutoff", 0.7) &&
+                  pair.follows("gain", 0.8) && pair.savesCleanly(),
               "retry after state-then-knob refusal completes recall");
         check(pair.other->ops().restoreHistoryHead(start, 300).ok && pair.other->synchronise(),
               "undo state and knob after partial refusal");
         pair.first->tick(400);
-        // This device keeps cutoff out of its state bytes, so only the patch can come back with them.
-        check(pair.instance(*pair.first)->patch == 1 && pair.savesCleanly(),
-              "outside Undo restores the original opening state after partial refusal");
+        check(pair.instance(*pair.first)->patch == 1 && pair.follows("gain", 0.25) && pair.savesCleanly(),
+              "outside Undo restores the original state and its gain after partial refusal");
+        check(pair.follows("cutoff", 0.5),
+              "outside Undo restores a knob kept outside the state bytes after partial refusal");
+    }
+    {
+        SharedWindows pair(dir / "outside-state-keeps-matching-knob.adi");
+        const auto start = History(pair.other->store()).head();
+        pair.turn(*pair.other, "gain", 0.8);
+        pair.turn(*pair.other, "cutoff", 0.7);
+        pair.first->tick(100);
+        check(pair.follows("gain", 0.8) && pair.follows("cutoff", 0.7),
+              "the first window follows both an in-state and an outside-state knob");
+        check(pair.other->ops().restoreHistoryHead(start, 200).ok && pair.other->synchronise(),
+              "undo both knobs before saving a new opaque state");
+        pair.other->tick(200);
+        pair.instance(*pair.other)->patch = 9;
+        check(pair.instance(*pair.other)->setParam("gain", device::ParamValue::fromNormalized(0.8)) &&
+                  pair.other->capturePluginState() &&
+                  std::abs(pair.instance(*pair.other)->getParam("gain").normalized - 0.8) < 1e-6,
+              "save an opaque state whose in-state gain legitimately matches the previous live value");
+        pair.first->tick(300);
+        check(pair.instance(*pair.first)->patch == 9,
+              "outside state recall loads the new opaque patch");
+        check(pair.follows("gain", 0.8),
+              "outside state recall keeps a matching in-state knob");
+        check(pair.follows("cutoff", 0.5),
+              "outside state recall still restores an outside-state knob");
+        check(pair.savesCleanly(),
+              "outside state recall leaves the first window clean to save");
     }
 }
 
@@ -16170,16 +17428,80 @@ void midiRecoveryAfterMove() {
     doc->release();
 #endif
 }
+void siblingPendingTakeProtectsUnnamedSource(const std::filesystem::path &dir, const std::filesystem::path &exe) {
+    namespace fs = std::filesystem;
+    std::string error;
+    const auto project = dir / "sibling-pending" / "Untitled" / "Untitled.adi";
+    fs::create_directories(project.parent_path());
+    const auto work1 = dir / "sibling-pending-work1";
+    const auto work2 = dir / "sibling-pending-work2";
+    const auto child1 = scan::runProcess(exe, {"--crash-midi-take", "new-midi",
+                                               media::pathUtf8(project), media::pathUtf8(work1)});
+    const auto child2 = scan::runProcess(exe, {"--crash-midi-take", "midi-linear",
+                                               media::pathUtf8(project), media::pathUtf8(work2)});
+    check(child1.status == scan::ProcessStatus::Exited && child1.exitCode == 37 &&
+              child2.status == scan::ProcessStatus::Exited && child2.exitCode == 37,
+          "two interrupted takes crashed on the same unnamed song");
+    if (child1.exitCode != 37 || child2.exitCode != 37)
+        return;
+    const auto findIn = [](const fs::path &folder) -> std::optional<engine::recording_recovery::LaunchTake> {
+        const auto root = fs::canonical(folder);
+        for (const auto &take : recording::discoverInterrupted()) {
+            std::error_code ec;
+            if (fs::canonical(take.directory.parent_path(), ec) == root && !ec)
+                return take;
+        }
+        return std::nullopt;
+    };
+    const auto take1 = findIn(work1);
+    const auto take2 = findIn(work2);
+    check(take1 && take2, "launch discovery finds both interrupted takes for the same unnamed song");
+    if (!take1 || !take2)
+        return;
+    check(!take1->untitledSource && !take2->untitledSource,
+          "launch discovery clears untitledSource while another take is still pending for the same song");
+    auto doc = ui::ProjectDocument::open(project, false, {}, error);
+    check(doc && !doc->untitledAtOpen(false, &*take1),
+          "reopening for the first of two pending takes does not restore first Save");
+    if (!doc)
+        return;
+    check(doc->startTakeRecovery(*take1) && doc->settleRecording(),
+          "recovering the first pending take succeeds");
+    const auto named = dir / "sibling-pending-saved" / "Saved.adi";
+    fs::create_directories(named.parent_path());
+    check(doc->saveAs(named, true), "saving after the first take writes the new file");
+    doc.reset();
+    check(fs::is_regular_file(project) && findIn(work2).has_value(),
+          "the original unnamed song stays on disk so the second pending take stays recoverable");
+    auto retry = ui::ProjectDocument::open(project, false, {}, error);
+    check(retry && retry->startTakeRecovery(*take2) && retry->settleRecording(),
+          "the second pending take recovers against the preserved unnamed song");
+    const auto second = retry ? retry->takeLanded() : std::nullopt;
+    check(second && second->ok, "the second pending take lands cleanly");
+    engine::recording_recovery::forgetLaunchTake(take2->recordingId);
+}
 int crashMidiTakeChild(std::string_view mode, const std::filesystem::path &project,
                        const std::filesystem::path &workFolder) {
     std::string error;
-    auto doc = ui::ProjectDocument::open(project, false, {}, error);
+    const bool keepInPlace = mode == "new-midi-keep-in-place";
+    const bool create = mode == "new-midi" || mode == "new-mixed" || keepInPlace;
+    const bool staleUntitled = mode == "reopened-midi";
+    auto doc = ui::ProjectDocument::open(project, create, {}, error);
     if (!doc) {
         std::fprintf(stderr, "crashMidiTakeChild open failed: %s\n", error.c_str());
         return 2;
     }
     doc->enableRecordingRecovery();
-    const bool mixed = mode == "mixed-linear";
+    auto unnamed = doc->untitledAtOpen(create, nullptr);
+    if (unnamed.has_value() != create)
+        return 9;
+    if (staleUntitled) {
+        std::error_code idError;
+        unnamed = media::readFileIdentity(project, idError);
+        if (!unnamed)
+            return 10;
+    }
+    const bool mixed = mode == "mixed-linear" || mode == "new-mixed";
     const bool liveReference = mode == "midi-loop-live";
     const bool quantized = liveReference || mode == "midi-loop-quantized";
     const bool loop = mode == "midi-loop" || quantized;
@@ -16206,7 +17528,8 @@ int crashMidiTakeChild(std::string_view mode, const std::filesystem::path &proje
         return 3;
     }
     doc->prepare(48000, 64);
-    if (!doc->startRecording(0, mixed ? 1 : 0, false, 0, media::pathUtf8(workFolder))) {
+    if (!doc->startRecording(0, mixed ? 1 : 0, false, 0, media::pathUtf8(workFolder),
+                             audio::WavFormat::Float32, false, false, unnamed)) {
         std::fprintf(stderr, "crashMidiTakeChild startRecording failed: %s\n", doc->error().c_str());
         return 4;
     }
@@ -16307,11 +17630,17 @@ int crashMidiTakeChild(std::string_view mode, const std::filesystem::path &proje
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
     }
+    if (keepInPlace && !doc->keepUnnamedInPlace()) {
+        std::fprintf(stderr, "crashMidiTakeChild keepUnnamedInPlace failed: %s\n", doc->error().c_str());
+        return 11;
+    }
     // Simulate an immediate process crash before Stop: no destructors, no stopRecording().
     std::_Exit(37);
 }
 
-void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::path &executable) {
+// Recovering a mixed audio+MIDI take whose audio cannot be placed keeps the MIDI and the private
+// WAV, and must still record the receipt so later launches do not re-offer and duplicate the MIDI.
+void mixedMidiOnlyRecoveryReceipt(const std::filesystem::path &dir, const std::filesystem::path &executable) {
     namespace fs = std::filesystem;
     const auto exe = fs::canonical(executable);
     const auto findTakeIn = [](const fs::path &workFolder) -> std::optional<engine::recording_recovery::LaunchTake> {
@@ -16325,22 +17654,392 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
         }
         return std::nullopt;
     };
+    std::string error;
+    const auto project = dir / "sc1404" / "mixed-midi-only-receipt.adi";
+    fs::create_directories(project.parent_path());
+    const auto workFolder = dir / "sc680-mixed-midi-only-receipt-work";
+    {
+        auto init = ui::ProjectDocument::open(project, true, {}, error);
+        check(init != nullptr, "mixed receipt: create project");
+        if (!init)
+            return;
+    }
+    const auto child = scan::runProcess(exe, {"--crash-midi-take", "mixed-linear", media::pathUtf8(project), media::pathUtf8(workFolder)});
+    check(child.status == scan::ProcessStatus::Exited && child.exitCode == 37,
+          "mixed receipt: child crashed mid-take");
+    const auto found = child.status == scan::ProcessStatus::Exited && child.exitCode == 37
+                           ? findTakeIn(workFolder)
+                           : std::nullopt;
+    check(found.has_value(), "mixed receipt: launch discovery finds interrupted mixed take");
+    if (!found)
+        return;
+    auto doc = ui::ProjectDocument::open(project, false, {}, error);
+    check(doc != nullptr, "mixed receipt: reopen project");
+    if (!doc)
+        return;
+    const auto samples = media::projectFolder(doc->store()) / "Samples";
+    fs::create_directories(samples);
+    {
+        std::ofstream block(samples / "Recorded");
+        block << "obstruct audio placement";
+        check(block.good(), "mixed receipt: Recorded is blocked by a regular file");
+    }
+    const auto clipsBefore = doc->store().db().execAndGet("SELECT count(*) FROM clips").getInt();
+    check(doc->startTakeRecovery(*found) && doc->settleRecording(),
+          "mixed receipt: recovery runs and settles");
+    const auto landed = doc->takeLanded();
+    const auto clipsAfter = doc->store().db().execAndGet("SELECT count(*) FROM clips").getInt();
+    check(landed && landed->ok && clipsAfter == clipsBefore + 1 &&
+              fs::is_regular_file(found->directory / "take-0.wav"),
+          "mixed receipt: MIDI lands while unplaced audio stays in the private recording folder");
+    check(findTakeIn(workFolder).has_value(),
+          "mixed receipt: unplaced audio remains discoverable until Samples/Recorded is writable");
+    const bool blockedRetry = doc->startTakeRecovery(*found) && doc->settleRecording();
+    const auto blockedLanded = doc->takeLanded();
+    const auto clipsWhileBlocked = doc->store().db().execAndGet("SELECT count(*) FROM clips").getInt();
+    check(clipsWhileBlocked == clipsBefore + 1 && (!blockedRetry || (blockedLanded && !blockedLanded->ok)),
+          "mixed receipt: retrying while Recorded is blocked refuses audio without duplicating MIDI");
+    const auto wave = found->directory / "take-0.wav";
+    const auto startFile = found->directory / "start.json";
+    const auto parked = workFolder / "start.parked";
+    fs::rename(startFile, parked);
+    check(!findTakeIn(workFolder), "mixed receipt: a journal alone does not offer already placed MIDI");
+    fs::rename(parked, startFile);
+    fs::remove(samples / "Recorded");
+    const bool audioRetry = doc->startTakeRecovery(*found) && doc->settleRecording();
+    const auto audioLanded = doc->takeLanded();
+    const auto clipsAfterAudio = doc->store().db().execAndGet("SELECT count(*) FROM clips").getInt();
+    check(audioRetry && audioLanded && audioLanded->ok && clipsAfterAudio == clipsBefore + 2 &&
+              fs::is_regular_file(wave) &&
+              doc->store().db().execAndGet("SELECT count(*) FROM clips WHERE track_id = 2 AND kind = 'midi'").getInt() == 1 &&
+              doc->store().db().execAndGet("SELECT count(*) FROM clips WHERE track_id = 4 AND kind = 'audio'").getInt() == 1,
+          "mixed receipt: fixing Recorded recovers the unplaced audio without duplicating MIDI");
+    check(!findTakeIn(workFolder).has_value(),
+          "mixed receipt: launch discovery retires the take once its audio is placed");
+    const bool finalRetry = doc->startTakeRecovery(*found) && doc->settleRecording();
+    const auto finalLanded = doc->takeLanded();
+    check(!finalRetry || (finalLanded && !finalLanded->ok && finalLanded->message.find("already") != std::string::npos),
+          "mixed receipt: retrying after full recovery refuses cleanly");
+}
+
+void mixedRefusedAudioKeepsUnnamedSource(const std::filesystem::path &dir, const std::filesystem::path &exe) {
+    namespace fs = std::filesystem;
+    std::string error;
+    const auto project = dir / "audio-refused-unnamed" / "Untitled" / "Untitled.adi";
+    fs::create_directories(project.parent_path());
+    const auto workFolder = dir / "audio-refused-unnamed-work";
+    const auto child = scan::runProcess(exe, {"--crash-midi-take", "new-mixed",
+                                              media::pathUtf8(project), media::pathUtf8(workFolder)});
+    check(child.status == scan::ProcessStatus::Exited && child.exitCode == 37,
+          "mixed recovery refusal fixture crashed mid-take");
+    if (child.status != scan::ProcessStatus::Exited || child.exitCode != 37)
+        return;
+    const auto root = fs::canonical(workFolder);
+    std::optional<engine::recording_recovery::LaunchTake> found;
+    for (const auto &take : recording::discoverInterrupted()) {
+        std::error_code ec;
+        if (fs::canonical(take.directory.parent_path(), ec) == root && !ec) {
+            found = take;
+            break;
+        }
+    }
+    check(found && found->untitledSource, "launch discovery found interrupted mixed take on unnamed song");
+    if (!found)
+        return;
+    // Block Samples/Recorded so audio staging fails (as on a full drive) while MIDI still lands.
+    const auto blocker = project.parent_path() / "Samples";
+    {
+        std::ofstream out(blocker, std::ios::binary);
+        out << "block";
+    }
+    auto doc = ui::ProjectDocument::open(project, false, {}, error);
+    check(doc != nullptr, "reopen unnamed song for partial mixed recovery");
+    if (!doc)
+        return;
+    check(doc->startTakeRecovery(*found) && doc->settleRecording(),
+          "partial mixed recovery runs and settles");
+    const auto landed = doc->takeLanded();
+    check(landed && landed->ok && landed->audioRefused,
+          "mixed recovery lands MIDI and refuses audio when recording folder cannot be staged");
+    const auto named = dir / "audio-refused-unnamed-saved" / "Saved.adi";
+    fs::create_directories(named.parent_path());
+    check(doc->saveAs(named, true), "first Save writes the song to another location");
+    doc.reset();
+    check(fs::is_regular_file(project),
+          "first Save after audio-refused recovery keeps the original unnamed project for later audio retry");
+    std::error_code ec;
+    fs::remove(blocker, ec);
+    auto retry = ui::ProjectDocument::open(project, false, {}, error);
+    check(retry && recording::recoverInterrupted(retry->store(), workFolder, found->directory).status ==
+                       recording::RecoveryStatus::Ready,
+          "unrecovered audio take remains recoverable against the preserved unnamed project");
+    engine::recording_recovery::forgetLaunchTake(found->recordingId);
+}
+
+void savedInPlaceProtectsUnnamedSource(const std::filesystem::path &dir, const std::filesystem::path &exe) {
+    namespace fs = std::filesystem;
+    const auto findIn = [](const fs::path &folder) -> std::optional<engine::recording_recovery::LaunchTake> {
+        if (!fs::is_directory(folder))
+            return std::nullopt;
+        const auto root = fs::canonical(folder);
+        for (const auto &take : recording::discoverInterrupted()) {
+            std::error_code ec;
+            if (fs::canonical(take.directory.parent_path(), ec) == root && !ec)
+                return take;
+        }
+        return std::nullopt;
+    };
+    std::string error;
+    // Path A: unnamed song saved in place during a live recording that later crashes.
+    {
+        const auto project = dir / "keep-in-place-live" / "Untitled" / "Untitled.adi";
+        fs::create_directories(project.parent_path());
+        const auto workFolder = dir / "keep-in-place-live-work";
+        const auto child = scan::runProcess(exe, {"--crash-midi-take", "new-midi-keep-in-place",
+                                                  media::pathUtf8(project), media::pathUtf8(workFolder)});
+        check(child.status == scan::ProcessStatus::Exited && child.exitCode == 37,
+              "in-place save during live recording crashed mid-take");
+        if (child.status == scan::ProcessStatus::Exited && child.exitCode == 37) {
+            const auto found = findIn(workFolder);
+            check(found.has_value(), "launch discovery finds interrupted take after in-place save");
+            if (found) {
+                auto doc = ui::ProjectDocument::open(project, false, {}, error);
+                check(doc != nullptr, "reopen song saved in place before crash");
+                if (doc) {
+                    check(!doc->untitledAtOpen(false, &*found),
+                          "saving an unnamed song in place during recording prevents crash recovery from restoring first Save");
+                    check(doc->startTakeRecovery(*found) && doc->settleRecording(),
+                          "recovering take onto song saved in place succeeds");
+                    const auto landed = doc->takeLanded();
+                    check(landed && landed->ok, "recovered take lands cleanly onto song saved in place");
+                    const auto named = dir / "keep-in-place-live-saved" / "Saved.adi";
+                    fs::create_directories(named.parent_path());
+                    check(doc->saveAs(named, true), "later Save As writes a new file");
+                    doc.reset();
+                    check(fs::is_regular_file(project),
+                          "later Save As keeps the unnamed song that was saved in place before the crash");
+                }
+                engine::recording_recovery::forgetLaunchTake(found->recordingId);
+            }
+        }
+    }
+    // Path B: unnamed song saved in place while startup recovery is already in flight.
+    {
+        const auto project = dir / "keep-in-place-recovery" / "Untitled" / "Untitled.adi";
+        fs::create_directories(project.parent_path());
+        const auto workFolder = dir / "keep-in-place-recovery-work";
+        const auto child = scan::runProcess(exe, {"--crash-midi-take", "new-midi",
+                                                  media::pathUtf8(project), media::pathUtf8(workFolder)});
+        check(child.status == scan::ProcessStatus::Exited && child.exitCode == 37,
+              "unnamed recording crashed before in-flight recovery keep-in-place check");
+        if (child.status == scan::ProcessStatus::Exited && child.exitCode == 37) {
+            const auto found = findIn(workFolder);
+            check(found && found->untitledSource, "launch discovery finds unnamed take for in-flight keep-in-place check");
+            if (found) {
+                auto doc = ui::ProjectDocument::open(project, false, {}, error);
+                check(doc && doc->untitledAtOpen(false, &*found).has_value(),
+                      "reopen unnamed song before in-flight keep-in-place save");
+                if (doc) {
+                    check(doc->startTakeRecovery(*found), "start startup recovery before keeping in place");
+                    check(doc->keepUnnamedInPlace(),
+                          "saving an unnamed song in place succeeds while startup recovery is running");
+                    check(doc->settleRecording(), "in-flight startup recovery settles after keeping in place");
+                    const auto landed = doc->takeLanded();
+                    check(landed && landed->ok, "in-flight startup recovery still lands cleanly");
+                    const auto named = dir / "keep-in-place-recovery-saved" / "Saved.adi";
+                    fs::create_directories(named.parent_path());
+                    check(doc->saveAs(named, true), "Save As after in-flight keep-in-place writes a new file");
+                    doc.reset();
+                    check(fs::is_regular_file(project),
+                          "saving in place while startup recovery runs prevents adoption on later Save As");
+                }
+                engine::recording_recovery::forgetLaunchTake(found->recordingId);
+            }
+        }
+    }
+    // Path C: untouched song saved in place is not discarded on close, and templates do not inherit the mark.
+    {
+        const auto project = dir / "keep-in-place-close" / "Untitled" / "Untitled.adi";
+        fs::create_directories(project.parent_path());
+        auto doc = ui::ProjectDocument::open(project, true, {}, error);
+        check(doc != nullptr, "create fresh unnamed song for in-place close check");
+        if (doc) {
+            const auto identity = doc->untitledAtOpen(true, nullptr);
+            check(identity.has_value() && doc->keepUnnamedInPlace(),
+                  "saving a fresh unnamed song in place succeeds");
+            check(!doc->mayDiscardUntitled() && !doc->canRetireUntitled(),
+                  "a song saved in place can no longer be discarded or retired on close");
+            const auto templateFile = dir / "keep-in-place-template" / "Template.adi";
+            fs::create_directories(templateFile.parent_path());
+            const auto savedTemplate =
+                doc->store().saveCopy(templateFile, StoreFileCollision::Fail, StoreCopyPolicy::projectTemplate);
+            check(savedTemplate.ok, "saving a kept-in-place song as a template succeeds");
+            if (savedTemplate.ok) {
+                StoreError openError{};
+                auto tmpl = Store::open(templateFile, openError, true);
+                std::unique_ptr<Store> fromTemplate;
+                const auto childProject = dir / "keep-in-place-from-template" / "Untitled" / "Untitled.adi";
+                fs::create_directories(childProject.parent_path());
+                const auto createdFromTemplate = tmpl ? tmpl->createFromTemplate(childProject, fromTemplate)
+                                                      : StoreFileResult{};
+                check(createdFromTemplate.ok && fromTemplate &&
+                          fromTemplate->db().execAndGet(
+                              "SELECT EXISTS(SELECT 1 FROM adi_meta WHERE key='untitled.saved_in_place')").getInt() == 0,
+                      "a new song created from a template does not inherit the saved-in-place mark");
+            }
+            doc.reset();
+            check(identity && !discardUntouchedProject(project, *identity) && fs::is_regular_file(project),
+                  "an untouched song saved in place is not discarded on close");
+        }
+    }
+}
+
+void recoveredUnnamedStaysOnClose(const std::filesystem::path &dir) {
+    namespace fs = std::filesystem;
+    const auto project = fs::canonical(dir) / "sc1733" / "Untitled" / "Untitled.adi";
+    fs::create_directories(project.parent_path());
+    std::string error;
+    engine::recording_recovery::LaunchTake take;
+    {
+        auto created = ui::ProjectDocument::open(project, true, {}, error);
+        if (!created) throw std::runtime_error(error);
+        check(created->mayDiscardUntitled(), "SC-1733: a fresh untouched song can still be discarded on close");
+        check(created->canRetireUntitled(), "a newly created song owns creation rights for first Save");
+        take.untitledSource = created->untitledAtOpen(true, nullptr);
+        take.projectUuid = created->store().projectUuid();
+        take.sourceProject = created->deviceCopyIdentity();
+        OpRequest arm;
+        arm.opType = "session.setTrackArm";
+        arm.payload = {{"id", 2}, {"armed", true}};
+        check(created->ops().submit(std::move(arm)).ok, "SC-1733: arm without a lasting song edit");
+    }
+    auto reopened = ui::ProjectDocument::open(project, false, {}, error);
+    if (!reopened) throw std::runtime_error(error);
+    const auto identity = reopened->untitledAtOpen(false, &take);
+    check(identity && identity == take.untitledSource, "SC-1733: reopen the unnamed source for recovery");
+    // Its recording volume is unavailable. Settling a failed recovery must not allow discard.
+    take.directory = dir / "unavailable" / "take";
+    check(reopened->startTakeRecovery(take) && reopened->settleRecording(),
+          "SC-1733: recovery settles with the recording offline");
+    const auto landed = reopened->takeLanded();
+    check(landed && !landed->ok, "SC-1733: the recording is still pending recovery");
+    check(!reopened->canRetireUntitled(), "refused recovery does not grant creation rights on the unnamed song");
+    const bool mayDiscard = reopened->settleRecording() && reopened->mayDiscardUntitled();
+    reopened.reset();
+    if (identity && mayDiscard)
+        (void)discardUntouchedProject(project, *identity);
+    check(fs::is_regular_file(project), "SC-1733: closing after refusal keeps the song for the next attempt");
+}
+
+void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::path &executable) {
+    recoveredUnnamedStaysOnClose(dir);
+    namespace fs = std::filesystem;
+    const auto exe = fs::canonical(executable);
+    mixedRefusedAudioKeepsUnnamedSource(dir, exe);
+    savedInPlaceProtectsUnnamedSource(dir, exe);
+    const auto findTakeIn = [](const fs::path &workFolder) -> std::optional<engine::recording_recovery::LaunchTake> {
+        if (!fs::is_directory(workFolder))
+            return std::nullopt;
+        const auto root = fs::canonical(workFolder);
+        for (const auto &take : recording::discoverInterrupted()) {
+            std::error_code ec;
+            if (fs::canonical(take.directory.parent_path(), ec) == root && !ec)
+                return take;
+        }
+        return std::nullopt;
+    };
     const auto runCase = [&](const char *mode, const char *slug, bool mixed, bool loop, bool corruptTail,
-                             bool emptyAudio = false) {
+                             bool emptyAudio = false, bool heldLoopExpr = false, bool instrument = false,
+                             bool deferred = false) {
         std::string error;
-        const auto project = dir / (std::string(slug) + ".adi");
+        const std::string_view scenario(mode);
+        const bool unnamed = scenario == "new-midi" || scenario == "new-mixed";
+        const auto name = scenario == "new-mixed" ? "Untitled(2)" : "Untitled";
+        const auto project = unnamed || scenario == "named-midi"
+                                 ? dir / slug / name / (std::string(name) + ".adi")
+                                 : dir / (std::string(slug) + ".adi");
+        fs::create_directories(project.parent_path());
         const auto workFolder = dir / (std::string(slug) + "-work");
-        {
+        if (!unnamed) {
             auto init = ui::ProjectDocument::open(project, true, {}, error);
             check(init != nullptr, "SC-680: create project for crash recovery");
             if (!init)
                 return;
+            if (instrument)
+                check(init->store().db().exec("UPDATE tracks SET kind='instrument' WHERE id=2") == 1,
+                      "SC-735: the child records on an instrument track");
         }
         const auto child = scan::runProcess(exe, {"--crash-midi-take", mode, media::pathUtf8(project), media::pathUtf8(workFolder)});
         check(child.status == scan::ProcessStatus::Exited && child.exitCode == 37,
               "SC-680: recording child crashed mid-take before Stop");
         if (child.status != scan::ProcessStatus::Exited || child.exitCode != 37)
             return;
+        if (corruptTail && !loop) {
+            const auto live = findTakeIn(workFolder);
+            check(live.has_value(), "SC-1403: the flushed take is discoverable");
+            if (!live) return;
+            const auto parsed = engine::recording_recovery::readMidiJournal(live->directory, live->recordingId);
+            using Kind = engine::recording_recovery::MidiJournalRecord::Kind;
+            std::int64_t start = 0, end = 0;
+            bool covered = true;
+            for (const auto &rec : parsed.records) {
+                if (rec.kind == Kind::Span && !rec.span.starts.empty()) {
+                    start = rec.span.starts.front();
+                    end = rec.span.capturedEnd;
+                } else if (rec.kind == Kind::NoteOn) {
+                    covered = covered && start + rec.note.startTicks < end;
+                } else if (rec.kind == Kind::Controller) {
+                    covered = covered && start + rec.cc.timeTicks < end;
+                }
+            }
+            check(covered, "SC-1403: a span covers each event before that event reaches disk");
+
+            // Recreate an older journal that lost the last write. Only the first
+            // block's span survived with the events from the following blocks.
+            const auto journal = live->directory / "midi.jsonl";
+            std::ifstream in(journal, std::ios::binary);
+            std::string payload;
+            std::size_t spans = 0;
+            for (std::string line; std::getline(in, line);) {
+                if (line.find("\"kind\":\"span\"") != std::string::npos && ++spans > 1) continue;
+                payload += line + '\n';
+            }
+            in.close();
+            check(spans > 1, "SC-1403: truncated fixture removes the later spans");
+            std::ofstream out(journal, std::ios::binary | std::ios::trunc);
+            out << payload;
+            out.close();
+            check(out.good(), "SC-1403: the earlier span and recorded events are on disk");
+        }
+        if (heldLoopExpr && loop) {
+            const auto live = findTakeIn(workFolder);
+            check(live.has_value(), "SC-1403: loop take with held pass-0 note is discoverable");
+            if (!live) return;
+            const auto journal = live->directory / "midi.jsonl";
+            std::ifstream in(journal, std::ios::binary);
+            std::string payload;
+            bool sawWrap = false, keptPassOneSpan = false;
+            for (std::string line; std::getline(in, line);) {
+                if (!sawWrap) {
+                    payload += line + '\n';
+                    if (line.find("\"kind\":\"wrap\"") != std::string::npos) sawWrap = true;
+                } else if (!keptPassOneSpan && line.find("\"kind\":\"span\"") != std::string::npos) {
+                    payload += line + '\n';
+                    keptPassOneSpan = true;
+                    break;
+                }
+            }
+            in.close();
+            check(sawWrap && keptPassOneSpan, "SC-1403: truncated loop fixture keeps wrap and initial pass-1 span");
+            const auto exprTick = textproj::kPPQ + textproj::kPPQ / 4;
+            payload += "{\"schema\":1,\"recordingId\":\"" + live->recordingId +
+                       "\",\"kind\":\"expr\",\"track\":0,\"pass\":0,\"index\":1,\"dim\":1,\"time\":" +
+                       std::to_string(exprTick) + ",\"val\":0.75}\n";
+            std::ofstream out(journal, std::ios::binary | std::ios::trunc);
+            out << payload;
+            out.close();
+            check(out.good(), "SC-1403: pass-1 expression on held pass-0 note written after stale pass-1 span");
+        }
         if (corruptTail && fs::is_directory(workFolder)) {
             for (const auto &entry : fs::directory_iterator(workFolder)) {
                 const auto journal = entry.path() / "midi.jsonl";
@@ -16378,16 +18077,62 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
                            : "SC-680: launch discovery finds interrupted MIDI-only take");
         if (!found)
             return;
-        auto doc = ui::ProjectDocument::open(project, false, {}, error);
+        if (deferred) {
+            auto ordinary = ui::ProjectDocument::open(project, false, {}, error);
+            if (!ordinary) throw std::runtime_error(error);
+            check(ordinary->takeSnapshot("Saved in place", 1000000, 0).ok &&
+                      ordinary->store().db().execAndGet("SELECT count(*) FROM history_snapshots WHERE auto=0").getInt() > 0,
+                  "SC-1734: the original unnamed song was saved in place after Not Now");
+        }
+        auto doc = ui::ProjectDocument::open(deferred ? fs::canonical(project) : project, false, {}, error);
         check(doc != nullptr, "SC-680: reopen project for recovery");
         if (!doc)
             return;
+        if (unnamed && !deferred) {
+            const auto alias = project.parent_path() / "." / project.filename();
+            auto aliasDoc = ui::ProjectDocument::open(alias, false, {}, error);
+            check(aliasDoc && found->untitledSource &&
+                      aliasDoc->untitledAtOpen(false, &*found) == found->untitledSource,
+                  "SC-1730: an alias of the same SQLite project keeps first Save");
+        }
+        const auto firstSave = doc->untitledAtOpen(false, &*found);
+        std::error_code identityError;
+        check(unnamed && !deferred ? firstSave && firstSave == media::readFileIdentity(project, identityError) : !firstSave,
+              deferred ? "SC-1734: a user snapshot protects the saved song when recovery is deferred"
+              : unnamed ? "SC-743: recovering an unnamed song restores first Save for the original file"
+                      : "SC-743: recovery of a named song still offers a snapshot, even when called Untitled");
+        check(!doc->untitledAtOpen(false, nullptr), "SC-743: an ordinary open does not infer first Save from the name");
+        if (unnamed && firstSave) {
+            auto stale = *found;
+            stale.untitledSource->file ^= 1;
+            check(!doc->untitledAtOpen(false, &stale), "SC-743: a replaced file cannot inherit first Save");
+            stale = *found;
+            stale.projectUuid.clear();
+            check(!doc->untitledAtOpen(false, &stale), "SC-743: the original project identity must still match");
+            stale = *found;
+            stale.sourceProject = media::pathUtf8(dir / "another.adi");
+            check(!doc->untitledAtOpen(false, &stale), "SC-743: a different project path cannot inherit first Save");
+        }
         const auto clipsBefore = doc->store().db().execAndGet("SELECT count(*) FROM clips").getInt();
         const auto undoBefore = doc->ops().nextUndo() ? doc->ops().nextUndo()->txnId : 0;
+        if (mixed && !emptyAudio && !instrument) {
+            SQLite::Transaction freeze(doc->store().db());
+            doc->store().db().exec("UPDATE tracks SET frozen=1,record_armed=0 WHERE id=2");
+            const auto blocked = recording::recoverInterrupted(doc->store(), workFolder, found->directory);
+            check(blocked.status == recording::RecoveryStatus::Refused && !blocked.midi && !blocked.capture.recovered() &&
+                      blocked.error.find("recording track 2 ") != std::string::npos,
+                  "SC-735: a frozen MIDI target blocks the whole mixed recovery before audio staging");
+        }
         check(doc->startTakeRecovery(*found) && doc->settleRecording(),
               "SC-680: Recover Interrupted Recording runs and settles");
         const auto landed = doc->takeLanded();
         const int expectedClips = mixed && !emptyAudio ? 2 : 1;
+        if (instrument)
+            check(landed && landed->ok &&
+                      doc->store().db().execAndGet("SELECT count(*) FROM clips c JOIN tracks t ON t.id=c.track_id "
+                                                    "WHERE t.id=2 AND t.kind='instrument' AND c.kind='midi'").getInt() == 1,
+                  mixed ? "SC-735: mixed recovery restores the instrument part alongside the audio"
+                        : "SC-735: MIDI recovery places the interrupted instrument part");
         const int clipsAfter = doc->store().db().execAndGet("SELECT count(*) FROM clips").getInt();
         check(landed && landed->ok && clipsAfter == clipsBefore + expectedClips,
               (std::string(mixed ? "SC-680: mixed recovery places both audio and MIDI clips"
@@ -16410,10 +18155,22 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
         const bool has67 = details.clip && std::ranges::any_of(details.clip->notes, [](const auto &n) {
             return n.key == 67 && n.velocity > 0 && n.durationTicks >= 1;
         });
-        const bool has72 = !loop || (details.clip && std::ranges::any_of(details.clip->notes, [](const auto &n) {
+        const bool has72 = !loop || heldLoopExpr ||
+                           (details.clip && std::ranges::any_of(details.clip->notes, [](const auto &n) {
             return n.key == 72 && n.velocity > 0;
         }));
         const bool hasExpr = details.clip && !details.clip->noteExpressions.curves.empty();
+        if (heldLoopExpr) {
+            const auto held67 = details.clip
+                ? std::ranges::find_if(details.clip->notes, [](const auto &n) { return n.key == 67; })
+                : std::vector<engine::ClipNote>::const_iterator{};
+            const bool hasHeld67Expr = details.clip && held67 != details.clip->notes.end() &&
+                std::ranges::any_of(details.clip->noteExpressions.curves, [&](const auto &curve) {
+                    return curve.noteId == held67->id && !curve.points.empty() &&
+                           curve.points.back().time_ticks == textproj::kPPQ + textproj::kPPQ / 4;
+                });
+            check(hasHeld67Expr, "SC-1403: pass-1 expression on a note held across loop wrap survives stale span");
+        }
         bool hasCc = false;
         if (midiClipId != 0) {
             const auto controls = controllers::readLanes(doc->store(), midiClipId);
@@ -16479,13 +18236,61 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
               "SC-680: recovered MIDI take is never placed twice");
         check(!findTakeIn(workFolder).has_value(),
               "SC-680: launch discovery no longer offers an already-recovered MIDI take");
+        if (unnamed && !deferred) {
+            check(doc->ops().redo().ok && doc->synchronise(), "SC-1731: redo the recovered take before first Save");
+            const auto named = dir / (std::string(slug) + "-saved") / "Saved.adi";
+            fs::create_directories(named.parent_path());
+            check(doc->saveAs(named, true), "SC-1731: first Save writes the recovered song");
+            doc.reset();
+            check(!fs::exists(project) && !fs::exists(project.parent_path()) && fs::is_regular_file(named),
+                  "SC-1731: first Save retires the temporary song and its copied media");
+            auto saved = ui::ProjectDocument::open(named, false, {}, error);
+            check(saved && saved->store().db().execAndGet("SELECT count(*) FROM clips").getInt() == clipsAfter,
+                  "SC-1731: the named song reopens with the whole take");
+            if (mixed && saved) {
+                const auto wave = saved->store().db().execAndGet(
+                    "SELECT rel_path FROM media_files JOIN audio_clips ON media_files.id=audio_clips.media_id").getString();
+                check(fs::is_regular_file(named.parent_path() / media::pathFromUtf8(wave)),
+                      "SC-1731: the recovered recording is present at its new path");
+            }
+        }
     };
+    siblingPendingTakeProtectsUnnamedSource(dir, exe);
     runCase("midi-linear", "sc680-midi-linear", false, false, false);
+    runCase("midi-linear", "sc1403-stale-span", false, false, true);
     runCase("midi-drop", "sc680-midi-drop", false, false, false);
     runCase("mixed-linear", "sc680-mixed-linear", true, false, false);
     runCase("mixed-linear", "sc680-mixed-empty-audio", true, false, false, true);
     runCase("midi-loop", "sc680-midi-loop", false, true, true);
+    runCase("midi-loop", "sc1403-held-loop-expr", false, true, false, false, true);
+    runCase("midi-linear", "sc735-instrument", false, false, false, false, false, true);
+    runCase("mixed-linear", "sc735-mixed-instrument", true, false, false, false, false, true);
+    runCase("new-midi", "sc743-new-midi", false, false, false);
+    runCase("new-mixed", "sc743-new-mixed", true, false, false);
+    runCase("named-midi", "sc743-named-midi", false, false, false);
+    runCase("new-midi", "sc1734-deferred", false, false, false, false, false, false, true);
     runCase("midi-loop-quantized", "sc680-quantized", false, true, false);
+    {
+        const auto project = dir / "unadopted-record" / "Untitled" / "Untitled.adi";
+        fs::create_directories(project.parent_path());
+        std::string error;
+        {
+            auto created = ui::ProjectDocument::open(project, true, {}, error);
+            check(created != nullptr, "create unnamed song for unadopted recording check");
+        }
+        const auto workFolder = dir / "unadopted-record-work";
+        const auto child = scan::runProcess(exe, {"--crash-midi-take", "reopened-midi",
+                                                  media::pathUtf8(project), media::pathUtf8(workFolder)});
+        check(child.status == scan::ProcessStatus::Exited && child.exitCode == 37,
+              "unadopted reopened song crashed mid-recording");
+        if (child.status == scan::ProcessStatus::Exited && child.exitCode == 37) {
+            const auto found = findTakeIn(workFolder);
+            check(found && !found->untitledSource,
+                  "recording on an unadopted reopened song never registers untitledSource");
+            if (found)
+                engine::recording_recovery::forgetLaunchTake(found->recordingId);
+        }
+    }
 }
 
 void recordingBoundaries(const std::filesystem::path &dir) {
@@ -16514,6 +18319,12 @@ int main(int argc, char **argv) {
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
 #endif
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc == 2 && std::string_view(argv[1]) == "--embedded-preset-only") {
+        test::TempDirectory temp("ui_document", "embedded-preset");
+        devicePresetRoundTrip(temp.path());
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--sc09-render-only") {
         test::TempDirectory dir("ui_document", "sc09-render");
         overriddenAutomationInOfflineRenders(dir.path());
@@ -16528,6 +18339,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--midi-recovery-only") {
         test::TempDirectory dir("ui_document", "midi-recovery");
         midiCrashRecovery(dir.path(), media::pathFromUtf8(argv[0]));
+        mixedMidiOnlyRecoveryReceipt(dir.path(), media::pathFromUtf8(argv[0]));
         std::printf("%d checks, %d failures\n", checks, failures);
         return failures != 0;
     }
@@ -16585,6 +18397,7 @@ int main(int argc, char **argv) {
         compareFilterTypes(dir.path());
         chainUtilityChannels(dir.path());
         rackChainPresets(dir.path());
+        mixFunctionPresetsAndTrackDefaults(dir.path());
         trackDefaults(dir.path());
         trackRackDefaults(dir.path());
         std::printf("%d checks, %d failures (rack defaults)\n", checks, failures);
@@ -16671,6 +18484,12 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--playing-commit-only") {
         test::TempDirectory directory("ui_document", "playing-commit");
         commitKeepsClipSounding(directory.path());
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--builtin-presets-only") {
+        test::TempDirectory directory("ui_document", "builtin-presets");
+        migratedBuiltinPresets(directory.path());
         std::printf("%d checks, %d failures\n", checks, failures);
         return failures != 0;
     }
@@ -16863,6 +18682,8 @@ int main(int argc, char **argv) {
         arrangementMidiLoopRecord(midiLoopDir.path() / "midi-only.adi", false);
         arrangementMidiLoopRecord(midiLoopDir.path() / "mixed.adi", true);
         arrangementMidiReleaseTiming(midiLoopDir.path() / "late-release.adi");
+        lateMonitoredMidi(midiLoopDir.path() / "late-monitored.adi");
+        lateMonitoredMidiAcrossDropout(midiLoopDir.path() / "late-monitored-dropout.adi");
         test::TempDirectory tripletDir("ui_document", "record-quantize-triplets");
         arrangementMidiRecordTriplets(tripletDir.path(), false);
         arrangementMidiRecordTriplets(tripletDir.path(), true);
@@ -17066,7 +18887,9 @@ int main(int argc, char **argv) {
     groups.run("presets", "trackDefaults", [&] { trackDefaults(temp.path()); });
     groups.run("presets", "trackRackDefaults", [&] { trackRackDefaults(temp.path()); });
     groups.run("presets", "rackChainPresets", [&] { rackChainPresets(temp.path()); });
+    groups.run("presets", "mixFunctionPresetsAndTrackDefaults", [&] { mixFunctionPresetsAndTrackDefaults(temp.path()); });
     groups.run("presets", "lowHighPreset", [&] { lowHighPreset(temp.path()); });
+    groups.run("presets", "migratedBuiltinPresets", [&] { migratedBuiltinPresets(temp.path()); });
     groups.run("presets", "chainFilterTypes", [&] { chainFilterTypes(temp.path()); });
     groups.run("presets", "compareFilterTypes", [&] { compareFilterTypes(temp.path()); });
     groups.run("presets", "chainUtilityChannels", [&] { chainUtilityChannels(temp.path()); });
@@ -17083,7 +18906,8 @@ int main(int argc, char **argv) {
         overriddenAutomationInOfflineRenders(temp.path());
     });
     groups.run("large", "keptRedoReload", [&] {
-        keptRedoReload(temp.path() / "kept-redo-reload.adi");
+        keptRedoReload(temp.path() / "kept-redo-reload.adi", false);
+        keptRedoReload(temp.path() / "kept-redo-unnamed.adi", true);
     });
     groups.run("large", "historyCompactsBetweenEdits", [&] {
         historyCompactsBetweenEdits(temp.path() / "history-compacts-between-edits.adi");
@@ -17101,8 +18925,12 @@ int main(int argc, char **argv) {
     groups.run("large", "slowProjectOpen", [&] { slowProjectOpen(temp.path()); });
     groups.run("large", "backgroundWorkersOpenReadOnly", [&] { backgroundWorkersOpenReadOnly(temp.path()); });
     groups.run("large", "manyDeviceTickSpeed", [&] { manyDeviceTickSpeed(temp.path()); });
+    groups.run("takes", "recordClearsTakeAudition", [&] { recordClearsTakeAudition(temp.path()); });
     groups.run("takes", "midiCrashRecovery", [&] {
         midiCrashRecovery(temp.path(), media::pathFromUtf8(argv[0]));
+    });
+    groups.run("takes", "mixedMidiOnlyRecoveryReceipt", [&] {
+        mixedMidiOnlyRecoveryReceipt(temp.path(), media::pathFromUtf8(argv[0]));
     });
     if (!groups.complete()) return 2;
     std::printf("%d checks, %d failures\n", checks, failures);

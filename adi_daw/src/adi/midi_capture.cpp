@@ -222,7 +222,8 @@ bool inverseCapture(OpContext&,const Payload& payload,Payload& inverse,std::stri
 }
 }
 bool isChannelPitchWheel(const engine::Event& event) noexcept {
-    return event.type == engine::EventType::NoteExpression && event.noteId == 0 && event.paramId == 0 &&
+    return event.type == engine::EventType::NoteExpression && event.noteId == 0 &&
+           (event.paramId & 0xFFFFu) == 0 &&
            event.dim == static_cast<std::uint16_t>(ExpressionDim::Pitch);
 }
 double channelPitchWheelValue(double semitones) noexcept {

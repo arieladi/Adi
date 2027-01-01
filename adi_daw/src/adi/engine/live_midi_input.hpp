@@ -107,7 +107,8 @@ public:
         mutable NodeId slot = kInvalidNode;
     };
 
-    bool push(std::int64_t sample, const Event&, std::int64_t inputSample, std::uint64_t port) noexcept;
+    bool push(std::int64_t sample, const Event&, std::int64_t inputSample, std::uint64_t port,
+              std::int64_t lateFrames = 0) noexcept;
     void reset() noexcept;
     [[nodiscard]] std::uint64_t epoch() const noexcept { return epoch_.load(std::memory_order_acquire); }
     void render(const GraphHost::RenderBlock&, const AudioIo&, std::span<const Route>,
@@ -128,6 +129,7 @@ private:
         std::uint64_t epoch = 0;
         Event event;
         std::uint64_t port = 0;
+        std::int64_t lateFrames = 0;
     };
     static constexpr std::size_t capacity = 1024;
     std::array<Timed, capacity> ring_{};
