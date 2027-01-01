@@ -238,7 +238,8 @@ void stopPreparedScenes(Store& store) {
 
 void backToArrangementPreparedScenes(Store& store) {
     enum class BackCase { Track, AllEarly, AllLate };
-    constexpr std::int64_t cut = 96'000;
+    // static: GCC 13 asks for a capture in the nested lambda otherwise.
+    static constexpr std::int64_t cut = 96'000;
     constexpr auto boundary = 4 * quarter;
     const auto checkMode = [&](BackCase mode) {
         Session session;
