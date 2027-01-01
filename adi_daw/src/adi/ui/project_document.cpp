@@ -15,6 +15,7 @@
 #include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/freeze_commands.hpp"
 #include "adi/gesture_navigation_detail.hpp"
+#include "adi/history_content.hpp"
 #include "adi/media/collect_export.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/midi_capture.hpp"
@@ -945,7 +946,7 @@ bool stepChangesFreeze(SQLite::Database &db, std::int64_t txnId) {
     read.bind(1, txnId);
     while (read.executeStep()) {
         const auto type = read.getColumn(0).getString();
-        if (type == "track.setFreeze" || type == "group.setFreezeScope")
+        if (type == "track.setFreeze" || type == "group.setFreezeScope" || type == history_detail::kRestoreRedoOp)
             return true;
         if (type != "track.create" && type != "track.delete")
             continue;
@@ -1190,6 +1191,11 @@ ProjectDocument::ProjectDocument(std::unique_ptr<Store> s, std::string name)
     ops_.landHeldEdits([this](std::string &reason) {
         if (landHeldEdits()) return true;
         reason = error_;
+        return false;
+    });
+    ops_.prepareProjectKeptRedo([this](std::string &reason) {
+        if (!playbackHoldsFreeze()) return true;
+        reason = kStopPlaybackFirst;
         return false;
     });
     ops_.validateRouting([this](std::string &reason) { return validateNoSidechainCycle(reason); });
@@ -2709,7 +2715,7 @@ bool ProjectDocument::freezeHistoryJumpAllowed(std::optional<std::int64_t> targe
                 const auto parent = q.getColumn(0).isNull() ? std::nullopt : std::optional<std::int64_t>{q.getColumn(0).getInt64()};
                 const auto txnId = q.getColumn(1).getInt64();
                 const auto opType = q.getColumn(2).getString();
-                const bool stored = opType == "history.root" || opType == "history.restoreRedo";
+                const bool stored = opType == "history.root" || opType == history_detail::kRestoreRedoOp;
                 chain.push_back({*cur, txnId, stored});
                 cur = parent;
             }

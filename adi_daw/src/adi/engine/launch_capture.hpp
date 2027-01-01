@@ -39,6 +39,10 @@ public:
     LaunchCaptureBuffer(std::span<LaunchTransition> storage, std::span<LaunchCapturedPcmRange> pcmStorage,
                         std::span<LaunchPcmTrackCursor> pcmTracks) noexcept;
     bool append(const LaunchTransition&) noexcept;
+    // Returns share the preallocated trace from the other end. They are
+    // clock boundaries even if every track was already playing Arrangement.
+    void noteClockReturn(std::int64_t sample, std::int64_t tick) noexcept;
+    [[nodiscard]] std::span<const LaunchTransition> clockReturnsNewestFirst() const noexcept;
     /// Driver only. Disabled tracing accepts a no-op. Contiguous source
     /// frames merge with the last range for the same track, clip and run.
     bool appendPcmRange(const LaunchCapturedPcmRange&) noexcept;
@@ -59,7 +63,7 @@ public:
 
 private:
     std::span<LaunchTransition> storage_;
-    std::size_t size_ = 0;
+    std::size_t size_ = 0, returnCount_ = 0;
     bool overflowed_ = false;
     bool sourceEdited_ = false, fadeTail_ = false;
     std::span<LaunchCapturedPcmRange> pcmStorage_{};
@@ -109,6 +113,7 @@ struct LaunchCapturePlan {
     /// complete selected span before relying on these ranges.
     std::vector<LaunchCapturedPcmRange> pcmRanges{};
     bool pcmTraceEnabled = false;
+    std::vector<LaunchCaptureTime> clockReturns{};
 };
 
 /// Owner only. The input trace can be track-interleaved, with consecutive

@@ -277,6 +277,8 @@ public:
     [[nodiscard]] bool canProcessOnWorker() const noexcept override { return true; }
     void release() override;
     void process(const engine::NodeIo& io) noexcept override;
+    [[nodiscard]] bool needsBypassTransition(std::int32_t) noexcept override { return hasPendingParamChanges(); }
+    void processBypassTransition(const engine::NodeIo& io) noexcept override;
 
     [[nodiscard]] std::int64_t tailSamples() const noexcept override;
     [[nodiscard]] std::int32_t latencySamples() const noexcept override;
@@ -529,6 +531,7 @@ private:
     std::atomic<std::size_t> pendingRead_{0}, pendingWrite_{0};
     std::atomic<std::int64_t> pendingDropped_{0};
     void flushPendingParams(); // owner thread, processing quiescent, plug-in inactive
+    std::size_t appendPendingParams(std::int32_t offset, std::int32_t frames) noexcept;
 
     /// Audio, allocated at prepare. CLAP wants an array of channel pointers
     /// per bus; the graph hands separate in and out pointers (ADR-0045's port

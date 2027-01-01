@@ -985,6 +985,67 @@ void keptRedoReload(const std::filesystem::path &path, bool firstSave) {
     reader.exec("ROLLBACK");
 }
 
+void restoreStateRefusedDuringPlayback(const std::filesystem::path &path) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(path, true, {}, error);
+    check(doc != nullptr, "restoreState playback guard: open project");
+    if (!doc) return;
+    OpRequest first;
+    first.opType = "project.setName";
+    first.payload = {{"name", "Kept Line"}};
+    OpRequest second;
+    second.opType = "project.setName";
+    second.payload = {{"name", "Current Line"}};
+    check(doc->ops().submit(first).ok && doc->ops().undo().ok && doc->ops().submit(second).ok && doc->synchronise(),
+          "restoreState playback guard: create an abandoned kept Redo line");
+    const auto beforeRestoreHead = History(doc->store()).head();
+    const auto branches = History(doc->store()).branches();
+    const auto kept = std::find_if(branches.begin(), branches.end(), [](const auto &branch) {
+        return branch.keptRedoStateHash.has_value();
+    });
+    check(kept != branches.end(), "restoreState playback guard: locate kept Redo branch");
+    if (kept == branches.end()) return;
+    doc->prepare(48000.0, 256);
+    check(doc->mailbox().post(ui::TransportMailbox::Command::Play) && doc->mailbox().desiredPlaying() &&
+              doc->playbackHoldsFreeze(),
+          "restoreState playback guard: arm playback before Restore Kept Redo");
+    const auto playingKeptRedo = doc->ops().restoreKeptRedo(kept->id);
+    check(!playingKeptRedo.ok && playingKeptRedo.error == "Stop playback first." && !playingKeptRedo.sessionReloadRequired,
+          "restoreState playback guard: Restore Kept Redo via OpSubmitter is refused while playing");
+    doc->release();
+    auto reload = doc->reopenAtStoredHistory(ui::HistoryKeptRedoTarget{kept->id}, 100);
+    check(reload.document && reload.error.empty(), "restoreState playback guard: restore kept Redo line");
+    if (!reload.document) return;
+    doc = std::move(reload.document);
+    const auto restoreStep = doc->ops().nextUndo();
+    check(restoreStep && restoreStep->sessionReloadRequired,
+          "restoreState playback guard: restored step is history.restoreState requiring reload");
+    if (!restoreStep) return;
+
+    doc->prepare(48000.0, 256);
+    check(doc->mailbox().post(ui::TransportMailbox::Command::Play) && doc->mailbox().desiredPlaying(),
+          "restoreState playback guard: arm playback");
+    const auto playingUndo = doc->ops().undo();
+    const auto playingJump = doc->ops().restoreHistoryHead(beforeRestoreHead, 200);
+    check(!playingUndo.ok && playingUndo.error == "Stop playback first." && !playingUndo.sessionReloadRequired,
+          "restoreState playback guard: Undo across history.restoreState is refused while playing");
+    check(!playingJump.ok && playingJump.error == "Stop playback first." && !playingJump.sessionReloadRequired,
+          "restoreState playback guard: history jump across history.restoreState is refused while playing");
+    doc->release();
+
+    auto undone = doc->reopenAtStoredHistory(ui::HistoryStepTarget{ui::HistoryDirection::Undo, restoreStep->txnId}, 300);
+    check(undone.document && undone.error.empty(), "restoreState playback guard: undo history.restoreState while stopped");
+    if (!undone.document) return;
+    doc = std::move(undone.document);
+    doc->prepare(48000.0, 256);
+    check(doc->mailbox().post(ui::TransportMailbox::Command::Play) && doc->mailbox().desiredPlaying(),
+          "restoreState playback guard: arm playback before Redo across history.restoreState");
+    const auto playingRedo = doc->ops().redo();
+    check(!playingRedo.ok && playingRedo.error == "Stop playback first." && !playingRedo.sessionReloadRequired,
+          "restoreState playback guard: Redo across history.restoreState is refused while playing");
+    doc->release();
+}
+
 void capturedPluginState(const std::filesystem::path &dir) {
     bool refuseAtOpen = false;
     const auto loader = [&](const engine::DeviceRequest &request, std::string &)
@@ -19743,6 +19804,9 @@ int main(int argc, char **argv) {
     groups.run("large", "keptRedoReload", [&] {
         keptRedoReload(temp.path() / "kept-redo-reload.adi", false);
         keptRedoReload(temp.path() / "kept-redo-unnamed.adi", true);
+    });
+    groups.run("large", "restoreStateRefusedDuringPlayback", [&] {
+        restoreStateRefusedDuringPlayback(temp.path() / "restore-state-playback.adi");
     });
     groups.run("large", "historyCompactsBetweenEdits", [&] {
         historyCompactsBetweenEdits(temp.path() / "history-compacts-between-edits.adi");

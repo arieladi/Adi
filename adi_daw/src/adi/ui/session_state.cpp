@@ -53,11 +53,7 @@ void SessionState::followSelectedTrack(std::function<void(std::int64_t)> change)
 bool SessionState::select(const Selection &s, std::string &error) {
     if (s == selection_)
         return true;
-    const bool trackChanged = s.track != selection_.track;
-    selection_ = s;
-    ++generation_;
-    if (trackChanged && trackChanged_)
-        trackChanged_(selection_.track);
+    reconcile(s);
     if (store_.readOnly())
         return true;
     try {
@@ -71,6 +67,15 @@ bool SessionState::select(const Selection &s, std::string &error) {
         error = e.what();
         return false;
     }
+}
+void SessionState::reconcile(const Selection &s) {
+    if (s == selection_)
+        return;
+    const bool trackChanged = s.track != selection_.track;
+    selection_ = s;
+    ++generation_;
+    if (trackChanged && trackChanged_)
+        trackChanged_(selection_.track);
 }
 Payload SessionState::advisory() const { return {{"selection", toJson(selection_)}}; }
 void SessionState::restore(const Payload &blob) {

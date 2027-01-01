@@ -2137,7 +2137,8 @@ void physicalLegatoRetainedByTempoScene(bool ram, bool loop) {
         if (change == Change::PendingLoopEdit) {
             OpRequest edit;
             edit.opType = "clip.setLoop";
-            edit.payload = {{"id", 102}, {"on", true}, {"start", quarter / 4}, {"length", quarter}};
+            // The saved physical loop can still be switched off during playback.
+            edit.payload = {{"id", 102}, {"on", false}};
             require(OpJournal(*store).commit(edit).ok && !session.refresh(*store),
                     "the pending No Stop graph keeps the originally admitted physical loop");
         }

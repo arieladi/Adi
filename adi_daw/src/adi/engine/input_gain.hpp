@@ -13,6 +13,8 @@ public:
         if (!std::isfinite(db)) db = db < 0.0 ? -120.0 : 0.0;
         target_.store(std::pow(10.0, std::clamp(db, -120.0, 60.0) / 20.0), std::memory_order_relaxed);
     }
+    [[nodiscard]] double targetGain() const noexcept { return target_.load(std::memory_order_relaxed); }
+    void setTargetGain(double gain) noexcept { target_.store(gain, std::memory_order_relaxed); }
     void process(const NodeIo& io) noexcept override {
         const double target = target_.load(std::memory_order_relaxed);
         if (!started_) { current_ = target; started_ = true; }

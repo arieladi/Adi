@@ -13,6 +13,9 @@ struct SessionPerformanceClock {
     engine::LaunchCaptureTime begin, end;
     double initialBpm = 0.0;
     std::span<const engine::LaunchSceneTransition> sceneEdges;
+    // A global return is a clock receipt, never an additional scene launch.
+    // Normally supplied by the same render's LaunchCapturePlan.
+    std::span<const engine::LaunchCaptureTime> clockReturns{};
 };
 
 /// Proof from the recorded graph. Session PCM is baked at Float32; an exact

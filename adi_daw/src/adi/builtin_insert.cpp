@@ -74,7 +74,7 @@ void requireDeviceChainRole(const SQLite::Database& db, std::int64_t chain, Devi
         const auto kind = ancestors.getColumn(0).getString();
         if (kind == "midi_effect" && role != DeviceRole::MidiEffect)
             throw std::runtime_error("Only MIDI effects can go inside a MIDI Effect Rack.");
-        if (kind == "audio_effect" && role != DeviceRole::AudioEffect)
+        if ((kind == "audio_effect" || kind == "effect") && role != DeviceRole::AudioEffect)
             throw std::runtime_error("Only audio effects can go inside an Audio Effect Rack.");
     }
     if (role != DeviceRole::AudioEffect && db.tableExists("rack_drum_chains")) {
@@ -336,6 +336,10 @@ static PreparedBuiltinInsert prepareInsert(Store& store,const rows::PluginRef& r
             }
         }
         if (!replace) detail::requireDeviceChainRole(db, result.chainId, insertionRole);
+        if (!replace && registered && insertionRole == detail::DeviceRole::AudioEffect && !reference.getColumn(1).isNull()) {
+            const auto storedRole = detail::deviceRole(reference.getColumn(1).getString());
+            if (storedRole != insertionRole) detail::requireDeviceChainRole(db, result.chainId, storedRole);
+        }
         auto order = detail::deviceChainOrder(db, result.chainId);
         if(!std::in_range<std::int64_t>(order.size()))throw std::runtime_error("device order is exhausted");
         const auto anchor = replace ? replace : before;
