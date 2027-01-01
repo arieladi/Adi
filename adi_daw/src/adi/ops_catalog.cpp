@@ -73,7 +73,6 @@
 #include <array>
 #include <cmath>
 #include <cstring>
-#include <map>
 #include <set>
 #include <optional>
 #include <string>
@@ -2210,67 +2209,6 @@ std::vector<std::int64_t> disconnectedGroupSends(OpContext& c, const ParentMoves
     return lost;
 }
 
-bool allowedReturnMainRoute(SQLite::Database& db, std::int64_t source,
-                            std::string_view dstKind, std::int64_t dstId) {
-    SQLite::Statement group(db,
-        "SELECT g.id FROM tracks r JOIN tracks g ON g.id=r.parent_id "
-        "WHERE r.id=? AND r.kind='return' AND g.kind='group'");
-    group.bind(1, source);
-    return !group.executeStep() || (dstKind == "track" && group.getColumn(0).getInt64() == dstId);
-}
-
-std::vector<std::int64_t> disconnectedGroupedReturnMainRoutes(OpContext& c, const ParentMoves& moves) {
-    struct Track {
-        std::optional<std::int64_t> parent;
-        std::string kind;
-    };
-    std::map<std::int64_t, Track> tracks;
-    SQLite::Statement forest(c.db, "SELECT id, parent_id, kind FROM tracks");
-    while (forest.executeStep()) {
-        const auto id = forest.getColumn(0).getInt64();
-        const auto parent = forest.getColumn(1);
-        tracks.emplace(id, Track{parent.isNull() ? std::nullopt : std::optional{parent.getInt64()},
-                                 forest.getColumn(2).getString()});
-    }
-    auto after = tracks;
-    for (const auto& [id, parent] : moves) {
-        const auto target = after.find(id);
-        if (target == after.end()) throw std::runtime_error("no such track");
-        target->second.parent = parent;
-    }
-    const auto allowedIn = [](const std::map<std::int64_t, Track>& state, std::int64_t source,
-                              std::string_view dstKind, std::int64_t dstId) {
-        const auto track = state.find(source);
-        if (track == state.end() || track->second.kind != "return" || !track->second.parent) return true;
-        const auto group = state.find(*track->second.parent);
-        if (group == state.end() || group->second.kind != "group") return true;
-        return dstKind == "track" && dstId == group->first;
-    };
-    SQLite::Statement routes(c.db,
-        "SELECT r.id, r.src_id, r.dst_kind, r.dst_id FROM routing r JOIN tracks src ON src.id=r.src_id "
-        "WHERE r.kind='main' AND r.src_kind='track' AND r.origin='user' AND src.kind='return' ORDER BY r.id");
-    std::vector<std::int64_t> lost;
-    while (routes.executeStep()) {
-        const auto src = routes.getColumn(1).getInt64();
-        const auto dstKind = routes.getColumn(2).getString();
-        const auto dst = routes.getColumn(3).getInt64();
-        if (allowedIn(tracks, src, dstKind, dst) && !allowedIn(after, src, dstKind, dst))
-            lost.push_back(routes.getColumn(0).getInt64());
-    }
-    return lost;
-}
-
-std::vector<std::int64_t> disconnectedGroupRoutes(OpContext& c, const ParentMoves& moves,
-                                                  bool includeReturnMain = true) {
-    auto lost = disconnectedGroupSends(c, moves);
-    if (includeReturnMain) {
-        const auto mainRoutes = disconnectedGroupedReturnMainRoutes(c, moves);
-        lost.insert(lost.end(), mainRoutes.begin(), mainRoutes.end());
-        std::sort(lost.begin(), lost.end());
-    }
-    return lost;
-}
-
 void setTrackParent(OpContext& c, std::int64_t id, const std::optional<std::int64_t>& parent) {
     SQLite::Statement write(c.db, "UPDATE tracks SET parent_id=? WHERE id=?");
     if (parent) write.bind(1, *parent);
@@ -2318,17 +2256,9 @@ bool trackSetParentApply(OpContext& c, const Payload& p, std::string& err) {
             }
         }
 
+        const auto lostSends = disconnectedGroupSends(c, moves);
         const auto recorded = recordedRoutingInverse(c, "track.setParent");
         const bool recordedScope = recorded && recorded->contains("routingCaptureVersion");
-        bool includeReturnMain = !c.replay || c.replay->asInverse;
-        if (!includeReturnMain && recordedScope) {
-            const auto stored = recorded->value("groupedSends", Payload::array());
-            includeReturnMain = stored.is_array() && std::any_of(stored.begin(), stored.end(), [](const Payload& entry) {
-                return entry.is_object() && entry.contains("route") && entry.at("route").is_object() &&
-                       entry.at("route").value("kind", std::string{}) == "main";
-            });
-        }
-        const auto lostSends = disconnectedGroupRoutes(c, moves, includeReturnMain);
         if (recordedScope) {
             if (recorded->at("routingCaptureVersion") != 1)
                 throw std::runtime_error("unsupported routing capture version");
@@ -2362,16 +2292,10 @@ bool trackSetParentApply(OpContext& c, const Payload& p, std::string& err) {
         if (const auto captured = p.find("groupedSends"); captured != p.end()) {
             for (const auto& send : *captured) {
                 const auto& row = send.at("route");
-                const bool validSend = row.at("kind") == "send" && row.at("src_kind") == "track" &&
-                    row.at("dst_kind") == "track" &&
-                    allowedSendToGroupedReturn(c.db, detail::signedInteger(row.at("src_id")),
-                                                detail::signedInteger(row.at("dst_id")));
-                const bool validReturnMain = row.at("kind") == "main" && row.at("src_kind") == "track" &&
-                    row.at("origin") == "user" &&
-                    allowedReturnMainRoute(c.db, detail::signedInteger(row.at("src_id")),
-                                           row.at("dst_kind").get_ref<const std::string&>(),
-                                           detail::signedInteger(row.at("dst_id")));
-                if (!validSend && !validReturnMain)
+                if (row.at("kind") != "send" || row.at("src_kind") != "track" ||
+                    row.at("dst_kind") != "track" ||
+                    !allowedSendToGroupedReturn(c.db, detail::signedInteger(row.at("src_id")),
+                                                detail::signedInteger(row.at("dst_id"))))
                     throw std::runtime_error("captured send is outside its return's group");
                 if (send.contains("routingContents")) {
                     if (!c.replay || !c.replay->asInverse || c.replay->opType != "track.setParent" ||
@@ -2413,7 +2337,7 @@ bool trackSetParentInverse(OpContext& c, const Payload& p, Payload& inv, std::st
             before.reset();
         }
 
-        const auto losing = disconnectedGroupRoutes(c, moves);
+        const auto losing = disconnectedGroupSends(c, moves);
         inv["routingCaptureVersion"] = 1;
         if (!losing.empty()) {
             auto images = detail::captureRouting(c.db, losing);
