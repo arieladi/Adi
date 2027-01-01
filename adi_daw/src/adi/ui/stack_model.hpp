@@ -790,7 +790,6 @@ class StackModel {
 
   private:
     static constexpr std::uint32_t kNoRec = 0xffffffffu;
-    static constexpr std::size_t kFocusOrder = 128; // a capacity: the chip, the chain and the modules of one row
     struct ItemRec {
         stack::DeviceId device = 0;
         std::uint64_t identity = 0;
@@ -988,7 +987,7 @@ class StackModel {
     stack::ItemRef chipRef(stack::TrackId) const noexcept;
     void focusByKey(std::size_t shown, const stack::ItemRef &, stack::TimeMs now, stack::Effects &);
     void focusByClick(std::size_t shown, const stack::ItemRef &, stack::TimeMs now, stack::Effects &);
-    std::size_t focusOrder(std::size_t shown, std::array<stack::ItemRef, kFocusOrder> &out) const noexcept;
+    void walkFocusOrder(std::size_t shown, stack::detail::Sink<stack::ItemRef> visit) const;
     void setLaneFirst(Rec &, std::uint32_t index, stack::TimeMs now, bool animate);
     void revealLaneItem(Rec &, std::uint32_t index, std::size_t shown, stack::TimeMs now);
     void stepItem(int dir, stack::TimeMs now, stack::Effects &);

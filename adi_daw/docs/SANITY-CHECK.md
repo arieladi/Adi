@@ -1344,3 +1344,15 @@ Faults and small gaps found by checking ADI against the Live 12 public manual (c
 | SC-925 | Reopening Settings after switching songs follows the new song window and fits the available display. | B | Done · test `windowPlaces` | `src/juce/ui_settings.cpp` | settings | 2 | `windowPlaces` changes the owner and checks placement and height. |
 | SC-926 | Hiding Info View or shrinking the window commits Info Text and releases focus. A failed write leaves the draft available when Info View returns. | B | Done · test `objectInfoText` | `src/juce/ui_shell.cpp` | look | 2 | `objectInfoText` checks Mix View, Browser, resizing, a second window, a refused write and Undo. |
 | SC-927 | With multiple instances off, a second launch brings the song forward even without a valid file. Active prompts stay in front, and hidden dialogs stay closed. | C | Done · test `launchIsolation` | `src/juce/ui_main.cpp` | look | 3 | `launchIsolation` checks window order, missing and existing files, flags and quiet test launches. |
+
+### Song lifecycle and Mix View keyboard navigation, 1 January 2027
+
+| SC | Basic | Grade | State | Where | Queue | Wave | Row |
+|---|---|---|---|---|---|---|---|
+| SC-1700 | Removing a row while its device menu is open releases the menu and lets the other rows settle smoothly. | A | Done · setRowsCaptureRemovalNoOob | `src/adi/ui/stack_model.cpp` | mixer | 1 | fixed |
+| SC-1701 | When the focused device disappears or is replaced, the track chip takes focus. | A | Done · staleFocusItemClearedOnDelete | `src/adi/ui/stack_model.cpp` | mixer | 1 | fixed |
+| SC-1702 | After I resize Mix View or shorten a device chain, I can still reach the remaining devices. | A | Done · laneRetainedPoseClampsAfterEdit | `src/adi/ui/stack_model.cpp` | mixer | 1 | fixed |
+| SC-1703 | I can move past 127 devices with the arrow keys and still reach the track modules. | B | Done · manyDevicesFocusOrder | `src/adi/ui/stack_model.cpp`, `src/adi/ui/stack_model.hpp` | mixer | 2 | fixed |
+| SC-1704 | A folded group hidden by the current view or pin filter leaves its visible children accessible. | B | Done · underFoldRespectsScopeAndPins | `src/adi/ui/stack_model.cpp` | mixer | 2 | fixed |
+| SC-1705 | An instant jump shows the chosen channel and releases the pointer to enlarge another row. | B | Done · openFromChipAndZeroMsJumpRelease | `src/adi/ui/stack_model.cpp` | mixer | 2 | fixed |
+| SC-1706 | Jump search follows the visible matches as I fold and unfold groups. | C | Done · foldRebuildsJumpMatches | `src/adi/ui/stack_model.cpp` | mixer | 3 | fixed |

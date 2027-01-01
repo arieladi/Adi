@@ -738,6 +738,8 @@ StackModel::Changes StackModel::updateRecord(Rec &r, const TrackInput &t, const 
         r.inView = t.inView;
         r.reference = t.reference;
         ch.any = ch.membership = true;
+        if (r.group)
+            ch.structure = true;
     }
     if (r.hasMixFunction != t.hasMixFunction) {
         r.hasMixFunction = t.hasMixFunction;
@@ -831,10 +833,19 @@ StackModel::Changes StackModel::updateRecord(Rec &r, const TrackInput &t, const 
                     a.available == b.available && a.enabled == b.enabled && a.folded == b.folded;
     }
     if (!itemsSame) {
+        bool laneShapeChanged = scratchItems_.size() != r.items.size();
+        for (std::size_t j = 0; !laneShapeChanged && j < r.items.size(); ++j)
+            laneShapeChanged = scratchItems_[j].device != r.items[j].device ||
+                               scratchItems_[j].cls != r.items[j].cls ||
+                               scratchItems_[j].folded != r.items[j].folded;
         r.items.swap(scratchItems_);
         ch.any = ch.text = true;
         // the lane's first item follows its device; a device that left leaves the index clamped
         r.laneFirst = resolveLaneFirst(r);
+        if (laneShapeChanged) {
+            r.lanePixelOffset = 0;
+            r.laneRetainedPose = false;
+        }
     }
     const std::uint64_t textHash = textHashOf(t, in, ti);
     if (textHash != r.textHash || ch.text) {
@@ -1019,9 +1030,11 @@ bool StackModel::computeUnderFold(std::uint32_t rec) const noexcept {
 bool StackModel::computeUnderFold(std::uint32_t rec, ChannelScope scope) const noexcept {
     std::uint32_t up = rows_[rec].parentRec;
     for (std::size_t steps = 0; up != kNoRec && steps <= rows_.size(); ++steps) {
-        // A group omitted by With tools has no fold affordance in this list.
-        // Keep its saved fold for All channels without hiding eligible children.
-        if (inChannelSubset(rows_[up].id) && (scope == ChannelScope::AllChannels || rows_[up].hasMixFunction) &&
+        // A group omitted by Project View, subset, Pinned, or With tools has no fold affordance
+        // in this list. Keep its saved fold without hiding eligible children.
+        if (inScope(rows_[up]) && inChannelSubset(rows_[up].id) &&
+            (!view_.filterPinned || pinned(rows_[up].id)) &&
+            (scope == ChannelScope::AllChannels || rows_[up].hasMixFunction) &&
             std::binary_search(view_.folded.begin(), view_.folded.end(), rows_[up].id))
             return true;
         up = rows_[up].parentRec;
@@ -1180,9 +1193,9 @@ Effects StackModel::setRows(const RowsInput &input, TimeMs now) {
     else
         for (std::size_t f = 0; f < flipCount; ++f)
             editShown(flips[f], member(flips[f]));
-    checkCapture(now, fx, matchCursor);
     if (shownVersion_ != versionBefore)
         afterShownChange(now, oldFocusShown);
+    checkCapture(now, fx, matchCursor);
     replan();
     validateItemFocus(now);
     // Jump mode's matches follow the shown list: rebuilt only when it or a row's match moved, and
@@ -1278,9 +1291,34 @@ Effects StackModel::setViewport(double listWidth, double listHeight, TimeMs now)
     }
     if (!cap_.active && !jump_.active)
         anchorFirstVisible();
+    const bool widthChanged = listWidth != listW_;
     listW_ = listWidth;
     listH_ = listHeight;
     replan();
+    if (widthChanged) {
+        for (auto &row : rows_) {
+            if (!row.laneRetainedPose) continue;
+            row.lanePixelOffset = 0;
+            row.laneRetainedPose = false;
+            // The old logical first can also leave a gap, even with no pixel
+            // offset. Bring back only the preceding items that now fit.
+            if (row.laneFirst == 0 || row.items.empty() || plan().laneMode == LaneMode::None) continue;
+            const auto at = shownIndex(row.id);
+            if (!at) continue;
+            const auto height = targetHeightAt(*at);
+            const double gap = plan().laneMode == LaneMode::Pills ? c_.trayPillGap : c_.itemGap;
+            double remaining = plan().laneW;
+            std::size_t first = row.items.size();
+            while (first > 0) {
+                const double width = itemWidth(row, first - 1, height, true);
+                if (width > remaining + kEps) break;
+                remaining -= width + gap;
+                --first;
+            }
+            if (first < row.laneFirst)
+                setLaneFirst(row, static_cast<std::uint32_t>(first), now, false);
+        }
+    }
     if (!cap_.active)
         snapEntries(); // the fisheye's cap follows the list's height
     solveScroll();
@@ -1922,9 +1960,8 @@ void StackModel::startRevealIfCut(TimeMs now) {
     if (top + h <= listH_ + 1e-6 || h > listH_)
         return;
     startJump(id, listH_ - h, c_.revealMs, false, now);
-    if (!jump_.moving)
-        releaseJumpIfDone();
     solveScroll();
+    releaseJumpIfDone();
     rehit(now);
 }
 
@@ -2256,6 +2293,8 @@ void StackModel::rehitItem(TimeMs now) {
 
 void StackModel::validateItemFocus(TimeMs now) {
     if (cap_.active) return;
+    if (focusItem_.place != ItemPlace::None && (!live(focusItem_) || !shownIndex(focusItem_.row.track)))
+        focusItem_ = focusRow_ != 0 && shownIndex(focusRow_) ? chipRef(focusRow_) : ItemRef{};
     if (itemAnchor_.ref.place != ItemPlace::None &&
         (!live(itemAnchor_.ref) || !shownIndex(itemAnchor_.ref.row.track))) itemAnchor_ = {};
     if (itemCandidate_.place != ItemPlace::None &&
@@ -2337,8 +2376,8 @@ void StackModel::focusByKey(std::size_t shown, const ItemRef &item, TimeMs now, 
     retarget(now);
     // reveal it at its resting height, moving with the heights
     startJump(r.id, revealGoal(shown), c_.heightAnimMs, true, now);
-    releaseJumpIfDone();
     solveScroll();
+    releaseJumpIfDone();
     updateNavScroll();
 }
 
@@ -2359,35 +2398,32 @@ void StackModel::focusByClick(std::size_t shown, const ItemRef &item, TimeMs now
     }
 }
 
-std::size_t StackModel::focusOrder(std::size_t shown, std::array<ItemRef, kFocusOrder> &out) const noexcept {
-    std::size_t n = 0;
+void StackModel::walkFocusOrder(std::size_t shown, detail::Sink<ItemRef> visit) const {
     const Rec &r = rows_[shown_[shown]];
-    out[n++] = chipRef(r.id);
+    visit(chipRef(r.id));
     const auto chain = [&] {
         if (plan().laneMode == LaneMode::None)
             return;
         for (const auto &item : r.items) {
-            if (n >= out.size())
-                return;
             ItemRef ref;
             ref.row = {r.id, r.gen};
             ref.place = ItemPlace::Chain;
             ref.device = item.device;
             ref.gen = item.gen;
-            out[n++] = ref;
+            visit(ref);
         }
     };
     const auto modules = [&] {
         const auto &p = plan();
         const auto add = [&](ModulePlace want) {
-            for (std::size_t k = 0; k < kindCount_ && n < out.size(); ++k) {
+            for (std::size_t k = 0; k < kindCount_; ++k) {
                 if (want != ModulePlace::Hidden && p.place[k] != want)
                     continue;
                 const CellGeo cell = cellAt(shown, k);
                 if (cell.content == CellContent::Hidden || cell.content == CellContent::Blank ||
                     cell.content == CellContent::Refused || !cell.ref.row.valid())
                     continue;
-                out[n++] = cell.ref;
+                visit(cell.ref);
             }
         };
         if (p.layout == ModuleLayout::Columns) {
@@ -2403,7 +2439,6 @@ std::size_t StackModel::focusOrder(std::size_t shown, std::array<ItemRef, kFocus
         modules();
         chain();
     }
-    return n;
 }
 
 void StackModel::setLaneFirst(Rec &r, std::uint32_t index, TimeMs now, bool animate) {
@@ -2496,22 +2531,37 @@ void StackModel::revealLaneItem(Rec &r, std::uint32_t index, std::size_t shown, 
 }
 
 void StackModel::stepItem(int dir, TimeMs now, Effects &fx) {
-    if (focusRow_ == 0)
+    if (focusRow_ == 0 || dir == 0)
         return;
     const auto at = shownIndex(focusRow_);
     if (!at)
         return;
-    std::array<ItemRef, kFocusOrder> order{};
-    const std::size_t n = focusOrder(*at, order);
-    std::size_t pos = 0;
-    for (std::size_t j = 0; j < n; ++j)
-        if (order[j].place == focusItem_.place && order[j].module == focusItem_.module &&
-            (focusItem_.place != ItemPlace::Chain || order[j].device == focusItem_.device))
-            pos = j;
-    const std::ptrdiff_t next = static_cast<std::ptrdiff_t>(pos) + dir;
-    if (next < 0 || next >= static_cast<std::ptrdiff_t>(n))
+    std::optional<ItemRef> firstAfterChip, previous, target;
+    bool seenFirst = false, found = false, takeNext = false;
+    auto visit = [&](const ItemRef &item) {
+        if (takeNext) {
+            target = item;
+            takeNext = false;
+        }
+        if (seenFirst && !firstAfterChip)
+            firstAfterChip = item;
+        seenFirst = true;
+        if (item.place == focusItem_.place && item.module == focusItem_.module &&
+            (focusItem_.place != ItemPlace::Chain || item.device == focusItem_.device)) {
+            found = true;
+            if (dir < 0)
+                target = previous;
+            else
+                takeNext = true;
+        }
+        previous = item;
+    };
+    walkFocusOrder(*at, detail::sinkFor<ItemRef>(visit));
+    if (!found && dir > 0)
+        target = firstAfterChip;
+    if (!target)
         return;
-    focusItem_ = order[static_cast<std::size_t>(next)];
+    focusItem_ = *target;
     bump();
     if (!cap_.active) {
         setEmphasizedItem(focusItem_, now);
@@ -2532,8 +2582,8 @@ void StackModel::doMaximise(std::size_t shown, TimeMs now) {
     landed_ = 0;
     retarget(now);
     startJump(id, g0(), c_.heightAnimMs, true, now); // framed by its two gaps
-    releaseJumpIfDone();
     solveScroll();
+    releaseJumpIfDone();
     updateNavScroll();
 }
 
@@ -2848,8 +2898,8 @@ void StackModel::navClick(std::size_t line, bool shift, TimeMs now, Effects &fx)
     }
     retarget(now);
     startJump(id, static_cast<double>(c_.navJumpTop), c_.navJumpMs, true, now);
-    releaseJumpIfDone();
     solveScroll();
+    releaseJumpIfDone();
     updateNavScroll();
 }
 
@@ -3124,10 +3174,8 @@ void StackModel::layoutChanged(TimeMs now, Effects &fx) {
         // a focused item that is no longer drawn hands the focus to its row
         bool drawn = false;
         if (const auto at = shownIndex(focusRow_)) {
-            std::array<ItemRef, kFocusOrder> order{};
-            const std::size_t n = focusOrder(*at, order);
-            for (std::size_t j = 0; j < n; ++j)
-                drawn = drawn || order[j] == focusItem_;
+            auto visit = [&](const ItemRef &item) { drawn = drawn || item == focusItem_; };
+            walkFocusOrder(*at, detail::sinkFor<ItemRef>(visit));
         }
         if (!drawn)
             focusItem_ = chipRef(focusRow_);
@@ -3247,6 +3295,9 @@ Effects StackModel::setFilterPinned(bool on, TimeMs now) {
     if (view_.filterPinned != on) {
         const TrackId cursor = jumpTarget().track;
         view_.filterPinned = on;
+        ++stats_.fullPasses;
+        for (std::uint32_t i = 0; i < rows_.size(); ++i)
+            rows_[i].underFold = computeUnderFold(i);
         membershipChanged(now, false);
         if (view_.searchMode == SearchMode::Jump && !queryFold_.empty())
             rebuildMatches(cursor);
@@ -3315,6 +3366,7 @@ void StackModel::jumpToMatch(TimeMs now) {
     matchAt_ = std::min(matchAt_, matches_.size() - 1);
     startJump(rows_[matches_[matchAt_]].id, static_cast<double>(c_.navJumpTop), c_.navJumpMs, true, now);
     solveScroll();
+    releaseJumpIfDone();
     updateNavScroll();
 }
 
@@ -3514,7 +3566,18 @@ void StackModel::pinsChanged(TimeMs now, std::span<const TrackId> touched, bool 
     if (!view_.filterPinned)
         return; // membership does not depend on pins: nothing to rebuild
     const TrackId cursor = jumpTarget().track;
-    if (bulk || touched.size() > kMaxTouched) {
+    bool groupTouched = bulk;
+    for (const TrackId id : touched) {
+        const std::uint32_t rec = recOf(id);
+        if (rec != kNoRec && rows_[rec].group)
+            groupTouched = true;
+    }
+    if (groupTouched) {
+        ++stats_.fullPasses;
+        for (std::uint32_t i = 0; i < rows_.size(); ++i)
+            rows_[i].underFold = computeUnderFold(i);
+    }
+    if (groupTouched || touched.size() > kMaxTouched) {
         membershipChanged(now, false);
         if (view_.searchMode == SearchMode::Jump && !queryFold_.empty())
             rebuildMatches(cursor);
@@ -3790,6 +3853,7 @@ Effects StackModel::toggleFoldNow(const RowRef &ref, TimeMs now) {
         }
         folded.insert(at, ref.track);
     }
+    const TrackId cursor = jumpTarget().track;
     const std::size_t oldFocusShown = focusRow_ != 0 ? shownIndex(focusRow_).value_or(kNpos) : kNpos;
     if (!cap_.active) {
         jump_ = Jump{};
@@ -3800,6 +3864,8 @@ Effects StackModel::toggleFoldNow(const RowRef &ref, TimeMs now) {
         rows_[i].underFold = computeUnderFold(i);
     rebuildShown();
     afterShownChange(now, oldFocusShown);
+    if (view_.searchMode == SearchMode::Jump && !queryFold_.empty())
+        rebuildMatches(cursor);
     solveScroll();
     rehit(now);
     updateNavScroll();
@@ -3862,6 +3928,7 @@ Effects StackModel::reveal(const RowRef &ref, TimeMs now) {
     else {
         startJump(ref.track, revealGoal(*at), c_.heightAnimMs, true, now);
         solveScroll();
+        releaseJumpIfDone();
         updateNavScroll();
     }
     endEvent(fx, before);
@@ -3936,6 +4003,7 @@ Effects StackModel::openFromChip(TrackId track, ItemKey landOn, TimeMs now) {
         startJump(track, goal, 0, true, now); // there at once, then held while the row grows
         retarget(now);
         solveScroll();
+        releaseJumpIfDone();
         if (item.place == ItemPlace::Chain) {
             Rec &r = rows_[shown_[*at]];
             for (std::uint32_t j = 0; j < r.items.size(); ++j)
@@ -4204,6 +4272,7 @@ void StackModel::finishCapture(TimeMs now, CaptureStatus status, TrackId matchCu
     solveScroll();
     if (!inside_)
         leaveAt_ = now + c_.leaveMs;
+    validateItemFocus(now);
     rehit(now);
     updateNavScroll();
     bump();
@@ -4567,8 +4636,7 @@ void StackModel::layoutLane(std::size_t shown, double top, double h, LaneGeo *ge
         g.tier = tierFor(g.height, false, c_);
         g.pill = r.items[j].folded || pills || g.tier < c_.foldBelow[classAt(r.items[j].cls)];
         g.clipped = clipped;
-        g.focused = focusItem_.place == ItemPlace::Chain && focusItem_.row.track == r.id &&
-                    focusItem_.device == g.ref.device;
+        g.focused = g.ref == focusItem_;
         g.emphasized = g.ref == emphasizedItem_;
         if (emit.call != nullptr)
             emit(g);
