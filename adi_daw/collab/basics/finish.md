@@ -4347,3 +4347,7 @@ CLAIMED SC-1718, core-4, 1 January 2027 · planned +7/-1
 CLAIMED SC-1719, core-4, 1 January 2027 · planned +4/-1
 
 Shared test batch planned +988 lines.
+
+## Arrangement clock continuity · Codex Pro recorder · 1 January 2027
+CLAIMED SC-2046, recorder, 2027-01-01 · Preserve the beat on global return and rebuild the authored map on Stop, seek, loop or map edit. Plan +280 / -40.
+CLAIMED SC-2047, recorder, 2027-01-01 · Capture the actual return to the written map, including a ramp and two scenes. Plan +240 / -30.
