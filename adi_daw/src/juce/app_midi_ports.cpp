@@ -367,6 +367,11 @@ void MidiPortHost::runOutput(std::stop_token stop) {
     std::lock_guard guard(outputMutex_);
     for (auto& output : outputs_) output->release();
 }
+void MidiPortHost::setFixedPorts(std::vector<Port> fixed) {
+    if (!fixed_) return;
+    fixedPorts_ = std::move(fixed);
+    refresh();
+}
 void MidiPortHost::endpointsChanged() { refresh(); }
 // The record, brought up to date with the ports listed now (N61) when a writer takes it.
 settings::Value MidiPortHost::reconciled(const std::vector<Port> &listed) {

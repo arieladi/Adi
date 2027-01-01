@@ -48686,6 +48686,77 @@ void midiOutputReleaseDebt() {
           "SC-404: release debt never reaches an endpoint with a different ID");
 }
 
+void midiOutputReusedIdSkipsStaleDebt() {
+    constexpr std::int64_t track = 7;
+    constexpr std::uint32_t noteA = 0x20913c5du, sustainA = 0x20b0407fu;
+    constexpr std::uint32_t noteB = 0x2091405du;
+    MidiOutputFeed feed;
+    MidiPortHost::Port synthA;
+    synthA.id = "out:slot-0";
+    synthA.name = "Synth A";
+    synthA.output = true;
+    auto synthB = synthA;
+    synthB.name = "Synth B";
+    auto ports = withMidiPortSwitch(settings::Value::object(), synthA.id, "track", true, synthA.name);
+
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::vector<std::uint32_t> deliveredA, deliveredB;
+    bool failA = false;
+    MidiPortHost host([&] { return ports; }, {synthA}, {}, {}, [&](const auto &port) {
+        const bool isA = port.name == synthA.name;
+        return MidiPortHost::OutputConnection{
+            [&, isA](std::uint32_t word) {
+                const std::lock_guard lock(mutex);
+                if (isA && failA)
+                    return false;
+                (isA ? deliveredA : deliveredB).push_back(word);
+                changed.notify_all();
+                return true;
+            },
+            [] { return true; }};
+    });
+    host.setOutputFeed(&feed);
+    const auto key = engine::midiPortKey(synthA.id);
+    const auto now = [] { return juce::Time::getMillisecondCounterHiRes(); };
+    const auto has = [](const auto &words, auto word) {
+        return std::find(words.begin(), words.end(), word) != words.end();
+    };
+    const auto waitFor = [&](const auto &predicate) {
+        std::unique_lock lock(mutex);
+        return changed.wait_for(lock, std::chrono::seconds(1), predicate);
+    };
+
+    {
+        MidiOutputFeed::Block block(feed, 0, now(), 48000);
+        block.sink.configureZone(block.sink.context, key, track, 0, false, 3);
+        block.sink.send(block.sink.context, key, track, 0, sustainA);
+        block.sink.send(block.sink.context, key, track, 0, noteA);
+    }
+    check(waitFor([&] { return has(deliveredA, noteA); }),
+          "Synth A receives its initial MPE zone, sustain pedal, and note");
+    {
+        const std::lock_guard lock(mutex);
+        failA = true;
+    }
+    // Disconnect Synth A while its release fails (leaving pending release debt),
+    // then attach a different Synth B reusing the same port ID.
+    host.setFixedPorts({});
+    ports = withMidiPortSwitch(settings::Value::object(), synthB.id, "track", true, synthB.name);
+    host.setFixedPorts({synthB});
+    {
+        MidiOutputFeed::Block block(feed, 0, now(), 48000);
+        block.sink.send(block.sink.context, key, track, 0, noteB);
+    }
+    check(waitFor([&] { return has(deliveredB, noteB); }),
+          "Synth B on a reused port ID receives its fresh note");
+    {
+        const std::lock_guard lock(mutex);
+        check(deliveredB == std::vector<std::uint32_t>{noteB},
+              "a different synth reusing a port ID receives none of the previous synth's stale release or MPE debt");
+    }
+}
+
 void midiOutputMpeZoneDebt() {
     constexpr std::int64_t track = 7;
     constexpr std::uint32_t note = 0x20913c5du, sustain = 0x20b0407fu;
@@ -48810,6 +48881,181 @@ void midiOutputMpeZoneDebt() {
           "SC-406: the exact endpoint receives the whole old transaction before the new setup and fresh note");
     check(elsewhere == std::vector<std::uint32_t>{otherNote},
           "SC-406: retry neither sends debt to an identically named endpoint nor resets its ordinary note");
+}
+
+void midiOutputSharedTrackRelease() {
+    constexpr std::int64_t firstTrack = 7, secondTrack = 8;
+    constexpr std::uint32_t sustain = 0x20b0407fu, sustainUp = 0x20b04000u;
+    constexpr std::uint32_t sharedNote = 0x20913c5du, sharedNoteOff = 0x20813c00u;
+    constexpr std::uint32_t afterRelease = 0x20923e5du, afterReconfigure = 0x2092405du;
+    constexpr std::uint32_t afterFailedOff = 0x2092425du, afterFailedPedal = 0x2092445du;
+    MidiOutputFeed feed;
+    MidiPortHost::Port primary;
+    primary.id = "out:shared-mpe-synth";
+    primary.name = "Shared Synth";
+    primary.output = true;
+    const auto ports = withMidiPortSwitch(settings::Value::object(), primary.id, "track", true, primary.name);
+
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::vector<std::uint32_t> delivered, refused;
+    bool rejectSharedRelease = false;
+    MidiPortHost host([&] { return ports; }, {primary}, {}, {}, [&](const auto &) {
+        return MidiPortHost::OutputConnection{
+            [&](std::uint32_t word) {
+                const std::lock_guard lock(mutex);
+                if (rejectSharedRelease && (word == sharedNoteOff || word == sustainUp)) {
+                    refused.push_back(word);
+                    changed.notify_all();
+                    return false;
+                }
+                delivered.push_back(word);
+                changed.notify_all();
+                return true;
+            },
+            [] { return true; }};
+    });
+    host.setOutputFeed(&feed);
+    const auto key = engine::midiPortKey(primary.id);
+    const auto now = [] { return juce::Time::getMillisecondCounterHiRes(); };
+    const auto has = [](const auto &words, auto word) {
+        return std::find(words.begin(), words.end(), word) != words.end();
+    };
+    const auto waitFor = [&](const auto &predicate) {
+        std::unique_lock lock(mutex);
+        return changed.wait_for(lock, std::chrono::seconds(1), predicate);
+    };
+
+    {
+        MidiOutputFeed::Block block(feed, 0, now(), 48000);
+        block.sink.configureZone(block.sink.context, key, firstTrack, 0, false, 3);
+        block.sink.configureZone(block.sink.context, key, secondTrack, 0, false, 3);
+        block.sink.send(block.sink.context, key, firstTrack, 0, sustain);
+        block.sink.send(block.sink.context, key, secondTrack, 0, sustain);
+        block.sink.send(block.sink.context, key, firstTrack, 0, sharedNote);
+        block.sink.send(block.sink.context, key, secondTrack, 0, sharedNote);
+    }
+    check(waitFor([&] { return std::count(delivered.begin(), delivered.end(), sharedNote) == 2; }),
+          "shared output delivers both tracks' initial notes");
+    {
+        const std::lock_guard lock(mutex);
+        delivered.clear();
+        refused.clear();
+        rejectSharedRelease = true;
+    }
+    {
+        MidiOutputFeed::Block block(feed, 0, now(), 48000);
+        block.sink.send(block.sink.context, key, firstTrack, 0, sharedNoteOff);
+    }
+    check(waitFor([&] { return has(refused, sharedNoteOff); }),
+          "failed live NoteOff on first track is observed");
+    {
+        const std::lock_guard lock(mutex);
+        rejectSharedRelease = false;
+        delivered.clear();
+    }
+    {
+        MidiOutputFeed::Block block(feed, 0, now(), 48000);
+        block.sink.send(block.sink.context, key, secondTrack, 0, afterFailedOff);
+    }
+    check(waitFor([&] { return has(delivered, afterFailedOff); }),
+          "surviving track continues after first track's live NoteOff write fails");
+    {
+        const std::lock_guard lock(mutex);
+        check(!has(delivered, sharedNoteOff),
+              "a failed live NoteOff does not queue release debt while another track still holds that note");
+        delivered.clear();
+        refused.clear();
+        rejectSharedRelease = true;
+    }
+    {
+        MidiOutputFeed::Block block(feed, 0, now(), 48000);
+        block.sink.send(block.sink.context, key, firstTrack, 0, sustainUp);
+    }
+    check(waitFor([&] { return has(refused, sustainUp); }),
+          "failed live pedal-up on first track is observed");
+    {
+        const std::lock_guard lock(mutex);
+        rejectSharedRelease = false;
+        delivered.clear();
+    }
+    {
+        MidiOutputFeed::Block block(feed, 0, now(), 48000);
+        block.sink.send(block.sink.context, key, secondTrack, 0, afterFailedPedal);
+    }
+    check(waitFor([&] { return has(delivered, afterFailedPedal); }),
+          "surviving track continues after first track's live pedal-up write fails");
+    {
+        const std::lock_guard lock(mutex);
+        check(!has(delivered, sustainUp),
+              "a failed live pedal-up does not queue release debt while another track still holds that pedal");
+        delivered.clear();
+    }
+    {
+        MidiOutputFeed::Block block(feed, 0, now(), 48000);
+        block.sink.send(block.sink.context, key, firstTrack, 0, sustain);
+        block.sink.send(block.sink.context, key, firstTrack, 0, sharedNote);
+    }
+    check(waitFor([&] { return has(delivered, sharedNote); }),
+          "first track re-acquires shared pedal and note before per-track release");
+    {
+        const std::lock_guard lock(mutex);
+        delivered.clear();
+    }
+    {
+        MidiOutputFeed::Block block(feed, 0, now(), 48000);
+        block.sink.send(block.sink.context, key, firstTrack, 0, engine::kMidiHardwareRelease);
+        block.sink.send(block.sink.context, key, secondTrack, 0, afterRelease);
+    }
+    check(waitFor([&] { return has(delivered, afterRelease); }),
+          "releasing one shared track still lets the surviving track play");
+    {
+        const std::lock_guard lock(mutex);
+        check(!has(delivered, 0x20b00600u) && !has(delivered, 0x20b04000u) && !has(delivered, 0x20813c00u),
+              "releasing one track keeps the shared Lower MPE Zone, sustain pedal, and held note alive for the other track");
+        delivered.clear();
+    }
+    {
+        MidiOutputFeed::Block block(feed, 0, now(), 48000);
+        block.sink.send(block.sink.context, key, secondTrack, 0, engine::kMidiHardwareRelease);
+    }
+    check(waitFor([&] {
+              return has(delivered, 0x20b00600u) && has(delivered, 0x20b0647fu) &&
+                     has(delivered, 0x20b04000u) && has(delivered, 0x20813c00u);
+          }),
+          "releasing the last track tears down the shared Lower MPE Zone, sustain pedal, and held note");
+
+    {
+        const std::lock_guard lock(mutex);
+        delivered.clear();
+    }
+    {
+        MidiOutputFeed::Block block(feed, 0, now(), 48000);
+        block.sink.configureZone(block.sink.context, key, firstTrack, 0, false, 3);
+        block.sink.configureZone(block.sink.context, key, secondTrack, 0, false, 5);
+        block.sink.send(block.sink.context, key, firstTrack, 0, sharedNote);
+    }
+    check(waitFor([&] { return has(delivered, sharedNote); }),
+          "different member-count tracks configure on the same port");
+    {
+        const std::lock_guard lock(mutex);
+        delivered.clear();
+    }
+    {
+        MidiOutputFeed::Block block(feed, 0, now(), 48000);
+        block.sink.send(block.sink.context, key, firstTrack, 0, engine::kMidiHardwareRelease);
+        block.sink.send(block.sink.context, key, secondTrack, 0, afterReconfigure);
+    }
+    check(waitFor([&] { return has(delivered, afterReconfigure); }),
+          "surviving track with a different member count continues after peer release");
+    {
+        const std::lock_guard lock(mutex);
+        const auto off = std::find(delivered.begin(), delivered.end(), 0x20b00600u);
+        const auto restore = std::find(delivered.begin(), delivered.end(), 0x20b00605u);
+        const auto notePos = std::find(delivered.begin(), delivered.end(), afterReconfigure);
+        check(off != delivered.end() && restore != delivered.end() && off < restore && restore < notePos,
+              "releasing a conflicting zone tears down and re-establishes the surviving track's member count before its note");
+    }
 }
 
 // SC-257: deferred Arrangement Record is UI intent until playback begins.
@@ -65530,6 +65776,7 @@ int main(int argc, char **argv) {
         runFixture("record", "midiOutputBlockEpoch", [&] { midiOutputBlockEpoch(); });
         runFixture("record", "midiOutputReleaseDebt", [&] { midiOutputReleaseDebt(); });
         runFixture("record", "midiOutputMpeZoneDebt", [&] { midiOutputMpeZoneDebt(); });
+        runFixture("record", "midiOutputSharedTrackRelease", [&] { midiOutputSharedTrackRelease(); });
         runFixture("record", "externalAudioInputMenus", [&] { externalAudioInputMenus(commands, temp.path()); });
         runFixture("record", "selectionArmsTrack", [&] { selectionArmsTrack(commands, temp.path()); });
         runFixture("record", "mixerMonitorControls", [&] { mixerMonitorControls(commands, temp.path()); });
@@ -65542,6 +65789,7 @@ int main(int argc, char **argv) {
         runFixture("record", "exportPage", [&] { exportPage(commands, temp.path()); });
         runFixture("record", "exportAdvanced", [&] { exportAdvanced(temp.path()); });
         runFixture("record", "exportPreferences", [&] { exportPreferences(temp.path()); });
+        runFixture("record", "midiOutputReusedIdSkipsStaleDebt", [&] { midiOutputReusedIdSkipsStaleDebt(); });
         runFixture("automation", "midiNoteMeter", [&] { midiNoteMeter(commands, temp.path()); });
         runFixture("automation", "mixerDragLive", [&] { mixerDragLive(commands, temp.path()); });
         runFixture("automation", "multiTrackSendDrag", [&] { multiTrackSendDrag(commands, temp.path()); });

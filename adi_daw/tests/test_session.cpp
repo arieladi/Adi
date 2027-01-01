@@ -412,6 +412,82 @@ void testRateChangeKeepsThePlace() {
     eqi(s.transport().position(), std::llround(4.01 * 48000.0), "and back down, still 4.01 s");
 }
 
+void testRateChangePastLoopStaysPastLoop() {
+    const adi::test::TempDirectory scratch("session", "rate-loop");
+    section("lowering sample rate while playing past an enabled loop keeps playback past the loop");
+    auto store = makeProject(scratch.path() / "p.adi");
+    if (!store) return;
+
+    OpJournal journal(*store);
+    OpRequest setLoop;
+    setLoop.opType = "transport.setLoop";
+    setLoop.payload = {{"on", true}, {"start", 0}, {"end", 2 * textproj::kWhole}};
+    if (!commits(journal, setLoop, "enable 2-bar loop")) return;
+
+    Loader loader;
+    Session s;
+    SessionSpec spec;
+    spec.sampleRate = 96000.0;
+    spec.maxFrames = 512;
+    check(s.load(*store, loader.fn(), spec), "load at 96 kHz: " + s.error());
+
+    Out out(512);
+    AudioIo io = makeIo(out, 512);
+    s.process(io);
+    const std::int64_t loopEnd96 = s.transport().loopEnd();
+    check(loopEnd96 > 0, "loop applied at 96 kHz");
+
+    const std::int64_t pastLoop96 = loopEnd96 + 96000;
+    s.transport().locate(pastLoop96);
+    s.transport().play();
+    s.process(io);
+    check(!s.transport().looping(), "playing past loop end at 96 kHz does not loop");
+    eqi(s.transport().position(), pastLoop96 + 512, "advanced past loop end at 96 kHz");
+
+    // Lowering the sample rate must rescale loop bounds with the playhead so the first
+    // callback does not fold playback backwards into the loop.
+    s.prepare(48000.0, 512);
+    const auto expectedStart48 = static_cast<std::int64_t>(
+        std::llround(static_cast<long double>(pastLoop96 + 512) / 96000.0 * 48000.0));
+    check(!s.transport().looping(), "still not looping immediately after lowering sample rate");
+    eqi(s.transport().position(), expectedStart48, "playhead scaled to 48 kHz");
+
+    // A second consecutive rate change before any process() must keep scaling loop bounds.
+    const auto loopEnd48 = static_cast<std::int64_t>(
+        std::llround(static_cast<long double>(loopEnd96) / 96000.0 * 48000.0));
+    s.prepare(44100.0, 512);
+    const auto expectedEnd44 = static_cast<std::int64_t>(
+        std::llround(static_cast<long double>(loopEnd48) / 48000.0 * 44100.0));
+    const auto expectedStart44 = static_cast<std::int64_t>(
+        std::llround(static_cast<long double>(expectedStart48) / 48000.0 * 44100.0));
+    check(!s.transport().looping(), "consecutive rate change before process() stays past loop");
+    eqi(s.transport().loopEnd(), expectedEnd44, "consecutive rate change before process() rescales loop end");
+    s.process(io);
+    check(!s.transport().looping(), "first block after consecutive rate drops does not trap playback inside the loop");
+    eqi(s.transport().position(), expectedStart44 + 512,
+        "first block after consecutive rate drops continues linearly past loop end");
+
+    // Raising the sample rate while playing inside the loop keeps looping state consistent immediately.
+    const std::int64_t inside44 = s.transport().loopEnd() / 2;
+    s.transport().locate(inside44);
+    s.process(io);
+    check(s.transport().looping(), "looping inside brace at 44.1 kHz");
+    s.prepare(96000.0, 512);
+    check(s.transport().looping(), "still looping immediately after raising sample rate");
+    s.process(io);
+    eqi(s.transport().loopEnd(), loopEnd96, "loop end matches 96 kHz after raising sample rate");
+
+    // Halving sample rate while playing at loopEnd - 1 must not round onto newEnd and escape the loop.
+    s.transport().locate(loopEnd96 - 1);
+    check(s.transport().looping(), "looping at loopEnd - 1 at 96 kHz");
+    s.prepare(48000.0, 512);
+    check(s.transport().looping() && s.transport().position() < s.transport().loopEnd(),
+          "halving sample rate at loopEnd - 1 stays inside the loop instead of rounding onto loopEnd");
+    s.process(io);
+    check(s.transport().looping() && s.transport().position() < s.transport().loopEnd(),
+          "first block after halving at loopEnd - 1 wraps cleanly instead of escaping the loop");
+}
+
 void testUnsupportedFormatSilencesAndPreservesState() {
     const adi::test::TempDirectory scratch("session", "unsupported-rate");
     section("unsupported hardware rate silences playback, preserves state, and settles recording");
@@ -1627,6 +1703,7 @@ int main() {
     rack_fixture::testRackSelectorLeavesFade();
     testBlockSizeChangesWithoutReload();
     testRateChangeKeepsThePlace();
+    testRateChangePastLoopStaysPastLoop();
     testUnsupportedFormatSilencesAndPreservesState();
     testSameFormatRebuildRecoversAfterPrepareFailure();
     testRefreshFollowsTheRows();

@@ -698,6 +698,37 @@ int main() {
         check(std::abs(render(loop,64)[0])<1e-6,"Snap places region start at left-channel zero crossing");
     }
     {
+        // Snap must not jump region start past region end or bleed a slice end into the next slice.
+        OneShot region;
+        configure(region);
+        std::vector<float> stepWave(1000, .5f);
+        for (std::size_t i = 600; i < stepWave.size(); ++i) stepWave[i] = -.5f;
+        region.publishSample(stepWave, 1, 48000);
+        set(region, OneShot::Mode, 1);
+        set(region, OneShot::Start, 10);
+        set(region, OneShot::End, 20);
+        set(region, OneShot::Snap, 1);
+        const auto played = render(region, 64, 256);
+        check(played[0] > .49f && played[99] > .49f && played[100] == 0.f,
+              "Snap keeps a region with no interior zero crossing inside its own start and end");
+
+        OneShot sliced;
+        configure(sliced);
+        std::vector<float> twoSlices(1000, .25f);
+        for (std::size_t i = 450; i < 500; ++i) twoSlices[i] = -.25f;
+        for (std::size_t i = 500; i < 700; ++i) twoSlices[i] = -.9f;
+        sliced.publishSample(twoSlices, 1, 48000);
+        set(sliced, OneShot::Mode, 2);
+        set(sliced, OneShot::SliceBy, 0);
+        set(sliced, OneShot::Regions, 2);
+        set(sliced, OneShot::Snap, 1);
+        const auto firstSlice = render(sliced, 64, 750, 36);
+        bool cleanTail = true;
+        for (std::size_t i = 450; i < firstSlice.size(); ++i) cleanTail = cleanTail && firstSlice[i] == 0.f;
+        check(firstSlice[10] > .24f && cleanTail,
+              "Snap snaps a slice end inside the slice instead of bleeding into the next slice");
+    }
+    {
         // DF-E37 (d): a Classic voice with Loop on keeps looping through its
         // release. Before, it looped only while held: a 100 ms loop with a
         // 1000 ms Release stopped dead at the loop's end, with a click.
