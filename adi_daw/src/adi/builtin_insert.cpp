@@ -566,6 +566,12 @@ struct RackInserter {
         if (depth > 32 || !info || info->rackKind.empty() || rack.device.format != "internal" || rack.device.shellId)
             throw std::runtime_error("Invalid nested rack in chain preset.");
         const bool midi = info->rackKind != "audio_effect";
+        if (rack.chainSelector) {
+            auto& selector = result.insert.requests.emplace_back();
+            selector.opType = "device.setParam";
+            selector.payload = {{"dev", parent}, {"param", "chain_selector"}, {"norm", *rack.chainSelector}};
+        }
+        std::vector<std::int64_t> chainIds;
         for (auto &row : rack.chains) {
             const auto chain = ids.next("device_chains");
             OpRequest request;
@@ -575,11 +581,29 @@ struct RackInserter {
             request.payload = {{"id", chain}, {"device", parent}, {"ord", ordinal}, {"name", row.name},
                                {"muted", row.muted}, {"soloed", row.soloed}};
             if (ordinal < std::numeric_limits<std::int64_t>::max()) ++ordinal;
+            chainIds.push_back(chain);
+            if (row.drum) {
+                Payload mapping{{"return", row.drum->isReturn}};
+                if (row.drum->receive) mapping["receive"] = *row.drum->receive;
+                if (row.drum->play) mapping["play"] = *row.drum->play;
+                if (row.drum->choke) mapping["choke"] = *row.drum->choke;
+                request.payload["drum"] = std::move(mapping);
+            }
             if (row.color && db.tableExists("device_chain_colors")) request.payload["color"] = *row.color;
             if (row.keyZone) request.payload["keyZone"] = *row.keyZone;
             if (row.velZone) request.payload["velZone"] = *row.velZone;
             if (row.chainZone) request.payload["chainZone"] = *row.chainZone;
             result.insert.requests.push_back(std::move(request));
+            if (row.volumeDb != 0.0) {
+                auto& gain = result.insert.requests.emplace_back();
+                gain.opType = "chain.setVolume";
+                gain.payload = {{"id", chain}, {"db", row.volumeDb}};
+            }
+            if (row.pan != 0.0) {
+                auto& pan = result.insert.requests.emplace_back();
+                pan.opType = "chain.setPan";
+                pan.payload = {{"id", chain}, {"pan", row.pan}};
+            }
             addInfo("chain", chain, row.infoText);
             std::vector<detail::TrackDeviceSpec> specs;
             for (const auto &item : row.devices)
@@ -589,6 +613,26 @@ struct RackInserter {
                 auto &item = row.devices[i];
                 item.preset.name = item.presetName;
                 settings(item.preset, added[i], depth + 1);
+            }
+        }
+        // A return can follow the pad in the preset. Connect only after
+        // all sibling chains have their own new identities.
+        for (std::size_t i = 0; i < rack.chains.size(); ++i) {
+            const auto& row = rack.chains[i];
+            for (const auto& [position, gainDb] : row.sends) {
+                auto& send = result.insert.requests.emplace_back();
+                send.opType = "chain.setDrumSend";
+                send.payload = {{"id", ids.next("rack_chain_sends")}, {"chain", chainIds[i]}, {"db", gainDb}};
+                if (row.drum && row.drum->isReturn) {
+                    SQLite::Statement destination(db, "SELECT id FROM tracks WHERE kind='return' "
+                        "ORDER BY index_in_parent,id LIMIT 1 OFFSET ?");
+                    if (!std::in_range<std::int64_t>(position)) throw std::runtime_error("Invalid song return.");
+                    destination.bind(1, static_cast<std::int64_t>(position));
+                    if (!destination.executeStep()) throw std::runtime_error("The song has no matching Drum Rack return track.");
+                    send.payload["returnTrack"] = destination.getColumn(0).getInt64();
+                } else {
+                    send.payload["returnChain"] = chainIds.at(position);
+                }
             }
         }
     }

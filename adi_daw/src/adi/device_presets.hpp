@@ -2,6 +2,7 @@
 #pragma once
 
 #include "adi/engine/mpe_output.hpp"
+#include "adi/rack_zones.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -32,6 +33,7 @@ struct Preset {
     std::vector<RackChain> chains;
     std::optional<engine::MpeOutputZone> mpeZone{};
     std::array<std::string, 2> axes{};
+    std::optional<double> chainSelector{};
 };
 
 // A saved chain is filed under its rack type. Its children carry their own
@@ -50,6 +52,11 @@ struct RackChain {
     std::optional<Zone> keyZone, velZone, chainZone;
     std::vector<ChainDevice> devices;
     std::optional<std::string> infoText{};
+    double volumeDb = 0.0, pan = 0.0;
+    std::optional<rack::DrumMapping> drum{};
+    // Pad sends address sibling chains. A return chain addresses a song
+    // return by its position (A, B, ...). Both are zero-based.
+    std::map<std::size_t, double> sends{};
 };
 
 struct Entry {

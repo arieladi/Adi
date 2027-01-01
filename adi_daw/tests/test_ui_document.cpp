@@ -5610,10 +5610,13 @@ void rackChainPresets(const std::filesystem::path &dir) {
     std::string error;
     auto source = ProjectDocument::open(path, true, {}, error);
     if (!source) { check(false, "SC-308: open the source project"); return; }
+    test::installChainMix(source->store());
     source->store().db().exec(
         "INSERT INTO device_chains(id,track_id) VALUES(70,4);"
         "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(80,70,'FX',1,'audio_effect');"
         "INSERT INTO device_chains(id,parent_device_id,name,vel_zone,soloed) VALUES(71,80,'Return',X'0C701040',1);"
+        "INSERT INTO rack_chain_mix(chain_id,volume_db,pan) VALUES(71,-6.5,0.25);"
+        "INSERT INTO plugin_params(device_id,param_id,normalized_value) VALUES(80,'chain_selector',0.75);"
         "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(81,71,'Parallel',1,'audio_effect');"
         "INSERT INTO device_chains(id,parent_device_id,name) VALUES(72,81,'Inner');"
         "INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(90,'clap','test.chain','Gain','effect');"
@@ -5664,6 +5667,7 @@ void rackChainPresets(const std::filesystem::path &dir) {
     source.reset();
     auto target = ProjectDocument::open(dir / "rack-destination.adi", true, {}, error);
     if (!target) { check(false, "SC-308: open the destination project"); return; }
+    test::installChainMix(target->store());
     auto &db = target->store().db();
     const auto before = OpJournal(target->store()).headSeq();
     const auto values = preset::read(saved);
@@ -5682,6 +5686,10 @@ void rackChainPresets(const std::filesystem::path &dir) {
     };
     const bool plain = !db.tableExists("object_info");
     const auto other = target->loadDevicePreset(values, 4, {});
+    check(other && db.execAndGet("SELECT count(*) FROM device_chains c JOIN rack_chain_mix m ON m.chain_id=c.id "
+              "JOIN plugin_params p ON p.device_id=c.parent_device_id WHERE m.volume_db=-6.5 AND m.pan=0.25 "
+              "AND p.param_id='chain_selector' AND p.normalized_value=0.75").getInt()==1,
+          "SC-750: a chain preset restores the chain mix and its rack selector");
     check(other && (!plain || !db.tableExists("object_info")),
           "SC-308: a plain project loads the devices without adding Info Text storage");
     const auto intact = [&] {
@@ -5809,6 +5817,8 @@ void trackRackDefaults(const std::filesystem::path &dir) {
     std::string error;
     auto source = ui::ProjectDocument::open(file, true, {}, error);
     if (!source) { check(false, "SC-281: open a rack track"); return; }
+    test::installChainMix(source->store());
+    check(test::installDrumChains(source->store()), "install source Drum Rack tables");
     source->store().db().exec(
         "INSERT INTO device_chains(id,track_id) VALUES(70,4),(71,2);"
         "INSERT INTO devices(id,chain_id,ord,name,is_rack,rack_kind,enabled) VALUES"
@@ -5819,6 +5829,14 @@ void trackRackDefaults(const std::filesystem::path &dir) {
         "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES"
         "(83,74,'Kit',1,'drum'),(84,72,'Inner',1,'audio_effect');"
         "INSERT INTO device_chains(id,parent_device_id,name) VALUES(75,84,'Room');"
+        "INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES(76,83,0,'Hat'),(77,83,1,'Space'),(78,83,2,'All');"
+        "INSERT INTO rack_drum_chains(chain_id,receive_note,play_note,choke_group,is_return) VALUES"
+        "(76,42,60,16,0),(77,NULL,NULL,NULL,1),(78,NULL,NULL,NULL,0);"
+        "INSERT INTO rack_chain_sends(id,chain_id,return_chain_id,gain_db) VALUES(30,76,77,-9);"
+        "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(200,'return','Room',100);"
+        "INSERT INTO rack_chain_sends(id,chain_id,return_track_id,gain_db) VALUES(31,77,200,-5);"
+        "INSERT INTO rack_chain_mix(chain_id,volume_db,pan) VALUES(76,-3.5,-0.25),(75,-2.5,0.5);"
+        "INSERT INTO plugin_params(device_id,param_id,normalized_value) VALUES(82,'chain_selector',0.5);"
         "INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(90,'clap','test.fx','Gain','effect');"
         "INSERT INTO devices(id,chain_id,plugin_ref_id,name) VALUES(85,75,90,'Room Gain'),(86,73,90,'Dry Gain');"
         "INSERT INTO plugin_params(device_id,param_id,normalized_value) VALUES(85,'gain',0.625),(86,'gain',0.25);");
@@ -5835,6 +5853,9 @@ void trackRackDefaults(const std::filesystem::path &dir) {
     source.reset();
     auto target = ui::ProjectDocument::open(dir / "rack-track-target.adi", true, {}, error);
     if (!target) { check(false, "SC-281: open a destination for rack tracks"); return; }
+    test::installChainMix(target->store());
+    check(test::installDrumChains(target->store()), "install destination Drum Rack tables");
+    target->store().db().exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(300,'return','Room',100)");
     target->devicePresetLibrary = [library] { return library; };
     auto &db = target->store().db();
     const auto insert = [&](std::int64_t id, bool isMidi) {
@@ -5872,6 +5893,23 @@ void trackRackDefaults(const std::filesystem::path &dir) {
               db.execAndGet("SELECT count(*) FROM devices d JOIN device_chains c ON d.chain_id=c.id "
                             "WHERE d.rack_kind='drum' AND c.name='Keys' AND c.key_zone=X'107F107F'").getInt()==1,
           "SC-307: a new MIDI track restores the empty racks, nested kit and key zone");
+    const auto mapped = [&] {
+        return db.execAndGet("SELECT count(*) FROM rack_drum_chains d JOIN rack_chain_sends s ON s.chain_id=d.chain_id "
+            "JOIN rack_drum_chains r ON r.chain_id=s.return_chain_id JOIN rack_chain_mix m ON m.chain_id=d.chain_id "
+            "WHERE d.receive_note=42 AND d.play_note=60 AND d.choke_group=16 AND r.is_return=1 AND s.gain_db=-9 "
+            "AND m.volume_db=-3.5 AND m.pan=-0.25 AND d.chain_id<>76 AND r.chain_id<>77").getInt()==1 &&
+            db.execAndGet("SELECT count(*) FROM rack_drum_chains WHERE receive_note IS NULL AND is_return=0").getInt()==1 &&
+            db.execAndGet("SELECT count(*) FROM rack_chain_sends s JOIN rack_drum_chains d ON d.chain_id=s.chain_id "
+                          "WHERE d.is_return=1 AND s.return_track_id=300 AND s.gain_db=-5").getInt()==1;
+    };
+    check(mapped(), "SC-750: new MIDI track remaps drum pads, All notes, return sends, volume and pan");
+    check(db.execAndGet("SELECT count(*) FROM plugin_params WHERE param_id='chain_selector' AND normalized_value=0.5").getInt()==1 &&
+              db.execAndGet("SELECT count(*) FROM rack_chain_mix WHERE volume_db=-2.5 AND pan=0.5").getInt()==1,
+          "SC-750: defaults preserve the Instrument selector and nested Audio Effect Rack mix");
+    check(target->ops().undo().ok && target->synchronise() &&
+              db.execAndGet("SELECT count(*) FROM rack_drum_chains").getInt()==0 &&
+              target->ops().redo().ok && target->synchronise() && mapped(),
+          "SC-750: one Undo and Redo restores the pad wiring with the new track");
 }
 
 void trackDefaults(const std::filesystem::path &dir) {

@@ -145,11 +145,31 @@ void checkContainer(const Preset &preset, unsigned depth) {
     if (info && !info->rackKind.empty()) {
         if (preset.device.shellId || !preset.state.empty() || !preset.parameters.empty() || preset.panel)
             throw std::runtime_error("A rack cannot hold plug-in state");
-    } else if (!preset.chains.empty()) {
+        if (preset.chainSelector && (!std::isfinite(*preset.chainSelector) ||
+            *preset.chainSelector < 0 || *preset.chainSelector > 1))
+            throw std::runtime_error("Invalid Rack Chain Selector.");
+    } else if (!preset.chains.empty() || preset.chainSelector) {
         throw std::runtime_error("Only a rack preset can own chains");
     }
     // DEV-02 stores the two fade endpoints inside the inclusive MIDI range.
     for (const auto &chain : preset.chains) {
+        const auto gainValid = [](double db) { return db >= -150 && db <= 6; };
+        if (!gainValid(chain.volumeDb) || !(chain.pan >= -1 && chain.pan <= 1))
+            throw std::runtime_error("Invalid Rack chain mix.");
+        if (chain.drum) {
+            const auto& pad = *chain.drum;
+            if (!info || info->rackKind != "drum" || (pad.isReturn && (pad.receive || chain.sends.size() > 1)) ||
+                (!pad.receive && (pad.play || pad.choke)) ||
+                (pad.receive && (*pad.receive < 0 || *pad.receive > 127)) ||
+                (pad.play && (*pad.play < 0 || *pad.play > 127)) ||
+                (pad.choke && (*pad.choke < 1 || *pad.choke > 16)))
+                throw std::runtime_error("Invalid Drum Rack mapping.");
+        }
+        for (const auto& [target, db] : chain.sends) {
+            if (!chain.drum || !gainValid(db) || (!chain.drum->isReturn && (target >= preset.chains.size() ||
+                !preset.chains[target].drum || !preset.chains[target].drum->isReturn)))
+                throw std::runtime_error("Invalid Drum Rack send.");
+        }
         for (const auto *zone : {&chain.keyZone, &chain.velZone, &chain.chainZone}) {
             if (!*zone) continue;
             const auto &[low, high, lowFade, highFade] = **zone;
@@ -181,6 +201,7 @@ Json encodePreset(const Preset &preset, const std::string &key, unsigned depth =
     }
     if (preset.infoText)
         document["infoText"] = *preset.infoText;
+    if (preset.chainSelector) document["chainSelector"] = *preset.chainSelector;
     if (const auto encoded = panel::encodeAxes(preset.axes); !encoded.is_null()) {
         (void)panel::readAxes(encoded);
         document["axes"] = encoded;
@@ -192,6 +213,18 @@ Json encodePreset(const Preset &preset, const std::string &key, unsigned depth =
     for (const auto &chain : preset.chains) {
         Json row{{"name", chain.name}, {"muted", chain.muted}, {"soloed", chain.soloed}, {"devices", Json::array()}};
         if (chain.color) row["color"] = *chain.color;
+        if (chain.volumeDb != 0.0) row["volumeDb"] = chain.volumeDb;
+        if (chain.pan != 0.0) row["pan"] = chain.pan;
+        if (chain.drum) {
+            const auto& pad = *chain.drum;
+            Json mapping{{"return", pad.isReturn}};
+            if (pad.receive) mapping["receive"] = *pad.receive;
+            if (pad.play) mapping["play"] = *pad.play;
+            if (pad.choke) mapping["choke"] = *pad.choke;
+            for (const auto& [target, db] : chain.sends)
+                mapping["sends"].push_back({{"target", target}, {"db", db}});
+            row["drum"] = std::move(mapping);
+        }
         if (chain.infoText) row["infoText"] = *chain.infoText;
         if (chain.keyZone) row["keyZone"] = *chain.keyZone;
         if (chain.velZone) row["velZone"] = *chain.velZone;
@@ -293,6 +326,7 @@ Preset decodePreset(const Json &json, const fs::path &file, unsigned depth = 0) 
         if (!preset.state.emplace(name, std::move(bytes)).second)
             throw std::runtime_error("Duplicate device preset state role");
     }
+    if (json.contains("chainSelector")) preset.chainSelector = json.at("chainSelector").get<double>();
     if (const auto chains = json.find("chains"); chains != json.end()) {
         if (!chains->is_array()) throw std::runtime_error("Invalid rack chain list");
         for (const auto &row : *chains) {
@@ -306,6 +340,31 @@ Preset decodePreset(const Json &json, const fs::path &file, unsigned depth = 0) 
                 if (!color->is_number_integer() || *color < 0 || *color >= 70)
                     throw std::runtime_error("Invalid chain colour");
                 chain.color = color->get<std::int64_t>();
+            }
+            chain.volumeDb = row.value("volumeDb", 0.0);
+            chain.pan = row.value("pan", 0.0);
+            if (const auto pad = row.find("drum"); pad != row.end()) {
+                auto& mapping = chain.drum.emplace();
+                mapping.isReturn = pad->at("return").get<bool>();
+                const auto number = [&](const char* field) -> std::optional<std::int64_t> {
+                    if (!pad->contains(field)) return {};
+                    const auto& n = pad->at(field);
+                    if (!n.is_number_integer() || n < 0 || n > 127)
+                        throw std::runtime_error("Invalid Drum Rack note or choke group.");
+                    return n.get<std::int64_t>();
+                };
+                mapping.receive = number("receive");
+                mapping.play = number("play");
+                mapping.choke = number("choke");
+                if (const auto sends = pad->find("sends"); sends != pad->end()) {
+                    if (!sends->is_array()) throw std::runtime_error("Invalid Drum Rack sends.");
+                    for (const auto& send : *sends) {
+                        const auto& target = send.at("target");
+                        if (!target.is_number_unsigned() || target > std::numeric_limits<std::size_t>::max() ||
+                            !chain.sends.emplace(target.get<std::size_t>(), send.at("db").get<double>()).second)
+                            throw std::runtime_error("Invalid or duplicate Drum Rack send.");
+                    }
+                }
             }
             chain.keyZone = readZone(row, "keyZone");
             chain.velZone = readZone(row, "velZone");
@@ -446,6 +505,13 @@ Preset captureChain(const Store &store, const rows::Model &model, std::int64_t r
                 throw std::runtime_error("This rack has no recognised type.");
             result.device = {"internal", std::string(info->uid), {}};
             result.deviceName = info->name;
+            for (const auto& parameter : model.pluginParams)
+                if (parameter.deviceId == device.id && parameter.paramId == "chain_selector")
+                    result.chainSelector = parameter.normalized;
+            std::map<std::int64_t, std::size_t> positions;
+            for (const auto& sibling : model.deviceChains)
+                if (sibling.parentDeviceId == device.id && (depth != 0 || !chain || sibling.id == *chain))
+                    positions.emplace(sibling.id, positions.size());
             for (const auto &row : model.deviceChains) {
                 if (row.parentDeviceId != device.id || (depth == 0 && chain && row.id != *chain)) continue;
                 auto &saved = result.chains.emplace_back();
@@ -454,6 +520,26 @@ Preset captureChain(const Store &store, const rows::Model &model, std::int64_t r
                 saved.infoText = note("SELECT text FROM object_info WHERE chain_id=?", row.id);
                 saved.muted = row.muted;
                 saved.soloed = row.soloed;
+                saved.volumeDb = row.volumeDb;
+                saved.pan = row.pan;
+                saved.drum = row.drum;
+                for (const auto& send : row.drumSends) {
+                    if (send.returnChain && positions.contains(*send.returnChain)) {
+                        saved.sends.emplace(positions.at(*send.returnChain), send.gainDb);
+                    } else if (send.returnTrack) {
+                        SQLite::Statement returns(store.db(), "SELECT id FROM tracks WHERE kind='return' ORDER BY index_in_parent,id");
+                        std::size_t position = 0;
+                        bool found = false;
+                        while (returns.executeStep()) {
+                            if (returns.getColumn(0).getInt64() == *send.returnTrack) { found = true; break; }
+                            ++position;
+                        }
+                        if (!found) throw std::runtime_error("Missing song return for a Drum Rack send.");
+                        saved.sends.emplace(position, send.gainDb);
+                    } else {
+                        throw std::runtime_error("Save the entire Rack to include its drum returns.");
+                    }
+                }
                 SQLite::Statement zones(store.db(), "SELECT key_zone,vel_zone,chain_zone FROM device_chains WHERE id=?");
                 zones.bind(1, row.id);
                 if (!zones.executeStep()) throw std::runtime_error("The rack chain changed.");
