@@ -1740,13 +1740,13 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
     case ExpandClipView: // manual 10.2; Live 12's View menu: Expand Clip View, Ctrl/Cmd+Alt+E
         info.addDefaultKeypress('e', cmd | alt);
         info.setTicked(active_ != nullptr && active_->clipViewFull());
-        info.setActive(active_ != nullptr && active_->state().clipView);
+        info.setActive(active_ != nullptr && active_->clipView.isVisible());
         break;
     case ArrangePanelsAutomatically: // manual 8.1.2: the View menu's three, one of them ticked
     case ArrangePanelsHorizontally:
     case ArrangePanelsVertically:
         info.setTicked(active_ != nullptr && static_cast<int>(active_->clipView.arrangement()) == id - ArrangePanelsAutomatically);
-        info.setActive(active_ != nullptr && active_->state().clipView);
+        info.setActive(active_ != nullptr && active_->clipView.isVisible());
         break;
     case DrawMode:
         info.addDefaultKeypress('b', 0);
@@ -1800,7 +1800,7 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
     }
     // SC-682 / SC-698 / SC-226: while the Sample Editor or Clip Envelope Editor has the keyboard,
     // Edit > Delete acts only on its chosen Warp marker or breakpoint and is disabled when none is chosen.
-    if (active_ != nullptr && active_->state().clipView && !active_->mixViewPanel.stack.hasDeviceContext() &&
+    if (active_ != nullptr && active_->clipView.isVisible() && !active_->mixViewPanel.stack.hasDeviceContext() &&
         id == DeleteTrack) {
         if (active_->clipView.audio()) {
             if (active_->clipView.sample.hasKeyboardFocus(true)) {
@@ -3789,10 +3789,10 @@ void AdiRootComponent::resizeClipView(int height) {
     state_.clipViewHeight = std::clamp(height, kClipViewFloor, 4000);
     resized();
 }
-bool AdiRootComponent::noteEditorShown() const { return state_.clipView && clipView.midi() && !clipView.envelopesShown() && clipView.details() != nullptr; }
+bool AdiRootComponent::noteEditorShown() const { return clipView.isVisible() && clipView.midi() && !clipView.envelopesShown() && clipView.details() != nullptr; }
 bool AdiRootComponent::noteEditorHasContext() const { return noteEditorShown() && clipView.notes.hasContext(); }
 void AdiRootComponent::toggleClipViewFull() {
-    if (!state_.clipView)
+    if (!clipView.isVisible())
         return;
     if (clipViewRestore_ > 0) {
         resizeClipView(std::exchange(clipViewRestore_, 0));
@@ -9434,13 +9434,13 @@ bool AdiRootComponent::command(int id) {
                                                                                  : NoteEditor::kHighlightScale);
     }
     if (id >= AppCommands::ArrangePanelsAutomatically && id <= AppCommands::ArrangePanelsVertically) {
-        if (!state_.clipView)
+        if (!clipView.isVisible())
             return false;
         clipView.arrange(static_cast<ClipViewPanel::Panels>(id - AppCommands::ArrangePanelsAutomatically));
         return true;
     }
     if (id == AppCommands::ExpandClipView) {
-        if (!state_.clipView)
+        if (!clipView.isVisible())
             return false;
         toggleClipViewFull();
         return true;

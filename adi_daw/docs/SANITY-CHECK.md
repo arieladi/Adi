@@ -1369,3 +1369,4 @@ Faults and small gaps found by checking ADI against the Live 12 public manual (c
 | SC-1777 | Replacing or pasting part of a Song Tempo ramp keeps its end value before the destination resumes. | B | **Done on branch** | `src/juce/ui_shell.cpp` | automation | 1 | `test_ui_shell.cpp` |
 | SC-1778 | Frozen tracks refuse audio and MIDI imports, Crop, Reverse and Quantize. Multi-track imports skip frozen destinations. | B | **Done on branch** | `src/juce/ui_shell.cpp` | edit | 1 | `test_ui_shell.cpp` |
 | SC-1779 | Docking Mix View hides the Groove Pool. View commands return to the requested panel. | B | **Done on branch** | `src/juce/ui_shell.cpp` | window | 2 | `test_ui_shell.cpp` |
+| SC-1780 | Commands for Clip View stay unavailable while docked Mix View covers it. | B | **Done on branch** | `src/juce/ui_shell.cpp` | window | 2 | `test_ui_shell.cpp` |
