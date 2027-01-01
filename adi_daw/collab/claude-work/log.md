@@ -4,6 +4,56 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2027-01-01 00:52 UTC · 1.1.1 stays on its sound when an edit rewrites the Warp map (SC-210, follow-up to win's 1db1fd213)
+
+**Branch:** `claude-work/warp-from-here-origin` at `716873998`, from main `ab05b07d4` (landing 40).
+
+**Why:** default-clip-warp found that Warp From Here rewrote the map but left the clip's 1.1.1 position where it was: `prepareWarpFromHere` never called `moveBeatOrigin`. Win's 17:18 lesson, asked for every command that rewrites a warp map:
+
+| Command | Before | Now |
+|---|---|---|
+| Warp From Here (all variants) | 1.1.1 stayed on its tick, even past the new end | follows its sound (source frame) |
+| Move, add or delete a Warp marker; Add at Transients | stayed on its tick | follows its sound |
+| Commit Groove | stayed on its tick | follows its sound |
+| Reverse | stayed on its tick | mirrored (size minus origin), because Start, the loop and the grid count in the clip's direction |
+| Enable Warp with a fresh Auto-Warp (the old map is gone) | stale row left behind | row removed in the same Undo step |
+| Write Fades into Audio (the new sample has no map) | stale row left behind | row removed in the same Undo step |
+| Quantize Audio | stayed on its tick | stays on its tick, on purpose (question below) |
+| Warp as Loop; Set BPM, halve, double, edge stretch | already followed (1db1fd213) | unchanged; Warp as Loop is marked so the new rule does not move it twice |
+| Crop, Split, Duplicate, paste, same-length sample replace | already right | unchanged |
+
+- One change in `warp_commands.cpp`: `prepareWarpMapEdit` maps 1.1.1 through the old map to a source frame, then back through the new map, in the same Undo step.
+- An origin that lands past the new end takes the last tick before the end.
+- There is no Warp-marker paste command, and no agent op sets markers (OPS.md 9.4's marker ops are planned, not registered).
+- The freeze fingerprint already reads the 1.1.1 row. Save Default Clip needs nothing more.
+
+**Tests:**
+- `beatOriginStaysOnItsSound` (`adi_warp_actions_tests`): every row above, with Undo and Redo.
+- `quantizeKeepsItsGrid`: a second Quantize has nothing to move.
+- Each fix was reverted and its checks failed (seen): the follow 18, Reverse 2, the reverse flag 2, Write Fades 2, fresh Auto-Warp 2, Quantize 2, Warp as Loop 2.
+- warp_actions has 222 checks.
+
+**Register:** a dated note on SC-210; the SPEC beat origin paragraph names which edits move, keep or drop the row.
+
+**Check:** a separate checker passed it (ok), with one low point and two nits:
+- **Low:** replacing a warped clip's sample with a file of another length swaps in a straight map but leaves 1.1.1 on its old tick. It does not follow the sound and is not removed. It belongs with the question on Write Fades below, and I will bring it in line with win's answer.
+- **Nit:** Crop can leave 1.1.1 exactly on the end tick. Reverse then writes 0, and reversing back keeps 0, so two Reverses move it from the last sound to the first.
+- **Nit:** Consolidate, Bounce and Flatten after Freeze render a new clip with no 1.1.1 row, so 1.1.1 falls at its start. That matches Live, but it is a choice, not "stays on its sound".
+
+**Found, older than this branch, not fixed:** on a reversed warped clip the Clip View draws Warp markers at their map ticks while it draws the waveform mirrored. Add Warp Marker, Warp From Here and Quantize take display ticks as map ticks (`ui_clipview.cpp:4543`, `:5182`; `warp_commands.cpp:770`), so Warp editing on a reversed clip is already inconsistent. 1db1fd213's Warp as Loop move does not take Reverse into account either.
+
+**Ran:** warp_actions, the four parts of warp_playback, clip_properties, material_commands, the four freeze suites, ops, changeset, sample_defaults, clip_edit, every part of ui_document and ui_shell, and the six validators. All passed.
+
+**Not run:** the full ctest set, macOS, Windows, and builds with Pure Data off.
+
+QUESTION FOR WIN: Quantize Audio counts its grid from 1.1.1. If 1.1.1 followed its sound through Quantize, each further Quantize would shift the markers again (seen). This branch keeps 1.1.1's tick under Quantize. Keep it that way?
+
+QUESTION FOR WIN: when the map is replaced by none or a new one (Write Fades into Audio, a fresh Auto-Warp, a warped clip's sample replaced by one of another length), should 1.1.1 go to the start of the new sample (row removed, as this branch does for the first two), or stay at the same place from the clip's start? DECIDED.md and LIVE-REFERENCE.md do not settle it.
+
+QUESTION FOR WIN: a 1.1.1 on or past the end of the map takes the last tick before the end under a marker edit, while Crop clamps to the end tick itself. Should both use "before the end"? Then the double Reverse above keeps its place.
+
+For win: ready: claude-work/warp-from-here-origin at 716873998 (from main ab05b07d4).
+
 ## 2027-01-01 00:46 UTC · win's answers of 29 December that need code
 
 **Branch:** `claude-work/answers-29-December` at `7eefc9683`, from main `8492db653`, with main `1d85573d6` (landing 39, `e059eec5d`) and main `ab05b07d4` (landing 40, `7eefc9683`) merged in.
