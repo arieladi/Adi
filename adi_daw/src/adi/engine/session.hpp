@@ -871,7 +871,8 @@ private:
         [[nodiscard]] std::span<const rows::TimeSignature> metersAt(std::int64_t sample) const noexcept;
         std::shared_ptr<const ClipProject> launchSource;
         std::shared_ptr<const PreparedSceneLaunch> preparedScene;
-        mutable std::optional<std::int64_t> clockReturnTick; // consumed once by the driver
+        struct ClockReturn { std::int64_t sample, tick; };
+        mutable std::optional<ClockReturn> clockReturn; // consumed once by the driver
         double sampleRate = 48000.0;
         double lastTickSeconds = 0.0;
         SessionSpec spec;

@@ -2647,7 +2647,10 @@ bool Session::rebuild() {
     timing->outputSlice.resize(static_cast<std::size_t>(std::max(64, spec_.channels)));
     timing->outputSlice64.resize(timing->outputSlice.size());
     timing->tempo = TempoMap::fromRows(playbackModel_.tempo);
-    timing->clockReturnTick = preparingClockReturn_;
+    if (preparingClockReturn_) {
+        const auto tick = *preparingClockReturn_;
+        timing->clockReturn = TimingView::ClockReturn{timing->sampleForTick(tick), tick};
+    }
     timing->hasSceneTempo = sceneTempoActive_ || (sceneClockPending() && preparedScene_->tempoBpm > 0);
     timing->scales = scales_;
     const auto loopSample = [&](std::int64_t ticks) { return timing->sampleForTick(ticks); };
@@ -5331,6 +5334,7 @@ LaunchBlock Session::TimingView::launchBlock(std::int32_t frames) const noexcept
         edge.sample = sample;
         edge.tick = projection.tickAt(sample);
         timing.followClock->add(projection.change(edge, true));
+        timing.clockReturn = ClockReturn{edge.sample, edge.tick};
     };
     if (!followClock) {
         block.followClock = nullptr;
@@ -5990,15 +5994,17 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
         auto* runtime = call.timing ? call.timing->launchAudio.get() : nullptr;
         auto* launcher = liveSession.launchAudioDriver_.get();
         if (runtime && launcher) {
-            if (call.timing->clockReturnTick) {
-                const auto tick = *call.timing->clockReturnTick;
-                call.timing->clockReturnTick.reset();
-                if (call.driver.launchCapture_)
-                    call.driver.launchCapture_->noteClockReturn(call.timing->sampleForTick(tick), tick);
-            }
             runtime->begin(*launcher, call.timing->launchBlock(call.block.frames), liveSession.transport_,
                            call.block.streamTimeSamples, call.driver.launchObserverContext_, call.driver.launchObserver_,
                            call.driver.sceneObserverContext_, call.driver.sceneObserver_, call.driver.launchCapture_);
+            // A global Back can also be performed inside begin(), after a Follow.
+            // Capture the heard sample, which need not be on the authored map.
+            if (call.timing->clockReturn) {
+                const auto cut = *call.timing->clockReturn;
+                call.timing->clockReturn.reset();
+                if (call.driver.launchCapture_)
+                    call.driver.launchCapture_->noteClockReturn(cut.sample, cut.tick);
+            }
         } else if (launcher) {
             launcher->suspend();
         }
