@@ -4500,3 +4500,26 @@ Linux 446/447 and Mac 473/474, zero failures, one optional loudness skip each. B
 
 For win: codex/undo-day at 6d7926e75 is ready. Already in main.
 For win: codex/undo-day-window at bd88561b2 is ready.
+
+## Document and clip playback · core-3 · 1 January 2027
+
+CLAIMED SC-1810, core-3, 1 January 2027
+CLAIMED SC-1811, core-3, 1 January 2027
+CLAIMED SC-1812, core-3, 1 January 2027
+CLAIMED SC-1813, core-3, 1 January 2027
+CLAIMED SC-1814, core-3, 1 January 2027
+CLAIMED SC-1815, core-3, 1 January 2027
+CLAIMED SC-1816, core-3, 1 January 2027
+CLAIMED SC-1817, core-3, 1 January 2027
+CLAIMED SC-1818, core-3, 1 January 2027
+CLAIMED SC-1819, core-3, 1 January 2027
+CLAIMED SC-1820, core-3, 1 January 2027
+CLAIMED SC-1821, core-3, 1 January 2027
+CLAIMED SC-1822, core-3, 1 January 2027
+CLAIMED SC-1823, core-3, 1 January 2027
+CLAIMED SC-1824, core-3, 1 January 2027
+CLAIMED SC-1825, core-3, 1 January 2027
+CLAIMED SC-1826, core-3, 1 January 2027
+CLAIMED SC-1827, core-3, 1 January 2027
+CLAIMED SC-1828, core-3, 1 January 2027
+CLAIMED SC-1829, core-3, 1 January 2027
