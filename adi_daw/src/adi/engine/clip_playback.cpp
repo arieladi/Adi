@@ -731,12 +731,16 @@ struct Clip {
         ram = std::make_unique<Page[]>(ramCount);
         remaining -= count * bytes;
     }
+    std::int64_t localSourceAt(std::int64_t time) const noexcept {
+        if (time < start || time >= end) return -1;
+        auto n = time-start+offset;
+        if (loopLength > 0 && n >= loopBegin) n = loopBegin+(n-loopBegin)%loopLength;
+        return n >= 0 && n < length ? n : -1;
+    }
     std::int64_t sourceAt(std::int64_t time) const noexcept {
         if (time < start || time >= end) return -1;
         if (r3Warp || !preparedLaps.empty()) return time;
-        auto n = time-start+offset;
-        if (loopLength > 0 && n >= loopBegin) n = loopBegin+(n-loopBegin)%loopLength;
-        return n < length ? n : -1;
+        return localSourceAt(time);
     }
     double volumeRelativeFrame(std::int64_t time) const noexcept {
         if (r3Warp && !prepared && preparedLaps.empty()) return r3Warp->sourceFrameAt(time);
@@ -903,7 +907,7 @@ struct Clip {
     }
     void retainUnrolledPages(std::int64_t firstFrame) noexcept {
         const auto frames = std::min(end,length);
-        if (start != 0 || offset != 0 || loopLength != 0 || firstFrame < 0 || firstFrame >= frames) return;
+        if (!preparedLaps.empty() || start != 0 || offset != 0 || loopLength != 0 || firstFrame < 0 || firstFrame >= frames) return;
         const auto firstPage = firstFrame / pageFrames;
         const auto lastPage = (frames - 1) / pageFrames;
         if (lastPage - firstPage >= static_cast<std::int64_t>(slots)) return;
@@ -1665,7 +1669,7 @@ public:
                     if (streamReader.missing) { ++missing; continue; }
                     sample = warpedFrame.data();
                 } else {
-                    const auto n=clip->sourceAt(time);
+                    const auto n = compare ? clip->localSourceAt(time) : clip->sourceAt(time);
                     if(n<0) continue;
                     if(compare) {
                         const auto frame = clip->reverse && clip->pitchComparisonPlan->warp
@@ -1782,8 +1786,9 @@ void prepareAutomaticFades(std::span<Clip* const> trackClips, const AutoFadeSett
     for (auto *clip : trackClips) {
         if (clip->clipId <= 0) continue; // A frozen render substitutes an internal clip.
         // A source can end before the clip's visible tail or start after its visible edge.
-        const auto begin = clip->start + std::max<std::int64_t>(0, -clip->offset);
-        const auto end = clip->loopLength > 0 ? clip->end
+        const auto begin = !clip->preparedLaps.empty() ? clip->start
+            : clip->start + std::max<std::int64_t>(0, -clip->offset);
+        const auto end = clip->loopLength > 0 || !clip->preparedLaps.empty() ? clip->end
             : std::min(clip->end, clip->start + clip->length - clip->offset);
         if (end - begin >= 2) playable.push_back({clip, begin, end});
     }
@@ -2304,10 +2309,7 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
             }
             auto fixedTime=[&](std::int64_t nanos) {return samplesAtNs(nanos,clip->rate);};
             clip->offset=!a->warpEnabled && row.contentOffsetNs?fixedTime(*row.contentOffsetNs):sourceDuration(row.contentOffsetTicks);
-            if (!clip->preparedLaps.empty()) {
-                // These pages already describe the trimmed placement in song time.
-                clip->offset = 0;
-            } else if (row.loopEnabled) {
+            if (clip->preparedLaps.empty() && row.loopEnabled) {
                 try {
                     const auto ticks = row.loopLenTicks.value_or(0);
                     if (ticks < 0 || row.loopStartTicks < 0 || row.loopStartTicks > std::numeric_limits<std::int64_t>::max() - ticks)
@@ -2628,6 +2630,27 @@ void renderClipFadesIntoAudio(const Store& store, const rows::Model& model, cons
     projection->rows.media.push_back(std::move(input));
     projection->hints.emplace(audioRow.mediaId, source);
     projection->pitchEdits.clips.emplace().emplace(row.id, clip_edit::readClipPitchEdits(store, row.id));
+    projection->modulations = clip_mod::read(store.db(), row.id);
+    projection->grooves = groove::read(store.db());
+    if (projection->grooves.forClip(row.id)) {
+        projection->rows.tracks = model.tracks;
+        for (const auto& lane : model.automationLanes) {
+            if (!lane.enabled || lane.ownerKind != "track" || lane.paramRef != "grooveAmount" ||
+                lane.valueDomain != "real" || !std::ranges::any_of(model.tracks, [&](const auto& track) {
+                    return track.id == lane.ownerId && track.kind == "master";
+                }))
+                continue;
+            projection->rows.automationLanes.push_back(lane);
+            for (const auto& data : model.automationData) {
+                if (data.laneId != lane.id || data.clipId) continue;
+                projection->rows.automationData.push_back(data);
+                for (const auto& range : model.automationSegmentRanges)
+                    if (range.dataId == data.id) projection->rows.automationSegmentRanges.push_back(range);
+            }
+            break;
+        }
+        projectGrooves(*projection, static_cast<double>(sampleRate), nullptr);
+    }
 
     constexpr std::int32_t blockSize = 512;
     Transport transport;

@@ -1404,6 +1404,14 @@ MaterialEdit prepareWriteFadesIntoAudio(Store& store, const WriteFadesOptions& o
             }
             if (clip->manualFadeShapes)
                 rows.set(clip_fade_shapes::kTable, clipId, std::nullopt);
+            if (db.tableExists("clip_grooves") && rows.current("clip_grooves", clipId))
+                rows.set("clip_grooves", clipId, std::nullopt);
+            if (db.tableExists("clip_modulation")) {
+                SQLite::Statement mods(db, "SELECT id FROM clip_modulation WHERE clip_id=? ORDER BY id");
+                mods.bind(1, clipId);
+                while (mods.executeStep())
+                    rows.set("clip_modulation", mods.getColumn(0).getInt64(), std::nullopt);
+            }
             OpRequest replace;
             replace.opType = "arranger.splice";
             replace.targetKind = "clip";
