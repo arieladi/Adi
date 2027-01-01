@@ -822,6 +822,9 @@ PreparedEdit prepareWarpFromHere(Store& store,std::int64_t clipId,std::int64_t s
                 return std::min(moved,newEnd-1);
             };
             moveBeatOrigin(store.db(),plan,clipId,remap);
+            moveLinkedModulation(store.db(),plan,clipId,[&](std::int64_t tick) {
+                return tick>=oldEnd?edit::addTime(newEnd,tick-oldEnd):remap(tick);
+            });
             if(newEnd>=oldEnd)return;
 
             // Playback rounds both edges on the source clock. Even a
