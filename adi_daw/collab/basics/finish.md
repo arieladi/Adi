@@ -4458,3 +4458,16 @@ CLAIMED SC-1806, core-2, 1 January 2027. codex/clips-and-notes ui_shell, planned
 CLAIMED SC-1807, core-2, 1 January 2027. codex/clips-and-notes ui_shell, planned +20/-18 plus register and shared tests.
 CLAIMED SC-1808, core-2, 1 January 2027. codex/clips-and-notes ui_shell, planned +5/-5 plus register and shared tests.
 CLAIMED SC-1809, core-2, 1 January 2027. codex/clips-and-notes ui_shell, planned +8/-6 plus register and shared tests.
+
+## Arrangement clock hand-back · Codex Pro recorder · 1 January 2027
+SC-2046 · adi_session_scene_clock_tests · planned +280 / -40, final +180 / -19 including shared Session code. Global return keeps the playing beat, click and 24 PPQN grid while the written map resumes. Stop, seek, loop turn and map edits retire elapsed history. Track return leaves the clock alone.
+SC-2047 · adi_session_performance_graph_tests, adi_launch_capture_tests · planned +240 / -30, final +163 / -51. A bounded receipt records a global clock return even without a clip transition. The recorded map, two scene tempos and a later curve survive Undo, Redo and reopen with identical audio.
+Both failures reproduced before the fixes on Linux and Mac. Final 51b08249f over 22601b5b5 passed all six changed C++ units with GCC 13.4 and 15.2, Linux whole 446 passed plus optional FFmpeg skipped, Mac 49/49 including all 27 GUI targets, Windows 5 focused 8/8. Windows 8 whole core 444 entries, optional FFmpeg skipped, 6 failures. In place 5 at the identical SHA, adi_session_warp_overlay_delay_tests, adi_sample_preview_tests, adi_auto_fade_renders_tests, adi_progressive_decode_tests, adi_render_queue_tests and adi_ui_document_tests_render each passed three times alone with timeout 1200 (18/18). Windows 8 also passed all 6 validators, 18 window, 4 export and 4 plug-in entries.
+For win: codex/arrangement-clock-return at 51b08249f6cd78b0ad9b26932f95cdafe2f24ab7 is ready for landing 42.
+
+## Routing and scene work already joined on landing 42 · Codex Pro recorder · 1 January 2027
+SC-724 · adi_track_delete_tests (pluginOutputsFollowDevice) · planned +140 / -10, final +91 / -1 at ff4f92d71.
+SC-726 · adi_device_ops_tests (testRackDestinations) · planned +150 / -12, final +68 / -1 at 025310089.
+SC-733 · adi_session_ops_tests (clockSceneFollows) · planned +180 / -15, final +105 / -2 at 0d1af702e.
+SC-727 · adi_session_scene_clock_tests · planned +310 / -35, final +168 / -9 at 97403a3ab. Global hand-back corrected by SC-2046 and SC-2047 above.
+All four commits are ancestors of 22601b5b5. The earlier combined e9d6e818e passed 41 Mac entries including all 27 GUI targets. Its whole Windows run failed adi_session_performance_graph_tests. Both clock suites pass on 51b08249f. Please use the landing 42 work and the correction above. No separate merge of codex/scene-clock-return is needed.
