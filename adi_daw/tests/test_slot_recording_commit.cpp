@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include "adi/audio/warp_map.hpp"
 #include "adi/controller_data.hpp"
+#include "adi/engine/clip_playback.hpp"
+#include "adi/engine/launch_audio_runtime.hpp"
 #include "adi/engine/slot_recording.hpp"
 #include "adi/engine/snapshot.hpp"
+#include "adi/engine/warp_projection.hpp"
 #include "adi/history.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/recording_commands.hpp"
 #include "adi/store.hpp"
+#include "adi/store_rows.hpp"
 #include "temp_directory.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -257,23 +262,44 @@ void staleStage() {
 void slotTempoRamps() {
     for (const int curve : {1, 2}) {
         Project project;
-        const auto take = project.capture(false, {});
-        const auto midiIds = std::span(ids).subspan(1);
+        const auto take = project.capture(true, {});
         const TempoMap ramp{{{0, 90., curve, curve == 2 ? .75 : 0.}, {18000, 210., 0}}};
         auto bad = ramp;
         bad.events.front().curve = 3;
-        require(!recording::prepareSlotCommit(*project.store, take, midiIds, bad).ok,
+        require(!recording::prepareSlotCommit(*project.store, take, ids, bad).ok,
                 "SC-756: an unknown tempo curve still fails before writing");
-        auto edit = recording::prepareSlotCommit(*project.store, take, midiIds, ramp);
+        auto edit = recording::prepareSlotCommit(*project.store, take, ids, ramp);
         if (!edit.ok) throw std::runtime_error("SC-756: " + edit.error);
         require(recording::commit(*project.store, edit).ok, "SC-756: commit a slot across a tempo ramp");
         const auto frame = [&](std::int64_t pos) { return std::llround(ramp.ticksToSeconds(pos) * 48000); };
+        const auto length = project.scalar("SELECT length_ticks FROM clips WHERE id=42");
         const auto notes = stream<NoteRecord>(project,
             "SELECT data FROM event_streams WHERE clip_id=42 AND stream_kind='notes'", FourCC::Notes);
-        require(frame(project.scalar("SELECT length_ticks FROM clips WHERE id=42")) == 80 &&
+        require(frame(length) == 80 && length == project.scalar("SELECT length_ticks FROM clips WHERE id=41") &&
                     notes.size() == 3 && frame(notes[0].start_ticks) == 2 &&
                     frame(notes[0].start_ticks + notes[0].dur_ticks) == 17,
                 "SC-756: slot duration and recorded MIDI edges project to the performed samples");
+        require(project.scalar("SELECT loop_enabled FROM clips WHERE id=41") == 1 &&
+                    project.scalar("SELECT warp_enabled FROM audio_clips WHERE clip_id=41") == 1,
+                "recorded audio slot keeps sample-exact Warp and Session looping across a tempo ramp");
+        SQLite::Statement warpQuery(project.db(), "SELECT warp_markers FROM audio_clips WHERE clip_id=41");
+        require(warpQuery.executeStep() && !warpQuery.getColumn(0).isNull(),
+                "recorded audio slot stores a subdivided warp map");
+        const auto blob = warpQuery.getColumn(0);
+        const auto map = audio::readWarpMap(
+            std::span(static_cast<const std::byte*>(blob.getBlob()), static_cast<std::size_t>(blob.getBytes())), 80);
+        require(static_cast<bool>(map) && map.markers.size() > 2,
+                "ramp recording subdivides its warp markers");
+        const auto projected = projectWarpAnchors(map.markers, ramp, 0, 48000);
+        require(std::all_of(projected.begin(), projected.end(), [](const auto& anchor) {
+                    return anchor.sourceFrame == anchor.outputFrame;
+                }),
+                "subdivided warp markers project back to exact recorded samples");
+        std::vector<std::string> problems;
+        const auto clipProject = readClipProject(*project.store, rows::readModel(*project.store), true, 48000);
+        const auto launchAudio = prepareStoredLaunchProject(*clipProject, ramp, 48000, 2, 128, 1, problems);
+        require(problems.empty() && launchAudio && launchAudio->clip(41) != nullptr,
+                "recorded audio slot loads cleanly for Session playback over the tempo ramp");
     }
 }
 

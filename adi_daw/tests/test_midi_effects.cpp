@@ -836,6 +836,87 @@ void delayedReleaseSurvivesRebuild() {
         check(track1Instrument.heldNotes().any(),
               "rehoming a noteId == 0 note-off does not kill an unrelated track's same-key note");
     }
+
+    // Reordering a persistent Through node past the instrument on the same track
+    // must still rehome delayed producer and live releases to the surviving holder.
+    for (const bool liveNote : {false, true}) {
+        struct LatentThrough final : Node {
+            explicit LatentThrough(std::int32_t delaySamples) : delay(delaySamples) {}
+            std::int32_t delay = 0;
+            [[nodiscard]] std::int32_t latencySamples() const noexcept override { return delay; }
+            void process(const NodeIo&) noexcept override {}
+        };
+        LatentProducer producer(200);
+        LatentThrough latentThrough(200);
+        MixNode persistentFx;
+        Instrument instrument;
+
+        Graph first;
+        const NodeId ns = first.addNode(liveNote ? static_cast<Node&>(latentThrough) : static_cast<Node&>(producer),
+                                        std::nullopt, 1);
+        const NodeId ne = first.addNode(persistentFx, std::nullopt, 1);
+        const NodeId ni = first.addNode(instrument, std::nullopt, 1);
+        first.connect(ns, ne);
+        first.connect(ne, ni);
+        first.setOutput(ni);
+        first.prepare(48000., 128);
+        check(first.ok(), "prepare graph before reordering persistent Through node");
+
+        TransportInfo clock;
+        clock.playing = true;
+        AudioIo io;
+        io.frames = 128;
+        io.transport = &clock;
+        const auto playBlock = [&](Graph& graph) {
+            audio::CallbackScope cb;
+            graph.process(io);
+            clock.timelineSample += io.frames;
+        };
+
+        constexpr std::uint64_t liveId = kLiveNoteIdPrefix | 7u;
+        if (liveNote) {
+            check(first.pushInputEvent(ns, {0, EventType::NoteOn, 0, 60, liveId, 0, .8}),
+                  "push delayed live note-on before persistent Through node");
+        } else {
+            producer.emitOn = true;
+        }
+        playBlock(first);
+        playBlock(first);
+        check(instrument.heldNotes().any(), "delayed note-on reaches instrument through persistent node");
+
+        if (liveNote) {
+            check(first.pushInputEvent(ns, {16, EventType::NoteOff, 0, 60, liveId, 0, 0.}),
+                  "push delayed live note-off into persistent Through node");
+        } else {
+            producer.emitOff = true;
+        }
+        playBlock(first);
+        check(instrument.heldNotes().any(), "delayed note-off waits on persistent Through node");
+
+        Graph rebuilt;
+        const NodeId rns = rebuilt.addNode(liveNote ? static_cast<Node&>(latentThrough) : static_cast<Node&>(producer),
+                                           std::nullopt, 1);
+        const NodeId rni = rebuilt.addNode(instrument, std::nullopt, 1);
+        const NodeId rne = rebuilt.addNode(persistentFx, std::nullopt, 1);
+        rebuilt.connect(rns, rni);
+        rebuilt.connect(rni, rne);
+        rebuilt.setOutput(rne);
+        rebuilt.prepare(48000., 128);
+        check(rebuilt.ok(), "prepare graph after moving persistent Through node past instrument");
+        {
+            audio::CallbackScope cb;
+            (void)rebuilt.adoptNodeHistory(first);
+            (void)rebuilt.releaseArrivedNotes(first);
+        }
+        playBlock(rebuilt);
+        playBlock(rebuilt);
+        const auto& events = instrument.received;
+        const auto releases = std::count_if(events.begin(), events.begin() + instrument.count,
+            [](const Event& e) { return e.type == EventType::NoteOff; });
+        check(!instrument.heldNotes().any() && releases == 1,
+              liveNote ? "reordering a persistent Through node past the instrument still delivers a delayed live note-off"
+                       : "reordering a persistent Through node past the instrument still delivers a delayed producer note-off");
+    }
 }
 void disarmFlushesThroughMidiEffect() {
     struct Probe final : DeviceInstance {

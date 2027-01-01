@@ -612,6 +612,52 @@ void pluginOutputsFollowDevice() {
           "SC-724: a direct move also reconnects both ports");
     check(!journal.commit(op("device.move", {{"id",11},{"chain",21},{"ord",0}})).ok && attached(1),
           "SC-724: a rack cannot hide a directly tapped instrument from playback");
+
+    // Transitive feedback loops (group parent, return send, Audio From, cross-track sidechain)
+    // and same-track earlier-sidechain cycles must be refused on both prepared and direct moves,
+    // while moving ahead of a same-track sidechained device or onto an unrelated track remains valid.
+    db.exec("INSERT INTO tracks(id,kind,name,parent_id) VALUES"
+            "(6,'group','Drum Group',NULL),(7,'return','Verb',NULL),(8,'audio','Resample',NULL),"
+            "(9,'audio','Aux Out',6),(10,'audio','Keyed',NULL),(11,'audio','Downstream',NULL),"
+            "(12,'audio','Same Track Key',NULL),(13,'audio','Safe',NULL),(14,'master','Main',NULL);"
+            "INSERT INTO device_chains(id,track_id) VALUES"
+            "(50,5),(60,6),(70,7),(80,8),(100,10),(110,11),(120,12),(130,13);"
+            "INSERT INTO plugin_refs(id,format,uid,subtype) VALUES(2,'clap','multi.fx','effect');"
+            "INSERT INTO devices(id,chain_id,ord,plugin_ref_id) VALUES(14,50,0,2),(15,100,0,2),(16,120,0,2);"
+            "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind) VALUES"
+            "(1,'track',9,'track',7,'send'),(2,'track',9,'device',15,'sidechain'),"
+            "(3,'track',10,'track',11,'main'),(4,'track',9,'device',16,'sidechain')");
+    check(journal.commit(setTrackAudioInput(9, TrackAudioInput{5, Tap::PluginOutput, 14, 7})).ok &&
+              journal.commit(setTrackAudioInput(8, TrackAudioInput{9, Tap::PostFx})).ok,
+          "wire multi-output effect 14 into receiver 9 and downstream routes");
+    const auto auxOn = [&](std::int64_t track) {
+        SQLite::Statement q(db, "SELECT count(*) FROM track_inputs i JOIN devices d ON d.id=i.source_device_id "
+            "JOIN device_chains c ON c.id=d.chain_id AND c.track_id=i.source_track_id "
+            "WHERE i.track_id=9 AND i.tap='plugin_output' AND d.id=14 AND c.track_id=?");
+        q.bind(1, track);
+        return q.executeStep() && q.getColumn(0).getInt() == 1;
+    };
+    for (const auto [destTrack, destChain] : std::array<std::pair<std::int64_t, std::int64_t>, 4>{
+             {{6, 60}, {7, 70}, {8, 80}, {11, 110}}}) {
+        const auto prepared = prepareDeviceMove(*store, DeviceMoveSource{14, 5, 50}, destTrack, std::nullopt);
+        check(prepared.ok && !commitDeviceMove(*store, prepared).ok && auxOn(5),
+              "refuse moving a tapped device onto a track fed transitively by its own plug-in output");
+        check(!journal.commit(op("device.move", {{"id", 14}, {"chain", destChain}, {"ord", 0}})).ok && auxOn(5),
+              "direct device.move refuses the same transitive plug-in output feedback loop");
+    }
+    const auto afterKeyed = prepareDeviceMove(*store, DeviceMoveSource{14, 5, 50}, 12, std::nullopt);
+    check(afterKeyed.ok && !commitDeviceMove(*store, afterKeyed).ok && auxOn(5),
+          "refuse moving a tapped device after an earlier device on the same track keyed from its receiver");
+    check(!journal.commit(op("device.move", {{"id", 14}, {"chain", 120}, {"ord", 1}})).ok && auxOn(5),
+          "direct device.move refuses placing a tapped device after an earlier keyed device on the same track");
+    const auto beforeKeyed = prepareDeviceMove(*store, DeviceMoveSource{14, 5, 50}, 12, 16);
+    check(beforeKeyed.ok && commitDeviceMove(*store, beforeKeyed).ok && auxOn(12) &&
+              history.undo().ok && auxOn(5),
+          "moving a tapped device ahead of a same-track keyed device stays acyclic and undoes cleanly");
+    const auto safeMove = prepareDeviceMove(*store, DeviceMoveSource{14, 5, 50}, 13, std::nullopt);
+    check(safeMove.ok && commitDeviceMove(*store, safeMove).ok && auxOn(13) &&
+              history.undo().ok && auxOn(5),
+          "moving a tapped device onto an unrelated track still rebinds and undoes cleanly");
 }
 
 void audioInputFollowsReceiverLifecycle() {
