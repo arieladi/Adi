@@ -94,6 +94,9 @@ inline std::string audioDropRefusal(const engine::Snapshot &snapshot, std::int64
     const auto *t = snapshot.findTrack(track);
     if (t == nullptr)
         return "Drop the file on an audio track, or below the tracks for a new one.";
+    if (t->frozen || t->frozenByGroup != 0)
+        return t->frozenByGroup != 0 ? "Unfreeze the group before dropping audio."
+                                     : "Unfreeze the track before dropping audio.";
     if (t->kind != "audio" && !convertsToTake(*t, false))
         return "An audio file goes on an audio track. Drop it on one, or below the tracks for a new one.";
     return {};

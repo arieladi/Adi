@@ -1344,3 +1344,9 @@ Faults and small gaps found by checking ADI against the Live 12 public manual (c
 | SC-925 | Reopening Settings after switching songs follows the new song window and fits the available display. | B | Done · test `windowPlaces` | `src/juce/ui_settings.cpp` | settings | 2 | `windowPlaces` changes the owner and checks placement and height. |
 | SC-926 | Hiding Info View or shrinking the window commits Info Text and releases focus. A failed write leaves the draft available when Info View returns. | B | Done · test `objectInfoText` | `src/juce/ui_shell.cpp` | look | 2 | `objectInfoText` checks Mix View, Browser, resizing, a second window, a refused write and Undo. |
 | SC-927 | With multiple instances off, a second launch brings the song forward even without a valid file. Active prompts stay in front, and hidden dialogs stay closed. | C | Done · test `launchIsolation` | `src/juce/ui_main.cpp` | look | 3 | `launchIsolation` checks window order, missing and existing files, flags and quiet test launches. |
+
+### Arrangement and main window, 1 January 2027
+
+| SC | Basic, and what happens today | Grade | State | Where | Queue | Wave | Row |
+|---|---|---|---|---|---|---|---|
+| SC-1760 | Frozen tracks and tracks in frozen groups refuse file drops, conversion and MIDI clip insertion before anything changes. | B | **Done on branch** | `src/adi/ui/audio_drop.hpp`, `src/adi/ui/clip_edits.hpp`, `src/adi/ui/midi_tracks.hpp` | edit | 1 | `test_ui_note_edits.cpp` and `test_ui_seams.cpp` |

@@ -39,6 +39,8 @@ inline bool canTakeClip(const engine::TrackNode &to, const engine::TrackNode &fr
 // than the content (`midi`), turns into a track of the content's family to take it: only while it
 // holds nothing, no clip in a lane and no device (`holds`, which the snapshot does not carry).
 inline bool convertsToTake(const engine::TrackNode &to, bool midi, bool holds = false) noexcept {
+    if (to.frozen || to.frozenByGroup != 0)
+        return false;
     const bool plays = to.kind == "audio" || isMidiTrack(to);
     return plays && isMidiTrack(to) != midi && !holds && to.clips.empty() && to.takeClips.empty();
 }

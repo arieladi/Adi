@@ -37,6 +37,12 @@ inline TrackEdit insertMidiClips(const engine::Snapshot &snapshot, const std::ve
     for (const auto &t : snapshot.tracks) {
         if (!t || std::find(tracks.begin(), tracks.end(), t->id) == tracks.end() || !isMidiTrack(*t))
             continue;
+        if (t->frozen || t->frozenByGroup != 0) {
+            edit = {};
+            edit.refusal = t->frozenByGroup != 0 ? "Unfreeze the group before inserting MIDI clips."
+                                                 : "Unfreeze the track before inserting MIDI clips.";
+            return edit;
+        }
         for (const auto &c : t->clips)
             if (c && c->posTicks < end && c->posTicks + c->lengthTicks > start) {
                 edit.ops.clear();
