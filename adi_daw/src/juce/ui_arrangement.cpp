@@ -2614,10 +2614,22 @@ juce::String autoFadeLengthText(double milliseconds) {
 } // namespace
 AutoFadesPanel::AutoFadesPanel(AdiRootComponent &root, std::optional<std::int64_t> scope)
     : root_(&root), track_(scope) {
+    const auto applyPending = [this](AutoFadeSettings &next) {
+        const auto take = [this, &next](const juce::TextEditor &field, double AutoFadeSettings::*length) {
+            if (field.getText() == autoFadeLengthText(settings_.*length))
+                return;
+            const auto typed = field.getText().retainCharacters("0123456789.").getDoubleValue();
+            if (typed > 0. && std::isfinite(typed))
+                next.*length = std::min(typed, 10000.);
+        };
+        take(in, &AutoFadeSettings::inMilliseconds);
+        take(out, &AutoFadeSettings::outMilliseconds);
+    };
     // Each switch writes its own field and leaves the other two as they are.
-    const auto wire = [this](juce::ToggleButton &button, bool AutoFadeSettings::*field) {
-        button.onClick = [this, &button, field] {
+    const auto wire = [this, applyPending](juce::ToggleButton &button, bool AutoFadeSettings::*field) {
+        button.onClick = [this, applyPending, &button, field] {
             auto next = settings_;
+            applyPending(next);
             next.*field = button.getToggleState();
             commit(next);
         };
@@ -2635,8 +2647,9 @@ AutoFadesPanel::AutoFadesPanel(AdiRootComponent &root, std::optional<std::int64_
     out.onReturnKey = out.onFocusLost = [this] { commitLength(out, &AutoFadeSettings::outMilliseconds); };
     law.addItem("Equal power", 1);
     law.addItem("Equal gain", 2);
-    law.onChange = [this] {
+    law.onChange = [this, applyPending] {
         auto next = settings_;
+        applyPending(next);
         next.law = law.getSelectedId() == 2 ? AutoFadeLaw::EqualGain : AutoFadeLaw::EqualPower;
         commit(next);
     };
@@ -2846,6 +2859,7 @@ FadeEditorPanel::FadeEditorPanel(AdiRootComponent &root, std::vector<std::int64_
         const bool toBeats = lengthUnit.getSelectedId() == 2;
         if (toBeats == beats_)
             return;
+        commitLength();
         bool forward = true;
         const auto anchor = anchorTick(forward);
         if (lengthTyped_ && !crossfade_) {
@@ -2938,6 +2952,7 @@ FadeEditorPanel::FadeEditorPanel(AdiRootComponent &root, std::vector<std::int64_
             r->say("A saved fade is already called \"" + name.toStdString() + "\". Press Replace to replace it.");
             return;
         }
+        commitLength();
         r->fadePresets->put(name.toStdString(), currentFade());
         if (r->onFadePresetsChanged)
             r->onFadePresetsChanged();
@@ -2958,6 +2973,7 @@ FadeEditorPanel::FadeEditorPanel(AdiRootComponent &root, std::vector<std::int64_
         auto *r = root_.getComponent();
         if (r == nullptr)
             return;
+        commitLength();
         r->fadePresets->setStart(currentFade());
         if (r->onFadePresetsChanged)
             r->onFadePresetsChanged();
@@ -2974,6 +2990,7 @@ FadeEditorPanel::FadeEditorPanel(AdiRootComponent &root, std::vector<std::int64_
         shapeChanged();
     };
     linkSwitch.onClick = [this] {
+        commitLength();
         if (linkSwitch.getToggleState()) {
             if (outInHand_)
                 inTicks_ = outTicks_;
@@ -3150,8 +3167,10 @@ void FadeEditorPanel::setSide(bool in) {
             edit.start = edit.shape = startingShape(side);
         }
         opened_ = true;
-    } else if (!crossfade_) {
-        keepSide();
+    } else {
+        commitLength();
+        if (!crossfade_)
+            keepSide();
     }
     crossfade_ = false;
     in_ = in;
@@ -3194,8 +3213,11 @@ bool FadeEditorPanel::showCrossfade() {
     }
     if (pairs_.empty() && r != nullptr)
         r->say("The selected clips only touch. A crossfade needs overlapping audio.");
-    if (opened_ && !crossfade_)
-        keepSide(); // the fade side shown keeps its edits while the Crossfade tab is shown
+    if (opened_) {
+        commitLength();
+        if (!crossfade_)
+            keepSide(); // the fade side shown keeps its edits while the Crossfade tab is shown
+    }
     crossfade_ = true;
     showTab();
     return true;
@@ -3512,6 +3534,7 @@ void FadeEditorPanel::mouseDown(const juce::MouseEvent &e) {
             return;
         }
         if (outInHand_ != (toOut < toIn)) {
+            commitLength();
             outInHand_ = toOut < toIn;
             bend_ = 0;
             showLength();
@@ -3665,6 +3688,7 @@ bool FadeEditorPanel::done() {
     // Every tab's edits are kept while the editor is open, and Done writes them all in one step of Undo:
     // each fade side whose curve was chosen or whose length was typed, and the crossfade if it was touched
     // (its two sides over the fade sides', as last edited on its own tab). Nothing at all when nothing changed.
+    commitLength();
     if (!crossfade_)
         keepSide();
     std::string refusal;
