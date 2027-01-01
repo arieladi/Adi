@@ -108,6 +108,7 @@ class MixViewPanel final : public juce::Component {
     void adoptViewState(); // owner constructor body, after WindowState exists
     bool hasAnalyzerControlFocus() const;
     bool hasChannelControlFocus() const { return channels.isVisible() && channels.hasKeyboardFocus(true); }
+    bool hasFocusPageControlFocus() const { return focusPage.isVisible() && focusPage.hasKeyboardFocus(true); }
     bool focusChannelSearch();
     bool analyzerDockShown() const noexcept { return analyzerDock.isVisible(); }
     static constexpr int kStackMinimumWidth = 320, kDockMinimumWidth = 240, kDockGap = 6;

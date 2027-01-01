@@ -1786,7 +1786,8 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         info.setActive(false);
     }
     if (active_ && (active_->mixViewPanel.stack.hasToolbarFocus() || active_->mixViewPanel.hasAnalyzerControlFocus() ||
-                    active_->mixViewPanel.hasChannelControlFocus()) && deviceOrTrackEditCommand(id))
+                    active_->mixViewPanel.hasChannelControlFocus() || active_->mixViewPanel.hasFocusPageControlFocus()) &&
+        deviceOrTrackEditCommand(id))
         info.setActive(false);
     if (active_ && newerProjectEdit(*active_, id)) {
         info.setActive(false);
@@ -1899,7 +1900,8 @@ bool AppCommands::perform(const InvocationInfo &info) {
             const auto &mix = active_->mixViewPanel;
             if (focused(active_->browser) || focused(active_->undoHistory) || focused(active_->grooves) ||
                 midiToolsFocused(clip) || focused(clip.sample) || focused(clip.envelopes) || focused(clip.audioEnvelopes) ||
-                mix.hasChannelControlFocus() || mix.hasAnalyzerControlFocus() || mix.stack.hasToolbarFocus() ||
+                mix.hasChannelControlFocus() || mix.hasAnalyzerControlFocus() || mix.hasFocusPageControlFocus() ||
+                mix.stack.hasToolbarFocus() ||
                 (id != RenameTrack && mix.stack.hasDeviceContext()))
                 return true;
         }
@@ -4550,6 +4552,7 @@ bool AdiRootComponent::trackClipboardContext() const {
 bool AdiRootComponent::trackGroupingContext() const {
     return !noteEditorHasContext() && !devices.hasKeyboardFocus(true) && !mixViewPanel.stack.hasKeyboardFocus(true) &&
            !mixViewPanel.hasAnalyzerControlFocus() && !mixViewPanel.hasChannelControlFocus() &&
+           !mixViewPanel.hasFocusPageControlFocus() &&
            dynamic_cast<const juce::TextEditor *>(juce::Component::getCurrentlyFocusedComponent()) == nullptr;
 }
 bool AdiRootComponent::trackClipboard(ClipCommand command) {
@@ -9228,7 +9231,7 @@ bool AdiRootComponent::command(int id) {
     if (id == AppCommands::DeleteTrack && grooves.isShowing() && grooves.hasKeyboardFocus(true))
         return grooves.removeSelected();
     if ((mixViewPanel.stack.hasToolbarFocus() || mixViewPanel.hasAnalyzerControlFocus() ||
-         mixViewPanel.hasChannelControlFocus()) && deviceOrTrackEditCommand(id))
+         mixViewPanel.hasChannelControlFocus() || mixViewPanel.hasFocusPageControlFocus()) && deviceOrTrackEditCommand(id))
         return false;
     // Publish the same note edit the editor shows before playback or a file operation reads it.
     const bool starting = id == AppCommands::PlaySelection ||
