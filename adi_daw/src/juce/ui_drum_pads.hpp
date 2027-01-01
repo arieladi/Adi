@@ -63,12 +63,25 @@ struct DevicePanelView::DrumPads final : juce::Component, juce::FileDragAndDropT
             }
         } mute{*this, false}, solo{*this, true};
         std::array<juce::TextButton *, 3> padButtons() { return {&mute, &listen, &solo}; }
+        HotSwapButton swap;
+        int pressedNote = -1;
         int key = -1, dragKey = -1;
         bool moving = false;
         explicit Pad(DrumPads &view) : grid(view) {
             mute.setTitle("Mute");
             listen.setTitle("Preview");
             solo.setTitle("Solo");
+            swap.setTitle("Hot-Swap Sample");
+            swap.setTooltip("Hot-Swap Sample");
+            swap.onStateChange = [this] { if (swap.isDown()) pressedNote = key; };
+            swap.onClick = [this] {
+                const int pressed = std::exchange(pressedNote, -1);
+                if ((pressed >= 0 && pressed != key) || !grid.current() || !grid.panel.data ||
+                    grid.notes[static_cast<std::size_t>(key)].size() > 1) return;
+                grid.selectNote(key);
+                grid.panel.requestHotSwap(*grid.panel.data, key, grid.panel.menuEpoch_);
+            };
+            addChildComponent(swap);
             for (auto *button : padButtons()) {
                 button->getProperties().set("live.small", true);
                 button->setTooltip(button->getTitle());
@@ -89,12 +102,17 @@ struct DevicePanelView::DrumPads final : juce::Component, juce::FileDragAndDropT
             state(mute, &Entry::muted);
             state(solo, &Entry::soloed);
             for (auto *button : padButtons()) button->setVisible(!entries.empty());
+            swap.setEnabled(entries.size() <= 1);
+            swap.setVisible(swap.isEnabled() && isMouseOver(true));
             repaint();
         }
+        void mouseEnter(const juce::MouseEvent &) override { swap.setVisible(swap.isEnabled()); }
+        void mouseExit(const juce::MouseEvent &) override { if (!isMouseOver(true)) swap.setVisible(false); }
         void resized() override {
             auto buttons = getLocalBounds().removeFromBottom(std::min(getHeight()/2, 16));
-            mute.setBounds(buttons.removeFromLeft(getWidth()/3));
-            solo.setBounds(buttons.removeFromRight(getWidth()/3));
+            swap.setBounds(buttons.removeFromRight(getWidth()/4));
+            mute.setBounds(buttons.removeFromLeft(getWidth()/4));
+            solo.setBounds(buttons.removeFromRight(getWidth()/4));
             listen.setBounds(buttons);
         }
         void paint(juce::Graphics &g) override {
@@ -112,7 +130,7 @@ struct DevicePanelView::DrumPads final : juce::Component, juce::FileDragAndDropT
             // Scrolling rebinds this cell, but the drag still belongs to the pressed note.
             dragKey = listen.isVisible() && grid.current() ? key : -1;
             grid.selectNote(key);
-            if (dragKey >= 0 && grid.isShowing()) grid.grabKeyboardFocus();
+            if (grid.isShowing()) grid.grabKeyboardFocus();
         }
         void mouseDrag(const juce::MouseEvent &e) override {
             const int to = grid.keyAt(e.getEventRelativeTo(&grid).getPosition());

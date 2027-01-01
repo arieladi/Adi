@@ -286,6 +286,10 @@ BrowserPanel::BrowserPanel(AdiRootComponent &root) : root_(root) {
     list.onFolderArrow = [this](int row, bool right) { return folderArrow(row, right); };
     list.onLeft = [this] { focusIfShowing(*this); };
     list.onEscape = [this] { return cancelHotSwap(); };
+    list.onDrumSwap = [this] {
+        return hotSwap_ && hotSwap_->subtype == "drum" && !root_.transport.keyboard.getToggleState() &&
+               root_.devices.toggleDrumSwap(hotSwap_->device, hotSwap_->samples);
+    };
     list.onPreviewKey = [this](const juce::KeyPress &k) { return previewKey(k); };
     list.onFavoriteKey = [this](const juce::KeyPress &key) {
         const auto command = root_.commands().manager.getKeyMappings()->findCommandForKeyPress(key);
@@ -1328,7 +1332,9 @@ void BrowserPanel::setCurrentProjectSnapshot(std::shared_ptr<const BrowserLibrar
         selectRevealedSampleLabel();
     else if (!revealedSample_ && static_cast<bool>(previous) != static_cast<bool>(projectLibrary_))
         keepListPosition = !setCurrentProjectLabelVisible(static_cast<bool>(projectLibrary_));
-    if (!hotSwap_ && selected_ >= 0) {
+    if (hotSwap_ && hotSwap_->samples) {
+        refill(-1, keepListPosition);
+    } else if (!hotSwap_ && selected_ >= 0) {
         const auto glyph = sidebar_[static_cast<std::size_t>(selected_)].glyph;
         if (glyph == Project || glyph == All || glyph == Favorite)
             refill(-1, keepListPosition);
@@ -1355,13 +1361,20 @@ void BrowserPanel::setHotSwap(std::optional<HotSwapFilter> filter) {
         search.setText(std::exchange(idleSearch_, {}), false);
     }
     hotSwap_ = std::move(filter);
+    locateSwap_ = hotSwap_ && (!hotSwap_->deviceKey.empty() || !hotSwap_->sample.path.empty());
+    if (locateSwap_ || (hotSwap_ && hotSwap_->subtype == "drum")) {
+        search.setText({}, false);
+        closedDevices_.erase("device:" + hotSwap_->deviceKey);
+        openGroups_.insert("swap:sample");
+    }
+    root_.devices.repaint();
     layoutLabels();
     syncSearchClearButton();
     list.setMultipleSelectionEnabled(!hotSwap_);
     refill();
     setPreviewRowShown(false);
     repaint();
-    if (hotSwap_ && !hotSwap_->samples && scanPlugins && pluginScan_.phase == PluginScan::Phase::NotStarted)
+    if (hotSwap_ && !hotSwap_->samples && hotSwap_->subtype != "drum" && scanPlugins && pluginScan_.phase == PluginScan::Phase::NotStarted)
         scanPlugins();
 }
 bool BrowserPanel::cancelHotSwap() {
@@ -1677,6 +1690,26 @@ void BrowserPanel::refill(int selectRow, bool keepListPosition) {
         list.updateContent();
         list.deselectAllRows();
         lastSelected_ = -1;
+        if (locateSwap_ && hotSwap_ && search.getText().isEmpty() && selectRow < 0) {
+            const auto &target = *hotSwap_;
+            for (std::size_t i = 0; i < rows_.size(); ++i) {
+                const auto &item = rows_[i];
+                if (target.samples) {
+                    if (!item.file || item.file->path != target.sample.path) continue;
+                } else if (item.device) {
+                    if (preset::deviceKey({"internal", std::string(item.device->uid), {}}) != target.deviceKey) continue;
+                } else if (item.plugin) {
+                    const auto &plugin = *item.plugin;
+                    if (preset::deviceKey({plugin.format, plugin.uid, plugin.shellId}) != target.deviceKey) continue;
+                } else if (!item.savedPreset || item.savedPreset->deviceKey != target.deviceKey ||
+                           item.savedPreset->name != target.targetName) {
+                    continue;
+                }
+                selectRow = static_cast<int>(i);
+                if (target.samples || item.savedPreset) break;
+            }
+            if (selectRow >= 0) locateSwap_ = false;
+        }
         if (selectRow >= 0)
             list.selectRow(selectRow);
     }
@@ -1777,6 +1810,12 @@ void BrowserPanel::refillRows(const LibraryQuery &query, std::size_t earlyCap) {
         }
         return;
     }
+    // Drum mappings cannot be represented by a single-device or chain preset.
+    if (hotSwap_ && hotSwap_->subtype == "drum" && !hotSwap_->samples) {
+        rows_.clear();
+        rows_.push_back({nullptr, nullptr, "No matching devices or presets"});
+        return;
+    }
     const bool swappingDevices = hotSwap_ && !hotSwap_->samples;
     const bool showPlugins = swappingDevices || all || chosen.glyph == PlugIns;
     using Role = ::adi::detail::DeviceRole;
@@ -1830,6 +1869,19 @@ void BrowserPanel::refillRows(const LibraryQuery &query, std::size_t earlyCap) {
     } else if (library_ && !browsePlace && !chosen.place.empty()) {
         library_->appendFiles(query, &chosen.place, shown_, BrowserLibrarySnapshot::FileFilter::All, earlyCap);
     }
+    if (hotSwap_ && samples && projectLibrary_) {
+        // A recorded take and its neighbours may be known only to Current Project.
+        std::vector<const LibraryFile *> takes;
+        projectLibrary_->appendSamples(query, nullptr, takes, earlyCap);
+        std::unordered_set<std::filesystem::path, LibraryPathHash> extra;
+        for (const auto *take : takes) extra.insert(take->path);
+        for (const auto *file : shown_) {
+            if (extra.empty()) break;
+            extra.erase(file->path);
+        }
+        for (const auto *take : takes)
+            if (extra.erase(take->path) != 0) shown_.push_back(take);
+    }
     if (library_ && (sounds || chosen.glyph == Drums)) {
         std::vector<const LibraryFile *> files;
         library_->appendSamples(query, nullptr, files);
@@ -1860,6 +1912,23 @@ void BrowserPanel::refillRows(const LibraryQuery &query, std::size_t earlyCap) {
         const auto folders = library_->folders(chosen.place);
         if (!folders.empty())
             appendPlaceRows(folders, 0, 0, openFolders_[chosen.place]);
+    } else if (hotSwap_ && samples && !hotSwap_->sample.path.empty() && query.empty()) {
+        const auto &current = hotSwap_->sample;
+        const auto folder = current.path.parent_path();
+        if (std::ranges::none_of(shown_, [&](const auto *file) { return file->path == current.path; }))
+            shown_.push_back(&current);
+        const auto rest = std::stable_partition(shown_.begin(), shown_.end(), [&](const auto *file) {
+            return file->path.parent_path() == folder;
+        });
+        Row group{nullptr, nullptr, nativeFilePath(folder.filename())};
+        group.group = "swap:sample";
+        group.folderOpen = openGroups_.contains(group.group);
+        rows_.push_back(group);
+        if (group.folderOpen)
+            for (auto it = shown_.begin(); it != rest; ++it)
+                rows_.push_back({*it, nullptr, {}, nullptr, 1});
+        for (auto it = rest; it != shown_.end(); ++it) rows_.push_back({*it, nullptr, {}});
+        if (!group.folderOpen) shown_.erase(shown_.begin(), rest);
     } else if (chosen.glyph != All) {
         appendFiles();
     }
@@ -1877,9 +1946,15 @@ void BrowserPanel::refillRows(const LibraryQuery &query, std::size_t earlyCap) {
         return out;
     };
     const auto addPresets = [&](const std::vector<const preset::Entry *> &presets, int depth) {
+        if (presets.empty()) return;
+        auto &parent = rows_.back();
+        const auto key = "device:" + presets.front()->deviceKey;
+        parent.group = key;
+        parent.folderOpen = !closedDevices_.contains(key);
+        const bool expanded = parent.folderOpen;
         for (const auto *entry : presets) {
             unusedPresets.erase(entry);
-            rows_.push_back({nullptr, nullptr, {}, nullptr, depth, entry});
+            if (expanded) rows_.push_back({nullptr, nullptr, {}, nullptr, depth, entry});
         }
     };
     const auto addBuiltin = [&](const BuiltinInfo &d, int depth, const char *heading = nullptr) {
@@ -2712,13 +2787,14 @@ bool BrowserPanel::load(int row) {
     if (row < 0 || row >= static_cast<int>(rows_.size()))
         return false;
     const auto &entry = rows_[static_cast<std::size_t>(row)];
+    if (entry.group == "swap:sample") return toggleFolder(row);
     if (hotSwap_)
         return loadHotSwap(entry);
     if (entry.grooveId) {
         if (root_.grooves.swapping()) return root_.grooves.swap(0,0);
         return root_.clipView.pickGroove(0, entry.grooveId);
     }
-    if (entry.folds() && !entry.project)
+    if (entry.folds() && !entry.project && !entry.device && !entry.plugin)
         return toggleFolder(row);
     if (entry.sourceTrack) {
         openBrowserProject(entry.file->path, entry.sourceTrack);
@@ -2825,7 +2901,10 @@ bool BrowserPanel::toggleFolder(int row) {
         return true;
     }
     if (!entry.group.empty()) {
-        if (entry.folderOpen)
+        if (entry.group.starts_with("device:")) {
+            if (entry.folderOpen) closedDevices_.insert(entry.group);
+            else closedDevices_.erase(entry.group);
+        } else if (entry.folderOpen)
             openGroups_.erase(entry.group);
         else
             openGroups_.insert(entry.group);
@@ -3045,7 +3124,8 @@ void BrowserPanel::paint(juce::Graphics &g) {
         const auto target = juce::String::fromUTF8(hotSwap_->targetName.c_str());
         g.setColour(look::accent);
         g.drawFittedText(target.isEmpty() ? juce::String("Hot-Swap") : "Hot-Swap  " + target,
-                         header.reduced(4, 0), juce::Justification::centredLeft, 1);
+                         header.withTrimmedRight(kRowHeight).reduced(4, 0), juce::Justification::centredLeft, 1);
+        g.drawFittedText("X", swapClose(), juce::Justification::centred, 1);
     } else {
         // SC-138: a title over each column drawn, a line between them, the order's triangle on the
         // column the list is sorted by.
@@ -3262,6 +3342,10 @@ void BrowserPanel::mouseDown(const juce::MouseEvent &e) {
         return;
     }
     if (e.mods.isLeftButtonDown() && !e.mods.isPopupMenu()) {
+        if (hotSwap_ && swapClose().contains(e.getPosition())) {
+            cancelHotSwap();
+            return;
+        }
         if (root_.grooves.available && hideButtonArea().translated(0,getHeight()-20).contains(e.getPosition())) {
             root_.command(AppCommands::ToggleGroovePool);
             return;
@@ -3303,7 +3387,13 @@ void BrowserPanel::mouseWheelMove(const juce::MouseEvent &e, const juce::MouseWh
     juce::Component::mouseWheelMove(e, wheel);
 }
 void BrowserPanel::sidebarClick(int row, const juce::MouseEvent &e) {
-    if (hotSwap_ || row < 0 || row >= static_cast<int>(sidebar_.size())) return;
+    if (row < 0 || row >= static_cast<int>(sidebar_.size())) return;
+    if (hotSwap_) {
+        if (e.mods.isPopupMenu() || sidebar_[static_cast<std::size_t>(row)].heading) return;
+        const SafePointer<BrowserPanel> alive(this);
+        cancelHotSwap();
+        if (!alive || hotSwap_ || row >= static_cast<int>(sidebar_.size())) return;
+    }
     auto &entry = sidebar_[static_cast<std::size_t>(row)];
     if (!e.mods.isPopupMenu()) {
         if (entry.heading) {

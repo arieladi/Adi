@@ -36,9 +36,11 @@ class BrowserList final : public juce::ListBox {
     std::function<bool(int, bool)> onFolderArrow;
     std::function<void()> onLeft;
     std::function<bool()> onEscape;
+    std::function<bool()> onDrumSwap;
     std::function<bool(const juce::KeyPress &)> onPreviewKey;
     std::function<bool(const juce::KeyPress &)> onFavoriteKey;
     bool keyPressed(const juce::KeyPress &k) override {
+        if (k == juce::KeyPress('d') && onDrumSwap && onDrumSwap()) return true;
         if (k == juce::KeyPress::escapeKey && onEscape && onEscape())
             return true;
         if ((k == juce::KeyPress::leftKey || k == juce::KeyPress::rightKey) && onFolderArrow &&
@@ -264,6 +266,9 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     struct HotSwapFilter {
         std::string subtype, targetName;
         bool samples = false;
+        std::string deviceKey{};
+        std::int64_t device = 0;
+        LibraryFile sample{};
     };
     struct HotSwapChoice {
         enum class Kind { Builtin, Plugin, Preset, Sample };
@@ -274,6 +279,8 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     };
     void setHotSwap(std::optional<HotSwapFilter>);
     bool hotSwapActive() const noexcept { return hotSwap_.has_value(); }
+    const HotSwapFilter *swapTarget() const noexcept { return hotSwap_ ? &*hotSwap_ : nullptr; }
+    bool cancelHotSwap();
     std::function<bool(const HotSwapChoice &)> swapChoice;
     std::function<void()> leaveHotSwap;
     // Asks the app to scan the plug-ins when Plug-Ins is chosen and no scan has begun; unset outside the
@@ -340,7 +347,6 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     const juce::BorderSize<int> searchBorder_ = search.getBorder();
     const PluginEntry *draggedPlugin(const juce::DragAndDropTarget::SourceDetails &) const;
     bool loadPluginEntry(const PluginEntry &, DeviceLoadTarget);
-    bool cancelHotSwap();
     bool loadHotSwap(const Row &);
     std::string labelKey(int) const;
     int findLabel(std::string_view) const;
@@ -415,6 +421,9 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     std::vector<const LibraryFile *> markedSamples_;
 
     std::optional<HotSwapFilter> hotSwap_;
+    std::set<std::string> closedDevices_;
+    bool locateSwap_ = false;
+    juce::Rectangle<int> swapClose() const { return nameHeaderArea().removeFromRight(kRowHeight); }
     juce::String idleSearch_, swapSearch_;
     std::map<std::string, std::vector<preset::Entry>> devicePresets_;
     std::shared_ptr<const BrowserLibrarySnapshot> library_;
