@@ -1525,6 +1525,14 @@ ProjectDocument::HistoryReload ProjectDocument::reopenAtStoredHistory(HistoryRes
         out.error = "Wait for the take to finish before restoring a version.";
         return out;
     }
+    if (saveJob_ && !saveJob_->terminal()) {
+        out.error = "Wait for the project save before restoring a version.";
+        return out;
+    }
+    if (trackRender_) {
+        out.error = "Wait for the track render before restoring a version.";
+        return out;
+    }
     if (!settleParameters()) {
         out.error = error_;
         return out;
@@ -1759,6 +1767,16 @@ History::SnapshotResult ProjectDocument::takeSnapshot(const std::string &name,
         refused.error = "Project is read-only";
         return refused;
     }
+    if (saveJob_ && !saveJob_->terminal()) {
+        History::SnapshotResult refused;
+        refused.error = "Wait for the project save before taking a snapshot.";
+        return refused;
+    }
+    if (trackRender_) {
+        History::SnapshotResult refused;
+        refused.error = "Wait for the track render before taking a snapshot.";
+        return refused;
+    }
     std::vector<engine::ParamOps::PluginEditorState> editors;
     if (refuseDuringExport() || !capturePluginStateImpl({}, true, &editors)) {
         History::SnapshotResult refused;
@@ -1835,6 +1853,10 @@ StoreFileResult ProjectDocument::prepareFileSaveWithOpenEditors(const std::files
 bool ProjectDocument::saveAs(const std::filesystem::path &path, bool firstSave, StoreFileCollision collision,
                              const media::FileIdentity *expectedTarget) {
     if (refuseDuringExport()) return false;
+    if (saveJob_ && !saveJob_->terminal()) {
+        error_ = "Wait for the project save before running Save As.";
+        return false;
+    }
     warning_.clear();
     // The unconfirmed path checks before stopping a recording. The store also checks when publishing.
     std::error_code ignored;
@@ -1926,6 +1948,18 @@ bool refuseExisting(const std::filesystem::path &path, const char *what, std::st
 } // namespace
 bool ProjectDocument::saveCopy(const std::filesystem::path &path, bool keepUndoHistory) {
     if (refuseDuringExport()) return false;
+    if (recording_ || landing_) {
+        error_ = "Finish the current recording before saving a copy.";
+        return false;
+    }
+    if (saveJob_ && !saveJob_->terminal()) {
+        error_ = "Wait for the project save before saving a copy.";
+        return false;
+    }
+    if (trackRender_) {
+        error_ = "Wait for the track render before saving a copy.";
+        return false;
+    }
     warning_.clear();
     if (refuseExisting(path, "Save a Copy", error_))
         return false;
@@ -2150,6 +2184,18 @@ void ProjectDocument::advanceSave() {
 
 bool ProjectDocument::collectAllAndSave() {
     if (refuseDuringExport()) return false;
+    if (recording_ || landing_) {
+        error_ = "Finish the current recording before collecting project files.";
+        return false;
+    }
+    if (saveJob_ && !saveJob_->terminal()) {
+        error_ = "Wait for the project save before collecting project files.";
+        return false;
+    }
+    if (trackRender_) {
+        error_ = "Wait for the track render before collecting project files.";
+        return false;
+    }
     warning_.clear();
     if (!capturePluginState())
         return false;
@@ -2174,6 +2220,18 @@ bool ProjectDocument::collectAllAndSave() {
 }
 bool ProjectDocument::prepareCollectAndExport(const std::filesystem::path &zip, ExportJob &out, bool keepUndoHistory) {
     if (refuseDuringExport()) return false;
+    if (recording_ || landing_) {
+        error_ = "Finish the current recording before exporting the project archive.";
+        return false;
+    }
+    if (saveJob_ && !saveJob_->terminal()) {
+        error_ = "Wait for the project save before exporting the project archive.";
+        return false;
+    }
+    if (trackRender_) {
+        error_ = "Wait for the track render before exporting the project archive.";
+        return false;
+    }
     if (refuseExisting(zip, "Collect and Export", error_))
         return false;
     if (!capturePluginState())
@@ -3127,6 +3185,24 @@ mix::limiter::ReductionMailbox::Lease ProjectDocument::observeLimiterReduction(
 }
 bool ProjectDocument::autoGainStage(bool lufs) {
     if (refuseDuringExport()) return false;
+    if (store_->readOnly()) {
+        error_ = "The project is read-only.";
+        return false;
+    }
+    if (recording_ || landing_) {
+        error_ = "Finish the current recording before running Auto Gain Stage.";
+        return false;
+    }
+    if (saveJob_ && !saveJob_->terminal()) {
+        error_ = "Wait for the project save before running Auto Gain Stage.";
+        return false;
+    }
+    if (trackRender_) {
+        error_ = "Wait for the track render before running Auto Gain Stage.";
+        return false;
+    }
+    if (!requirePluginState())
+        return false;
     engine::GainStageOptions options;
     options.measure =
         lufs ? engine::GainStageMeasure::IntegratedLufs : engine::GainStageMeasure::GatedRms;
@@ -3134,9 +3210,13 @@ bool ProjectDocument::autoGainStage(bool lufs) {
     error_ = result.commit.error;
     if (!result.commit.ok)
         return false;
-    // With the session's overridden lanes, so the marks stand and one refresh does (DF-W30 b).
-    view_.refresh(*store_, session_.overriddenLanes());
-    return synchronise();
+    if (!result.commit.seqs.empty()) {
+        // With the session's overridden lanes, so the marks stand and one refresh does (DF-W30 b).
+        view_.refresh(*store_, session_.overriddenLanes());
+        return synchronise();
+    }
+    error_.clear();
+    return true;
 }
 void ProjectDocument::configureFreezeTail(double seconds) noexcept {
     if (std::isfinite(seconds) && seconds >= 0)
@@ -3152,6 +3232,19 @@ bool ProjectDocument::freezeTrack(std::int64_t track) {
 }
 
 bool ProjectDocument::unfreezeTrack(std::int64_t track) {
+    if (refuseDuringExport()) return false;
+    if (recording_ || landing_) {
+        error_ = "Stop recording before unfreezing a track.";
+        return false;
+    }
+    if (saveJob_ && !saveJob_->terminal()) {
+        error_ = "Wait for the project save before unfreezing a track.";
+        return false;
+    }
+    if (trackRender_) {
+        error_ = "Wait for the track render before unfreezing a track.";
+        return false;
+    }
     if (playbackHoldsFreeze()) {
         error_ = kStopPlaybackFirst;
         return false;
@@ -3167,6 +3260,18 @@ bool ProjectDocument::flattenTrack(std::int64_t track) {
     if (refuseDuringExport()) return false;
     if (recording_ || landing_) {
         error_ = "Stop recording before flattening a track.";
+        return false;
+    }
+    if (saveJob_ && !saveJob_->terminal()) {
+        error_ = "Wait for the project save before flattening a track.";
+        return false;
+    }
+    if (trackRender_) {
+        error_ = "Wait for the track render before flattening a track.";
+        return false;
+    }
+    if (playbackHoldsFreeze()) {
+        error_ = kStopPlaybackFirst;
         return false;
     }
     try {
@@ -3206,6 +3311,8 @@ bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track,
     try {
         if (trackRender_)
             throw std::runtime_error("A track is already rendering.");
+        if (saveJob_ && !saveJob_->terminal())
+            throw std::runtime_error("Wait for the project save before rendering a track.");
         if (store_->readOnly())
             throw std::runtime_error("The project is read-only.");
         if (recording_ || landing_)
@@ -5560,6 +5667,19 @@ bool ProjectDocument::relinkMediaFile(std::int64_t mediaId, std::string_view exp
     return relinkMediaFile(mediaId, path);
 }
 bool ProjectDocument::relinkMediaFile(std::int64_t mediaId, const std::filesystem::path &path) {
+    if (refuseDuringExport()) return false;
+    if (recording_ || landing_) {
+        error_ = "Finish the current recording before relinking media.";
+        return false;
+    }
+    if (saveJob_ && !saveJob_->terminal()) {
+        error_ = "Wait for the project save before relinking media.";
+        return false;
+    }
+    if (trackRender_) {
+        error_ = "Wait for the track render before relinking media.";
+        return false;
+    }
     const auto result = media::relinkMedia(*store_, mediaId, path);
     if (!result.ok) {
         error_ = result.error.starts_with("hash mismatch or unreadable file:")
@@ -6961,6 +7081,10 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
         error_ = recording_ ? "Recording is already running." : "The last take is still being saved.";
         return false;
     }
+    if (saveJob_ && !saveJob_->terminal()) {
+        error_ = "Wait for the project save before recording.";
+        return false;
+    }
     if (!session_.deviceFormatReady()) {
         error_ = "Choose a supported sample rate and Buffer Size in Settings > Audio before recording.";
         return false;
@@ -7678,13 +7802,26 @@ ProjectDocument::TakeLanded ProjectDocument::keepMidiWithoutAudio(MidiRecording 
     return outcome;
 }
 bool ProjectDocument::canCaptureMidi() const noexcept {
-    return !store_->readOnly() && !recording_ && !landing_ && session_.midiHistoryAvailable();
+    return !store_->readOnly() && !exporting() && !recording_ && !landing_ &&
+           !(saveJob_ && !saveJob_->terminal()) && !trackRender_ && session_.midiHistoryAvailable();
 }
 
 ProjectDocument::TakeLanded ProjectDocument::captureRecentMidi(std::int64_t positionTick, bool playing) {
     TakeLanded outcome;
+    if (refuseDuringExport()) {
+        outcome.message = error_;
+        return outcome;
+    }
     if (recording_ || landing_) {
         outcome.message = "Finish Arrangement Record before using Capture MIDI.";
+        return outcome;
+    }
+    if (saveJob_ && !saveJob_->terminal()) {
+        outcome.message = "Wait for the project save before using Capture MIDI.";
+        return outcome;
+    }
+    if (trackRender_) {
+        outcome.message = "Wait for the track render before using Capture MIDI.";
         return outcome;
     }
     std::vector<engine::MidiMemorySnapshot> histories;
