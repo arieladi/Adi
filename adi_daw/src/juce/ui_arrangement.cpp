@@ -8544,6 +8544,9 @@ bool ArrangementCanvas::beginAutomationSegmentDrag(const juce::MouseEvent &e) {
         for (auto point = afterBegin; point != beforeEnd; ++point)
             lane.points.push_back({point->id, point->time, point->value, point->curve, point->tension});
         lane.points.push_back(boundary(end, beforeEnd));
+    } else if (segment->held) {
+        lane.pointTimes = {leftPoint.time};
+        lane.points = {{leftPoint.id, leftPoint.time, leftPoint.value, leftPoint.curve, leftPoint.tension}};
     } else {
         lane.pointTimes = {leftPoint.time, rightPoint.time};
         lane.points = {{leftPoint.id, leftPoint.time, leftPoint.value, leftPoint.curve, leftPoint.tension},
