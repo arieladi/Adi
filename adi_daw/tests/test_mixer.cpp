@@ -962,6 +962,66 @@ void testHearing() {
         }();
         check(is(ms.track, 2) && is(ms.track, 7) && is(ms.send, 11), "the master soloed is ignored: all heard");
     }
+    {
+        // Soloing an actively monitored track receiving Audio From (Pre FX / Post FX / Plugin Output)
+        // opens upstream feeders into the tapped source while keeping the tapped source's own StripNode
+        // closed; unmonitored (Off or unarmed Auto), Post Mixer, and cyclic Audio From stay closed.
+        const auto runInput = [](Tap tap, std::int64_t monitorMode, bool recordArmed, bool cyclic = false) {
+            rows::Model mm;
+            rows::Track master; master.id = 1; master.kind = "master"; master.name = "Master";
+            rows::Track child; child.id = 4; child.kind = "audio"; child.name = "C"; child.parentId = 6;
+            rows::Track sibling; sibling.id = 5; sibling.kind = "audio"; sibling.name = "S"; sibling.parentId = 6;
+            rows::Track group; group.id = 6; group.kind = "group"; group.name = "G";
+            rows::Track midi; midi.id = 2; midi.kind = "midi"; midi.name = "M";
+            midi.midiTrackOutput = rows::MidiTrackOutput{3, 1};
+            rows::Track synth; synth.id = 3; synth.kind = "midi"; synth.name = "Synth";
+            rows::Track sender; sender.id = 7; sender.kind = "audio"; sender.name = "Src";
+            rows::Track ret; ret.id = 8; ret.kind = "return"; ret.name = "R";
+            rows::Track parallel; parallel.id = 9; parallel.kind = "audio"; parallel.name = "Par";
+            parallel.soloed = true;
+            parallel.monitorMode = monitorMode;
+            parallel.recordArmed = recordArmed;
+            if (cyclic)
+                parallel.parentId = 6;
+            parallel.audioInput = rows::TrackAudioInput{6, tap};
+            rows::Track tapSynth; tapSynth.id = 10; tapSynth.kind = "audio"; tapSynth.name = "TapS";
+            tapSynth.soloed = !cyclic;
+            tapSynth.monitorMode = monitorMode;
+            tapSynth.recordArmed = recordArmed;
+            tapSynth.audioInput = rows::TrackAudioInput{3, Tap::PluginOutput};
+            rows::Track tapRet; tapRet.id = 11; tapRet.kind = "audio"; tapRet.name = "TapR";
+            tapRet.soloed = !cyclic;
+            tapRet.monitorMode = monitorMode;
+            tapRet.recordArmed = recordArmed;
+            tapRet.audioInput = rows::TrackAudioInput{8, Tap::PreFx};
+            mm.tracks = {master, midi, synth, child, sibling, group, sender, ret, parallel, tapSynth, tapRet};
+            rows::Routing s; s.id = 20; s.srcKind = s.dstKind = "track"; s.srcId = 7; s.dstId = 8; s.kind = "send";
+            mm.routing = {s};
+            return hearing(mm, planGraph(mm));
+        };
+        const Hearing monitorIn = runInput(Tap::PostFx, 1, false);
+        check(is(monitorIn.track, 9) && !is(monitorIn.track, 6) && is(monitorIn.track, 4) && is(monitorIn.track, 5) &&
+                  is(monitorIn.track, 10) && !is(monitorIn.track, 3) && is(monitorIn.track, 2) &&
+                  is(monitorIn.track, 11) && !is(monitorIn.track, 8) && !is(monitorIn.track, 7) && is(monitorIn.send, 20),
+              "soloed monitored Audio From (Pre/Post FX, Plugin Output) opens group, MIDI To, and return feeders without leaking the source");
+        const Hearing armedAuto = runInput(Tap::PostFx, 2, true);
+        check(is(armedAuto.track, 4) && is(armedAuto.track, 5) && is(armedAuto.track, 2) && is(armedAuto.send, 20),
+              "soloed armed Monitor Auto Audio From opens upstream feeders");
+        const Hearing monitorOff = runInput(Tap::PostFx, 0, false);
+        check(is(monitorOff.track, 9) && !is(monitorOff.track, 4) && !is(monitorOff.track, 5) &&
+                  !is(monitorOff.track, 2) && !is(monitorOff.send, 20),
+              "soloed Monitor Off Audio From does not open upstream feeders or sends");
+        const Hearing unarmedAuto = runInput(Tap::PostFx, 2, false);
+        check(is(unarmedAuto.track, 9) && !is(unarmedAuto.track, 4) && !is(unarmedAuto.track, 5) &&
+                  !is(unarmedAuto.track, 2) && !is(unarmedAuto.send, 20),
+              "soloed unarmed Monitor Auto Audio From does not open upstream feeders or sends");
+        const Hearing postMixer = runInput(Tap::PostMixer, 1, false);
+        check(is(postMixer.track, 9) && !is(postMixer.track, 6) && !is(postMixer.track, 4) && !is(postMixer.track, 5),
+              "soloed Audio From (Post Mixer) keeps the source group's children silent");
+        const Hearing cyclic = runInput(Tap::PostFx, 1, false, true);
+        check(is(cyclic.track, 9) && is(cyclic.track, 6) && !is(cyclic.track, 4) && !is(cyclic.track, 5),
+              "cyclic Audio From a group into its own child does not open sibling children on solo");
+    }
 }
 
 /// A main route row: what the user's own output routing writes.
@@ -1848,6 +1908,47 @@ void testSoloAcrossSends() {
         const std::size_t plain = nodes(false), soloed = nodes(true);
         check(plain > 0 && plain == soloed, "solo adds no node: " + std::to_string(plain) + " and " +
                                                 std::to_string(soloed));
+    }
+    // A Drum Rack return routed to another group's private return is rejected by the group
+    // boundary rule in hearing, while top-level and same-group returns stay audible on solo.
+    {
+        rows::Model mm;
+        mm.drumRackStorage = true;
+        rows::Track master; master.id = 1; master.kind = "master"; master.name = "Master";
+        rows::Track outside; outside.id = 2; outside.kind = "midi"; outside.name = "Out"; outside.soloed = true;
+        rows::Track inside; inside.id = 4; inside.kind = "midi"; inside.name = "In"; inside.parentId = 6;
+        rows::Track group; group.id = 6; group.kind = "group"; group.name = "G";
+        rows::Track topRet; topRet.id = 7; topRet.kind = "return"; topRet.name = "A";
+        rows::Track grpRet; grpRet.id = 8; grpRet.kind = "return"; grpRet.name = "GA"; grpRet.parentId = 6;
+        mm.tracks = {master, outside, inside, group, topRet, grpRet};
+        rows::DeviceChain hostOut; hostOut.id = 10; hostOut.trackId = 2;
+        rows::Device rackOut; rackOut.id = 11; rackOut.chainId = 10; rackOut.isRack = true; rackOut.rackKind = "drum";
+        rows::DeviceChain drumRetOut; drumRetOut.id = 12; drumRetOut.parentDeviceId = 11;
+        drumRetOut.drum = rack::DrumMapping{};
+        drumRetOut.drum->isReturn = true;
+        drumRetOut.drumSends.push_back(rows::DrumSend{50, std::nullopt, 8, 0.0});
+        drumRetOut.drumSends.push_back(rows::DrumSend{52, std::nullopt, 7, 0.0});
+        rows::DeviceChain hostIn; hostIn.id = 20; hostIn.trackId = 4;
+        rows::Device rackIn; rackIn.id = 21; rackIn.chainId = 20; rackIn.isRack = true; rackIn.rackKind = "drum";
+        rows::DeviceChain drumRetIn; drumRetIn.id = 22; drumRetIn.parentDeviceId = 21;
+        drumRetIn.drum = rack::DrumMapping{};
+        drumRetIn.drum->isReturn = true;
+        drumRetIn.drumSends.push_back(rows::DrumSend{51, std::nullopt, 8, 0.0});
+        mm.deviceChains = {hostOut, drumRetOut, hostIn, drumRetIn};
+        mm.devices = {rackOut, rackIn};
+        const auto heard = [](const auto& map, std::int64_t id) {
+            const auto it = map.find(id);
+            return it != map.end() && it->second;
+        };
+        const Hearing outSolo = hearing(mm, planGraph(mm));
+        check(!heard(outSolo.drumSend, 50) && !heard(outSolo.track, 8) && !heard(outSolo.track, 6) &&
+                  heard(outSolo.drumSend, 52) && heard(outSolo.track, 7),
+              "a cross-group drum return send is ignored by hearing while a top-level return send still plays");
+        mm.tracks[1].soloed = false;
+        mm.tracks[2].soloed = true;
+        const Hearing inSolo = hearing(mm, planGraph(mm));
+        check(heard(inSolo.drumSend, 51) && heard(inSolo.track, 8),
+              "a drum return inside a group still opens its own enclosing group's private return on solo");
     }
 }
 

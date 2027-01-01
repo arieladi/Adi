@@ -127,6 +127,54 @@ void names() {
         if(!fs::equivalent(collision.root/nfd,collision.root/nfc)) check(!collision.scan().ok&&collision.index->entries().empty(),"simultaneous canonical collision fails without mutation");
         else check(true,"filesystem already canonicalizes names");
     } else check(true,"filesystem already canonicalizes names");
+    {
+        Fixture distinct;
+        distinct.volume.caseSensitive = false;
+        write(distinct.root / media::pathFromUtf8("Stra\xC3\x9F" "e.wav"), "eszett");
+        write(distinct.root / "Strasse.wav", "double-s");
+        write(distinct.root / media::pathFromUtf8("\xC4\xB0.wav"), "dotted-i");
+        write(distinct.root / "i.wav", "plain-i");
+        write(distinct.root / media::pathFromUtf8("\xEF\xAC\x81" "le.wav"), "ligature");
+        write(distinct.root / "file.wav", "ascii");
+        const auto distinctScan = distinct.scan();
+        check(distinctScan.ok && distinctScan.files == 6 && distinct.index->entries().size() == 6,
+              "case-insensitive scan keeps distinct German, Turkish and ligature filenames instead of aborting");
+    }
+    {
+        Fixture accented;
+        accented.volume.caseSensitive = false;
+        const auto upperNfd = media::pathFromUtf8("CAFE\xCC\x81.wav");
+        write(accented.root / upperNfd, "accent");
+        check(accented.scan().ok, "case-insensitive NFD uppercase initial scan");
+        accented.finish();
+        fs::rename(accented.root / upperNfd, accented.root / "temp-accent");
+        fs::rename(accented.root / "temp-accent", accented.root / nfc);
+        const auto accentedScan = accented.scan();
+        accented.index->waitIdle();
+        check(accentedScan.ok && accentedScan.unchanged == 1 && accented.index->entries().size() == 1 &&
+                  accented.index->stats().hashed == 1,
+              "case-insensitive scan still matches uppercase NFD and lowercase NFC spellings");
+    }
+#if !defined(_WIN32) && !defined(__APPLE__)
+    {
+        Fixture invalidUtf8;
+        write(invalidUtf8.root / "good.wav", "audio");
+        write(invalidUtf8.root / fs::path("caf\xE9.txt"), "legacy");
+        const auto utf8Scan = invalidUtf8.scan();
+        const auto entries = invalidUtf8.index->entries();
+        check(utf8Scan.ok && utf8Scan.files == 1 && entries.size() == 1 && entries.front().relativePath == "good.wav",
+              "a single non-UTF-8 filename is skipped instead of aborting the folder scan");
+        write(invalidUtf8.root / fs::path("bad\xE9.wav"), "legacy-wav");
+        ui::LibraryPlace unindexed{"Legacy", invalidUtf8.root, "folder:legacy"};
+        try {
+            const auto listed = ui::readUnindexedPlace(unindexed, {});
+            check(listed.size() == 1 && listed.front().name == "good.wav",
+                  "readUnindexedPlace skips a non-UTF-8 audio filename instead of throwing");
+        } catch (const std::exception &error) {
+            check(false, error.what());
+        }
+    }
+#endif
 }
 void annotations() {
     Fixture a,b;write(a.root/"left","same bytes");write(b.root/"right","same bytes");a.scan();b.scan();a.finish();b.finish();
@@ -511,6 +559,37 @@ void failedCommitReleasesStagedHashes() {
     check(retry.ok && retry.queued == 1 && f.index->stats().hashed == 2,
           "retry admits and hashes the new file after COMMIT refusal");
 }
+void vanishedRootFailsWithoutMarkingMissing() {
+    Fixture f;
+    const auto sub = f.root / "removable";
+    fs::create_directory(sub);
+    write(sub / "a.wav", "alpha");
+    write(sub / "b.wav", "beta");
+    write(sub / "c.wav", "gamma");
+    check(f.scan().ok && f.index->entries().size() == 3, "seed three files inside a removable scan root");
+    const auto before = f.index->entries();
+    bool removed = false;
+    bool deferredRemoval = false;
+    const auto scan = f.index->scan(f.volume, "removable", {}, [&](const auto &state) {
+        if (!removed && state.phase == library::ScanProgress::Phase::Discovering && state.files == 1) {
+            std::error_code ec;
+            fs::remove_all(sub, ec);
+            if (!ec) {
+                removed = true;
+            } else {
+                deferredRemoval = true;
+                for (const auto *name : {"a.wav", "b.wav", "c.wav"})
+                    fs::remove(sub / name, ec);
+            }
+        } else if (deferredRemoval && !removed && state.phase == library::ScanProgress::Phase::Publishing) {
+            std::error_code ec;
+            fs::remove_all(sub, ec);
+            removed = !ec;
+        }
+    });
+    check(removed && !scan.ok && !scan.cancelled && scan.files == 0 && sameEntries(before, f.index->entries()),
+          "a scan root that vanishes mid-scan fails instead of marking unvisited files missing");
+}
 
 } // namespace
 int main() {
@@ -527,6 +606,7 @@ int main() {
         unreadableSubfolderKeepsSiblings();
         failedPublicationReportsNoCounts();
         failedCommitReleasesStagedHashes();
+        vanishedRootFailsWithoutMarkingMissing();
     } catch (const std::exception &e) {
         check(false, e.what());
     }

@@ -1153,6 +1153,14 @@ void testDrumEdits() {
               history.undo().ok && db.execAndGet("SELECT return_track_id FROM rack_chain_sends WHERE id=21").getInt()==3 &&
               history.undo().ok && db.execAndGet("SELECT return_track_id FROM rack_chain_sends WHERE id=21").getInt()==2,
           "a return has one Audio To destination, including the default rack sum restored by removing its route");
+    db.exec("INSERT INTO tracks(id,kind,name) VALUES(40,'group','Drums');"
+            "INSERT INTO tracks(id,kind,name,parent_id) VALUES(41,'return','DA',40);");
+    check(!send(21,7,"returnTrack",41,0),
+          "refuse routing a Drum Rack return into another group's private return");
+    db.exec("UPDATE tracks SET parent_id=40 WHERE id=1;");
+    check(send(21,7,"returnTrack",41,0) &&
+              db.execAndGet("SELECT return_track_id FROM rack_chain_sends WHERE id=21").getInt()==41,
+          "allow routing a Drum Rack return into a return owned by its enclosing group");
 }
 
 void testChainZones() {

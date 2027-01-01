@@ -456,6 +456,71 @@ void appliedSceneClock() {
             "reopened Undo and Redo cover tempo, meter, clips and physical survivor offsets");
 }
 
+void rawAudioSpanningTempoChange() {
+    for (const bool looping : {false, true}) {
+        Project project;
+        std::array<float, 1000> pcm{};
+        for (std::size_t i = 0; i < pcm.size(); ++i) pcm[i] = static_cast<float>(i + 1) / 1024.0f;
+        (void)project.writeSource(pcm);
+        project.db().exec("INSERT INTO clip_launch(clip_id,ram_mode) VALUES(52,1);");
+        if (looping)
+            project.db().exec("UPDATE clips SET loop_enabled=1,loop_start_ticks=0,loop_len_ticks=36036 WHERE id=52;");
+        else
+            project.db().exec("UPDATE clips SET loop_enabled=0,loop_len_ticks=NULL WHERE id=52;");
+        const auto source = project.freeze();
+        const std::array performed{
+            LaunchSceneTransition{.scene = 1, .sample = 300, .tick = tick(300), .ordinal = 1,
+                .preparedToken = 7, .tempoBpm = 180}};
+        const SessionPerformanceClock clock{{200, tick(200)}, {500, tick(600)}, 120, performed};
+        const SessionPerformanceAudio audio{Precision::Float32, true};
+
+        const LaunchCapturePlan withoutPcm{LaunchCaptureError::None,
+            {{23, 52, looping ? 0 : tick(50), {200, tick(200)}, {500, tick(600)}}}};
+        require(!prepareSessionPerformance(*project.store, source, withoutPcm, 48000, clock, audio).ok,
+                "unwarped audio spanning a tempo change without a performed PCM trace still fails closed");
+
+        std::vector<LaunchCapturedPcmRange> ranges;
+        if (looping) {
+            ranges.push_back({23, 52, 7, 200, 350, 0});
+            ranges.push_back({23, 52, 7, 350, 500, 0});
+        } else {
+            ranges.push_back({23, 52, 7, 200, 500, 50});
+        }
+        const LaunchCapturePlan withPcm{LaunchCaptureError::None,
+            {{23, 52, looping ? 0 : tick(50), {200, tick(200)}, {500, tick(600)}, 1.0f, false, 0, 7}},
+            std::move(ranges), true};
+        const auto prepared = prepareSessionPerformance(*project.store, source, withPcm, 48000, clock, audio);
+        if (!prepared.ok) throw std::runtime_error(prepared.error);
+        const auto committed = clip_edit::commitPrepared(*project.store, prepared);
+        if (!committed.ok) throw std::runtime_error(committed.error);
+
+        Transport transport;
+        ClipPlayback playback(readClipProject(*project.store, rows::readModel(*project.store)),
+                              transport, 48000.0, 1, 64, nullptr, true);
+        const auto nodes = playback.sourcesFor(23);
+        require(nodes.size() == 1 && playback.problems().empty(), "build raw PCM capture spanning tempo change");
+        transport.play();
+        std::array<float, 640> rendered{};
+        for (std::size_t frame = 0; frame < rendered.size(); frame += 64) {
+            require(playback.prime(), "prime linear Arrangement clips spanning a tempo change");
+            auto* target = rendered.data() + frame;
+            NodeIo io;
+            io.out = &target;
+            io.channels = 1;
+            io.frames = 64;
+            io.sampleRate = 48000;
+            nodes.front()->process(io);
+            transport.advance(io.frames);
+        }
+        for (std::size_t frame = 0; frame < rendered.size(); ++frame) {
+            const float expected = frame < 200 || frame >= 500 ? 0.0f
+                : looping ? pcm[(frame - 200) % 150] : pcm[50 + frame - 200];
+            require(rendered[frame] == expected,
+                    "captured raw Session PCM replays exact frames across the performed tempo change");
+        }
+    }
+}
+
 struct HeardNote {
     std::int64_t sample = 0;
     EventType type = EventType::NoteOn;
@@ -710,6 +775,40 @@ void heldControllerCapture() {
         "reopened Arrangement matches the literal CC performance and one Undo and Redo");
 }
 
+void instrumentTrackHeldControllerCapture() {
+    Project project;
+    prepareMidiProbe(project, 0.0f);
+    project.db().exec("UPDATE tracks SET kind='instrument' WHERE id=21;");
+    const std::array points{controllers::Point{1, 0, 0.25, 0, 0, 0},
+        controllers::Point{2, tick(493), 0.75, 0, 0, 0}};
+    const auto control = controllers::prepareWrite(*project.store, 51, 3, 7, points);
+    require(control.ok && controllers::commitPrepared(*project.store, control).ok,
+            "store held CC7 on an instrument track");
+    const auto source = project.freeze();
+    std::array<LaunchTransition, 8> edges{};
+    LaunchCaptureBuffer tape(edges);
+    const auto heard = renderMidi(*project.store, &tape);
+    require(heard.size() == 4 && heard[0] == HeardNote{55, EventType::Controller, 3, 0, 7, 0.25} &&
+        heard[2] == HeardNote{548, EventType::Controller, 3, 0, 7, 0.75},
+        "Session plays held CC7 on an instrument track");
+    const auto plan = planLaunchCapture(tape, {0, 0}, {809, tick(809)}, {});
+    require(plan.error == LaunchCaptureError::None && plan.spans.size() == 1,
+            "capture held CC run on an instrument track");
+    const auto before = digestProject(*project.store).text;
+    const auto edit = prepareSessionPerformance(*project.store, source, plan, 48000);
+    if (!edit.ok) throw std::runtime_error(edit.error);
+    const auto committed = clip_edit::commitPrepared(*project.store, edit);
+    if (!committed.ok) throw std::runtime_error(committed.error);
+    const auto after = digestProject(*project.store).text;
+    project.store.reset();
+    StoreError error{};
+    project.store = Store::open(project.path, error, false);
+    require(project.store && renderMidi(*project.store, nullptr) == heard &&
+        History(*project.store).undo().ok && digestProject(*project.store).text == before &&
+        History(*project.store).redo().ok && digestProject(*project.store).text == after,
+        "reopened instrument track replays captured held CC and round-trips Undo and Redo");
+}
+
 void slotPitchWheel() {
     Project project;
     prepareMidiProbe(project, 0.0f);
@@ -898,6 +997,15 @@ int main() {
         refusals();
         sourceMediaChanged();
         appliedSceneClock();
+        bool failed = false;
+        const auto verify = [&](const char* name, void (*test)()) {
+            try { test(); }
+            catch (const std::exception& error) {
+                std::fprintf(stderr, "FAIL %s: %s\n", name, error.what());
+                failed = true;
+            }
+        };
+        verify("SC-1831", rawAudioSpanningTempoChange);
         for (const auto shape : {Curve::Hold, Curve::Linear, Curve::Exponential, Curve::Logarithmic,
                                 Curve::SCurve, Curve::Bezier})
             expressionCapture(shape);
@@ -906,6 +1014,8 @@ int main() {
         centeredPitchWheelCapture();
         multipleHeldControllersCapture();
         channelPressureCapture();
+        verify("SC-1837", instrumentTrackHeldControllerCapture);
+        if (failed) return 1;
         std::printf("Session performance capture replays literal Arrangement ranges and native MIDI bytes.\n");
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());

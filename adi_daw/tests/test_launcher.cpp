@@ -620,6 +620,68 @@ void stopSupersedesQueuedPlayback() {
     }
 }
 
+void sceneFollowRecoversAfterStop() {
+    constexpr int rate = 48000;
+    const std::array fullSlots{slot(1,1,11),slot(1,2,12),slot(2,1,21),slot(2,2,22)};
+    const LaunchView fullView{tracks,fullSlots,scenes};
+    const auto sceneOne = request(LaunchRequestKind::ScenePress,0,1);
+
+    Launcher afterStopAll(2);
+    SceneOutput afterAllOut;
+    afterAllOut.clipActions = false;
+    check(post(afterStopAll,sceneOne) && afterStopAll.process(block(0,1,rate),fullView,afterAllOut.sink()) &&
+          post(afterStopAll,request(LaunchRequestKind::StopAll,0)) &&
+          afterStopAll.process(block(1,96000,rate),fullView,afterAllOut.sink()) &&
+          afterAllOut.has(1,0,96000) && afterAllOut.has(2,0,96000),
+          "Stop All silences both tracks before a fresh scene launch");
+    check(post(afterStopAll,sceneOne) &&
+          afterStopAll.process(block(96001,120000,rate),fullView,afterAllOut.sink()) &&
+          afterAllOut.has(1,11,192000) && afterAllOut.has(2,21,192000) &&
+          afterAllOut.has(1,12,216000) && afterAllOut.has(2,22,216000),
+          "a fresh user scene after Stop All clears track follow suppression before scheduling Scene Follow");
+
+    auto noStop = slot(1,1,0);
+    noStop.hasStop = false;
+    const std::array introSlots{noStop,slot(1,2,12),slot(2,1,21),slot(2,2,22)};
+    const LaunchView introView{tracks,introSlots,scenes};
+    Launcher afterStopTrack(2);
+    SceneOutput afterTrackOut;
+    afterTrackOut.clipActions = false;
+    check(post(afterStopTrack,request(LaunchRequestKind::ScenePress,0,2)) &&
+          afterStopTrack.process(block(0,1,rate),introView,afterTrackOut.sink()) &&
+          post(afterStopTrack,request(LaunchRequestKind::StopTrack,1)) &&
+          afterStopTrack.process(block(1,96000,rate),introView,afterTrackOut.sink()) &&
+          afterTrackOut.has(1,0,96000),
+          "Stop Track silences track 1 before launching an intro scene");
+    check(post(afterStopTrack,sceneOne) &&
+          afterStopTrack.process(block(96001,120000,rate),introView,afterTrackOut.sink()) &&
+          afterTrackOut.has(2,21,192000) && afterTrackOut.has(1,12,216000) && afterTrackOut.has(2,22,216000),
+          "a fresh intro scene with no clip on track 1 still lets Scene Follow launch track 1 in Scene 2");
+
+    Launcher stopAfterScene(2);
+    SceneOutput stopAfterOut;
+    stopAfterOut.clipActions = false;
+    const std::array sceneThenStop{sceneOne,request(LaunchRequestKind::StopTrack,1)};
+    check(stopAfterScene.process(block(0,1,rate),fullView,stopAfterOut.sink()) &&
+          stopAfterScene.post(sceneThenStop) &&
+          stopAfterScene.process(block(1,120000,rate),fullView,stopAfterOut.sink()) &&
+          !stopAfterOut.has(1,11,96000) && !stopAfterOut.has(1,12,120000) &&
+          stopAfterOut.has(2,21,96000) && stopAfterOut.has(2,22,120000),
+          "Stop Track posted after a queued scene still suppresses that track in the scene's Follow Action");
+
+    Launcher rearmedAfterStop(2);
+    SceneOutput rearmedOut;
+    rearmedOut.clipActions = false;
+    const std::array sceneStopThenStart{sceneOne,request(LaunchRequestKind::StopTrack,1),
+                                        request(LaunchRequestKind::SlotPress,1,1,11)};
+    check(rearmedAfterStop.process(block(0,1,rate),fullView,rearmedOut.sink()) &&
+          rearmedAfterStop.post(sceneStopThenStart) &&
+          rearmedAfterStop.process(block(1,120000,rate),fullView,rearmedOut.sink()) &&
+          rearmedOut.has(1,11,96000) && rearmedOut.has(1,12,120000) &&
+          rearmedOut.has(2,21,96000) && rearmedOut.has(2,22,120000),
+          "re-launching a slot after Stop Track before the scene grid re-enables that track for Scene Follow");
+}
+
 void queuedLegatoPredictsTakeoverPhase() {
     constexpr int rate = 44100;
     struct Case {
@@ -662,6 +724,86 @@ void queuedLegatoPredictsTakeoverPhase() {
               out.edges[out.edgeCount-1].sourceTick == test.actual,
               "the queued source prediction uses the same phase as the actual Legato transition");
     }
+}
+
+void quantizedSceneLaunchLongLegatoCue() {
+    constexpr int rate = 48000;
+    auto first = slot(1,1,11);
+    first.physicalStartFrame = 2400;
+    first.physicalFrames = 240000;
+    auto target = slot(1,2,12);
+    target.legato = true;
+    target.physicalStartFrame = 4800;
+    target.physicalFrames = 240000;
+    auto follower = slot(1,3,13);
+    follower.legato = true;
+    follower.quantization = LaunchQuantization::Bar;
+    follower.physicalStartFrame = 4800;
+    follower.physicalFrames = 240000;
+    const std::array slots{first,target,follower};
+    const LaunchView view{std::span(tracks).first(1),slots,scenes};
+
+    struct CueProbe : Output {
+        bool allowWarm = true;
+        int calls = 0;
+        bool lastQuantized = false;
+        std::int64_t lastFrame = -1;
+        LaunchSink sink() noexcept {
+            auto s = Output::sink();
+            s.context = static_cast<Output*>(this);
+            s.admitLegatoCue = [](void* ctx, const LaunchSlot& candidate, const LaunchSourceCue& cue,
+                                  std::int32_t, bool quantizedHandoff) noexcept {
+                auto& self = *static_cast<CueProbe*>(static_cast<Output*>(ctx));
+                ++self.calls;
+                self.lastQuantized = quantizedHandoff;
+                self.lastFrame = cue.physicalFrame;
+                if (candidate.clip == 12) return self.allowWarm && quantizedHandoff && cue.physicalFrame >= 0;
+                return quantizedHandoff && cue.physicalFrame >= 0;
+            };
+            return s;
+        }
+    };
+
+    Launcher warm(1);
+    CueProbe warmOut;
+    check(post(warm,request(LaunchRequestKind::ScenePress,0,1)) &&
+          warm.process(block(0,1,rate,LaunchQuantization::Bar),view,warmOut.sink()) &&
+          post(warm,request(LaunchRequestKind::ScenePress,0,2)) &&
+          warm.process(block(1,96000,rate,LaunchQuantization::Bar),view,warmOut.sink()),
+          "quantized Scene Launch passes through Legato cue admission");
+    check(warmOut.calls == 1 && warmOut.lastQuantized && warmOut.lastFrame == 4800 + 96000 &&
+          warmOut.edgeCount == 2 && warmOut.edges[1].sample == 96000 && warmOut.edges[1].newClip == 12,
+          "a quantized Scene Launch marks Legato cue handoff as quantized and switches to the target clip");
+
+    Launcher unquantized(1);
+    CueProbe unquantizedOut;
+    check(post(unquantized,request(LaunchRequestKind::ScenePress,0,1)) &&
+          unquantized.process(block(0,1000,rate,LaunchQuantization::None),view,unquantizedOut.sink()) &&
+          post(unquantized,request(LaunchRequestKind::ScenePress,0,2)) &&
+          unquantized.process(block(1000,1000,rate,LaunchQuantization::None),view,unquantizedOut.sink()) &&
+          unquantizedOut.calls == 1 && !unquantizedOut.lastQuantized && unquantizedOut.edgeCount == 1,
+          "an unquantized Scene Launch still keeps quantizedHandoff false");
+
+    auto looped = first;
+    looped.loopEndTick = bar;
+    looped.physicalLoopBeginFrame = 2400;
+    looped.physicalLoopEndFrame = 2400 + 96000;
+    const std::array tiedSlots{looped,target,follower};
+    const LaunchView tiedView{std::span(tracks).first(1),tiedSlots,scenes};
+    Launcher cold(1);
+    CueProbe coldOut;
+    coldOut.allowWarm = false;
+    auto coldSink = coldOut.sink();
+    coldSink.followOnLaunch = [](void*, const LaunchTransition& edge) noexcept -> std::optional<LaunchFollowRequest> {
+        if (edge.newClip != 11) return std::nullopt;
+        return LaunchFollowRequest{request(LaunchRequestKind::SlotPress,1,3,13),edge.tick + bar,1};
+    };
+    check(post(cold,request(LaunchRequestKind::ScenePress,0,1)) &&
+          cold.process(block(0,1,rate,LaunchQuantization::Bar),tiedView,coldSink) &&
+          post(cold,request(LaunchRequestKind::ScenePress,0,2)) &&
+          cold.process(block(1,96000,rate,LaunchQuantization::Bar),tiedView,coldSink) &&
+          coldOut.edgeCount == 1,
+          "a cold quantized Scene Launch still owns its grid tie against a linked Follow Action");
 }
 
 void statusTapAndStoppedAdmission() {
@@ -1072,6 +1214,103 @@ void captureRetargetWaitsForTheRenderedView() {
           "duplicates cannot partially retarget a scene");
 }
 
+void deletedPlayingClipCancelsFollowAndRepeat() {
+    constexpr int rate = 48000;
+    const auto oneTrack = std::span(tracks).first(1);
+    auto playing = slot(1,1,11);
+    playing.loopEndTick = bar;
+    const auto successor = slot(1,2,12);
+    const std::array beforeSlots{playing,successor};
+    const std::array afterSlots{successor};
+    const LaunchView beforeView{oneTrack,beforeSlots,scenes};
+    const LaunchView afterView{oneTrack,afterSlots,scenes};
+
+    Launcher followLauncher(1);
+    Output followOut;
+    auto followSink = followOut.sink();
+    followSink.followOnLaunch = [](void*, const LaunchTransition& edge) noexcept -> std::optional<LaunchFollowRequest> {
+        if (edge.newClip != 11) return std::nullopt;
+        return LaunchFollowRequest{request(LaunchRequestKind::SlotPress,1,2,12),edge.tick + quarter};
+    };
+    check(post(followLauncher,request(LaunchRequestKind::SlotPress,1,1,11)) &&
+          followLauncher.process(block(0,1000,rate,LaunchQuantization::None),beforeView,followSink) &&
+          followLauncher.process(block(1000,48000,rate,LaunchQuantization::None),afterView,followSink) &&
+          followOut.edgeCount == 2 && followOut.edges[0].newClip == 11 &&
+          followOut.edges[1].sample == 1000 && followOut.edges[1].newClip == 0,
+          "deleting a playing clip stops it immediately and cancels its pending Follow Action");
+
+    auto repeating = slot(1,1,11,LaunchMode::Repeat);
+    repeating.quantization = LaunchQuantization::Quarter;
+    const std::array repeatBefore{repeating};
+    const LaunchView repeatView{oneTrack,repeatBefore,scenes};
+    const LaunchView emptyView{oneTrack,{},scenes};
+    Launcher repeatLauncher(1);
+    Output repeatOut;
+    check(post(repeatLauncher,request(LaunchRequestKind::SlotPress,1,1,11)) &&
+          repeatLauncher.process(block(0,1000,rate,LaunchQuantization::None),repeatView,repeatOut.sink()) &&
+          repeatLauncher.process(block(1000,11000,rate,LaunchQuantization::None),emptyView,repeatOut.sink()) &&
+          repeatLauncher.process(block(12000,36000,rate,LaunchQuantization::None),repeatView,repeatOut.sink()) &&
+          repeatOut.edgeCount == 2 && repeatOut.edges[1].sample == 1000 && repeatOut.edges[1].newClip == 0,
+          "deleting a playing Repeat clip clears its repeat timer even if the clip later returns");
+
+    auto shortOneShot = slot(1,1,11);
+    shortOneShot.endTick = quarter / 2;
+    const std::array oneShotSlots{shortOneShot,successor};
+    const LaunchView oneShotView{oneTrack,oneShotSlots,scenes};
+    Launcher naturalLauncher(1);
+    Output naturalOut;
+    auto naturalSink = naturalOut.sink();
+    naturalSink.followOnLaunch = followSink.followOnLaunch;
+    check(post(naturalLauncher,request(LaunchRequestKind::SlotPress,1,1,11)) &&
+          naturalLauncher.process(block(0,30000,rate,LaunchQuantization::None),oneShotView,naturalSink) &&
+          naturalOut.edgeCount == 3 && naturalOut.edges[1].sample == 12000 && naturalOut.edges[1].newClip == 0 &&
+          naturalOut.edges[2].sample == 24000 && naturalOut.edges[2].newClip == 12,
+          "a one-shot clip reaching its natural end still keeps its pending Follow Action");
+}
+
+void captureRetargetPreservesPendingRegionEdit() {
+    constexpr int rate = 48000;
+    const auto oneTrack = std::span(tracks).first(1);
+    constexpr std::array<std::int64_t,3> oldScenes{1,2,3};
+    constexpr std::array<std::int64_t,4> newScenes{1,2,3,4};
+    auto first = slot(1,1,11);
+    first.loopEndTick = 2 * bar;
+    auto firstCopy = first;
+    firstCopy.scene = 4;
+    firstCopy.clip = 14;
+    const std::array original{first};
+    const std::array captured{first,firstCopy};
+    const LaunchView oldView{oneTrack,original,oldScenes};
+    const LaunchView newView{oneTrack,captured,newScenes};
+
+    Launcher launcher(1);
+    Output out;
+    check(post(launcher,request(LaunchRequestKind::ScenePress,0,1)) &&
+          launcher.process(block(0,137,rate,LaunchQuantization::None),oldView,out.sink()) &&
+          out.edgeCount == 1,
+          "launch clip before staging a live region edit and Capture and Insert Scene");
+    const auto run = out.edges[0].newRun;
+    const LaunchClipRegionEdit edit{1, 11, 17, run, {0, 4 * bar, LaunchClipLoopRegion{quarter, bar}},
+                                    ClipUpdateRate::Quarter};
+    check(launcher.postRegionEdit(edit) &&
+          launcher.process(block(137,257,rate,LaunchQuantization::None),oldView,out.sink()),
+          "stage a quantized live region edit ahead of the next quarter-note boundary");
+    auto transfer = request(LaunchRequestKind::RetargetRunning,1,4,14);
+    transfer.expectedClip = 11;
+    transfer.expectedRun = run;
+    check(post(launcher,transfer) &&
+          launcher.process(block(394,512,rate,LaunchQuantization::None),newView,out.sink()) &&
+          launcher.process(block(906,24000,rate,LaunchQuantization::None),newView,out.sink()),
+          "retarget running clip to captured scene before the region edit boundary arrives");
+    std::array<LaunchTrackStatus,1> status{};
+    LaunchStatusHeader header;
+    const auto lastSection = out.sections[(out.sectionCount - 1) % out.sections.size()];
+    check(launcher.readStatus(status,header) && status[0].clip == 14 && status[0].scene == 4 &&
+          status[0].hasLiveRegion && status[0].loopStartTick == quarter &&
+          status[0].loopLengthTicks == bar - quarter && lastSection.clip == 14 && lastSection.regionIsLiveEdit,
+          "Capture and Insert Scene retargeting preserves a pending live region edit");
+}
+
 void legatoPreservesPhaseWhenStartInsideLoop() {
     constexpr int rate = 48000;
     // Looped clips [0, 2 quarters) with Start inside the loop at 1 quarter.
@@ -1143,16 +1382,20 @@ int main() {
     roundedLoopAndWrap();
     cancelSceneAndStopAll();
     stopSupersedesQueuedPlayback();
+    sceneFollowRecoversAfterStop();
     queuedLegatoPredictsTakeoverPhase();
     statusTapAndStoppedAdmission();
     tapAcrossGenerations();
     simultaneousTapReaders();
     meterAndTempoStep();
     pendingAcrossShortArrangementLoops();
+    quantizedSceneLaunchLongLegatoCue();
     longRunAndOutgoingAnchor();
     arrangementBetweenLaunches();
     repeatedDeadlinesDontDrift();
     captureRetargetWaitsForTheRenderedView();
+    deletedPlayingClipCancelsFollowAndRepeat();
+    captureRetargetPreservesPendingRegionEdit();
     legatoPreservesPhaseWhenStartInsideLoop();
     if (!failed) std::printf("Session launcher: %d checks, zero scene sample error across 28 rate/block combinations and zero callback allocations\n",checks);
     return failed != 0;

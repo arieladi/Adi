@@ -4408,6 +4408,42 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
               secondMidi->sendKnobs().size() == 2 && !firstMidi->hasAudio(),
           "an instrument on 2 MIDI gives it volume, pan and its sends; 1 MIDI stays without");
     render("adi-midi-rows.png");
+    {
+        // When a device publication gives a MIDI track an audio mixer on a frame with no snapshot
+        // change, newly constructed send knobs must populate their saved levels and enabled state.
+        auto firstSendA = setSend(*root.current(), 1, 5, -6.0);
+        check(firstSendA.refusal.empty() && submitter.submit(std::move(firstSendA.ops)).ok,
+              "seed 1 MIDI Send A at -6 dB before instrument appears");
+        auto firstSendB = setSend(*root.current(), 1, 6, -12.0);
+        check(firstSendB.refusal.empty() && submitter.submit(std::move(firstSendB.ops)).ok,
+              "seed 1 MIDI Send B at -12 dB before instrument appears");
+        auto disableSendB = enableSend(*root.current(), 1, 6, false);
+        check(disableSendB.refusal.empty() && submitter.submit(std::move(disableSendB.ops)).ok,
+              "disable 1 MIDI Send B before instrument appears");
+        root.frame();
+        check(!firstMidi->hasAudio() && firstMidi->sendKnobs().empty(),
+              "1 MIDI still has no send knobs before its instrument publishes");
+        auto withFirstSynth = std::make_shared<ParameterPublication>(*withSynth);
+        DevicePanelData lead;
+        lead.id = 32;
+        lead.track = 1;
+        lead.name = "Lead";
+        lead.instrument = true;
+        withFirstSynth->push_back(lead);
+        root.devices.publication = [withFirstSynth] { return withFirstSynth; };
+        root.frame();
+        check(firstMidi->hasAudio() && firstMidi->sendKnobs().size() == 2 &&
+                  std::abs(firstMidi->sendKnobs()[0]->getValue() + 6.0) < 0.05 &&
+                  firstMidi->sendOn(0) && takesClicks(*firstMidi->sendKnobs()[0]) &&
+                  std::abs(firstMidi->sendKnobs()[1]->getValue() + 12.0) < 0.05 &&
+                  !firstMidi->sendOn(1) && !takesClicks(*firstMidi->sendKnobs()[1]) &&
+                  firstMidi->sendKnobs()[1]->getAlpha() < 1.f,
+              "asynchronous instrument publication populates saved send levels and disabled state on unchanged frame");
+        root.devices.publication = [withSynth] { return withSynth; };
+        for (int i = 0; i < 3; ++i)
+            check(root.command(AppCommands::Undo), "restore 1 MIDI send fixture");
+        root.frame();
+    }
     check(reverb != nullptr && reverb->sendKnobs().size() == 2 && !reverb->sendOn(0) && !reverb->sendOn(1) &&
               !takesClicks(*reverb->sendKnobs()[1]) && reverb->sendKnobs()[1]->getAlpha() < 1.f &&
               audio->sendOn(0) && takesClicks(a),
@@ -7540,6 +7576,37 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
     refresh();
     check(output()->getText().contains("Hall") && std::abs(send()->getValue()+9.)<1e-9,
           "SC-295: Undo restores the destination");
+    {
+        const int itemsBefore = output() ? output()->getNumItems() : 0;
+        std::vector<OpRequest> grouped(2);
+        grouped[0].opType = "track.create";
+        grouped[0].payload = {{"id", 50}, {"kind", "group"}, {"name", "Other"}};
+        grouped[1].opType = "track.create";
+        grouped[1].payload = {{"id", 51}, {"kind", "return"}, {"name", "Caf\xC3\xA9"}, {"parent", 50}};
+        check(document->ops().submit(std::move(grouped)).ok && document->synchronise(),
+              "create another group and its private UTF-8 return for Drum Return Audio To check");
+        refresh();
+        const auto hasOutputItem = [&](const juce::String &wanted) {
+            if (!output()) return false;
+            for (int i = 0; i < output()->getNumItems(); ++i)
+                if (output()->getItemText(i) == wanted) return true;
+            return false;
+        };
+        const auto utf8Name = juce::String::fromUTF8("Caf\xC3\xA9");
+        check(itemsBefore >= 2 && output() && output()->getNumItems() == itemsBefore && !hasOutputItem(utf8Name),
+              "Drum Rack return Audio To excludes another group's private return");
+        OpRequest moveIn;
+        moveIn.opType = "track.setParent";
+        moveIn.payload = {{"id", 2}, {"parent", 50}};
+        check(document->ops().submit(std::move(moveIn)).ok && document->synchronise(),
+              "move Drum Rack host track inside the group that owns the private return");
+        refresh();
+        check(output() && output()->getNumItems() == itemsBefore + 1 && hasOutputItem(utf8Name),
+              "Drum Rack return Audio To lists its enclosing group's return with decoded UTF-8 text");
+        check(document->ops().undo().ok && document->ops().undo().ok && document->synchronise(),
+              "restore tracks after Drum Rack grouped-return chooser check");
+        refresh();
+    }
     const auto add = [&] { return dynamic_cast<juce::Button *>(panelChild("Create Return Chain")); };
     // With Returns ON and Sends OFF, adding/undoing a return chain keeps panel width unchanged
     // and must still re-layout the Return Chains list height so new rows are visible.
@@ -7834,6 +7901,89 @@ void rackMixer(AppCommands &commands, const std::filesystem::path &dir, bool sta
     refresh();
     check(chain(75) && chain(72) && !chain(72)->active.getToggleState() && chain(72)->solo.getToggleState(),
           "SC-303: reopening restores the nested fold and edited controls");
+    // Folding a rack or scrolling sideways while a strip or rack chain is dragged must keep the
+    // dragged widget bound to its column instead of duplicating it, hiding the next track, or
+    // injecting a horizontal coordinate jump when the dragged strip moves off-screen.
+    if (auto *draggedChain = chain(73)) {
+        if (auto *innerFold = fold(chain(72)); innerFold && innerFold->onClick) {
+            draggedChain->volume.onDragStart();
+            innerFold->onClick();
+            refresh();
+            int copiesOf73 = 0;
+            for (auto *child : root.mixerView.getChildren())
+                if (auto *s = dynamic_cast<RackMixerStrip *>(child); s && s->isVisible() && s->chain() == 73)
+                    ++copiesOf73;
+            check(copiesOf73 == 1 && draggedChain->isVisible() && draggedChain->dragging() &&
+                      chain(72) && draggedChain->getX() == chain(72)->getX() + width,
+                  "folding a rack while dragging a sibling chain preserves one strip at its new column");
+            draggedChain->volume.onDragEnd();
+            refresh();
+        }
+    }
+    if (auto *closeTrack = fold(track(2)); closeTrack && closeTrack->onClick) {
+        closeTrack->onClick();
+        refresh();
+    }
+    root.mixerView.setSize(width * 3, root.mixerView.getHeight());
+    refresh();
+    if (auto *draggedTrack = track(4)) {
+        juce::ModifierKeys::currentModifiers = juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier);
+        draggedTrack->volume.onDragStart();
+        juce::MouseWheelDetails wheel{};
+        wheel.deltaY = -0.4f;
+        root.mixerView.mouseWheelMove(pressAt(root.mixerView, {10.f, 10.f}), wheel);
+        refresh();
+        int copiesOf4 = 0;
+        for (const auto &s : root.mixerView.strips())
+            if (s->isVisible() && s->track() == 4)
+                ++copiesOf4;
+        check(copiesOf4 == 1 && draggedTrack->isVisible() && draggedTrack->dragging() &&
+                  track(5) != nullptr && track(5)->getX() == draggedTrack->getX() + width,
+              "scrolling Mixer View while dragging a fader preserves its strip without duplicating or hiding the next track");
+        juce::ModifierKeys::currentModifiers = juce::ModifierKeys();
+        draggedTrack->volume.onDragEnd();
+        refresh();
+    }
+    {
+        juce::MouseWheelDetails resetWheel{};
+        resetWheel.deltaY = 4.0f;
+        root.mixerView.mouseWheelMove(pressAt(root.mixerView, {10.f, 10.f}), resetWheel);
+        refresh();
+    }
+    if (auto *draggedPanTrack = track(4)) {
+        const auto left = juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier);
+        const auto startLocal = draggedPanTrack->pan.getLocalBounds().getCentre().toFloat();
+        const auto originBefore = draggedPanTrack->pan.localPointToGlobal(juce::Point<int>{}).toFloat();
+        draggedPanTrack->pan.mouseDown(pressAt(draggedPanTrack->pan, startLocal, left));
+        draggedPanTrack->pan.mouseDrag(dragAt(draggedPanTrack->pan, startLocal, startLocal + juce::Point<float>{6.f, 0.f}, left));
+        const double panBeforeScroll = draggedPanTrack->pan.getValue();
+        juce::MouseWheelDetails offscreenWheel{};
+        offscreenWheel.deltaY = -4.0f;
+        root.mixerView.mouseWheelMove(pressAt(root.mixerView, {10.f, 10.f}), offscreenWheel);
+        refresh();
+        const auto originAfter = draggedPanTrack->pan.localPointToGlobal(juce::Point<int>{}).toFloat();
+        const auto nextLocal = startLocal + juce::Point<float>{7.f, 0.f} + (originBefore - originAfter);
+        draggedPanTrack->pan.mouseDrag(dragAt(draggedPanTrack->pan, startLocal, nextLocal, left));
+        const double panAfterScroll = draggedPanTrack->pan.getValue();
+        check(draggedPanTrack->dragging() && originAfter.x < originBefore.x &&
+                  std::abs(panAfterScroll - panBeforeScroll) < 0.05,
+              "moving a dragged strip off-screen during a pan drag does not inject a horizontal value jump");
+        draggedPanTrack->pan.mouseUp(dragAt(draggedPanTrack->pan, startLocal, nextLocal));
+        refresh();
+        if (std::abs(draggedPanTrack->pan.getValue()) > 1e-6) {
+            check(root.command(AppCommands::Undo), "restore track 4 pan after off-screen scroll drag test");
+            refresh();
+        }
+    }
+    root.resized();
+    if (auto *reopenTrack = fold(track(2)); reopenTrack && reopenTrack->onClick) {
+        reopenTrack->onClick();
+        refresh();
+    }
+    if (auto *reopenInner = fold(chain(72)); reopenInner && reopenInner->onClick) {
+        reopenInner->onClick();
+        refresh();
+    }
 
     juce::ListBox *list = nullptr;
     for (auto &panel : root.devices.panels)
@@ -9731,6 +9881,57 @@ void browserPreview(const std::filesystem::path &dir) {
     check(browser.list.keyPressed(right) && browser.list.getSelectedRow() == 1 && auditions.size() == 6 &&
               browser.list.keyPressed(right) && auditions.back() == Audition{nested, 0.} && auditions.size() == 7,
           "SC-123: Right enters an open folder, then auditions the selected child sample");
+    browser.list.selectRow(0);
+    check(stopped == 2, "moving selection from a sample to a folder stops the running audition");
+    // Switching from Sample A to Sample B while Preview is OFF must also stop Sample A.
+    {
+        const auto secondNested = place / "Drums" / "Snare.wav";
+        LibraryListing twoSamples;
+        twoSamples.places = {{"Preview Place", place, "preview-test"}};
+        twoSamples.files = {{"Kick.wav", nested, "preview-test"}, {"Snare.wav", secondNested, "preview-test"}};
+        browser.setListing(std::move(twoSamples));
+        const auto twoLabel = std::ranges::find(browser.sidebar(), "preview-test", &BrowserPanel::Entry::place);
+        if (twoLabel != browser.sidebar().end()) {
+            browser.choose(static_cast<int>(twoLabel - browser.sidebar().begin()));
+            if (browser.rows().size() == 1) {
+                browser.list.selectRow(0);
+                check(browser.list.keyPressed(right), "open Drums folder for two-sample Preview-off check");
+            }
+            check(browser.rows().size() == 3 && browser.rows()[1].file && browser.rows()[2].file,
+                  "Drums folder lists both Kick.wav and Snare.wav");
+            browser.list.selectRow(1);
+            check(browser.list.keyPressed(right) && auditions.size() == 8,
+                  "audition Kick.wav with Preview off before selecting Snare.wav");
+            browser.list.selectRow(2);
+            check(stopped == 3, "selecting another sample while Preview is off stops the prior running audition");
+        }
+    }
+    browser.list.selectRow(1);
+    check(browser.list.keyPressed(right) && auditions.size() == 9, "audition the nested sample again");
+    const auto instruments = std::ranges::find(browser.sidebar(), juce::String("Instruments"),
+                                               &BrowserPanel::Entry::name);
+    if (instruments != browser.sidebar().end())
+        browser.choose(static_cast<int>(instruments - browser.sidebar().begin()));
+    check(instruments != browser.sidebar().end() && stopped == 4,
+          "switching sidebar labels stops the running audition before hiding the preview bar");
+    const auto placeAgain = std::ranges::find(browser.sidebar(), "preview-test", &BrowserPanel::Entry::place);
+    if (placeAgain != browser.sidebar().end()) {
+        browser.choose(static_cast<int>(placeAgain - browser.sidebar().begin()));
+        if (browser.rows().size() == 1) {
+            browser.list.selectRow(0);
+            browser.list.keyPressed(right);
+        }
+        browser.list.selectRow(1);
+        check(browser.list.keyPressed(right) && auditions.size() == 10, "audition before hiding the Browser");
+        check(root.command(AppCommands::ToggleBrowser) && stopped == 5,
+              "hiding the Browser stops the running audition");
+        check(root.command(AppCommands::ToggleBrowser), "reopen the Browser after the preview test");
+        browser.list.selectRow(1);
+        check(browser.list.keyPressed(right) && auditions.size() == 11, "audition before a layout collapse");
+        browser.setVisible(false);
+        check(stopped == 6, "SC-1843: a layout collapse stops audition without a command");
+        browser.setVisible(true);
+    }
 }
 // D4: the browser's devices (Live 12 manual 4.1, 4.10, 41.4; N15's catalogue part, #395). Audio
 // Effects lists Live's seven folders with ADI's built-in effects, Pd Devices ADI's own; an entry this
@@ -10499,6 +10700,50 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
         if (below >= 0 && below < canvas.getHeight())
             checkDrop(canvas, {drag, &browser.list, {40, below}}, 0);
         root.setSize(oldSize.getWidth(), oldSize.getHeight());
+        {
+            auto shellScan = scan;
+            ++shellScan.listed;
+            shellScan.listing.plugins.push_back(
+                {"vst3", "org.adi.shell", "Shell Alpha", "Northwind Audio", "1.0", "/x/shell.vst3",
+                 PluginEntry::Kind::Effect, std::int64_t{101}});
+            shellScan.listing.plugins.push_back(
+                {"vst3", "org.adi.shell", "Shell Beta", "Northwind Audio", "1.0", "/x/shell.vst3",
+                 PluginEntry::Kind::Effect, std::int64_t{202}});
+            shellScan.listing.plugins.push_back(
+                {"clap", "org.adi.caf\xC3\xA9", "Cafe Synth", "Northwind Audio", "1.0", "/x/cafe.clap",
+                 PluginEntry::Kind::Instrument});
+            browser.setPluginScan(shellScan);
+            browser.search.setText("Northwind", false);
+            browser.search.onTextChange();
+            const int shellBeta = rowNamed("Shell Beta");
+            const int cafeSynth = rowNamed("Cafe Synth");
+            check(shellBeta >= 0 && cafeSynth >= 0, "shell and UTF-8 UID plug-ins appear in Browser search");
+            if (shellBeta >= 0) {
+                juce::SparseSet<int> shellRows;
+                shellRows.addRange({shellBeta, shellBeta + 1});
+                const auto shellDrag = browser.list.getListBoxModel()->getDragSourceDescription(shellRows);
+                const juce::DragAndDropTarget::SourceDetails shellDrop(shellDrag, &browser.list, midiLane);
+                const auto before = loaded.size();
+                check(canvas.isInterestedInDragSource(shellDrop), "canvas accepts a dragged shell plug-in");
+                canvas.itemDropped(shellDrop);
+                check(loaded.size() == before + 1 && std::get<0>(loaded.back()).name == "Shell Beta" &&
+                          std::get<0>(loaded.back()).shellId == std::optional<std::int64_t>{202},
+                      "dragging a shell plug-in loads the chosen shell entry rather than the first entry");
+            }
+            if (cafeSynth >= 0) {
+                juce::SparseSet<int> utf8Rows;
+                utf8Rows.addRange({cafeSynth, cafeSynth + 1});
+                const auto utf8Drag = browser.list.getListBoxModel()->getDragSourceDescription(utf8Rows);
+                const juce::DragAndDropTarget::SourceDetails utf8Drop(utf8Drag, &browser.list, midiLane);
+                const auto before = loaded.size();
+                check(canvas.isInterestedInDragSource(utf8Drop), "canvas accepts a plug-in with a UTF-8 UID");
+                canvas.itemDropped(utf8Drop);
+                check(loaded.size() == before + 1 && std::get<0>(loaded.back()).uid == "org.adi.caf\xC3\xA9",
+                      "dragging a plug-in with a UTF-8 UID preserves its exact identity");
+            }
+            browser.search.setText({}, false);
+            browser.search.onTextChange();
+        }
         browser.setPluginScan({});
         check(!canvas.isInterestedInDragSource(onMidi), "a plug-in removed during the drag cannot land");
         browser.setPluginScan(scan);
@@ -18364,6 +18609,51 @@ void browserPlaceScan(AppCommands &commands, const std::filesystem::path &dir) {
           "SC-142: a new folder appears while waiting for its first index, leaving other Places alone");
     browser.setLibrarySnapshot(snapshot, true);
     check(row("New") < 0 && browser.selected() == kit, "SC-142: no temporary row survives a cancelled scan");
+    {
+        settings::AppSettings prefs(appdata::App::Daw, dir / "scan-search-settings.json");
+        std::string setError;
+        check(prefs.set("browser.lastLabel", std::string("place:one"), {}, setError),
+              "persist a Place label before checking search while scanning");
+        AdiRootComponent searchRoot(doc->view(), doc->ops(), doc->mailbox(), commands, doc->views(),
+                                    doc->sessionState(), "scan-search");
+        searchRoot.setSize(1200, 1000);
+        auto &searching = searchRoot.browser;
+        searching.restoreLabel(prefs);
+        const auto allLabel = std::ranges::find(searching.sidebar(), juce::String("All"), &BrowserPanel::Entry::name);
+        const int allIndex = allLabel == searching.sidebar().end()
+                                 ? -1
+                                 : static_cast<int>(allLabel - searching.sidebar().begin());
+        searching.searchAll();
+        searching.search.setText("Audio Effect Rack", false);
+        searching.search.onTextChange();
+        const auto hasRack = [&] {
+            return std::ranges::any_of(searching.rows(), [](const BrowserPanel::Row &r) {
+                return r.device != nullptr && r.device->name == "Audio Effect Rack";
+            });
+        };
+        check(allIndex >= 0 && searching.selected() == allIndex && hasRack(),
+              "searching All during the first scan lists matching devices before Places arrive");
+        searching.setLibrarySnapshot(snapshot, true);
+        check(searching.selected() == allIndex && hasRack(),
+              "finishing the library scan does not yank an active All search into the saved Place");
+    }
+    {
+        AdiRootComponent noticeRoot(doc->view(), doc->ops(), doc->mailbox(), commands, doc->views(),
+                                    doc->sessionState(), "scan-empty-notice");
+        noticeRoot.setSize(1200, 1000);
+        auto &noticeBrowser = noticeRoot.browser;
+        noticeBrowser.setLibrarySnapshot(nullptr, false);
+        noticeBrowser.searchAll();
+        noticeBrowser.search.setText("zz-no-such-browser-item", false);
+        noticeBrowser.search.onTextChange();
+        check(noticeBrowser.rows().size() == 1 &&
+                  noticeBrowser.rows().front().heading == BrowserPanel::kNoMatchesWhileIndexing,
+              "an empty search during scanning reports that indexing is still running");
+        noticeBrowser.setLibrarySnapshot(nullptr, true);
+        check(noticeBrowser.rows().size() == 1 &&
+                  noticeBrowser.rows().front().heading == juce::String(BrowserPanel::kNoMatchesIn) + "All",
+              "ending a scan with no new snapshot replaces the indexing notice immediately");
+    }
 }
 void browserMissingPlace(AppCommands &commands, const std::filesystem::path &dir) {
     namespace fs = std::filesystem;
@@ -18498,6 +18788,46 @@ void browserMissingPlace(AppCommands &commands, const std::filesystem::path &dir
     fs::create_directories(gone);
     check(relocateContentFolder(both, gone, gone) == both,
           "SC-142: locating a folder that has returned at its original path keeps its Place");
+    {
+        const auto aliasConfigured = base / "AliasGone";
+        const auto aliasCanonical = base / "UnpluggedDrive" / "Samples";
+        LibraryListing aliased;
+        LibraryPlace missingAlias{"AliasGone", aliasCanonical, "folder:" + media::pathUtf8(aliasCanonical), false,
+                                  "AliasGone could not be read: missing"};
+        missingAlias.configuredRoot = aliasConfigured;
+        aliased.places.push_back(std::move(missingAlias));
+        browser.setListing(std::move(aliased));
+        const int aliasRow = rowNamed("AliasGone");
+        fs::path removed;
+        int removes = 0;
+        browser.removeFolder = [&](const fs::path &path) {
+            ++removes;
+            removed = path;
+        };
+        located.clear();
+        locates = 0;
+        if (aliasRow >= 0) {
+            const auto aliasMenu = menuFor(aliasRow);
+            const auto locateAction =
+                std::ranges::find(aliasMenu, juce::String("Locate Folder..."), &juce::PopupMenu::Item::text);
+            const auto removeAction =
+                std::ranges::find(aliasMenu, juce::String("Remove from Places"), &juce::PopupMenu::Item::text);
+            if (locateAction != aliasMenu.end() && locateAction->action)
+                locateAction->action();
+            if (removeAction != aliasMenu.end() && removeAction->action)
+                removeAction->action();
+        }
+        settings::Value aliasList = settings::Value::array();
+        aliasList.push_back(contentFolderText(aliasConfigured));
+        aliasList.push_back(contentFolderText(here));
+        const auto afterRemove = editContentFolders(aliasList, std::span{&removed, 1}, ContentFolderEdit::Remove);
+        const auto afterLocate = relocateContentFolder(aliasList, located, moved);
+        check(aliasRow >= 0 && locates == 1 && located == aliasConfigured && removes == 1 &&
+                  removed == aliasConfigured && afterRemove.size() == 1 &&
+                  afterRemove[0].get<std::string>() == contentFolderText(here) && afterLocate.size() == 2 &&
+                  afterLocate[0].get<std::string>() == contentFolderText(moved),
+              "missing symlinked or aliased Places pass configuredRoot so Remove and Locate match settings");
+    }
 }
 void browserNameAndHide(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
@@ -52358,6 +52688,71 @@ void multiTrackSendDrag(AppCommands &commands, const std::filesystem::path &dir)
     check(std::abs(sendDb(4) + 6.0) < 1e-6 && sendDb(5) == kSendSilenceDb &&
               document->ops().nextUndo() && document->ops().nextUndo()->opCount == 1,
           "multi-track send drag keeps a floored (-inf) peer parked while raising the dragged send");
+
+    // 5. Deleting Return B while dragging unaffected Send A keeps Send A's live drag intact,
+    // while deleting a return whose send knob is actively dragged cancels the live drag cleanly.
+    sel.track = 4;
+    sel.toTrack = 0;
+    sel.picked.clear();
+    root.frame();
+    check(three->sendKnobs().size() == 2 && three->sendsTo(0) == 6 && three->sendsTo(1) == 7,
+          "3 Audio has Send A and Send B before deletion tests");
+    if (three->sendKnobs().size() == 2 && three->sendsTo(1) == 7) {
+        auto &sendB = *three->sendKnobs()[1];
+        press();
+        sendB.onDragStart();
+        sendB.setValue(-12.0, juce::dontSendNotification);
+        sendB.onValueChange();
+        check(three->dragging() && document->mixerDragging(), "Send B drag starts live before Return B is deleted");
+        OpRequest removeReturn;
+        removeReturn.opType = "track.delete";
+        removeReturn.payload = {{"id", 7}};
+        check(document->ops().submit(std::move(removeReturn)).ok && document->synchronise(), "delete Return B mid-drag");
+        root.mark(DirtySet::All);
+        root.frame();
+        letGo();
+        check(!three->dragging() && !document->mixerDragging() && three->sendKnobs().size() == 1,
+              "deleting a return mid-drag cancels the live send gesture and clears dragging_ cleanly");
+        check(document->ops().undo().ok && document->synchronise(), "restore Return B for unaffected-send check");
+        root.mark(DirtySet::All);
+        root.frame();
+    }
+    if (three->sendKnobs().size() == 2 && three->sendsTo(0) == 6 && three->sendsTo(1) == 7) {
+        auto &unaffectedA = *three->sendKnobs()[0];
+        press();
+        unaffectedA.onDragStart();
+        unaffectedA.setValue(-10.0, juce::dontSendNotification);
+        unaffectedA.onValueChange();
+        OpRequest removeReturn;
+        removeReturn.opType = "track.delete";
+        removeReturn.payload = {{"id", 7}};
+        check(document->ops().submit(std::move(removeReturn)).ok && document->synchronise(),
+              "delete Return B while dragging unaffected Send A");
+        root.mark(DirtySet::All);
+        root.frame();
+        check(three->dragging() && document->mixerDragging() && three->sendKnobs().size() == 1,
+              "deleting an unrelated return keeps an active drag on an unaffected send alive");
+        letGo();
+        unaffectedA.onDragEnd();
+        root.frame();
+    }
+    // 6. Deleting a track while its fader is dragged cancels the live drag cleanly.
+    press();
+    three->volume.onDragStart();
+    three->volume.setValue(-9.0, juce::dontSendNotification);
+    three->volume.onValueChange();
+    check(three->dragging() && document->mixerDragging(), "3 Audio fader drag starts live before track deletion");
+    {
+        OpRequest removeTrack;
+        removeTrack.opType = "track.delete";
+        removeTrack.payload = {{"id", 4}};
+        check(document->ops().submit(std::move(removeTrack)).ok && document->synchronise(), "delete 3 Audio mid-drag");
+    }
+    root.mark(DirtySet::All);
+    root.frame();
+    letGo();
+    check(!three->dragging() && !document->mixerDragging(),
+          "deleting a track mid-drag cancels the live gesture and clears dragging_ cleanly");
     document->release();
 }
 // An automated mixer control shows its automation (Live 12 manual 25.4; walk-A A13): the envelope's value
@@ -53703,6 +54098,75 @@ void firstSendDragHeard(AppCommands &commands, const std::filesystem::path &dir)
     check(first && second && middle && inserted && last && inserted->indexInParent < last->indexInParent &&
               inserted->name == "B Return" && last->name == "C Return",
           "SC-620: Insert Return Track follows the selected return and selects the newly lettered return");
+    // A track or group created after returns already exist gets silent sends in the same step, so its
+    // first send drag previews live and multi-track send drags include it immediately.
+    const auto routesBeforeTrack = routes();
+    const auto middleReturn = inserted ? inserted->id : 0;
+    root.arrangement.geometry.selection.track = 4;
+    check(root.insertTrack(false), "Insert Audio Track after returns exist");
+    root.mark(DirtySet::All);
+    root.frame();
+    const auto added = root.arrangement.geometry.selection.track;
+    const auto afterInsert = root.current();
+    int addedFloor = 0;
+    for (const std::int64_t ret : {firstReturn, middleReturn, lastReturn})
+        if (const auto *s = afterInsert ? findSend(afterInsert->sends, added, ret) : nullptr;
+            s && s->gainDb == kSendSilenceDb && s->enabled)
+            ++addedFloor;
+    check(added > 0 && addedFloor == 3 && routes() == routesBeforeTrack + 3 &&
+              root.undoTitle(false) == "Undo Insert Audio Track",
+          "an inserted track comes with silent enabled sends to every existing return in one step");
+    if (const auto *driver = afterInsert ? findSend(afterInsert->sends, 4, firstReturn) : nullptr) {
+        const auto group = selectedSendRows(*afterInsert, driver->id, {4, added}, [](const auto &) { return true; });
+        check(group.size() == 2, "multi-track send drags include a newly inserted track without a prior send edit");
+    }
+    MixerStrip *addedStrip = nullptr;
+    for (const auto &strip : root.mixerView.strips())
+        if (strip->isVisible() && strip->track() == added)
+            addedStrip = strip.get();
+    juce::Slider *addedKnob = nullptr;
+    for (std::size_t i = 0; addedStrip != nullptr && i < addedStrip->sendKnobs().size(); ++i)
+        if (addedStrip->sendsTo(i) == firstReturn)
+            addedKnob = addedStrip->sendKnobs()[i].get();
+    check(addedKnob != nullptr, "the inserted track shows Send A in the Mixer View");
+    if (addedKnob != nullptr) {
+        juce::ModifierKeys::currentModifiers = juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier);
+        addedKnob->onDragStart();
+        addedKnob->setValue(-6.0, juce::dontSendNotification);
+        addedKnob->onValueChange();
+        check(document->mixerDragging(), "a newly inserted track's first send drag runs live");
+        juce::ModifierKeys::currentModifiers = juce::ModifierKeys();
+        addedKnob->onDragEnd();
+        root.frame();
+        const auto *raised = root.current() ? findSend(root.current()->sends, added, firstReturn) : nullptr;
+        check(!document->mixerDragging() && raised && std::abs(raised->gainDb + 6.0) < 1e-6,
+              "releasing the newly inserted track's send commits its level");
+        check(root.command(AppCommands::Undo) && document->synchronise(), "undo the newly inserted track's send edit");
+    }
+    check(root.command(AppCommands::Undo) && document->synchronise(), "undo Insert Audio Track");
+    root.frame();
+    check(routes() == routesBeforeTrack && root.reader().findTrack(added) == nullptr,
+          "one Undo removes the inserted track and all of its silent sends together");
+    root.arrangement.geometry.selection.track = 4;
+    root.arrangement.geometry.selection.toTrack = 0;
+    root.arrangement.geometry.selection.picked.clear();
+    check(root.groupTracks(false), "Group Tracks after returns exist");
+    root.mark(DirtySet::All);
+    root.frame();
+    const auto groupedTrack = root.arrangement.geometry.selection.track;
+    const auto afterGroup = root.current();
+    int groupedFloor = 0;
+    for (const std::int64_t ret : {firstReturn, middleReturn, lastReturn})
+        if (const auto *s = afterGroup ? findSend(afterGroup->sends, groupedTrack, ret) : nullptr;
+            s && s->gainDb == kSendSilenceDb && s->enabled)
+            ++groupedFloor;
+    check(groupedTrack > 0 && groupedFloor == 3 && routes() == routesBeforeTrack + 3 &&
+              root.undoTitle(false) == "Undo Group Tracks",
+          "a newly created Group comes with silent enabled sends to every existing return in one step");
+    check(root.command(AppCommands::Undo) && document->synchronise(), "undo Group Tracks");
+    root.frame();
+    check(routes() == routesBeforeTrack && root.reader().findTrack(groupedTrack) == nullptr,
+          "one Undo removes the new Group and all of its silent sends together");
     document->release();
 }
 // AU-01: Automation Mode in the Arrangement. Click the line to add a breakpoint and click an existing

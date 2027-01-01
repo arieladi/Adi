@@ -161,6 +161,70 @@ void exercise() {
     std::printf("PASS -- 120→140 at 96000, 7/8 at 178286, next scene at 250286, 0 callback allocations/file calls\n");
 }
 
+void stopTransportWithPreparedScene() {
+    test::TempDirectory folder{"scene_clock", "stop_transport"};
+    StoreError error{};
+    auto store = Store::createEmpty(folder.path() / "stop.adi", error);
+    require(static_cast<bool>(store), "create prepared-scene stop project");
+    store->db().exec(
+        "INSERT INTO project(id,name,sample_rate) VALUES(1,'Stop prepared',48000);"
+        "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'audio','Track',0),(9,'master','Main',1);"
+        "INSERT INTO tempo_map(id,pos_ticks,bpm) VALUES(1,0,120);"
+        "INSERT INTO time_signature_map(id,pos_ticks,numerator,denominator) VALUES(1,0,4,4);"
+        "INSERT INTO scenes(id,ord,tempo_bpm,tempo_enabled) VALUES(10,0,140,1);");
+    Session session;
+    session.graph().setFadeFrames(0);
+    if (!session.load(*store, {}, {2, 48000, blockSize})) throw std::runtime_error(session.error());
+    const auto incarnation = session.launchIncarnation();
+    session.transport().locate(24'000);
+
+    Render render{session};
+    float* outputs[]{render.left.data(), render.right.data()};
+    const auto step = [&] {
+        AudioIo io{outputs, nullptr, 2, 0, blockSize, render.stream};
+        bool rendered;
+        {
+            auto block = session.beginRender();
+            block.observeSceneLaunches(&render, [](void* user, const LaunchSceneTransition& edge, std::int64_t) noexcept {
+                auto& self = *static_cast<Render*>(user);
+                if (self.count < self.scenes.size()) self.scenes[self.count++] = edge;
+            });
+            rendered = block.process(io);
+        }
+        require(rendered, "process one callback around prepared-scene transport stop");
+        render.stream += blockSize;
+    };
+    step();
+    require(!session.transport().playing() && session.transport().position() == 24'000,
+            "publish the stopped driver clock at beat 2 before launching the tempo scene");
+
+    OpRequest launch;
+    launch.opType = "session.launchScene";
+    launch.payload = {{"scene", 10}, {"incarnation", incarnation}};
+    require(OpJournal(*store).commit(launch).ok, "prepare a future tempo scene while transport is stopped");
+
+    step();
+    require(session.transport().playing() && session.transport().position() == 24'000 + blockSize && render.count == 0,
+            "a newly prepared clock scene starts a stopped transport");
+
+    const auto stoppedAt = session.transport().position();
+    session.transport().play(false);
+    step();
+    step();
+    require(!session.transport().playing() && session.transport().position() == stoppedAt && render.count == 0,
+            "stopping transport while a prepared clock scene is pending keeps transport stopped");
+
+    (void)session.tick(6000);
+    session.transport().play(true);
+    render.runThrough(96'000);
+    const auto bpm = session.beginRender().bpmAtTick(4 * quarter);
+    require(render.count == 0 && bpm == 120.,
+            "SC-2034: Play after Stop must not revive a canceled clock scene");
+    require(allocations == 0 && audio::callbackFileIo == 0,
+            "stopping around a prepared scene performs no callback allocation or file I/O");
+    std::printf("PASS -- Stop cancels a prepared tempo scene and Play keeps the authored clock\n");
+}
+
 void stopPreparedScenes(Store& store) {
     store.db().exec(
         "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(2,'audio','Other Session track',2);"
@@ -802,6 +866,7 @@ void rawAudioClockBank(RawClockCase variant) {
 int main() {
     try {
         exercise();
+        stopTransportWithPreparedScene();
         audioHandover();
         rawAudioClockBank(RawClockCase::Seek);
         rawAudioClockBank(RawClockCase::Stop);
