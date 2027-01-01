@@ -119,6 +119,8 @@ public:
         engine::EventSourceFn eventSourceFor;
         std::function<std::optional<std::int32_t>(const engine::Node&)> fixedLatencyFor;
         engine::NodePreparePolicy nodePreparation = engine::NodePreparePolicy::PrepareAll;
+        /// Owner only, after a restart can change descriptors and after any publication veto.
+        std::function<void()> syncAutomationIndications{};
     };
 
     /// Attach to the HOST that owns the live graph, and take responsibility

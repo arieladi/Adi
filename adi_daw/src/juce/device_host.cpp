@@ -135,6 +135,7 @@ bool DeviceHost::rebuildModel(const rows::Model& model, engine::NodePreparePolic
         lastError_ = "external tempo preparation became stale before graph publication";
         return false;
     }
+    if (ready.graph && spec_.syncAutomationIndications) spec_.syncAutomationIndications();
     if (!ready.graph || !host_->publish(*ready.graph)) {
         lastError_ = host_->error();
         return false;

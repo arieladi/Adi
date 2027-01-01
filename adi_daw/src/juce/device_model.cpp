@@ -397,7 +397,7 @@ void DeviceInstance::clearAutomatedParams() noexcept {
     for (auto& w : automated_) w.store(0, std::memory_order_release);
 }
 
-void DeviceInstance::broadcastParam(std::int32_t index, engine::ParamEventKind kind,
+bool DeviceInstance::broadcastParam(std::int32_t index, engine::ParamEventKind kind,
                                     double normalized) noexcept {
     // ADR-0196, 27a item 3: AN ECHO MUST NOT BECOME AN EDIT.
     //
@@ -439,7 +439,7 @@ void DeviceInstance::broadcastParam(std::int32_t index, engine::ParamEventKind k
     const bool human=word<gesturing_.size() && (gesturing_[word].load(std::memory_order_relaxed)&mask)!=0;
     if (kind == engine::ParamEventKind::Value && paramIsAutomated(index) && !human) {
         echoesFiltered_.fetch_add(1, std::memory_order_relaxed);
-        return;
+        return false;
     }
     bool admitted=false;
     const auto* binding=acquireCaptureBinding(admitted);
@@ -454,6 +454,7 @@ void DeviceInstance::broadcastParam(std::int32_t index, engine::ParamEventKind k
     releaseCaptureBinding();
     if(word<gesturing_.size() && kind==engine::ParamEventKind::End)
         gesturing_[word].fetch_and(~mask,std::memory_order_relaxed);
+    return true;
 }
 
 }  // namespace adi::device

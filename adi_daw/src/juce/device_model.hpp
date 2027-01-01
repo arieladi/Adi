@@ -428,8 +428,11 @@ public:
     /// lives on the message thread as `DeviceAutomationBinding::laneFor`,
     /// keyed by `(deviceId, param_ref)`. This carries it across.
     void setParamAutomated(std::int32_t index, bool on) noexcept;
+    virtual void setAutomationIndication(std::int32_t index, bool on) noexcept {
+        setParamAutomated(index, on);
+    }
     [[nodiscard]] bool paramIsAutomated(std::int32_t index) const noexcept;
-    /// Forget every mark. Called before a rebuild re-binds.
+    /// Forget every mark. Live rebinds update only changed bits.
     void clearAutomatedParams() noexcept;
 
     /// Echoes dropped because the parameter is being driven by a lane.
@@ -603,7 +606,9 @@ protected:
     std::array<std::atomic<std::uint64_t>, kAutomatedWords> automated_{};
     std::atomic<std::uint64_t> echoesFiltered_{0};
 
-    void broadcastParam(std::int32_t index, engine::ParamEventKind kind,
+    /// False only for an automation echo. Forward real gestures to the
+    /// processor even when no edit capture sink is installed.
+    bool broadcastParam(std::int32_t index, engine::ParamEventKind kind,
                         double normalized) noexcept;
 
 private:

@@ -1006,6 +1006,7 @@ private:
     std::vector<std::string> deviceSourceProblems_;
     std::vector<std::string> placeholderAutomationProblems_;
     void bindDeviceSources();
+    void syncAutomationIndications() noexcept;
     /// Binds the strips, the summing groups, the devices and the cue monitor
     /// to the automation the owner currently holds.
     void bindOwnerNodes();

@@ -18,6 +18,7 @@
 
 #include "adi/applied_batches_detail.hpp"
 #include "adi/blob.hpp"
+#include "adi/device_param_ref.hpp"
 #include "adi/store.hpp"
 #include "adi/textproj.hpp"
 #include "adi/audio/io_audit.hpp"
@@ -1483,6 +1484,7 @@ private:
 void Session::attach(std::shared_ptr<const TimingView> timing) {
     device::DeviceHost::RebuildSpec rs;
     rs.transportState=timing;
+    rs.syncAutomationIndications = [this] { syncAutomationIndications(); };
     rs.model = [this] { return &model_; };
     if (!frozenGroupChildren_.empty())
         rs.transformPlan = [this](GraphPlan &plan) {
@@ -4555,6 +4557,31 @@ void Session::bindOwnerNodes() {
     summing_.sync(model_);                                                                      // ADR-0174
     bindDeviceSources();                                                                        // ADR-0165
     cueMonitor_.configure(model_, cueSettings_, &transport_, stripAutomation_, spec_.performanceState);
+}
+
+// SC-721: match the lanes actually sending events, including after a device
+// restart. Updating only changed bits avoids a gap in the echo filter when
+// an unrelated edit rebuilds the graph while playback continues.
+void Session::syncAutomationIndications() noexcept {
+    for (const auto& entry : entries_) {
+        auto& instance = devices_.deviceAt(entry.hostIndex);
+        const DeviceAutomation* source = nullptr;
+        if (deviceAutomation_ && !entry.retired && !entry.parked && !entry.placeholder) {
+            const auto it = deviceAutomation_->byDevice.find(entry.deviceId);
+            if (it != deviceAutomation_->byDevice.end()) source = it->second.get();
+        }
+        for (std::int32_t i = 0; i < instance.paramCount(); ++i) {
+            const bool was = instance.paramIsAutomated(i);
+            if (!source && !was) continue;
+            const auto* param = instance.paramAt(i);
+            std::uint32_t id = 0;
+            const bool active = source && param && !param->missing && param->automatable &&
+                (entry.resolvedFormat == "clap" ? device::ClapDevice::paramIdFromText(param->id, id)
+                                                 : parseDeviceParamRef(param->id, id)) &&
+                source->drivesParameter(id);
+            if (was != active) instance.setAutomationIndication(i, active);
+        }
+    }
 }
 
 void Session::bindDeviceSources() {

@@ -769,6 +769,7 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
             return found == fixedLatencies->end() ? std::nullopt : std::optional{found->second};
         };
         out->rebuild.model=[image]{return &image->model;};
+        out->rebuild.syncAutomationIndications = previousGraph.syncAutomationIndications;
         out->rebuild.channels=owner->spec_.channels;out->rebuild.sampleRate=owner->spec_.sampleRate;out->rebuild.maxFrames=owner->spec_.maxFrames;
         out->rebuild.devicesFor=options.devicesFor;out->rebuild.sourcesFor=options.sourcesFor;
         out->rebuild.trackInputMonitorFor=options.trackInputMonitorFor;
@@ -926,7 +927,9 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
             auto audio=std::static_pointer_cast<Audio>(owner->gestureAudio_);
             if(!baseGeneration)audio->publish(baseControls);
             if(baseGeneration && !owner->graph_.publish(*baseGeneration->ready)) {committed=old;return refused(owner->graph_.error());}
-            if(baseGeneration) {owner->gestureAudio_->publishedGeneration(baseGeneration->tag);owner->stripAutomation_=baseGeneration->strips;owner->deviceAutomation_=baseGeneration->devices;owner->devices_.attachHost(owner->graph_,std::move(baseGeneration->rebuild));renderedGeneration=std::move(baseGeneration);}
+            if(baseGeneration) {owner->gestureAudio_->publishedGeneration(baseGeneration->tag);owner->stripAutomation_=baseGeneration->strips;owner->deviceAutomation_=baseGeneration->devices;
+                owner->syncAutomationIndications();
+                owner->devices_.attachHost(owner->graph_,std::move(baseGeneration->rebuild));renderedGeneration=std::move(baseGeneration);}
             for(auto& entry:active){entry->current=false;entry->restoreGeneration.reset();}
             owner->model_=std::move(nextModel);owner->playbackModel_=std::move(nextPlayback);
             owner->deviceLayout_.emplace(std::move(nextLayout));
@@ -1029,6 +1032,7 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
             active=std::move(value->next);if(value->generation) {
                 owner->gestureAudio_->publishedGeneration(value->generation->tag);
                 owner->stripAutomation_=value->generation->strips;owner->deviceAutomation_=value->generation->devices;
+                owner->syncAutomationIndications();
                 owner->devices_.attachHost(owner->graph_,std::move(value->generation->rebuild));renderedGeneration=std::move(value->generation);
             }
             project()->showPreview(std::move(value->snapshot));return {};
@@ -1065,6 +1069,7 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
             if(entry->current && entry->restoreGeneration) {
                 owner->gestureAudio_->publishedGeneration(entry->restoreGeneration->tag);
                 owner->stripAutomation_=entry->restoreGeneration->strips;owner->deviceAutomation_=entry->restoreGeneration->devices;
+                owner->syncAutomationIndications();
                 owner->devices_.attachHost(owner->graph_,std::move(entry->restoreGeneration->rebuild));renderedGeneration=entry->restoreGeneration;
             }
             active=std::move(next);
@@ -1185,6 +1190,7 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
             owner->live_ = true;
             owner->gestureAudio_->publishedGeneration(staged->tag);
             owner->stripAutomation_=staged->strips;owner->deviceAutomation_=staged->devices;
+            owner->syncAutomationIndications();
             committed=std::move(nextCommitted);
             owner->clipProject_=std::move(nextClipProject);
             owner->devices_.attachHost(owner->graph_,std::move(staged->rebuild));renderedGeneration=staged;

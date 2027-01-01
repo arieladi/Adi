@@ -839,7 +839,7 @@ bool ClapDevice::loadPresetFile(const std::string& path, std::string& error) {
     return true;
 }
 
-void ClapDevice::setAutomationIndication(std::int32_t index, bool automated) {
+void ClapDevice::setAutomationIndication(std::int32_t index, bool automated) noexcept {
     // The contract's mark first, because it is what stops the echo becoming
     // an op (ADR-0196). It must be set whether or not the plug-in implements
     // the extension -- the filter is ours, the indication is the plug-in's
@@ -850,6 +850,7 @@ void ClapDevice::setAutomationIndication(std::int32_t index, bool automated) {
     if (plugin_ == nullptr) return;
     if (index < 0 || index >= static_cast<std::int32_t>(paramIds_.size())) return;
 
+    if (params_[static_cast<std::size_t>(index)].missing) return;
     // PRESENT rather than PLAYING: the host knows a lane exists for this
     // parameter, which is what a binding tells us. PLAYING is a transport
     // question and would have to move with the playhead; nothing here reads

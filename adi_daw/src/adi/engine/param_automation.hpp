@@ -78,6 +78,13 @@ public:
         return playingValues_.contains(laneId);
     }
 
+    /// Only bound lanes can produce a parameter echo. An Activator has no parameter ID.
+    [[nodiscard]] bool drivesParameter(std::uint32_t id) const noexcept {
+        for (const auto& lane : lanes_)
+            if (lane.paramId == id) return true;
+        return false;
+    }
+
     void emit(EventList& out, std::int32_t frames) noexcept override;
     void emitAtInput(EventList& out, std::int32_t frames, std::int32_t arrival) noexcept override;
 

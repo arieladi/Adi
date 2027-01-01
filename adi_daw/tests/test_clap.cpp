@@ -3012,6 +3012,15 @@ void testAnEchoDoesNotBecomeAnEdit() {
               echo.indications.back().second == CLAP_PARAM_INDICATION_AUTOMATION_NONE,
           "overriding releases the parameter and its indication");
     check(session.reenableAutomation(3) && live->paramIsAutomated(0), "re-enable restores the echo filter");
+    const auto indications = echo.indications.size();
+    check(session.refresh(*store) && echo.indications.size() == indications,
+          "an unchanged binding is never briefly released");
+    session.setAutomationWriteState(true, true);
+    check(session.beginAutomationWrite(3) && !live->paramIsAutomated(0),
+          "a lane being written lets the new values through");
+    check(session.finishAutomationWrite(3) && live->paramIsAutomated(0),
+          "following the lane after writing restores echo protection");
+    session.setAutomationWriteState(false, false);
     store->db().exec("UPDATE automation_lanes SET enabled = 0 WHERE id = 3");
     check(session.refresh(*store) && !live->paramIsAutomated(0), "disabling the last lane clears its mark");
 }

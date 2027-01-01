@@ -350,7 +350,7 @@ public:
     /// Also sets the contract's automated mark, so `broadcastParam` filters
     /// the plug-in's echo of a value the lane just sent -- one call, both
     /// halves, and no way to set one and forget the other.
-    void setAutomationIndication(std::int32_t index, bool automated);
+    void setAutomationIndication(std::int32_t index, bool automated) noexcept override;
 
     /// The output-event sink CLAP hands this plug-in during `process` -- the
     /// route a plug-in uses to report its own edits. Exposed so a test can

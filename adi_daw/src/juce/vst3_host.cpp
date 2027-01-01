@@ -748,11 +748,10 @@ void Vst3Device::audioProcessorParameterChanged(juce::AudioProcessor*, int index
     if(hostMutations_.load(std::memory_order_acquire)!=0)reportCaptureFault();
     if (index < 0 || static_cast<std::size_t>(index) >= juceToOurs_.size()) return;
     const std::int32_t ours = juceToOurs_[static_cast<std::size_t>(index)];
-    if (ours >= 0) broadcastParam(ours, engine::ParamEventKind::Value, static_cast<double>(value));
-    // SC-311: an edit made in the plug-in's own window reaches its processor too, as SC-310's host sets
-    // do: JUCE hands it over only in its processBlock, which ADI does not call. Not for a parameter a
-    // lane is driving: there the lane plays, and an echo of its value must not stand in for it.
-    if (ours >= 0 && !paramIsAutomated(ours)) postToProcessor(static_cast<std::size_t>(ours), static_cast<double>(value));
+    // SC-311, SC-721: JUCE forwards edits only in processBlock, which we
+    // do not call. Use the same gesture versus echo decision as capture.
+    if (ours >= 0 && broadcastParam(ours, engine::ParamEventKind::Value, static_cast<double>(value)))
+        postToProcessor(static_cast<std::size_t>(ours), static_cast<double>(value));
 }
 
 void Vst3Device::audioProcessorParameterChangeGestureBegin(juce::AudioProcessor*, int index) {
