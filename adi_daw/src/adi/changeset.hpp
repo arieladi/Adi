@@ -126,19 +126,9 @@ struct ApplyResult {
 /// operation that sets a marker's prompt (ADR-0261 d8).
 [[nodiscard]] bool agentMayEmit(std::string_view opType);
 
-/// The Session View's ops: scenes, slots, launch settings, Follow Actions, Capture into a new
-/// scene and the launches themselves. An agent may not use them while ADI has no Session View (29 December).
-[[nodiscard]] bool isSessionViewOp(std::string_view opType);
-/// The one sentence an agent gets for such an op.
-[[nodiscard]] std::string sessionViewRefusal(std::string_view opType);
-
 /// Payload-level restrictions in addition to the op allowlist. Marker prompts
 /// cannot be written through marker creation or a captured Arrangement edit.
-/// No captured image may hold a slot, scene or launch row while ADI has no
-/// Session View: track.create with contents would restore it.
 [[nodiscard]] bool agentMayEmitPayload(std::string_view opType, const Payload&);
-/// The sentence for a payload agentMayEmitPayload refuses; empty when it passes.
-[[nodiscard]] std::string agentPayloadRefusal(std::string_view opType, const Payload&);
 
 /// A unified diff of two texts, line by line (Myers), with `context` lines
 /// around each hunk. Empty when the texts are equal.

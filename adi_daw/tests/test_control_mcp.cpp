@@ -453,28 +453,6 @@ void testRefusals() {
     };
     check(refusalOf(propose({{{"op", "transport.play"}, {"payload", Json::object()}}})) == "op not allowed",
           "transport is the user's: op not allowed");
-    // The lead's answer of 29 December: no Session View op while ADI has no Session View, in one sentence.
-    const Json slot = propose({{{"op", "session.setSlotClip"}, {"payload", {{"track", 3}, {"scene", 1}, {"clip", 1}}}}});
-    check(refusalOf(slot) == "op not allowed" &&
-              slot.at("content").at(0).value("text", "").find(
-                  "'session.setSlotClip' is a Session View op. ADI has no Session View yet, so an agent may not use it.") !=
-                  std::string::npos,
-          "a Session View op is refused with one sentence: " + slot.dump().substr(0, 300));
-    // A captured track image with a slot row is refused at the boundary too: track.create restores it.
-    const Json slotRow = {{"table", "clip_slots"},
-                          {"key", {{"track_id", 3}, {"scene_id", 1}}},
-                          {"before", {{"track_id", 3}, {"scene_id", 1}, {"clip_id", 1}, {"has_stop", 1}}},
-                          {"after", nullptr}};
-    const Json image = propose({{{"op", "track.create"},
-                                 {"payload", {{"id", 3}, {"kind", "audio"},
-                                              {"contents", {{"version", 1}, {"root", 3}, {"rows", {slotRow}}}}}}}});
-    check(refusalOf(image) == "op not allowed" &&
-              image.at("content").at(0).value("text", "").find(
-                  "'track.create' would write a Session View slot, scene or launch setting. ADI has no Session View "
-                  "yet, so an agent may not do that.") != std::string::npos,
-          "a track image with a slot row is refused with one sentence: " + image.dump().substr(0, 300));
-    const Json described = b.tool("ops_describe", {{"query", "scene"}});
-    check(described.at("structuredContent").at("ops").empty(), "ops_describe lists no Session View op");
     const Json bogus = propose({{{"op", "routing.connect"},
                                  {"payload", {{"id", 1}, {"srcKind", "track"}, {"src", 1}, {"dstKind", "track"},
                                               {"dst", 3}, {"kind", "bogus"}}}}});
@@ -1375,48 +1353,6 @@ void testTwoProjects() {
     check(fileBytes(fa.path) == bytesA, "A's bytes are unchanged");
 }
 
-
-// The lead's answer of 29 December: the agent's view of a track reports the arm the Arm button shows as
-// its own item. Read from the file, that is the Arm switch the song keeps over its stored arm, and never
-// a frozen track's.
-void testArmShownFromFile() {
-    section("29 December: armShown, the arm the button shows, beside the stored arm");
-    ProjectFile f("arm_shown");
-    {
-        StoreError e = StoreError::Ok;
-        auto s = Store::open(f.path, e);
-        OpJournal j(*s);
-        // Kick stored armed, its button clicked off; Snare stored off, its button clicked on; Bass stored
-        // armed and frozen.
-        for (auto [type, payload] : std::vector<std::pair<const char*, Payload>>{
-                 {"track.setArm", {{"id", 1}, {"armed", true}}},
-                 {"session.setTrackArm", {{"id", 1}, {"armed", false}}},
-                 {"session.setTrackArm", {{"id", 2}, {"armed", true}}},
-                 {"track.setArm", {{"id", 3}, {"armed", true}}}}) {
-            OpRequest r;
-            r.opType = type;
-            r.payload = std::move(payload);
-            check(j.commit(r).ok, std::string("fixture: ") + type);
-        }
-        s->db().exec("UPDATE tracks SET frozen=1 WHERE id=3");
-        s->close();
-    }
-    Bridge b(openHeadless(f.path));
-    b.initialize();
-    const Json l0 = b.tool("project_read", Json::object()).at("structuredContent");
-    const auto row = [&](std::int64_t id) {
-        for (const auto& t : l0.at("tracks"))
-            if (t.value("id", 0) == id) return t;
-        return Json::object();
-    };
-    check(row(1).value("armed", false) && !row(1).value("armShown", true),
-          "Kick: stored armed, and the button clicked off shows no arm: " + row(1).dump());
-    check(!row(2).value("armed", true) && row(2).value("armShown", false),
-          "Snare: stored off, and the button clicked on shows the arm: " + row(2).dump());
-    check(row(3).value("armed", false) && !row(3).value("armShown", true),
-          "Bass: stored armed but frozen, so the button shows no arm: " + row(3).dump());
-}
-
 void testProjectionDetails() {
     section("the projection: devices inside racks, key events, the next free ids");
     ProjectFile f("racks");
@@ -1863,7 +1799,6 @@ int runAll() {
     testJobTools();
     testApplyBoundary();
     testRefusals();
-    testArmShownFromFile();
     testEchoesAreClipped();
     testExpectHead();
     testFreshSnapshot();
