@@ -577,6 +577,17 @@ class TrackCopyImage {
                 omitted.insert(identity);
                 if (!values.at("clip_id").is_null())
                     omitted.insert(identityOf("clips", values.at("clip_id")));
+            } else if (row.table == "clip_grooves" &&
+                       (!owned("clips", values.at("clip_id")) || !endpointExists("groove_pool", values.at("groove_id")))) {
+                omitted.insert(identity);
+            } else if (row.table == "rack_chain_sends" &&
+                       (!owned("device_chains", values.at("chain_id")) ||
+                        (!values.at("return_chain_id").is_null() && !owned("device_chains", values.at("return_chain_id"))) ||
+                        (!values.at("return_track_id").is_null() &&
+                         (!endpointExists("tracks", values.at("return_track_id")) ||
+                          (!owned("tracks", values.at("return_track_id")) &&
+                           !permitsSend(signedInteger(values.at("return_track_id")))))))) {
+                omitted.insert(identity);
             }
         }
 
@@ -651,12 +662,13 @@ class TrackCopyImage {
                 !keys_.contains(identityOf("clips", row.before.at("alias_of"))) &&
                 (foreignProject_ || current(db, catalog.get("clips"), Payload{{"id", values.at("alias_of")}}).is_null()))
                 values["alias_of"] = nullptr;
-            if (foreignProject_) {
-                // A matching id in another song is never evidence of a relationship.
-                if (row.table == "mixer_strip" && !row.before.at("vca_group_id").is_null() &&
-                    !keys_.contains(identityOf("tracks", row.before.at("vca_group_id"))))
-                    values["vca_group_id"] = nullptr;
-            }
+            if (row.table == "mixer_strip" && !row.before.at("vca_group_id").is_null() &&
+                !keys_.contains(identityOf("tracks", row.before.at("vca_group_id"))) &&
+                (foreignProject_ || current(db, catalog.get("tracks"), Payload{{"id", values.at("vca_group_id")}}).is_null()))
+                values["vca_group_id"] = nullptr;
+            if (row.table == "devices" && !row.before.at("remote_host_id").is_null() &&
+                (foreignProject_ || current(db, catalog.get("remote_hosts"), Payload{{"id", values.at("remote_host_id")}}).is_null()))
+                values["remote_host_id"] = nullptr;
             auto key = keyOf(catalog.get(row.table), values);
             const Identity newIdentity{row.table, key.dump()};
             if (!image.rows.emplace(newIdentity,

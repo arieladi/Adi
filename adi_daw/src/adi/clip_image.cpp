@@ -220,13 +220,13 @@ std::int64_t CopyIds::next(const std::string& table) {
 void detachPitchExtraction(Payload& image) {
     image.at("children").erase(pitchExtractions);
 }
-Payload cloneImage(const Payload& source,std::int64_t id,CopyIds& ids,ClonePurpose purpose) {
+Payload cloneImage(const Payload& source,std::int64_t id,CopyIds& ids,ClonePurpose purpose,bool keepClipTargets) {
     if(id==detail::signedInteger(source.at("id")))throw std::runtime_error("a copy needs a new clip identity");
     ids.reserve("clips",id);
     auto result=source;result["id"]=id;result["row"]["id"]=id;result["alias_links"]=Payload::array();
     if(purpose==ClonePurpose::Independent)detachPitchExtraction(result);
     std::set<std::int64_t> droppedOwnedLanes;
-    if(!result.contains("clipTargets") && result.contains("owned_lanes") &&
+    if(!(keepClipTargets && result.contains("clipTargets")) && result.contains("owned_lanes") &&
        result.at("owned_lanes").contains("automation_lanes")) {
         for(const auto& lane:result.at("owned_lanes").at("automation_lanes"))
             droppedOwnedLanes.insert(detail::signedInteger(lane.at("id")));

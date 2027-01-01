@@ -744,7 +744,7 @@ Payload cloneForPaste(SQLite::Database& db, const Payload& source, std::int64_t 
         omitGroove = !pool.executeStep();
     }
     const bool omitModulation = lanes != children.end() && !lanes->empty() && !tablePresent(db,"clip_modulation");
-    if (!omitGroove && !omitModulation) return cloneImage(source, id, ids, purpose);
+    if (!omitGroove && !omitModulation) return cloneImage(source, id, ids, purpose, foreign);
     auto filtered = source;
     if (omitGroove) filtered["children"].erase("clip_grooves");
     if (omitModulation) filtered["children"].erase("clip_modulation");
@@ -752,7 +752,7 @@ Payload cloneForPaste(SQLite::Database& db, const Payload& source, std::int64_t 
         notice = omitGroove ? (omitModulation ? "Pasted without the source groove and clip modulation."
                                               : "Pasted without the source groove.")
                             : "Pasted without clip modulation.";
-    return cloneImage(filtered, id, ids, purpose);
+    return cloneImage(filtered, id, ids, purpose, foreign);
 }
 Payload tuningKey(Store&,std::int64_t);
 Payload clipTuning(Store& store,const Payload& image,const edit::TimeMap& time) {

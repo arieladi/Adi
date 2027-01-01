@@ -1258,3 +1258,11 @@ Faults and small gaps found by checking ADI against the Live 12 public manual (c
 | SC-1381 | When I collect samples or export an archive, long song and sample names keep whole characters and their file extensions. I can open the extracted song and hear the same samples on another computer. | B | Done | media/collect_export.cpp. longNonAsciiCollectExport | project | 1 | Undo |
 | SC-1262 | After the Undo history shrinks, I can still switch between A and B on a built-in device. Switching back restores its sample, and Undo and Redo restore the samples on both sides. | B | Done | ui/project_document.cpp. colorDeviceUndo | safety | 1 | beside SC-170, SC-298, SC-907 |
 | SC-1264 | When I use Redo, jump in Undo History or return to a snapshot, I can still recover my last change in an open plug-in window. | B | Done | ui/project_document.cpp and ui/op_submitter.hpp. pluginWindowStateUndo | plugins | 1 | beside HI-07, DF-W29 |
+
+### History, automation, warp and racks, 01 January 2027
+
+| SC | Basic, and what happens today | Grade | State | Where | Queue | Wave | Row |
+|---|---|---|---|---|---|---|---|
+| SC-1971 | Copying, cutting, pasting or moving a clip that owns a clip-level automation lane in the same song drops the source clip's private lane stream so deleting the original clip never leaves a broken link. | A | Fixed · landing 41 | `src/adi/clip_image.hpp`, `src/adi/clip_image.cpp`, `src/adi/clip_commands.cpp` | edit | 1 | `clipOwnedLaneDeletion` checks copy/paste, delete original, cut/paste, Move Material and Undo. |
+| SC-1972 | Deleting a take lane that holds a clip with a clip-owned automation lane or a clip MIDI mapping succeeds cleanly and restores every row on Undo. | A | Fixed · landing 41 | `src/adi/take_lane_ops.cpp` | edit | 1 | `clipOwnedLaneAndMapDeletion` deletes a take lane with clip-owned automation and MIDI mapping, checks Undo/Redo and refuses track-owned restore rows. |
+| SC-1973 | Pasting a copied track after deleting its VCA group, remote host, groove or drum return, moving it out of a group, or importing it into another song drops unreachable references instead of failing or binding to colliding IDs. | A | Fixed · landing 41 | `src/adi/track_image.cpp` | edit | 1 | `copyTrackAfterDeletingExternalTargets` covers deleted targets, cross-group and same-group drum return sends, Undo/Redo and foreign song imports. |
