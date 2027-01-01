@@ -2299,6 +2299,32 @@ void recoverInterruptedLoop() {
         f.store->db().exec("UPDATE tracks SET kind='midi' WHERE id=22");
         refusedBeforeStaging("SC-1732: a reused MIDI track cannot receive recovered audio");
     }
+    {
+        // SC-2045. A short folder name or a mapped drive is another spelling of the same file, as this link is.
+        // The refusal names the track: the take was taken for one of this song.
+        const auto alias=project.parent_path()/"same-song.adi";
+        f.store.reset();
+        fs::create_hard_link(project,alias);
+        f.store=Store::open(alias,error);
+        if(!f.store)throw std::runtime_error(toString(error));
+        {
+            SQLite::Transaction change(f.store->db());
+            f.store->db().exec("UPDATE tracks SET kind='midi' WHERE id=22");
+            refusedBeforeStaging("SC-2045: a take is found again when its song is opened under another path to the same file");
+        }
+        f.store.reset();
+        fs::remove(alias);
+        fs::copy_file(project,alias);
+        f.store=Store::open(alias,error);
+        if(!f.store)throw std::runtime_error(toString(error));
+        const auto copied=recording::recoverInterrupted(*f.store,root,original);
+        check(copied.status==recording::RecoveryStatus::Refused &&
+              copied.error.find("different project")!=std::string::npos,"SC-2045: a copy of the song does not take its recording");
+        f.store.reset();
+        fs::remove(alias);
+        f.store=Store::open(project,error);
+        if(!f.store)throw std::runtime_error(toString(error));
+    }
     auto recovered=recording::recoverInterrupted(*f.store,root,original);
     check(recovered.status==recording::RecoveryStatus::Ready && recovered.capture.recovered(),
           recovered.error.empty()?"reopen a stale-header recorder take from its plan":recovered.error.c_str());
