@@ -1823,7 +1823,8 @@ void sourceMarkers() {
     Fixture loop;loop.add(1,0,500,7,1000);
     set(*loop.store,"clip.setStartMarker",{{"id",1},{"ticks",12012}});
     set(*loop.store,"clip.setEndMarker",{{"id",1},{"ticks",48048}});
-    set(*loop.store,"clip.setLoop",{{"id",1},{"on",true},{"start",24024},{"length",48048}});
+    // Earlier projects can still contain a physical loop on unwarped audio.
+    loop.store->db().exec("UPDATE clips SET loop_enabled=1,loop_start_ticks=24024,loop_len_ticks=48048 WHERE id=1");
     loop.load(512);const auto repeated=loop.render(512);
     check(repeated[150]==loop.media[414] && repeated[250]==loop.media[214] && repeated[500]==0,
           "Loop uses its own source window while the End marker is inactive");

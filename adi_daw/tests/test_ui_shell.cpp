@@ -11941,6 +11941,11 @@ void arrangementClipSelectionPaint(AppCommands &commands, const std::filesystem:
 
     // SC-90: compare a column through the waveform and through the note, including the ink.
     check(root.command(AppCommands::Undo), "SC-90: start with both clips active");
+    clip_edit::WarpOptions warp;
+    warp.analysis.sourceBpm = 120;
+    warp.analysis.fromFirstBeat = false;
+    check(root.commitEdit(clip_edit::prepareSetWarp(root.editStore(), audioClip, warp, root.editRate())),
+          "SC-90: enable Warp before looping the waveform");
     for (const auto trackId : {midiTrack, audioTrack}) {
         const auto clipId = trackId == midiTrack ? midiClip : audioClip;
         check(root.submitEdit("clip.setLoop", {{"id", clipId}, {"on", true}, {"start", 0}, {"length", 2 * beat}}, "Set Loop"),
@@ -24880,6 +24885,15 @@ void clipViewFields(AppCommands &commands, const std::filesystem::path &dir) {
           "the loop's Set Position moves its start to the marker and switches the loop on, one undo step");
     check(root.command(AppCommands::Undo), "undo");
     root.frame();
+    const auto presetLength = loopLengthOf(details());
+    geo.selection.insert = bar + presetLength + beat;
+    const auto endHere = ClipWindow::of(details()).toSource(geo.selection.insert);
+    check(!details().loopEnabled && panel.setFieldHere(Field::Length) && details().loopEnabled &&
+              details().loopStartTicks == endHere - presetLength && loopLengthOf(details()) == presetLength &&
+              undoIs("Set Loop Length"),
+          "SC-776: with Loop off, Set Length ends the preset loop here and switches it on");
+    check(root.command(AppCommands::Undo), "undo Set Loop Length");
+    root.frame();
     // The Signature: typed, dragged by its denominator, refused when it is not one.
     check(panel.typeField(Field::Signature, "3/4") && panel.readings().signature == "3 / 4" && details().signature.local &&
               details().signature.numerator == 3 && undoIs("Change Clip Time Signature"),
@@ -29673,8 +29687,8 @@ void clipViewMulti(AppCommands &commands, const std::filesystem::path &dir) {
     check(made, "two MIDI tracks with a clip each and an audio track with two clips");
     auto &db = store->db();
     db.exec("INSERT INTO media_files(id,hash_blake3,rel_path,format,sample_rate,channels,frames,orig_name,bit_depth) "
-            "VALUES(1,'multi-kick','kick.wav','wav',48000,1,96000,'Kick.wav',16),"
-            "(2,'multi-snare','snare.wav','wav',44100,1,88200,'Snare.wav',16);"
+            "VALUES(1,'multi-kick','multi-kick.wav','wav',48000,1,96000,'Kick.wav',16),"
+            "(2,'multi-snare','multi-snare.wav','wav',44100,1,88200,'Snare.wav',16);"
             "INSERT INTO audio_clips(clip_id,media_id,src_len_frames,warp_enabled,warp_mode) "
             "VALUES(13,1,96000,1,'beats'),(14,2,88200,1,'beats');");
     for (const auto &[id, frames] : {std::pair<std::int64_t, std::int64_t>{13, 96000}, {14, 88200}}) {
@@ -29711,8 +29725,29 @@ void clipViewMulti(AppCommands &commands, const std::filesystem::path &dir) {
         root.frame();
     };
 
-    // A second MIDI clip and an audio clip picked with it: both MIDI clips are shown, the audio clip is not.
+    const auto multiPicture = [&](const char *name) {
+        const auto folder = juce::SystemStats::getEnvironmentVariable("ADI_UI_PARITY", {});
+        if (folder.isEmpty())
+            return;
+        const auto picture = panel.createComponentSnapshot(panel.getLocalBounds());
+        const auto file = juce::File(folder).getChildFile(name);
+        file.deleteFile();
+        if (auto stream = file.createOutputStream())
+            juce::PNGImageFormat{}.writeImageToStream(picture, *stream);
+    };
     geo.selection.pickedClips = {12, 13};
+    root.frame();
+    check(panel.shownClips() == std::vector<std::int64_t>{11, 12, 13} && panel.readings().title == "3 Clips" &&
+              !ed.isVisible() && !panel.sample.isVisible() && panel.warpBox().isEmpty(),
+          "SC-776: mixed selection keeps all three clips and shows only shared properties");
+    multiPicture("adi-multi-mixed.png");
+    check(panel.rename("Together") && value(*store, "SELECT COUNT(*) FROM clips WHERE name='Together'") == "3" &&
+              submitter.nextUndo()->opCount == 3, "SC-776: rename the mixed selection in one step");
+    check(root.command(AppCommands::Undo), "undo mixed rename");
+    root.frame();
+
+    // With just the MIDI clips selected the layered editor returns.
+    geo.selection.pickedClips = {12};
     root.frame();
     check(panel.clip() == 11 && panel.others().size() == 1 && panel.others()[0].details.id == 12 &&
               panel.others()[0].colour != panel.colour(),
@@ -30138,6 +30173,15 @@ void clipViewMulti(AppCommands &commands, const std::filesystem::path &dir) {
           "one clip shown: the title is its name; a clip with no name reads its track's");
 
     root.arrangement.selectClip(3, 13);
+    root.frame();
+    geo.selection.pickedClips = {11};
+    root.frame();
+    const bool warpedMixed = panel.toggleWarp();
+    check(panel.shownClips() == std::vector<std::int64_t>{13, 11} && panel.readings().title == "2 Clips" &&
+              panel.readings().sampleName.isEmpty() && !warpedMixed && !panel.sample.isVisible(),
+          "SC-776: audio first also keeps both kinds and cannot warp just the audio");
+    if (warpedMixed)
+        root.command(AppCommands::Undo);
     geo.selection.pickedClips = {14};
     root.frame();
     const auto summary = panel.readings();
@@ -30171,6 +30215,63 @@ void clipViewMulti(AppCommands &commands, const std::filesystem::path &dir) {
     root.frame();
     check(audioCount("SELECT COUNT(*) FROM clips WHERE id IN (13,14) AND loop_enabled=0"),
           "one Undo switches off both audio clips' loops");
+    {
+        using Field = ClipViewPanel::Field;
+        const auto changeBoth = [&](Field field, std::int64_t ticks, const char *label) {
+            const auto beforeField = submitter.nextUndo()->txnId;
+            const auto result = panel.setField(field, ticks);
+            const auto matches = [&](const engine::ClipDetails &clip) {
+                switch (field) {
+                case Field::Start: return clip.startMarkerTicks == ticks;
+                case Field::End: return endMarkerOf(clip) == ticks;
+                case Field::Position: return clip.loopStartTicks == ticks;
+                default: return loopLengthOf(clip) == ticks;
+                }
+            };
+            check(result && matches(*panel.details()) && matches(panel.others().front().details) &&
+                      submitter.nextUndo()->opCount == 2, label);
+            if (submitter.nextUndo()->txnId != beforeField)
+                check(root.command(AppCommands::Undo), "one Undo for both clips");
+            root.frame();
+            check(submitter.nextUndo()->txnId == beforeField, "SC-776: both fields reverted in one step");
+        };
+        changeBoth(Field::Start, beat, "SC-776: edit both start markers");
+        changeBoth(Field::End, 3 * beat, "SC-776: edit both end markers");
+        changeBoth(Field::Position, beat, "SC-776: edit both loop positions");
+        changeBoth(Field::Length, 2 * beat, "SC-776: edit both loop lengths");
+        check(submitter.submit(op("clip.setEndMarker", {{"id", 14}, {"ticks", beat}}, "Short End")).ok,
+              "SC-776: shorten just the second clip's end");
+        root.frame();
+        const auto shortEnd = submitter.nextUndo()->txnId;
+        check(!panel.setField(Field::Start, 2 * beat) && panel.details()->startMarkerTicks == 0 &&
+                  submitter.nextUndo()->txnId == shortEnd, "SC-776: an invalid second marker leaves both starts alone");
+        check(root.command(AppCommands::Undo), "undo the short End");
+        root.frame();
+        const auto attachSource = [&](int id, const char *name, std::uint32_t rate) {
+            const auto path = dir / name;
+            audio::WavWriter writer(path, rate, 1, audio::WavFormat::Pcm16);
+            const std::vector<float> samples(2 * rate, .125f);
+            writer.write(samples.data(), 2 * rate);
+            writer.close();
+            SQLite::Statement attach(db, "UPDATE media_files SET hash_blake3=? WHERE id=?");
+            attach.bind(1, media::blake3File(path).hex);
+            attach.bind(2, id);
+            attach.exec();
+        };
+        attachSource(1, "multi-kick.wav", 48000);
+        const auto beforeMissing = submitter.nextUndo()->txnId;
+        check(!panel.toggleWarp() && audioCount("SELECT COUNT(*) FROM audio_clips WHERE warp_enabled=1") &&
+                  submitter.nextUndo()->txnId == beforeMissing, "SC-776: missing second source leaves both clips alone");
+        attachSource(2, "multi-snare.wav", 44100);
+        const auto beforeWarp = submitter.nextUndo()->txnId;
+        check(panel.toggleWarp() && audioCount("SELECT COUNT(*) FROM audio_clips WHERE warp_enabled=0"),
+              "SC-776: Warp off applies to both clips at their own sample rates");
+        if (submitter.nextUndo()->txnId != beforeWarp)
+            check(root.command(AppCommands::Undo), "undo multi-clip Warp");
+        root.frame();
+        check(audioCount("SELECT COUNT(*) FROM audio_clips WHERE warp_enabled=1") &&
+                  submitter.nextUndo()->txnId == beforeWarp, "SC-776: one Undo restores both Warp maps");
+    }
     db.exec("UPDATE audio_clips SET warp_enabled=0 WHERE clip_id=14");
     view.refresh(*store);
     root.frame();
@@ -30217,6 +30318,28 @@ void clipViewMulti(AppCommands &commands, const std::filesystem::path &dir) {
 
         check(submitter.submit(op("clip.setGain", {{"id", 14}, {"gain", 2.}}, "Set Clip Gain")).ok,
               "SC-208: set different Gain on the secondary audio clip");
+        const auto dragBack = [&](Field field, float extreme, const char *picture) {
+            root.frame();
+            const auto at = panel.fieldBox(field).getCentre().toFloat();
+            const ClipFieldGesture gesture(panel, at);
+            gesture.down();
+            gesture.drag(at.translated(0.f, extreme));
+            const auto to = at.translated(0.f, extreme + (extreme < 0.f ? 8.f : -8.f));
+            gesture.drag(to);
+            const auto shownValue = gesture.slider() ? gesture.slider()->getTextFromValue(0.) : juce::String{};
+            check(field == Field::Gain ? shownValue == "-118.00" : shownValue == "46",
+                  "SC-776: the held control already reads one value after reaching the limit");
+            multiPicture(picture);
+            gesture.up(to);
+            root.frame();
+        };
+        root.frame();
+        escapeClipField(root, submitter, Field::Gain, 500.f);
+        dragBack(Field::Gain, 480.f, "adi-multi-gain.png");
+        check(closeTo(gainOf(13), -118.) && closeTo(gainOf(14), -118.) && submitter.nextUndo()->opCount == 2,
+              "SC-776: after touching minimum, Gain moves together before release");
+        check(root.command(AppCommands::Undo) && closeTo(gainOf(13), 0.) && closeTo(gainOf(14), 2.),
+              "SC-776: one Undo brings back the gain difference");
         root.frame();
         dragUp(panel.fieldBox(Field::Gain).getCentre().toFloat());
         check(closeTo(gainOf(13), 2.) && closeTo(gainOf(14), 4.) && submitter.nextUndo()->opCount == 2,
@@ -30237,6 +30360,11 @@ void clipViewMulti(AppCommands &commands, const std::filesystem::path &dir) {
               "SC-208: typed Pitch transposes both selected audio clips in one Undo step");
         check(submitter.submit(op("audioClip.setTranspose", {{"id", 14}, {"semitones", 3.25}}, "Set Clip Pitch")).ok,
               "SC-208: give the secondary clip its own detune");
+        dragBack(Field::Pitch, -180.f, "adi-multi-pitch.png");
+        check(closeTo(pitchOf(13), 46.) && closeTo(pitchOf(14), 46.) && submitter.nextUndo()->opCount == 2,
+              "SC-776: after touching maximum, Pitch moves together including detune before release");
+        check(root.command(AppCommands::Undo) && closeTo(pitchOf(13), 3.) && closeTo(pitchOf(14), 3.25),
+              "SC-776: one Undo brings back the pitch difference");
         root.frame();
         check(panel.typeField(Field::Pitch, "5") && closeTo(pitchOf(13), 5.) && closeTo(pitchOf(14), 5.25) &&
                   submitter.nextUndo()->opCount == 2,
@@ -42765,10 +42893,14 @@ void arrangementClipRepeats(AppCommands &commands, const std::filesystem::path &
         check(false, "SC-448: both fixtures reach the view snapshot");
         return;
     }
+    clip_edit::WarpOptions warp;
+    warp.analysis.sourceBpm = 120;
+    warp.analysis.fromFirstBeat = false;
     const auto midi = midiTrack->clips.front()->id, audio = audioTrack->clips.front()->id;
     check(root.submitEdit("note.insert",
                           {{"clip", midi}, {"note", 1}, {"start", beat / 4}, {"dur", beat / 2}, {"key", 60}, {"vel", 100}},
                           "Add Note") &&
+              root.commitEdit(clip_edit::prepareSetWarp(root.editStore(), audio, warp, root.editRate())) &&
               root.submitEdit("clip.setLoop", {{"id", audio}, {"on", true}, {"start", 0}, {"length", 2 * beat}}, "Set Loop") &&
               root.submitEdit("clip.resize", {{"id", audio}, {"pos", beat}, {"length", 6 * beat}}, "Resize Clip"),
           "SC-448: add the MIDI note and extend the looped audio");
@@ -54405,6 +54537,18 @@ void automationMode(AppCommands &commands, const std::filesystem::path &dir) {
     // With no breakpoint the line is the fader's level across the lane.
     const double level = root.automationCurrent(volumeTarget(4));
     const float lineY = audio->scaleBottom - static_cast<float>(automationLevel(automationRange(volumeTarget(4)), level)) * (audio->scaleBottom - audio->top);
+    {
+        const auto strip = canvas.createComponentSnapshot({16, juce::roundToInt(lineY) - 2, 120, 5});
+        int changes = 0;
+        for (int y = 0; y < strip.getHeight(); ++y) {
+            int rowChanges = 0;
+            for (int x = 1; x < strip.getWidth(); ++x)
+                if (strip.getPixelAt(x, y) != strip.getPixelAt(x - 1, y))
+                    ++rowChanges;
+            changes = std::max(changes, rowChanges);
+        }
+        check(changes > 30, "SC-778: an envelope with no breakpoints is dotted across the lane");
+    }
     // A14: a click in the lane away from the line adds nothing; it selects there, as without the mode
     // (Live 12 manual 25.5.2).
     const auto titleBefore = root.undoTitle(false);
@@ -55878,6 +56022,34 @@ void automationAdditionalLanes(AppCommands &commands, const std::filesystem::pat
     };
     const auto volumeTargetHere = volumeTarget(track);
     const auto panTargetHere = panTarget(track);
+#if JUCE_MAC
+    constexpr int allLanesKey = juce::ModifierKeys::commandModifier;
+#else
+    constexpr int allLanesKey = juce::ModifierKeys::altModifier;
+#endif
+    const auto allLanesClick = [&](juce::Rectangle<int> box) {
+        const auto at = box.getCentre().toFloat();
+        const int flags = allLanesKey | juce::ModifierKeys::leftButtonModifier;
+        headers.mouseDown(pressAt(headers, at, flags));
+        headers.mouseUp(pressAt(headers, at, flags));
+        root.frame();
+    };
+    const auto menuContains = [](const juce::PopupMenu &menu, const char *name) {
+        for (juce::PopupMenu::MenuItemIterator it(menu); it.next();)
+            if (it.getItem().text == name)
+                return true;
+        return false;
+    };
+    const auto mainHeader = root.arrangement.headerMenu(1);
+    check(menuContains(mainHeader, "Show Automation") && menuContains(mainHeader, "Add Automation Lane") &&
+              menuContains(mainHeader, "Add Lane for Each Automated Envelope"),
+          "SC-778: Main has the automation lane commands");
+    allLanesClick(headers.automationLaneButtonBox(track, 0, laneTop(root, track), true));
+    check(visible(volumeTargetHere) && visible(panTargetHere),
+          "SC-778: modified Plus shows the selected envelope and all automated envelopes");
+    check(root.command(AppCommands::Undo), "undo modified Plus");
+    root.frame();
+    check(root.additionalAutomationLanes(track).empty(), "SC-778: adding the lanes was one Undo step");
     check(plus() && !root.automationOverlayShown(track) && visible(volumeTargetHere),
           "Plus promotes Volume below the clips and hides the main overlay");
     const bool undone = root.command(AppCommands::Undo);
@@ -55970,6 +56142,46 @@ void automationAdditionalLanes(AppCommands &commands, const std::filesystem::pat
     commands.clipClipboard().held = std::monostate{};
     root.frame();
 
+    auto &geometry = root.arrangement.geometry;
+    if (root.additionalAutomationLanes(track).size() == 2) {
+        const int first = laneTop(root, track) + geometry.heightFor(track);
+        const int height = root.additionalAutomationLanes(track).front().height;
+        const juce::Point<float> centre{55.f, static_cast<float>(first + height / 2)};
+        bool laneMenu = false;
+        root.arrangement.onContextMenu = [&](juce::Point<int>, bool header, const engine::AutomationLaneNode *lane,
+                                             const juce::PopupMenu &menu) {
+            laneMenu = header && lane && lane->id == volume.id && menuContains(menu, "Remove Automation Lane") &&
+                       menuContains(menu, "Show Automation") && menuContains(menu, "Delete All Automation") &&
+                       menuContains(menu, "Add Lane for Each Automated Envelope");
+        };
+        headers.mouseDown(pressAt(headers, centre, juce::ModifierKeys::rightButtonModifier));
+        root.arrangement.onContextMenu = {};
+        check(laneMenu, "SC-778: an extra lane header offers view and clear commands for its track");
+        headers.mouseDown(pressAt(headers, centre, juce::ModifierKeys::leftButtonModifier));
+        headers.mouseUp(pressAt(headers, centre, juce::ModifierKeys::leftButtonModifier));
+        check(headers.keyPressed(juce::KeyPress(juce::KeyPress::leftKey)) && !root.automationLanesExpanded(track) &&
+                  !geometry.foldedTracks.contains(track) && geometry.selection.track == track,
+              "SC-778: Left from an extra lane folds its siblings and returns to the unfolded parent");
+        check(headers.keyPressed(juce::KeyPress(juce::KeyPress::rightKey)) && root.automationLanesExpanded(track),
+              "SC-778: Right at the parent reveals the automation lanes");
+        root.frame();
+        const auto otherHeight = root.additionalAutomationLanes(track).back().height;
+        const juce::Point<float> edge{55.f, static_cast<float>(first + height - 1)};
+        const auto taller = edge.translated(0.f, 17.f);
+        headers.mouseDown(pressAt(headers, edge, juce::ModifierKeys::leftButtonModifier));
+        headers.mouseDrag(dragAt(headers, edge, taller));
+        headers.mouseUp(dragAt(headers, edge, taller));
+        root.frame();
+        check(root.additionalAutomationLanes(track).front().height == height + 17 &&
+                  root.additionalAutomationLanes(track).back().height == otherHeight,
+              "SC-778: resizing the unzoomed Volume lane by its bottom edge leaves Pan alone");
+        allLanesClick(headers.automationLaneRemoveBox(0, first, root.additionalAutomationLanes(track).front().height));
+        check(!visible(volumeTargetHere) && !visible(panTargetHere) && hasOriginal(volumeTargetHere) && hasOriginal(panTargetHere),
+              "SC-778: modified Minus hides this and subsequent lanes without removing points");
+        check(root.command(AppCommands::Undo), "undo modified Minus");
+        root.frame();
+        check(visible(volumeTargetHere) && visible(panTargetHere), "SC-778: one Undo brings both rows back");
+    }
     const auto &lanes = root.additionalAutomationLanes(track);
     if (!lanes.empty()) {
         const auto top = laneTop(root, track) + root.arrangement.geometry.heightFor(track);
@@ -56369,6 +56581,9 @@ void automationBreakpointDrags(AppCommands &commands, const std::filesystem::pat
     const juce::Point<float> movedFirst{x(original[0].time + bar / 2), first.y};
     press(first);
     drag(first, movedFirst);
+    check(canvas.automationValueReadout().isNotEmpty() &&
+              renderedPixel(canvas, {juce::roundToInt(movedFirst.x), juce::roundToInt(body->top) + 4}) == juce::Colours::black,
+          "SC-778: dragging multiple points reads the held value and draws a vertical guide through its tick");
     check(undoStep() == baseline && readPoints() == original, "a held breakpoint drag has not written history");
     release(first, movedFirst);
     const auto translated = readPoints();
@@ -56382,6 +56597,15 @@ void automationBreakpointDrags(AppCommands &commands, const std::filesystem::pat
           "dragging one selected breakpoint moves both by the same time offset");
     if (!undoGesture("one Undo restores both selected breakpoints"))
         return;
+    {
+        const auto restored = canvas.createComponentSnapshot({juce::roundToInt(first.x) - 8, juce::roundToInt(first.y) - 8, 16, 16});
+        int halo = 0;
+        for (int row = 0; row < restored.getHeight(); ++row)
+            for (int col = 0; col < restored.getWidth(); ++col)
+                if (restored.getPixelAt(col, row) == look::accent && std::max(std::abs(col - 8), std::abs(row - 8)) >= 4)
+                    ++halo;
+        check(halo > 0, "SC-778: Undo briefly highlights the restored breakpoint");
+    }
 
     canvas.clearAutomationSelection();
     const juce::Point<float> middle{(first.x + second.x) / 2, (first.y + second.y) / 2};
@@ -56394,6 +56618,7 @@ void automationBreakpointDrags(AppCommands &commands, const std::filesystem::pat
         return;
     press(segmentStart);
     drag(segmentStart, segmentEnd);
+    check(canvas.automationValueReadout().isNotEmpty(), "SC-778: a held segment reads the nearest endpoint");
     check(undoStep() == baseline && readPoints() == original, "a held segment drag has not written history");
     release(segmentStart, segmentEnd);
     const auto raised = readPoints();
@@ -56986,6 +57211,9 @@ void automationRangeEdits(AppCommands &commands,const std::filesystem::path &dir
     check(root.command(AppCommands::Undo),"Undo the automation range edit");
     root.frame();
     check(clipIntact() && point(volume,3*bar/4,-6),"Undo restores the selected breakpoint");
+    const auto envelopeChord = [&](int code) {
+        return canvas.keyPressed(juce::KeyPress(code, juce::ModifierKeys::commandModifier | juce::ModifierKeys::altModifier, 0));
+    };
     auto savedClipboard=std::move(commands.clipClipboard());
     choose(bar,bar/2);
     check(root.command(AppCommands::Copy),"Copy handles a backward automation time selection");
@@ -57019,6 +57247,41 @@ void automationRangeEdits(AppCommands &commands,const std::filesystem::path &dir
     check(root.command(AppCommands::Undo),"Undo the Pan cut");
     root.frame();
     check(hasPanPoint(3*bar/4),"Undo restores the Pan automation");
+    choose(bar/2, bar);
+    check(envelopeChord('C') && clipIntact(), "SC-778: copy just the selected envelope");
+    const auto undoEnvelope = [&](const char *what) {
+        root.frame();
+        check(clipIntact() && point(volume,3*bar/4,-6), what);
+        check(root.command(AppCommands::Undo), "SC-778: Undo just the envelope edit");
+        root.frame();
+    };
+    if (envelopeChord('X')) {
+        check(!hasPanPoint(3*bar/4), "SC-778: envelope Cut removes the selected Pan point");
+        undoEnvelope("SC-778: Cut leaves the clip and Volume alone");
+    } else {
+        check(false, "SC-778: envelope Cut chord");
+    }
+    if (envelopeChord(juce::KeyPress::deleteKey)) {
+        check(!hasPanPoint(3*bar/4), "SC-778: envelope Delete removes the selected Pan point");
+        undoEnvelope("SC-778: Delete leaves the clip and Volume alone");
+    } else {
+        check(false, "SC-778: envelope Delete chord");
+    }
+    if (envelopeChord('D')) {
+        check(hasPanPoint(5*bar/4), "SC-778: envelope Duplicate extends Pan");
+        undoEnvelope("SC-778: Duplicate leaves the clip and Volume alone");
+    } else {
+        check(false, "SC-778: envelope Duplicate chord");
+    }
+    canvas.mouseDown(pressAt(canvas,at(bar)));
+    canvas.mouseUp(pressAt(canvas,at(bar)));
+    root.frame();
+    if (envelopeChord('V')) {
+        check(hasPanPoint(5*bar/4), "SC-778: envelope Paste inserts Pan at the marker");
+        undoEnvelope("SC-778: Paste leaves the clip and Volume alone");
+    } else {
+        check(false, "SC-778: envelope Paste chord");
+    }
     commands.clipClipboard()=std::move(savedClipboard);
     // Clicking the material title is explicitly a clip selection even when the envelope is drawn.
     canvas.mouseDown(pressAt(canvas,{at(bar/2).x,body->top-6}));
@@ -59207,6 +59470,7 @@ void automationTempoAxis(AppCommands &commands, const std::filesystem::path &dir
     lane.id = 34;
     lane.ownerId = track;
     lane.paramRef = pan.paramRef;
+    lane.valueDomain = pan.valueDomain;
     lane.minValue = pan.minimum;
     lane.maxValue = pan.maximum;
     auto write = automation::writePoints(44, lane.id, nullptr,
@@ -59244,7 +59508,9 @@ void automationTempoAxis(AppCommands &commands, const std::filesystem::path &dir
     const auto x = [&](auto tick) { return static_cast<float>(geometry.x(tick)); };
     const auto centre = (body->top + body->scaleBottom) / 2.f;
     const auto atTempo = juce::Point<float>{x(2 * bar), centre};
-    check(renderedPixel(canvas, atTempo.roundToInt()) == look::record &&
+    const auto authoredPan = envelopeOf(*root.current(), pan);
+    check(authoredPan.data && authoredPan.data->points.size() == 2 &&
+              renderedPixel(canvas, atTempo.roundToInt()) == look::record &&
               canvas.automationLineAt(atTempo).has_value(),
           "the drawn line reaches the centre at the middle beat despite the tempo change");
     const juce::Point<float> from{x(3 * bar / 2), body->scaleBottom - 8.f};

@@ -269,8 +269,8 @@ class TrackHeaderList final : public juce::Component,
     int initialHeight = 0;
     int resizeDelta_ = 0;
     bool resizeFromTop_ = false;
-    // The press was on the zoomed automation lane's edge: a drag sets the zoom size from initialHeight.
     bool resizeLane_ = false;
+    std::optional<std::pair<std::int64_t, AutomationTarget>> ordinaryLane_;
     // The track whose title was pressed, to move once the mouse has gone far enough; whether it
     // is moving; whether the press, on one of several selected tracks, selects it alone on release
     // without a drag (Live keeps the selection for the drag).
@@ -334,6 +334,7 @@ class ArrangementCanvas final : public juce::Component,
     };
     std::vector<LaneBody> laneBodies() const;
     bool hasAutomationSelection() const;
+    bool automationShortcut(const juce::KeyPress &);
     void clearAutomationSelection();
     std::optional<std::vector<automation::LaneSpec>> automationRangeLanes() const;
     std::optional<AutomationTarget> automationCommandTarget() const;
@@ -488,6 +489,8 @@ class ArrangementCanvas final : public juce::Component,
     RenameEditor &automationValueEditor() noexcept { return automationValueEditor_; }
     const juce::String &automationValueReadout() const noexcept { return automationValueReadout_; }
     void resetAutomationValueInput();
+    void pulseAutomationUndo(const engine::Snapshot &before);
+    void stepAutomationPulse() noexcept;
     void cancelAutomationAddDrag();
     bool dropPreviewShown() const noexcept { return !dropPreview_.bounds.isEmpty(); }
     juce::String dropStatusText() const;
@@ -771,6 +774,8 @@ class ArrangementCanvas final : public juce::Component,
     void chooseAddedAutomationPoint(std::int64_t track, const AutomationTarget &, std::int64_t tick);
     bool navigateAutomationWithAlt(const juce::KeyPress &, const AutomationLaneKey &);
     bool automationKeyPressed(const juce::KeyPress &);
+    std::set<std::pair<std::int64_t, std::uint64_t>> restoredPoints_;
+    double pulseUntil_ = 0.;
     bool draggingAutomationValue_ = false;
     juce::String automationValueReadout_;
     juce::GlyphArrangement automationValueGlyphs_;
@@ -1311,6 +1316,7 @@ class ArrangementView final : public juce::Component {
     // A track header's menu: Insert Audio and MIDI Track; with a track selected, Rename, Delete, Group
     // and Ungroup, then Live's clip colour assignment and colour chooser (manual 8.1.1.3, 18.3).
     juce::PopupMenu headerMenu(std::int64_t contextTrack = 0, bool fromMixer = false);
+    void addLaneMenu(juce::PopupMenu &, std::int64_t track);
     // The Auto Fades call-out for the song (no track) or one track; the one open, for a test.
     void showAutoFades(std::optional<std::int64_t> track);
     AutoFadesPanel *autoFadesPanel() const noexcept { return autoFades_.getComponent(); }
