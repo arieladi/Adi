@@ -174,8 +174,10 @@ void renderBeats(const WarpRenderPlan& plan,WavReader& reader,WavWriter& writer,
     for(const auto& anchor:plan.anchors)onsets.push_back(anchor.sourceFrame);
     std::sort(onsets.begin(),onsets.end());onsets.erase(std::unique(onsets.begin(),onsets.end()),onsets.end());
     std::vector<WarpAnchor> slices;
+    const auto endOutput=plan.anchors.back().outputFrame;
     for(const auto onset:onsets) {
         const auto out=static_cast<std::uint64_t>(std::llround(mapped(plan.anchors,static_cast<double>(onset),true)));
+        if(onset<plan.sourceFrames && out>=endOutput)continue;
         if(slices.empty() || out>slices.back().outputFrame)slices.push_back({onset,out});
     }
     if(slices.size()<2 || slices.back()!=plan.anchors.back())throw Failure{WarpError::InvalidPlan,"Beats boundaries are below output sample precision"};
@@ -196,7 +198,7 @@ void renderBeats(const WarpRenderPlan& plan,WavReader& reader,WavWriter& writer,
                     const double begin=std::min(span-1,std::max(1.0,plan.outputRate*0.01)),body=span-begin;
                     if(plan.transientLoop==TransientLoop::Forward)readAt=begin+std::fmod(readAt-begin,body);
                     else if(body<=1)readAt=begin;
-                    else {const double phase=std::fmod(readAt-begin,2*(body-1));readAt=begin+(phase<body?phase:2*(body-1)-phase);}
+                    else {const double phase=std::fmod(readAt-begin,2*(body-1));readAt=begin+std::min(phase,2*(body-1)-phase);}
                 }
             }
             const double gain=std::exp(-12*(1-plan.transientEnvelope)*local/std::max(1.0,span));
@@ -422,7 +424,7 @@ std::vector<std::uint8_t> warpRecipe(const WarpRenderPlan& plan) {
     for (const auto& anchor : plan.anchors) anchors.push_back({anchor.sourceFrame, anchor.outputFrame});
     // Change the recipe version when the generated PCM can change.
     return nlohmann::json::to_cbor(nlohmann::json::array({
-        "adi-warp-v1", plan.sourceStart, plan.sourceFrames, plan.outputRate, plan.mode,
+        "adi-warp-v2", plan.sourceStart, plan.sourceFrames, plan.outputRate, plan.mode,
         plan.transposeSemis, plan.compensatedFormants(), plan.grainSeconds, plan.fluctuation,
         plan.transientEnvelope, plan.transientLoop, plan.seed, plan.transients, std::move(anchors)
     }));
