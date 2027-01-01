@@ -255,6 +255,30 @@ void migrationAndLinear() {
     store.reset();store=Store::open(path,error);
     check(store && rows::readModel(*store).clips[0].signatureNumerator==5,"upgraded clip properties persist");
 }
+void legacyAudioLoop() {
+    Fixture f("legacy_audio_loop");
+    auto& db = f.db();
+    db.exec("UPDATE tracks SET kind='audio' WHERE id=1;"
+            "UPDATE clips SET kind='audio',loop_enabled=1,loop_start_ticks=0,loop_len_ticks=100 WHERE id=1;"
+            "INSERT INTO media_files(id,hash_blake3,rel_path,format) VALUES(2,'loop','Media/Loop.wav','wav');"
+            "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames,warp_enabled) "
+            "VALUES(1,2,0,48000,0)");
+    const auto initial = state(*f.store);
+    const bool changed = edit(*f.store,"clip.setLoop",{{"id",1},{"on",true},{"start",10},{"length",80}});
+    check(changed && db.execAndGet("SELECT loop_enabled AND loop_start_ticks=10 AND loop_len_ticks=80 FROM clips").getInt()==1 &&
+              db.execAndGet("SELECT warp_enabled FROM audio_clips").getInt()==0,
+          "SC-2048: adjust an existing unwarped loop without enabling Warp");
+    if (changed) {
+        const auto updated = state(*f.store);
+        check(History(*f.store).undo().ok && state(*f.store)==initial &&
+              History(*f.store).redo().ok && state(*f.store)==updated, "SC-2048: exact loop window Undo and Redo");
+    }
+    check(edit(*f.store,"clip.setLoop",{{"id",1},{"on",false}}), "SC-2048: turn off an old unwarped loop");
+    const auto off = state(*f.store);
+    const auto denied = OpJournal(*f.store).commit(request("clip.setLoop",{{"id",1},{"on",true}}));
+    check(!denied.ok && denied.error.find("Enable Warp")!=std::string::npos && state(*f.store)==off,
+          "SC-2048: turning Loop back on still requires Warp");
+}
 void retainedClocks() {
     Fixture f("retained");auto& db=f.db();
     if(db.execAndGet("SELECT count(*) FROM sqlite_master WHERE name='clip_playback_details'").getInt()>0)return; // N17 is native here; its own tests cover the seam (chain)
@@ -286,7 +310,7 @@ void retainedClocks() {
 
 } // namespace
 int main() {
-    try { valuesAndUndo();validation();rememberedScale();extensionsAndDelete();migrationAndLinear();retainedClocks(); }
+    try { valuesAndUndo();validation();rememberedScale();extensionsAndDelete();migrationAndLinear();legacyAudioLoop();retainedClocks(); }
     catch(const std::exception& error){check(false,std::string("exception: ")+error.what());}
     std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;
 }
