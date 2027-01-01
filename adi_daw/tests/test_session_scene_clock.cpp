@@ -159,6 +159,11 @@ void exercise(ClockExit action) {
         store->db().execAndGet("SELECT numerator FROM time_signature_map WHERE pos_ticks=0").getInt() == 4 &&
         store->db().execAndGet("SELECT count(*) FROM time_signature_map").getInt() == 1,
         "the effective clock leaves authored tempo and signature rows intact");
+    const auto currentBeat = [&] { return session.beginRender().tick(); };
+    const auto sameBeat = [&](std::int64_t previous, const char* message) {
+        const auto now = currentBeat();
+        require(std::abs(now - previous) <= (quarter + 18999) / 19000, message);
+    };
     const auto checkClock = [&](double bpm, int numerator, const char* message) {
         render.runThrough(session.transport().position() + 2 * blockSize);
         const auto& heard = device.changes[device.count - 1];
@@ -185,7 +190,9 @@ void exercise(ClockExit action) {
         render.runThrough(session.transport().position() + blockSize);
         require(device.count == 3, "SC-727: returning one track leaves the global scene clock intact");
         back.payload.erase("track");
+        const auto beat = currentBeat();
         require(OpJournal(*store).commit(back).ok, "return all tracks");
+        sameBeat(beat, "SC-2046: global hand-back keeps the playhead beat within one sample");
         checkClock(120., 4, "SC-727: global Back to Arrangement restores authored tempo and meter");
     } else if (action == ClockExit::Stop || action == ClockExit::Freeze) {
         session.transport().play(false);
@@ -206,7 +213,9 @@ void exercise(ClockExit action) {
             require(effective == 120., "SC-727: a cached track after Stop uses the authored clock");
             return;
         }
+        const auto beat = currentBeat();
         (void)session.tick(6000);
+        sameBeat(beat, "SC-2046: Stop retires history without moving the playhead beat");
         session.transport().play();
         checkClock(120., 4, "SC-727: restarting after Stop uses the Arrangement clock");
     } else {
@@ -215,7 +224,9 @@ void exercise(ClockExit action) {
         edit.opType = tempo ? "project.insertTempoEvent" : "project.insertTimeSignature";
         edit.payload = tempo ? Payload{{"pos", quarter}, {"bpm", 95.}}
                              : Payload{{"pos", quarter}, {"num", 5}, {"den", 4}};
+        const auto beat = currentBeat();
         require(OpJournal(*store).commit(edit).ok && session.refresh(*store), "SC-727: edit the Arrangement clock");
+        sameBeat(beat, "SC-2046: a map edit retires history without moving the playhead beat");
         checkClock(tempo ? 95. : 120., tempo ? 4 : 5, "SC-727: the edited clock replaces both scene overrides");
         require(History(*store).undo().ok && session.refresh(*store), "SC-727: undo the clock edit");
         checkClock(120., 4, "SC-727: Undo cannot revive a previously performed scene clock");

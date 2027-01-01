@@ -220,8 +220,13 @@ void followThroughGraph() {
             "the pinned global switch suppresses both clip and scene follows");
 }
 
-void proof(bool captureClock, bool clipVolume = false) {
+void proof(bool captureClock, bool clipVolume = false, bool ramp = false, bool twoClocks = false) {
     Project project;
+    if (ramp)
+        project.store->db().exec("INSERT INTO tempo_map(id,pos_ticks,bpm,curve,tension) VALUES"
+                                 "(2,240240,120,2,0.5),(3,480480,150,0,0)");
+    if (twoClocks)
+        project.store->db().exec("UPDATE scenes SET tempo_bpm=150,tempo_enabled=1 WHERE id=20;");
     if (captureClock) {
         project.store->db().exec("UPDATE scenes SET tempo_bpm=180,tempo_enabled=1,signature_numerator=7,"
             "signature_denominator=8,signature_enabled=1 WHERE id=21;"
@@ -244,7 +249,7 @@ void proof(bool captureClock, bool clipVolume = false) {
     const std::int64_t edge = captureClock ? 400 : 300;
     const float firstLevel = captureClock ? 0.5f : 0.25f;
     for (std::size_t frame = 0; frame < heard.size(); ++frame) {
-        auto expected = frame < 100 || frame >= 700 ? 0.125f
+        auto expected = frame < (twoClocks ? 200u : 100u) || frame >= 700 ? 0.125f
             : frame < static_cast<std::size_t>(edge) ? firstLevel : frame < 500 ? -0.375f : 0.0f;
         if (clipVolume && frame >= 100 && frame < static_cast<std::size_t>(edge))
             expected *= static_cast<float>(clip_volume::gain(volume, static_cast<double>(frame - 100)));
@@ -283,6 +288,25 @@ void proof(bool captureClock, bool clipVolume = false) {
             db.execAndGet("SELECT count(*) FROM time_signature_map WHERE numerator=7 AND denominator=8").getInt() == 1;
     };
     require(!captureClock || wroteClock(), "the arrangement contains both performed clock changes");
+    if (captureClock) {
+        auto& db = project.store->db();
+        const auto at = db.execAndGet("SELECT min(pos_ticks) FROM tempo_map WHERE pos_ticks>0 AND bpm=120").getInt64();
+        // 400 samples at 120, then 300 at 180. In the two-clock case
+        // 200 of the first 400 samples use 150 BPM instead.
+        const auto expected = (twoClocks ? 900LL : 850LL) * textproj::kPPQ / 24000;
+        require(std::abs(at - expected) <= 241,
+                "SC-2047: the captured tempo resumes at sample 700 before Record ends");
+        SQLite::Statement meter(db, "SELECT numerator,denominator FROM time_signature_map WHERE pos_ticks=?");
+        meter.bind(1, at);
+        require(meter.executeStep() && meter.getColumn(0).getInt() == 4 && meter.getColumn(1).getInt() == 4,
+                "SC-2047: the authored 4/4 returns at the tempo hand-back");
+        if (ramp)
+            require(db.execAndGet("SELECT count(*) FROM tempo_map WHERE pos_ticks=240240 AND curve=2 AND tension=0.5").getInt()==1,
+                    "SC-2047: the authored ramp after hand-back survives capture");
+        if (twoClocks)
+            require(db.execAndGet("SELECT count(*) FROM tempo_map WHERE bpm=150").getInt()==1,
+                    "SC-2047: both clock scenes survive the global hand-back");
+    }
     require(History(*project.store).undo().ok && render(*project.store) == arrangementBefore,
             "one undo restores the original Arrangement PCM");
     require(!captureClock || !wroteClock(), "the same Undo restores the authored clock");
@@ -727,6 +751,8 @@ int main() {
     try {
         proof(false);
         proof(true);
+        proof(true, false, true);
+        proof(true, false, false, true);
         proof(false, true);
         followThroughGraph();
         fractionalRawLoop();
