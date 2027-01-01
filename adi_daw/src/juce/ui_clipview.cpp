@@ -7622,7 +7622,8 @@ bool ClipViewPanel::fieldEnabled(Field field) const noexcept {
     return (field != Field::Position && field != Field::Length) || loopAvailable();
 }
 bool ClipViewPanel::unwarpedTimeField(Field field) const noexcept {
-    return (field == Field::Start || field == Field::End) && node_ && node_->audio && !node_->audio->warpEnabled;
+    return (field == Field::Start || field == Field::End) && audio() && node_ && node_->audio && !node_->audio->warpEnabled &&
+           std::none_of(others_.begin(), others_.end(), [](const ClipLayer &layer) { return layer.warped; });
 }
 std::int64_t ClipViewPanel::fieldMilliseconds(Field field) const noexcept {
     const auto pin = field == Field::Start ? node_->contentOffsetNs : node_->sourceEndNs;
@@ -7672,20 +7673,20 @@ bool ClipViewPanel::editTimeField(Field field, std::optional<std::int64_t> value
     const bool playing = root.playing();
     const auto at = playing ? root.timelineTick() : root.arrangement.geometry.selection.insert;
     const auto *tempo = root.reader().tempo();
+    const auto explicitSource = value ? value : (audio() && !playing ? sample.insert() : std::nullopt);
     return commitForAll([&](const engine::ClipDetails &clip) {
         const auto *item = clip.kind == "audio" ? nodeForEdit(clip) : nullptr;
         auto window = ClipWindow::of(clip);
         if (item)
             window.pos = item->posTicks;
-        auto ticks = value.value_or(window.toSource(at));
-        if (!value && audio() && !playing && sample.insert())
-            ticks = *sample.insert();
+        auto ticks = explicitSource.value_or(window.toSource(at));
         if (field == Field::Position)
             return setClipLoop(clip, ticks, loopLengthOf(clip), value ? std::nullopt : std::optional<bool>{true});
         if (field == Field::Length) {
             if (value)
                 return setClipLoop(clip, clip.loopStartTicks, ticks);
-            const auto start = clip.loopEnabled ? clip.loopStartTicks : ticks - loopLengthOf(clip);
+            const auto start = clip.loopEnabled ? clip.loopStartTicks
+                                                : std::max<std::int64_t>(0, ticks - loopLengthOf(clip));
             auto edit = setClipLoop(clip, start, ticks - start, true);
             if (!edit.ops.empty())
                 edit.ops.front().label = "Set Loop Length";
@@ -7701,9 +7702,9 @@ bool ClipViewPanel::editTimeField(Field field, std::optional<std::int64_t> value
             return tempo ? tempo->secondsToTicks(tempo->ticksToSeconds(window.pos) + seconds) - window.pos
                          : static_cast<std::int64_t>(std::llround(seconds * (2. * textproj::kPPQ)));
         };
-        if (value && unwarpedTimeField(field) && item != node_)
-            ticks = toTicks(sample.sourceTicksToSeconds(*value));
-        if (!value && item->contentOffsetNs && (playing || !audio() || !sample.insert()) && tempo)
+        if (explicitSource && unwarpedTimeField(field) && item != node_)
+            ticks = toTicks(sample.sourceTicksToSeconds(*explicitSource));
+        if (!explicitSource && item->contentOffsetNs && tempo)
             ticks = toTicks(static_cast<double>(*item->contentOffsetNs) * 1e-9 +
                             (tempo->ticksToSeconds(at) - tempo->ticksToSeconds(window.pos)));
         const auto pin = start ? item->contentOffsetNs : item->sourceEndNs;
@@ -7733,13 +7734,27 @@ void ClipViewPanel::previewFieldDrag(double amount) {
         const bool gain = pressed_ == Field::Gain;
         const double limit = gain ? kClipGainLimitDb : kPitchLimitCents;
         const int unit = pressed_ == Field::Pitch ? 100 : 1;
-        // After a limit the selection follows every subsequent motion together,
-        // including motion back past the point where the drag started.
-        const double next = sharedDragValue_
-                                ? *sharedDragValue_ + (gain ? amount - dragAmount_ : (steps - dragSteps_) * unit)
-                                : gain ? details_->gainDb + amount : clipPitchCents(*details_) + steps * unit;
-        if (sharedDragValue_ || std::abs(next) >= limit)
+        // After every selected clip reaches the same limit, the selection moves
+        // together, including motion back past the point where the drag started.
+        if (sharedDragValue_) {
+            const double next = *sharedDragValue_ + (gain ? amount - dragAmount_ : (steps - dragSteps_) * unit);
             sharedDragValue_ = std::clamp(next, -limit, limit);
+        } else {
+            const double delta = gain ? amount : static_cast<double>(steps) * unit;
+            const auto moved = [&](const engine::ClipDetails &clip) {
+                return (gain ? clip.gainDb : static_cast<double>(clipPitchCents(clip))) + delta;
+            };
+            double low = moved(*details_), high = low;
+            for (const auto &layer : others_) {
+                const double value = moved(layer.details);
+                low = std::min(low, value);
+                high = std::max(high, value);
+            }
+            if (low >= limit)
+                sharedDragValue_ = limit;
+            else if (high <= -limit)
+                sharedDragValue_ = -limit;
+        }
     }
     dragged_ = true;
     dragAmount_ = amount;
@@ -8600,11 +8615,54 @@ bool ClipViewPanel::resetField(Field field) {
     case Field::Pitch:
     case Field::Detune: return setPitch(field, 0, false);
     case Field::Start: return setField(field, 0);
-    case Field::End:
-        return setField(field, audio() ? sample.sourceEnd_ : details_->startMarkerTicks + details_->lengthTicks.value_or(0));
-    case Field::Position: return setField(field, details_->startMarkerTicks);
+    case Field::End: {
+        const auto *tempo = root.reader().tempo();
+        return commitForAll([&](const engine::ClipDetails &clip) {
+            if (clip.kind != "audio")
+                return setClipEnd(clip, clip.startMarkerTicks + clip.lengthTicks.value_or(0));
+            const auto *item = nodeForEdit(clip);
+            const auto origin = item ? item->posTicks : clip.posTicks.value_or(0);
+            const auto toTicks = [&](double seconds) {
+                return tempo ? tempo->secondsToTicks(tempo->ticksToSeconds(origin) + seconds) - origin
+                             : static_cast<std::int64_t>(std::llround(seconds * (2. * textproj::kPPQ)));
+            };
+            auto target = std::max<std::int64_t>(1, endMarkerOf(clip));
+            if (item && item->audio) {
+                const auto &src = *item->audio;
+                bool mapped = false;
+                if (src.warpEnabled && src.warpMarkers && src.sourceLengthFrames > 0)
+                    if (auto map = adi::audio::readWarpMap(*src.warpMarkers, static_cast<std::uint64_t>(src.sourceLengthFrames));
+                        !map.markers.empty()) {
+                        target = map.markers.back().tick;
+                        mapped = true;
+                    }
+                if (!mapped && src.mediaInfo && src.mediaInfo->sampleRate.value_or(0) > 0) {
+                    const auto nativeRate = static_cast<double>(*src.mediaInfo->sampleRate);
+                    const auto rate = src.warpEnabled ? nativeRate : adi::audio::pitchedSampleRate(nativeRate, src.transposeSemis);
+                    if (rate > 0.)
+                        target = std::max<std::int64_t>(1, toTicks(static_cast<double>(src.sourceLengthFrames) / rate));
+                }
+                if (!src.warpEnabled) {
+                    const auto current = item->sourceEndNs ? toTicks(static_cast<double>(*item->sourceEndNs) * 1e-9)
+                                                           : endMarkerOf(clip);
+                    TrackEdit edit;
+                    if (target != current)
+                        edit.ops.push_back(track_edits_detail::op("clip.setEndMarker",
+                                                                  {{"id", clip.id}, {"ticks", target}}, "Set Clip End"));
+                    return edit;
+                }
+            }
+            return setClipEnd(clip, target);
+        });
+    }
+    case Field::Position:
+        return commitForAll([](const engine::ClipDetails &clip) {
+            return setClipLoop(clip, clip.startMarkerTicks, loopLengthOf(clip));
+        });
     case Field::Length:
-        return setField(field, std::max<std::int64_t>(1, endMarkerOf(*details_) - details_->loopStartTicks));
+        return commitForAll([](const engine::ClipDetails &clip) {
+            return setClipLoop(clip, clip.loopStartTicks, std::max<std::int64_t>(1, endMarkerOf(clip) - clip.loopStartTicks));
+        });
     case Field::Signature: {
         const auto inherit = [](const engine::ClipDetails &clip) {
             TrackEdit edit;
