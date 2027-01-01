@@ -1236,22 +1236,31 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
     case DeleteTrack:
         info.addDefaultKeypress(juce::KeyPress::deleteKey, 0);
         info.addDefaultKeypress(juce::KeyPress::backspaceKey, 0);
+        if (active_ != nullptr && active_->mixViewPanel.stack.hasDeviceContext()) {
+            info.shortName = "Delete";
+            info.setActive(true);
+            break;
+        }
         if (active_ != nullptr && active_->devices.focusedDevice()) {
             info.shortName = "Delete";
             info.setActive(true);
             break;
         }
-        if (active_ != nullptr && active_->arrangement.takeHeaderTarget) {
+        if (active_ == nullptr || !active_->arrangement.isVisible()) {
+            info.setActive(false);
+            break;
+        }
+        if (active_->arrangement.takeHeaderTarget) {
             info.shortName = "Delete Take Lane";
             info.setActive(active_->arrangement.canDeleteTakeHeader());
             break;
         }
-        if (active_ != nullptr && active_->arrangement.isVisible() && active_->arrangement.takeSelection) {
+        if (active_->arrangement.takeSelection) {
             info.shortName = "Delete";
             info.setActive(false);
             break;
         }
-        if (active_ != nullptr && active_->arrangement.canvas.hasAutomationSelection()) {
+        if (active_->arrangement.canvas.hasAutomationSelection()) {
             const auto &selection = active_->arrangement.geometry.selection;
             const auto &canvas = active_->arrangement.canvas;
             if (selection.start != selection.end ||
@@ -1262,18 +1271,18 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
             }
         }
         // On a selected locator, Delete removes it (Live 12 manual 6.4).
-        if (active_ != nullptr && active_->arrangement.selectedLocator != 0) {
+        if (active_->arrangement.selectedLocator != 0) {
             info.shortName = "Delete Locator";
             info.setActive(true);
             break;
         }
         // On a selected time signature marker, Delete removes it (Live 12 manual 6.5).
-        if (active_ != nullptr && active_->arrangement.selectedMeter >= 0) {
+        if (active_->arrangement.selectedMeter >= 0) {
             info.shortName = "Delete Time Signature Change";
             info.setActive(true);
             break;
         }
-        if (active_ != nullptr) {
+        {
             const auto &selection = active_->arrangement.geometry.selection;
             const auto &canvas = active_->arrangement.canvas;
             const bool detail = canvas.hasKeyboardFocus(true) && active_->automationMode() &&
@@ -1283,8 +1292,6 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
                 info.shortName = "Delete";
             info.setActive(material ||
                            (selection.track != 0 && !active_->arrangement.canvas.hasKeyboardFocus(true)));
-        } else {
-            info.setActive(false);
         }
         break;
     case Quit:
@@ -1296,18 +1303,24 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         break;
     case RenameTrack: // §41.5; on a selected time signature marker, Edit Time Signature (manual 6.5)
         info.addDefaultKeypress('r', cmd);
-        if (active_ != nullptr && active_->arrangement.selectedLocator != 0) {
+        if (active_ != nullptr && (active_->mixViewPanel.stack.hasDeviceContext() || active_->devices.focusedDevice())) {
+            info.shortName = "Rename";
+            info.setActive(true);
+            break;
+        }
+        if (active_ != nullptr && active_->arrangement.isVisible() && active_->arrangement.selectedLocator != 0) {
             info.shortName = "Rename Locator";
             info.setActive(true);
             break;
         }
-        if (active_ != nullptr && active_->arrangement.selectedMeter >= 0) {
+        if (active_ != nullptr && active_->arrangement.isVisible() && active_->arrangement.selectedMeter >= 0) {
             info.shortName = "Edit Time Signature";
             info.setActive(true);
             break;
         }
-        info.setActive(active_ != nullptr && (active_->arrangement.geometry.selection.track != 0 ||
-                                              active_->arrangement.geometry.selection.clip != 0));
+        info.setActive(active_ && active_->arrangement.isVisible() &&
+                       (active_->arrangement.geometry.selection.track != 0 ||
+                        active_->arrangement.geometry.selection.clip != 0));
         break;
     case InsertTimeSignatureChange: // manual 6.5: at the insert marker
         info.setActive(active_ != nullptr);
@@ -1377,7 +1390,16 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         const auto clip = id == Cut ? Clip::Cut : id == Copy ? Clip::Copy : id == Paste ? Clip::Paste : Clip::Duplicate;
         const bool stack = active_ && active_->mixViewPanel.stack.hasDeviceContext();
         const bool copied = active_ && active_->devices.holdsCopy && active_->devices.holdsCopy();
-        info.setActive(active_ && (stack ? (clip != Clip::Paste || copied) : active_->canClipboard(static_cast<int>(id))));
+        bool stackDuplicate = true;
+        if (stack && clip == Clip::Duplicate) {
+            const auto target = active_->mixViewPanel.stack.model().focus().item;
+            const auto feed = active_->devices.publication ? active_->devices.publication() : nullptr;
+            if (const auto *d = feed ? publishedDevice(*feed, target.device) : nullptr;
+                d && !d->plugin && mix::functionForUid(d->uid) != nullptr)
+                stackDuplicate = false;
+        }
+        info.setActive(active_ && (stack ? (clip == Clip::Paste ? copied : clip == Clip::Duplicate ? stackDuplicate : true)
+                                         : active_->canClipboard(static_cast<int>(id))));
         break;
     }
     case CreateFade: // manual 6.8: Create > Create Fade In/Out or Create Crossfade, Ctrl/Cmd+Alt+F
@@ -1445,12 +1467,14 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         info.setActive(active_ != nullptr);
         break;
     case DeleteLocator: // manual 6.4: the Create menu's, on a selected locator
-        info.setActive(active_ != nullptr && active_->arrangement.selectedLocator != 0);
+        info.setActive(active_ != nullptr && active_->arrangement.isVisible() && active_->arrangement.selectedLocator != 0);
         break;
     case EditInfoText:
-        info.setActive(active_ && !active_->editStore().readOnly() && (active_->arrangement.selectedLocator != 0 ||
-            (active_->hasObjectInfo() && (active_->devices.focusedDevice() ||
-             active_->arrangement.geometry.selection.clip != 0 || active_->arrangement.geometry.selection.track != 0))));
+        info.setActive(active_ && !active_->editStore().readOnly() &&
+            ((active_->hasObjectInfo() && active_->devices.focusedDevice()) ||
+             (active_->arrangement.isVisible() && (active_->arrangement.selectedLocator != 0 ||
+              (active_->hasObjectInfo() && (active_->arrangement.geometry.selection.clip != 0 ||
+                                            active_->arrangement.geometry.selection.track != 0))))));
         break;
     case SelectLoop: // §42.8: Select Material in Loop, Ctrl/Cmd+Shift+L; a click on the brace too
         info.addDefaultKeypress('l', cmd | shift);
@@ -1796,7 +1820,8 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         ((active_->browser.isShowing() && active_->browser.hasKeyboardFocus(true)) ||
          (active_->undoHistory.isShowing() && active_->undoHistory.hasKeyboardFocus(true)))) {
         info.shortName = "Delete";
-        info.setActive(active_->browser.isShowing() && active_->browser.tuningSelected());
+        info.setActive(active_->browser.isShowing() && active_->browser.hasKeyboardFocus(true) &&
+                       active_->browser.tuningSelected());
     }
     if (active_ && id == DeleteTrack && active_->grooves.isShowing() && active_->grooves.hasKeyboardFocus(true)) {
         info.shortName = "Delete";
@@ -9989,9 +10014,11 @@ bool AdiRootComponent::command(int id) {
     case AppCommands::DeleteTrack:
         if (devices.focusedDevice())
             return devices.deleteDevices();
+        if (!arrangement.isVisible())
+            return false;
         if (arrangement.takeHeaderTarget)
             return arrangement.deleteTakeHeader();
-        if (arrangement.isVisible() && arrangement.takeSelection)
+        if (arrangement.takeSelection)
             return false;
         if (arrangement.canvas.hasAutomationSelection() &&
             (arrangement.geometry.selection.start != arrangement.geometry.selection.end ||
@@ -10141,14 +10168,16 @@ bool AdiRootComponent::command(int id) {
     case AppCommands::AddLocator:
         return addLocatorAt(timelineTick());
     case AppCommands::DeleteLocator:
-        return deleteLocator(arrangement.selectedLocator);
+        return arrangement.isVisible() && deleteLocator(arrangement.selectedLocator);
     case AppCommands::EditInfoText:
         if (submitter_.store().readOnly())
             return fail("This project is read-only. Use Save As to keep your changes.");
-        if (arrangement.selectedLocator != 0)
-            return arrangement.scrub.beginLocatorEdit(arrangement.selectedLocator, true);
         if (const auto device = devices.focusedDevice())
             return editObjectInfo("device", *device);
+        if (!arrangement.isVisible())
+            return false;
+        if (arrangement.selectedLocator != 0)
+            return arrangement.scrub.beginLocatorEdit(arrangement.selectedLocator, true);
         if (const auto clip = arrangement.geometry.selection.clip)
             return editObjectInfo("clip", clip);
         return editObjectInfo("track", arrangement.geometry.selection.track);
@@ -10171,16 +10200,18 @@ bool AdiRootComponent::command(int id) {
         namesBar.returns.setToggleState(!state_.hideReturns, juce::dontSendNotification);
         break;
     case AppCommands::RenameTrack:
-        // Rename acts on the selection: a selected time signature marker (Edit Time Signature), the
-        // device with the focus, else the selected track. The edit itself is its own op when the
-        // name is committed.
+        // Rename acts on the focused device first, then a selected locator or time signature marker,
+        // then the selected clip or track.
+        if (devices.isVisible())
+            for (auto &panel : devices.panels)
+                if (panel->hasKeyboardFocus(true))
+                    return panel->beginRename() || fail("Unfold the device to rename it.");
+        if (!arrangement.isVisible())
+            return false;
         if (arrangement.selectedLocator != 0)
             return arrangement.scrub.beginLocatorEdit(arrangement.selectedLocator, false);
         if (arrangement.selectedMeter >= 0)
             return arrangement.scrub.beginMeterEdit(arrangement.selectedMeter, false);
-        for (auto &panel : devices.panels)
-            if (panel->hasKeyboardFocus(true))
-                return panel->beginRename() || fail("Unfold the device to rename it.");
         // A selected clip is renamed in its title bar, as Live (walk-B B14); a click on a track's
         // header lets the clip go, so Rename then acts on the track.
         if (arrangement.geometry.selection.clip != 0)
