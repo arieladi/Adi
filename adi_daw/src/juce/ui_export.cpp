@@ -3,11 +3,15 @@
 #include "adi/ui/export_presets.hpp"
 #include "ui_export_advanced.hpp"
 #include "adi/media/media_ops.hpp"
+#include "adi/media/publish_file.hpp"
 #include "ui_controls.hpp"
 #include "ui_controlbar.hpp"
 #include "ui_look.hpp"
 #include "ui_place.hpp"
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <map>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -142,38 +146,81 @@ std::string exportListText(const std::vector<render::Entry> &entries, const rend
         text += "\n";
     }
     try {
-        text += "\nThe run, for a machine:\n" + render::serializeRunManifest(run) + "\n";
+        // Run members capture the render before the batch moves it to its final name.
+        auto delivered = run;
+        std::map<render::JobId, const render::Entry*> byId;
+        for (const auto &entry : entries)
+            if (!entry.result.output.empty()) byId.emplace(entry.id, &entry);
+        for (auto &member : delivered.members) {
+            const auto at = byId.find(member.id);
+            if (at == byId.end()) continue;
+            const auto &entry = *at->second;
+            if (member.job) member.job->directory = entry.job.directory;
+            if (member.result) {
+                member.result->output = entry.result.output;
+                member.result->publication = entry.result.publication;
+            }
+        }
+        text += "\nThe run, for a machine:\n" + render::serializeRunManifest(delivered) + "\n";
     } catch (const std::exception &) {
     }
     return text;
 }
 std::filesystem::path writeExportList(const std::filesystem::path &folder, const std::string &songName,
                                       const std::string &text, std::string &error) {
-    const auto base = (songName.empty() ? std::string("Export") : songName) + " - what was exported";
-    std::error_code taken;
-    auto file = folder / media::pathFromUtf8(base + ".txt");
-    for (int n = 2; std::filesystem::exists(file, taken) && n < 1000; ++n)
-        file = folder / media::pathFromUtf8(base + " (" + std::to_string(n) + ").txt");
-    auto temporary = file;
-    temporary += ".part";
-    {
-        std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
-        out << text;
-        out.flush();
-        if (!out) {
-            error = "The list of what was exported could not be written.";
-            std::filesystem::remove(temporary, taken);
-            return {};
-        }
+    namespace fs = std::filesystem;
+    error.clear();
+    std::string stem;
+    try {
+        if (!songName.empty()) stem = render::resolveName(literalTemplate(songName), {});
+    } catch (const std::exception &) {
     }
-    std::error_code moved;
-    std::filesystem::rename(temporary, file, moved);
-    if (moved) {
-        error = "The list of what was exported could not be written: " + moved.message();
-        std::filesystem::remove(temporary, taken);
+    const auto base = (stem.empty() ? std::string("Export") : stem) + " - what was exported";
+    struct Stage {
+        fs::path directory, file;
+        ~Stage() {
+            std::error_code ignored;
+            if (!file.empty()) fs::remove(file, ignored);
+            if (!directory.empty()) fs::remove(directory, ignored);
+        }
+    } stage;
+    static std::atomic<unsigned long long> sequence{0};
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    for (unsigned attempt = 0; attempt < 128; ++attempt) {
+        auto candidate = folder / (".adi-export-list-" + stamp + "-" +
+                                   std::to_string(sequence.fetch_add(1, std::memory_order_relaxed)));
+        std::error_code ec;
+        if (fs::create_directory(candidate, ec)) {
+            stage.directory = std::move(candidate);
+            break;
+        }
+        if (ec && ec != std::errc::file_exists) break;
+    }
+    if (stage.directory.empty()) {
+        error = "The list of what was exported could not be written.";
         return {};
     }
-    return file;
+    stage.file = stage.directory / "list.txt";
+    std::ofstream out(stage.file, std::ios::binary);
+    out << text;
+    out.close();
+    if (!out) {
+        error = "The list of what was exported could not be written.";
+        return {};
+    }
+    for (int n = 1; n <= 999; ++n) {
+        const auto leaf = n == 1 ? base + ".txt" : base + " (" + std::to_string(n) + ").txt";
+        const auto file = folder / media::pathFromUtf8(leaf);
+        std::error_code ec;
+        if (fs::symlink_status(file, ec).type() != fs::file_type::not_found && !ec) continue;
+        const auto published = media::publishFile(stage.file, file, {}, media::PublishPolicy::VerifiedCopyFallback);
+        if (published.status == media::PublishStatus::published) return file;
+        if (published.status == media::PublishStatus::exists) continue;
+        error = "The list of what was exported could not be written: " + published.error;
+        return {};
+    }
+    error = "Too many export lists are already in this folder.";
+    return {};
 }
 std::function<std::string(std::int64_t)> exportTempoText(const ExportSurroundings &around) {
     if (!around.tempoAt)
