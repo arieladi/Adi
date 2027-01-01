@@ -4351,3 +4351,36 @@ Shared test batch planned +988 lines.
 ## Arrangement clock continuity · Codex Pro recorder · 1 January 2027
 CLAIMED SC-2046, recorder, 2027-01-01 · Preserve the beat on global return and rebuild the authored map on Stop, seek, loop or map edit. Plan +280 / -40.
 CLAIMED SC-2047, recorder, 2027-01-01 · Capture the actual return to the written map, including a ramp and two scenes. Plan +240 / -30.
+
+## Arrangement and main window · core-2 · 1 January 2027
+
+CLAIMED SC-1760, core-2, 1 January 2027. codex/arrangement-and-window ui_seams,ui_note_edits, planned +11/-0 plus register and shared tests.
+CLAIMED SC-1761, core-2, 1 January 2027. codex/arrangement-and-window ui_shell, planned +8/-3 plus register and shared tests.
+CLAIMED SC-1762, core-2, 1 January 2027. codex/arrangement-and-window ui_shell, planned +5/-3 plus register and shared tests.
+CLAIMED SC-1763, core-2, 1 January 2027. codex/arrangement-and-window ui_shell, planned +105/-44 plus register and shared tests.
+CLAIMED SC-1764, core-2, 1 January 2027. codex/arrangement-and-window ui_shell, planned +9/-0 plus register and shared tests.
+CLAIMED SC-1765, core-2, 1 January 2027. codex/arrangement-and-window ui_shell, planned +6/-4 plus register and shared tests.
+CLAIMED SC-1766, core-2, 1 January 2027. codex/arrangement-and-window ui_shell, planned +6/-5 plus register and shared tests.
+CLAIMED SC-1767, core-2, 1 January 2027. codex/arrangement-and-window ui_shell, planned +32/-17 plus register and shared tests.
+CLAIMED SC-1768, core-2, 1 January 2027. codex/arrangement-and-window ui_shell, planned +28/-8 plus register and shared tests.
+CLAIMED SC-1769, core-2, 1 January 2027. codex/arrangement-and-window ui_shell, planned +12/-0 plus register and shared tests.
+CLAIMED SC-1770, core-2, 1 January 2027. codex/arrangement-and-window ui_shell, planned +91/-14 plus register and shared tests.
+CLAIMED SC-1771, core-2, 1 January 2027. codex/arrangement-and-window ui_shell, planned +7/-3 plus register and shared tests.
+CLAIMED SC-1772, core-2, 1 January 2027. codex/arrangement-and-window ui_shell, planned +30/-8 plus register and shared tests.
+CLAIMED SC-1773, core-2, 1 January 2027. codex/arrangement-and-window ui_shell, planned +50/-26 plus register and shared tests.
+CLAIMED SC-1774, core-2, 1 January 2027. codex/arrangement-and-window ui_shell, planned +7/-6 plus register and shared tests.
+CLAIMED SC-1775, core-2, 1 January 2027. codex/arrangement-and-window ui_shell, planned +9/-1 plus register and shared tests.
+CLAIMED SC-1776, core-2, 1 January 2027. codex/arrangement-and-window ui_shell, planned +43/-18 plus register and shared tests.
+CLAIMED SC-1777, core-2, 1 January 2027. codex/arrangement-and-window ui_shell, planned +19/-1 plus register and shared tests.
+CLAIMED SC-1778, core-2, 1 January 2027. codex/arrangement-and-window ui_shell, planned +25/-5 plus register and shared tests.
+CLAIMED SC-1779, core-2, 1 January 2027. codex/arrangement-and-window ui_shell, planned +27/-2 plus register and shared tests.
+CLAIMED SC-1780, core-2, 1 January 2027. codex/arrangement-and-window ui_shell, planned +7/-7 plus register and shared tests.
+CLAIMED SC-1781, core-2, 1 January 2027. codex/arrangement-and-window ui_shell, planned +7/-0 plus register and shared tests.
+CLAIMED SC-1782, core-2, 1 January 2027. codex/arrangement-and-window ui_shell, planned +9/-1 plus register and shared tests.
+CLAIMED SC-1783, core-2, 1 January 2027. codex/arrangement-and-window ui_shell, planned +18/-0 plus register and shared tests.
+CLAIMED SC-1784, core-2, 1 January 2027. codex/arrangement-and-window ui_shell, planned +31/-7 plus register and shared tests.
+CLAIMED SC-1785, core-2, 1 January 2027. codex/arrangement-and-window ui_shell, planned +2/-0 plus register and shared tests.
+CLAIMED SC-1786, core-2, 1 January 2027. codex/arrangement-and-window ui_shell, planned +13/-7 plus register and shared tests.
+CLAIMED SC-1787, core-2, 1 January 2027. codex/arrangement-and-window ui_shell, planned +30/-10 plus register and shared tests.
+CLAIMED SC-1788, core-2, 1 January 2027. codex/arrangement-and-window ui_shell, planned +57/-3 plus register and shared tests.
+CLAIMED SC-1789, core-2, 1 January 2027. codex/arrangement-and-window ui_shell, planned +34/-0 plus register and shared tests.
