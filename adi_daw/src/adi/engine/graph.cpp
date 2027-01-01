@@ -1526,22 +1526,23 @@ std::int32_t Graph::adoptNodeHistory(const Graph& old) noexcept {
                ((e.paramId != 0u && (e.paramId & 0x80000000u) == 0u) ||
                 (e.noteId & kLiveNoteIdPrefix) != 0u);
     };
-    const auto pushRelease = [&](Slot& dst, std::int64_t due, const Event& e) noexcept {
+    const auto pushRelease = [&](Slot& dst, std::int64_t due, const Event& e) noexcept -> bool {
         // releaseMissing already releases an instrument at frame zero if
         // the route went away, even when the last producer disappeared.
         if (e.paramId && std::none_of(dst.producers.begin(), dst.producers.end(), [&](NodeId id) {
                 return slots_[static_cast<std::size_t>(id)].output.owner == (e.paramId & 0x7fffffffu);
-            })) return;
+            })) return false;
         for (std::int32_t k = 0; k < dst.pendingCount; ++k) {
             const auto& existing = dst.pending[static_cast<std::size_t>(k)].e;
             if (existing.type == EventType::NoteOff && existing.noteId == e.noteId &&
                 existing.paramId == e.paramId &&
                 (e.noteId != 0 || (existing.dim == e.dim && existing.channel == e.channel)))
-                return;
+                return true;
         }
-        if (static_cast<std::size_t>(dst.pendingCount) >= dst.pending.size()) return;
+        if (static_cast<std::size_t>(dst.pendingCount) >= dst.pending.size()) return false;
         dst.pending[static_cast<std::size_t>(dst.pendingCount++)] = {due, e, nullptr};
         ++carried;
+        return true;
     };
     const auto uniqueSlotFor = [](const std::vector<std::pair<Node*, NodeId>>& nodes,
                                   Node* target) noexcept -> NodeId {
@@ -1551,6 +1552,17 @@ std::int32_t Graph::adoptNodeHistory(const Graph& old) noexcept {
         if (it == nodes.end() || it->first != target) return kInvalidNode;
         if (it + 1 != nodes.end() && (it + 1)->first == target) return kInvalidNode;
         return it->second;
+    };
+    const auto rehomeRelease = [&](const Event& e, std::int64_t remaining) noexcept {
+        for (const NodeId dstId : order_) {
+            auto& dst = slots_[static_cast<std::size_t>(dstId)];
+            if (!dst.node || !dst.node->heldNotes().holds(e)) continue;
+            const NodeId oldDstId = uniqueSlotFor(old.eventNodes_, dst.node);
+            const bool sameArrival = oldDstId != kInvalidNode &&
+                pdcActiveArrival_[static_cast<std::size_t>(dstId)] ==
+                    old.pdcActiveArrival_[static_cast<std::size_t>(oldDstId)];
+            (void)pushRelease(dst, sameArrival ? now_ + remaining : now_, e);
+        }
     };
     std::size_t i=0,j=0;
     while(i<eventNodes_.size() && j<old.eventNodes_.size()) {
@@ -1577,12 +1589,12 @@ std::int32_t Graph::adoptNodeHistory(const Graph& old) noexcept {
             }
             const auto arrival=pdcActiveArrival_[static_cast<std::size_t>(a.second)];
             const auto oldArrival=old.pdcActiveArrival_[static_cast<std::size_t>(b.second)];
+            const bool keepsOwnReleases = dst.track == src.track && dst.node->eventFlow() == EventFlow::Consume;
             for(std::int32_t n=0;n<src.pendingCount;++n) {
-                if(static_cast<std::size_t>(dst.pendingCount)>=dst.pending.size())break;
                 const auto& pending=src.pending[static_cast<std::size_t>(n)];
                 const auto remaining=pending.due-old.now_;
                 if(remaining<0 || remaining>std::numeric_limits<std::int64_t>::max()-now_)continue;
-                if(arrival==oldArrival) {
+                if(arrival==oldArrival && static_cast<std::size_t>(dst.pendingCount)<dst.pending.size()) {
                     Node* owner=nullptr;
                     for(std::size_t source=0;source<dst.pendingSources.size();++source) {
                         auto* candidate=dst.pendingSources[source];
@@ -1600,37 +1612,32 @@ std::int32_t Graph::adoptNodeHistory(const Graph& old) noexcept {
                 }
                 // Producer and live note-offs have no retaining clip source; keep
                 // them alive across rebuilds so surviving instruments do not hang.
-                if(unownedRelease(pending.e) && dst.track == src.track) {
+                // Passthrough nodes can be reordered past the instrument or into
+                // another chain on the same track, so rehome their releases directly
+                // to any surviving holder.
+                if(unownedRelease(pending.e)) {
                     const std::int64_t due = arrival == oldArrival ? now_ + remaining : now_;
-                    pushRelease(dst, due, pending.e);
+                    if (!keepsOwnReleases || !pushRelease(dst, due, pending.e))
+                        rehomeRelease(pending.e, remaining);
                 }
             }
         }
         i=nextI;j=nextJ;
     }
-    // Transient nodes (such as rebuilt track-head MixNodes) are replaced on
-    // every rebuild. Rehome their pending producer/live releases to any
+    // Transient or removed nodes (such as rebuilt track-head MixNodes) are not
+    // uniquely matched above. Rehome their pending producer/live releases to any
     // surviving consumer still holding the note.
     for (const auto& src : old.slots_) {
         if (src.pendingCount <= 0) continue;
-        const NodeId matchedDst = uniqueSlotFor(eventNodes_, src.node);
-        if (matchedDst != kInvalidNode &&
-            slots_[static_cast<std::size_t>(matchedDst)].track == src.track)
+        if (uniqueSlotFor(eventNodes_, src.node) != kInvalidNode &&
+            uniqueSlotFor(old.eventNodes_, src.node) != kInvalidNode)
             continue;
         for (std::int32_t n = 0; n < src.pendingCount; ++n) {
             const auto& pending = src.pending[static_cast<std::size_t>(n)];
             if (!unownedRelease(pending.e)) continue;
             const auto remaining = pending.due - old.now_;
             if (remaining < 0 || remaining > std::numeric_limits<std::int64_t>::max() - now_) continue;
-            for (const NodeId dstId : order_) {
-                auto& dst = slots_[static_cast<std::size_t>(dstId)];
-                if (!dst.node || !dst.node->heldNotes().holds(pending.e)) continue;
-                const NodeId oldDstId = uniqueSlotFor(old.eventNodes_, dst.node);
-                const bool sameArrival = oldDstId != kInvalidNode &&
-                    pdcActiveArrival_[static_cast<std::size_t>(dstId)] ==
-                        old.pdcActiveArrival_[static_cast<std::size_t>(oldDstId)];
-                pushRelease(dst, sameArrival ? now_ + remaining : now_, pending.e);
-            }
+            rehomeRelease(pending.e, remaining);
         }
     }
     return carried;
@@ -2712,7 +2719,6 @@ void Graph::processWithExcludedTracks(const AudioIo& io, std::span<const std::in
         s.node->sourceEvents(s.events, frames);
         if (source)
             source->emitAtInput(s.events, frames, atArrival ? arrival : 0);
-        if(!s.events.empty())std::fill_n(s.eventOrigins.data(),s.events.size(),nullptr);
     }
     // A surviving consumer owns the releases even if the producer is no longer in this graph.
     for (auto& s : slots_) {
@@ -2754,6 +2760,7 @@ void Graph::processWithExcludedTracks(const AudioIo& io, std::span<const std::in
             };
             s.node->heldNotes().releaseAll(s.events, releasing);
         } else if (s.node->heldNotes().any()) s.node->heldNotes().releaseMissing(s.events, connected);
+        if (!s.events.empty()) std::fill_n(s.eventOrigins.data(), s.events.size(), nullptr);
         // Cancel both halves of a delayed note before its onset can escape a retired route.
         if (s.pendingCount && !s.producers.empty()) {
             const auto last = std::remove_if(s.pending.begin(), s.pending.begin() + s.pendingCount,
