@@ -91,6 +91,10 @@ void staticCurve() {
         near((c.staticGainDb(-14) - c.staticGainDb(-14.001)) / 0.001, -0.75, 1e-3, "smooth into the 4:1 line");
         near((c.staticGainDb(-26) - c.staticGainDb(-26.001)) / 0.001, 0, 1e-3, "smooth out of unity");
     }
+}
+
+// Keep each test's fixed lookahead buffers within a 1 MiB thread stack (MSVC Debug skips NRVO on made()).
+void staticCurveExpand() {
     // Expand, 4:1 below -20: -30 dB in, -20 + (-10) * 4 = -60 dB out.
     {
         auto c = made(-20, 4, 0, C::Expand);
@@ -169,11 +173,17 @@ void modeSwitches() {
 }
 
 void lookahead() {
-    for (const double rate : {44100.0, 48000.0, 96000.0}) {
+    for (const double rate : {44100.0, 48000.0, 96000.0, 384000.0, 705600.0, 768000.0}) {
         C c;
         c.set(C::Lookahead, 2);
         c.prepare(rate);
-        check(c.latency() == static_cast<int>(std::lround(rate / 100)),
+        const int delay = static_cast<int>(std::lround(rate / 100));
+        std::vector<float> impulse(static_cast<std::size_t>(delay) + 1, 0.f);
+        impulse.front() = 0.05f;
+        const auto delayed = run(c, impulse);
+        check(delayed.back() == 0.05f && std::count(delayed.begin(), delayed.end(), 0.f) == delay,
+              "10 ms delays the impulse exactly at " + std::to_string(static_cast<int>(rate)));
+        check(c.latency() == delay,
               "10 ms of lookahead is " + std::to_string(c.latency()) + " samples at " + std::to_string(static_cast<int>(rate)));
     }
     C c;
@@ -278,6 +288,7 @@ void robustness() {
 
 int main() {
     staticCurve();
+    staticCurveExpand();
     ballistics();
     modeSwitches();
     lookahead();

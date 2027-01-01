@@ -16,16 +16,53 @@
 #include <set>
 #include <stdexcept>
 #include <algorithm>
+#include <utility>
 namespace adi::media {
 namespace fs = std::filesystem;
+namespace {
+std::string_view portableExtension(std::string_view name) noexcept {
+    const auto dot = name.rfind('.');
+    if (dot == std::string_view::npos || dot == 0 || dot + 1 >= name.size())
+        return {};
+    const auto ext = name.substr(dot);
+    if (ext.size() > 12)
+        return {};
+    for (std::size_t i = 1; i < ext.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(ext[i]);
+        if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')))
+            return {};
+    }
+    return ext;
+}
+std::string truncateUtf8Bytes(std::string_view text, std::size_t limit) {
+    if (text.size() <= limit)
+        return std::string(text);
+    std::size_t end = limit;
+    while (end > 0 && (static_cast<unsigned char>(text[end]) & 0xC0u) == 0x80u)
+        --end;
+    return std::string(text.substr(0, end));
+}
+}
 std::string detail::portableFilename(std::string name, std::string_view fallback) {
     for (char& c : name) if (static_cast<unsigned char>(c) < 32 || std::string_view("<>:\"/\\|?*").find(c) != std::string_view::npos) c = '_';
     while (!name.empty() && (name.back() == '.' || name.back() == ' ')) name.pop_back();
-    if (name.empty() || name.size() > 180) name = fallback;
+    if (name.empty()) name = fallback;
     auto stem = name.substr(0, name.find('.'));
+    while (!stem.empty() && stem.back() == ' ') stem.pop_back();
     for (char& c : stem) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
-    if (stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" ||
-        (stem.size() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem[3] >= '1' && stem[3] <= '9')) name = "_" + name;
+    if (stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" || stem == "CONIN$" || stem == "CONOUT$" ||
+        (stem.size() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem[3] >= '1' && stem[3] <= '9')) name.insert(name.begin(), '_');
+    constexpr std::size_t maxBytes = 180;
+    if (name.size() > maxBytes) {
+        const auto ext = portableExtension(name);
+        auto trimmed = truncateUtf8Bytes(name, maxBytes - ext.size());
+        while (!trimmed.empty() && (trimmed.back() == '.' || trimmed.back() == ' ')) trimmed.pop_back();
+        if (trimmed.empty()) return std::string(fallback);
+        trimmed += ext;
+        // Trimming can expose a reserved stem (for example CON followed
+        // by a run of spaces). The shortened name is now within the limit.
+        return portableFilename(std::move(trimmed), fallback);
+    }
     return name;
 }
 namespace {
@@ -54,7 +91,8 @@ struct Stage {
     ~Stage() { std::error_code ec; fs::remove_all(path, ec); }
 };
 std::string safeName(const std::string& original, std::int64_t id) {
-    return detail::portableFilename(original, "media-" + std::to_string(id) + ".bin");
+    const auto ext = portableExtension(original);
+    return detail::portableFilename(original, "media-" + std::to_string(id) + (ext.empty() ? std::string(".bin") : std::string(ext)));
 }
 void audioDirectory(const fs::path& folder) {
     const auto audio = folder / "audio";
@@ -159,7 +197,9 @@ FileResult collectExport(const fs::path& input, const fs::path& output,
         const auto outside = mediaUsedInPlace(*source, keepUndoHistory);
         Stage stage(target.parent_path());
         const auto project = stage.path / "project"; fs::create_directory(project);
-        const auto filename = input.extension() == ".adi" ? safeName(pathUtf8(input.filename()), 0) : std::string("project.adi");
+        const auto filename = input.extension() == ".adi"
+            ? detail::portableFilename(pathUtf8(input.filename()), "project.adi")
+            : std::string("project.adi");
         const auto copyPath = project / pathFromUtf8(filename);
         const auto policy = keepUndoHistory ? StoreCopyPolicy::shareWithUndo : StoreCopyPolicy::share;
         const auto saved = source->saveCopy(copyPath, StoreFileCollision::Fail, policy, control.stop);

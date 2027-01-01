@@ -616,6 +616,65 @@ void rangePasteAtomicRefusals() {
               db.execAndGet("SELECT count(*) FROM ops").getInt() == 0,
           "failure of a later insertion rolls back the earlier device, chain, and journal rows");
 }
+
+void pasteEnclosingRackRoles() {
+    Fixture f;
+    auto &store = *f.store;
+    auto &db = store.db();
+    db.exec("UPDATE tracks SET kind='midi';"
+            "CREATE TABLE IF NOT EXISTS rack_drum_chains ("
+            "chain_id INTEGER PRIMARY KEY REFERENCES device_chains(id) ON DELETE CASCADE,"
+            "receive_note INTEGER CHECK (receive_note BETWEEN 0 AND 127),"
+            "play_note INTEGER CHECK (play_note BETWEEN 0 AND 127),"
+            "choke_group INTEGER CHECK (choke_group BETWEEN 1 AND 16),"
+            "is_return INTEGER NOT NULL DEFAULT 0 CHECK (is_return IN (0,1))) STRICT;"
+            "INSERT INTO plugin_refs(id,format,uid,subtype) VALUES"
+            "(31,'clap','test.instrument','instrument'),(32,'clap','test.midi','midi_effect'),"
+            "(33,'internal','org.adidaw.mix.eq','effect');"
+            "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES"
+            "(41,10,0,31,'Instrument'),(42,10,-1,32,'MIDI effect'),(43,10,2,33,'EQ');"
+            "INSERT INTO devices(id,chain_id,ord,name,is_rack,rack_kind) VALUES"
+            "(44,10,3,'Empty Audio Rack',1,'audio_effect'),(45,10,-2,'Empty MIDI Rack',1,'midi_effect');"
+            "INSERT INTO devices(id,chain_id,ord,name,is_rack,rack_kind) VALUES"
+            "(60,20,-1,'MIDI Rack',1,'midi_effect'),(65,20,5,'Audio Rack',1,'audio_effect'),(75,20,6,'Drum Rack',1,'drum');"
+            "INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES"
+            "(61,60,0,'Midi Chain'),(66,65,0,'Audio Chain'),(76,75,0,'Drum Return');"
+            "INSERT INTO rack_drum_chains(chain_id,is_return) VALUES(76,1);"
+            "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES"
+            "(62,61,0,32,'Existing MIDI'),(67,66,0,30,'Existing Audio'),(77,76,0,30,'Return FX');"
+            "INSERT INTO devices(id,chain_id,ord,name,is_rack,rack_kind) VALUES"
+            "(63,61,1,'Nested MIDI',1,NULL),(68,66,1,'Nested Audio',1,NULL);"
+            "INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES(64,63,0,'Inner Midi'),(69,68,0,'Inner Audio');"
+            "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(620,64,0,32,'Inner MIDI'),(670,69,0,30,'Inner Audio');");
+    const auto audioFx = readDeviceCopy(store, 40);
+    const auto instrument = readDeviceCopy(store, 41);
+    const auto midiFx = readDeviceCopy(store, 42);
+    const auto eq = readDeviceCopy(store, 43);
+    const auto emptyAudioRack = readDeviceCopy(store, 44);
+    const auto emptyMidiRack = readDeviceCopy(store, 45);
+    const std::array rackAndFx{emptyAudioRack, audioFx};
+    const std::array<std::int64_t, 2> twoIds{901, 902};
+
+    check(!prepareDevicePaste(store, audioFx, 900, 61, 62).ok &&
+              !prepareDevicePaste(store, eq, 900, 61, 62).ok &&
+              !prepareDevicePaste(store, audioFx, 900, 64, 620).ok &&
+              !prepareDevicePaste(store, rackAndFx, twoIds, 61, 62).ok &&
+              !prepareDevicePaste(store, instrument, 900, 61, 62).ok,
+          "pasting audio effects, native mix functions, Audio Effect Racks or instruments into a MIDI Effect Rack is refused");
+    check(!prepareDevicePaste(store, midiFx, 900, 66, 67).ok &&
+              !prepareDevicePaste(store, instrument, 900, 66, 67).ok &&
+              !prepareDevicePaste(store, midiFx, 900, 69, 670).ok &&
+              !prepareDevicePaste(store, emptyMidiRack, 900, 66, 67).ok,
+          "pasting MIDI effects, instruments or MIDI Effect Racks into an Audio Effect Rack is refused");
+    check(!prepareDevicePaste(store, midiFx, 900, 76, 77).ok &&
+              !prepareDevicePaste(store, instrument, 900, 76, 77).ok &&
+              !prepareDevicePaste(store, emptyMidiRack, 900, 76, 77).ok,
+          "pasting MIDI effects or instruments into a Drum Rack return chain is refused");
+    check(prepareDevicePaste(store, midiFx, 900, 64, 620).ok &&
+              prepareDevicePaste(store, audioFx, 901, 69, 670).ok &&
+              prepareDevicePaste(store, audioFx, 902, 76, 77).ok,
+          "pasting matching roles into MIDI Effect, Audio Effect and Drum Rack return chains succeeds");
+}
 }
 int main() {
     try {
@@ -635,6 +694,7 @@ int main() {
         rangePaste();
         rangePasteRoles();
         rangePasteAtomicRefusals();
+        pasteEnclosingRackRoles();
     } catch (const std::exception &e) {
         check(false, e.what());
     }

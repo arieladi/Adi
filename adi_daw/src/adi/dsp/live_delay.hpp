@@ -73,6 +73,7 @@ class LiveDelay {
     std::uint32_t random_ = 0x12345678u;
     std::size_t write_ = 0;
     bool started_ = false;
+    bool msFromRight_ = false, syncFromRight_ = false, notesFromRight_ = false;
     double read(const Lane &, double) const noexcept;
 };
 } // namespace adi::dsp

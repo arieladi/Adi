@@ -4,6 +4,7 @@
 #include "adi/engine/process.hpp"
 #include "adi/engine/transport.hpp"
 #include "adi/media/peaks.hpp"
+#include "adi/media/publish_file.hpp"
 #include "adi/store_rows.hpp"
 #include <filesystem>
 #include <functional>
@@ -111,6 +112,8 @@ struct AudioRecordingSpec {
     std::function<std::optional<std::uintmax_t>(const std::filesystem::path&)> freeSpace{};
     // A callback that pinned an older graph before the take was admitted skips this take.
     std::uint64_t firstGraphGeneration = 0;
+    // Only the local launch registry needs the identity of a still unnamed project.
+    std::optional<media::FileIdentity> untitledSource{};
 };
 enum class RecordingFailure : std::uint8_t {None,Overflow,MissingInput,BlockSize,Discontinuity,Cancelled,Io,NoFrames,InvalidCapture,PassLimit,DiskFull};
 struct RecordedTrack {

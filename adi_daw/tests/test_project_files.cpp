@@ -382,6 +382,43 @@ backup::Result makeTimedBackup(Store& store, std::int64_t utcMicros) {
     return saved;
 }
 
+void backupsSucceedOnPreEpochClock() {
+    Fixture fixture;
+    auto& store = *fixture.store;
+    constexpr std::int64_t twoHoursBeforeEpoch = -7'200'000'000;
+    constexpr std::int64_t oneMicroBeforeEpoch = -1;
+
+    backup::Job job;
+    const auto prepared = backup::prepare(store, twoHoursBeforeEpoch, job);
+    check(prepared.ok, "pre-epoch clock: local backup preparation accepts a negative timestamp");
+    const auto first = prepared.ok ? backup::write(job) : backup::Result{};
+    check(first.file.ok && fs::is_regular_file(first.path) &&
+              media::pathUtf8(first.path.filename()).find("1969-12-31_22-00-00.000000Z") != std::string::npos,
+          "pre-epoch clock: local automatic backup writes a valid 1969 timestamped copy");
+
+    fs::path syncedPath;
+    const auto synced = Store::writeProjectBackup(fixture.source, oneMicroBeforeEpoch, {}, &syncedPath);
+    check(synced.ok && fs::is_regular_file(syncedPath) &&
+              media::pathUtf8(syncedPath.filename()).find("1969-12-31_23-59-59.999999Z") != std::string::npos,
+          "pre-epoch clock: synced project backup writes a valid 1969 timestamped copy");
+
+    const auto listed = Store::projectBackups(fixture.source, true);
+    check(listed.size() == 2 && listed[0].createdUtc == oneMicroBeforeEpoch &&
+              listed[1].createdUtc == twoHoursBeforeEpoch,
+          "pre-epoch clock: projectBackups lists and orders pre-1970 backups");
+
+    constexpr std::int64_t yearOne = -62'135'596'800'000'000;
+    fs::path earliest;
+    check(!Store::writeProjectBackup(fixture.source, yearOne - 1, {}, &earliest).ok &&
+              Store::writeProjectBackup(fixture.source, yearOne, {}, &earliest).ok &&
+              media::pathUtf8(earliest.filename()).find("0001-01-01_00-00-00.000000Z") != std::string::npos,
+          "pre-epoch clock: the supported calendar starts at year one");
+
+    fs::path restored;
+    check(first.file.ok && Store::restoreProjectBackup(fixture.source, first.path, restored).ok && fs::is_regular_file(restored),
+          "pre-epoch clock: a pre-1970 backup restores cleanly");
+}
+
 void automaticProjectBackups() {
     Fixture fixture;
     auto& store = *fixture.store;
@@ -1590,6 +1627,7 @@ int main(int argc, char** argv) {
             projectBackups();
             backupFolderSpelling();
             automaticProjectBackups();
+            backupsSucceedOnPreEpochClock();
             backupIndexIntegrity();
             backupsAfterTheClockGoesBack();
             rotationProtectsOnlyThePublishedBackup();

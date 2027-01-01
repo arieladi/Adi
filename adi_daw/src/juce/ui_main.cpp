@@ -137,8 +137,8 @@ class LiveMidiProcessor final : public engine::BlockProcessor {
             auto &session = document_->session();
             feed_.pump(io.streamTimeSamples, io.frames, rate_, started,
                        [&session](std::int64_t sample, const engine::Event &event, std::int64_t inputSample,
-                                  std::uint64_t port) noexcept {
-                           return session.enqueueMidiInput(sample, event, inputSample, port);
+                                  std::uint64_t port, std::int64_t lateFrames) noexcept {
+                           return session.enqueueMidiInput(sample, event, inputSample, port, lateFrames);
                        }, [&session]() noexcept { session.resetMidiInput(); });
             if (output_) {
                 MidiOutputFeed::Block output(*output_, io.streamTimeSamples, started, rate_);
@@ -317,6 +317,10 @@ class ProjectProgressWindow final : public juce::DocumentWindow {
     bool cancelled() const noexcept { return body_->cancelled; }
     void disableCancel() { body_->cancel.setEnabled(false); }
     void closeButtonPressed() override { body_->requestCancel(); }
+    void parentSizeChanged() override {
+        DocumentWindow::parentSizeChanged();
+        keepReachable(*this, false);
+    }
 
   private:
     struct Body final : juce::Component {
@@ -383,7 +387,7 @@ class AdiApplication final : public juce::JUCEApplication,
                              private juce::Timer,
                              private juce::ChangeListener {
     struct ProjectPluginLoad {
-        std::shared_ptr<LoadingGuard> guard = std::make_shared<LoadingGuard>(loadingMarkerFile());
+        std::shared_ptr<LoadingGuard> guard = std::make_shared<LoadingGuard>(loadingMarkerFile(), true);
         std::shared_ptr<PluginHoldOff> holdOff = std::make_shared<PluginHoldOff>();
     };
     struct ExportPicker {
@@ -1673,6 +1677,8 @@ class AdiApplication final : public juce::JUCEApplication,
             }
             audioExport_.reset();
         }
+        exportInterruption_.settled();
+        exportInterruptionPrompt_.close();
         if (exportPage_) {
             if (!completion.output.empty())
                 exportPage_->showWritten(completion);
@@ -1689,6 +1695,8 @@ class AdiApplication final : public juce::JUCEApplication,
     void stopRender() {
         requestAudioExportCancel();
         afterAudioExport_ = {};
+        exportInterruption_.settled();
+        exportInterruptionPrompt_.close();
         renderAlive_->store(false);
         if (render_.joinable()) {
             renderHost_->wait(renderDone_);
@@ -1700,11 +1708,14 @@ class AdiApplication final : public juce::JUCEApplication,
     }
     void confirmExportInterruption(const juce::String &action, std::function<void()> proceed) {
         const std::weak_ptr<render::HeavyJobLease> interrupted = audioExport_ ? audioExport_->lease : nullptr;
-        if (!exportInterruption_.request(audioExport_.has_value(), [this, interrupted, proceed = std::move(proceed)]() mutable {
+        const bool cancelling = audioExport_ && audioExport_->lease->stopToken().stop_requested();
+        if (!exportInterruption_.request(audioExport_.has_value(), cancelling,
+                                         [this, interrupted, proceed = std::move(proceed)]() mutable {
                 if (audioExport_ && audioExport_->lease == interrupted.lock()) {
                     afterAudioExport_ = std::move(proceed);
                     requestAudioExportCancel();
                 } else {
+                    exportInterruption_.settled();
                     proceed();
                 }
             }))
@@ -1719,8 +1730,8 @@ class AdiApplication final : public juce::JUCEApplication,
                                  .withButton(juce::MessageBoxButtonOptions("Cancel Export and Continue", 1)
                                                  .withRole(juce::MessageBoxButtonRole::destroy))
                                  .withAssociatedComponent(exportWindow_.get());
-        exportInterruptionPrompt_ = juce::AlertWindow::showScopedAsync(options, [this](int answer) {
-            if (juce::JUCEApplicationBase::getInstance() == this)
+        exportInterruptionPrompt_ = juce::AlertWindow::showScopedAsync(options, [this, interrupted](int answer) {
+            if (juce::JUCEApplicationBase::getInstance() == this && audioExport_ && audioExport_->lease == interrupted.lock())
                 exportInterruption_.answer(answer == 1);
         });
     }
@@ -2259,9 +2270,22 @@ class AdiApplication final : public juce::JUCEApplication,
         }), true);
     }
 
-    void openProject(const juce::File &file, bool create) {
+    void openProject(const juce::File &file, bool create, bool alreadyRaised = false) {
         if (pluginStateQuit_.pending())
             return;
+        if (document_ && !quitAfterExport_ && !projectSave_ && !projectOpen_ && !installingDocument_ &&
+            ProjectDocument::isAlreadyOpen(document_->store().path(), document_->store().readOnly(),
+                                           projectPlugins_.holdOff->scope != PluginHoldOff::Scope::None,
+                                           pathFromUtf8(file.getFullPathName().toStdString()), create)) {
+            if (window_ && !alreadyRaised && !testLaunch()) {
+                if (window_->isMinimised())
+                    window_->setMinimised(false);
+                window_->toFront(true);
+                if (auto *modal = juce::Component::getCurrentlyModalComponent())
+                    modal->toFront(true);
+            }
+            return;
+        }
         confirmExportInterruption(create ? "Creating a new project" : "Opening another project",
                                   [this, file, create] { beginProjectOpen(file, create); });
     }
@@ -2306,7 +2330,7 @@ class AdiApplication final : public juce::JUCEApplication,
             }
             std::string catalogueError;
             (void)loader_.hydrateCatalogue(catalogueError);
-            if (auto marker = LoadingGuard::read(open.plugins.guard->file()); marker && LoadingGuard::names(*marker, open.path)) {
+            if (auto marker = LoadingGuard::read(open.plugins.guard->file(), open.path)) {
                 open.crashed = std::move(marker);
                 open.plugins.holdOff->scope = PluginHoldOff::Scope::All;
             }
@@ -2417,11 +2441,16 @@ class AdiApplication final : public juce::JUCEApplication,
             clearProjectOpen();
             if (!install(file, false, std::move(next), std::move(plugins)))
                 return;
-            if (crashed)
+            if (crashed) {
+                LoadingGuard::clear(projectPlugins_.guard->file(), document_->store().path());
                 askHeldOff(*crashed);
+            }
             std::optional<std::string> recoveryNotice;
             if (auto take = std::exchange(startupTake_, {})) {
                 const bool started = document_->startTakeRecovery(*take);
+                startupRecoveryPending_ = started;
+                if (!started)
+                    clearUnadoptedUntitled();
                 std::string message = started ? "Recovering the interrupted recording…" : document_->error();
                 if (document_->store().upgradedFromMinor()) {
                     // Startup services and a fast recovery can both publish before the first paint.
@@ -2464,9 +2493,8 @@ class AdiApplication final : public juce::JUCEApplication,
         const juce::ScopedValueSetter<bool> installing(installingDocument_, true);
         const auto &path = document_->store().path();
         auto *guard = projectPlugins_.guard.get();
-        // A cancelled recovery open can leave a different project's marker for its next open.
-        const auto interrupted = LoadingGuard::read(guard->file());
-        const ScopedLoadingMarker marker(!interrupted || LoadingGuard::names(*interrupted, path) ? guard : nullptr, path);
+        // This launch writes its own marker even if another song is waiting for recovery.
+        const ScopedLoadingMarker marker(guard, path);
         if (const auto woke = document_->wakeMissingPlugins(); woke != 0 && root_)
             root_->say(woke == 1 ? std::string("A missing plug-in is installed now and loaded in its place.")
                                  : std::to_string(woke) + " missing plug-ins are installed now and loaded in their places.");
@@ -2529,7 +2557,7 @@ class AdiApplication final : public juce::JUCEApplication,
         importStop_.request_stop();
         if (import_.joinable())
             import_.join();
-        exportInterruption_.answer(false);
+        exportInterruption_.settled();
         exportInterruptionPrompt_.close();
         pluginStateQuit_.answer(false);
         pluginStateQuitPrompt_.close();
@@ -2639,15 +2667,15 @@ class AdiApplication final : public juce::JUCEApplication,
     }
     void anotherInstanceStarted(const juce::String &commandLine) override {
         // A test launch runs on its own (WTS-01); should one reach here, it opens nothing.
-        if (closing_ || quitPosted_ || isTestLaunch(commandLine))
+        if (closing_ || quitPosted_ || testLaunch())
             return;
-        for (const auto &argument : launchArguments(commandLine))
-            if (!argument.startsWithChar('-')) {
-                const auto file = juce::File::getCurrentWorkingDirectory().getChildFile(argument);
-                if (file.existsAsFile())
-                    openProject(file, false);
-                return;
-            }
+        const auto project = forwardedLaunch(commandLine, juce::File::getCurrentWorkingDirectory(),
+            {window_.get(), settingsWindow_.get(), openProgress_.get(), saveProgress_.get(), exportWindow_.get(),
+             recordingRecoveryPrompt_.getComponent(), startupPrompt_.getComponent(), backupPrompt_.getComponent(),
+             exportStopPrompt_.getComponent(), snapshotPrompt_.getComponent(), presetPrompt_.getComponent(),
+             juce::Component::getCurrentlyModalComponent()});
+        if (project != juce::File{})
+            openProject(project, false, true);
     }
 
   private:
@@ -2762,11 +2790,27 @@ class AdiApplication final : public juce::JUCEApplication,
             root_->say(previewError_);
         }
     }
+    void clearUnadoptedUntitled() {
+        if (!document_ || !root_ || !root_->needsFirstSave || document_->canRetireUntitled())
+            return;
+        untitledIdentity_.reset();
+        untitledFolder_.clear();
+        root_->needsFirstSave = false;
+        if (!testLaunch()) {
+            commands_->rememberProject(
+                juce::File(juce::String::fromUTF8(media::pathUtf8(document_->store().path()).c_str())));
+            if (window_ && window_->menu())
+                window_->menu()->menuItemsChanged();
+        }
+        commands_->manager.commandStatusChanged();
+        requestProjectBackup();
+    }
     std::string closeProject(bool takeSettled, bool alert = true) {
+        startupRecoveryPending_ = false;
         if (!document_)
             return {};
         const auto path = document_->store().path();
-        const bool mayDiscard = takeSettled && document_->pendingParameterGestures().empty();
+        const bool mayDiscard = takeSettled && document_->mayDiscardUntitled();
         const auto warning = ProjectDocument::close(std::move(document_));
         if (untitledIdentity_) {
             finishClosingUntitledProject(path, *untitledIdentity_, untitledFolder_, mayDiscard && warning.empty(),
@@ -2885,9 +2929,12 @@ class AdiApplication final : public juce::JUCEApplication,
         if (!afterHistoryReload) {
             yieldProjectBackup();
             const bool reopening = document_ && next && document_->reopeningSameFile(*next);
+            if (reopening && !create && !next->adoptWindowHistory(*document_))
+                report(next->error());
             closeProject(takeSettled, !reopening);
         }
         document_ = std::move(next);
+        startupRecoveryPending_ = false;
         startupTakeOpeningNotice_.clear();
         startupScanNotice_.reset();
         document_->setDailyHistoryClock([] {
@@ -2920,12 +2967,12 @@ class AdiApplication final : public juce::JUCEApplication,
             auto registry = PluginRegistry::open(appdata::pluginRegistryFile(), why);
             return registry ? registry->route(format, uid) : std::nullopt;
         };
-        if (create) {
+        const auto unnamed = document_->untitledAtOpen(create, startupTake_ ? &*startupTake_ : nullptr);
+        if (create || unnamed) {
             const auto &path = document_->store().path();
-            std::error_code error;
-            untitledIdentity_ = media::readFileIdentity(path, error);
+            untitledIdentity_ = unnamed;
             // Only an Untitled-specific folder, never the user's chosen projects folder.
-            if (file.getParentDirectory().getParentDirectory() == projectsFolder(*settings_))
+            if (create && file.getParentDirectory().getParentDirectory() == projectsFolder(*settings_))
                 untitledFolder_ = path.parent_path();
         } else if (!afterHistoryReload && !testLaunch()) {
             commands_->rememberProject(file);
@@ -2942,7 +2989,7 @@ class AdiApplication final : public juce::JUCEApplication,
         root->sendComputerMidi = [this](const engine::Event &event) {
             (void)midiFeed_.pushComputerMidi(juce::Time::getMillisecondCounterHiRes(), event);
         };
-        root->needsFirstSave = create;
+        root->needsFirstSave = create || unnamed.has_value();
         loadFadePresets();
         root->fadePresets = &fadePresets_;
         root->onFadePresetsChanged = [this] { saveFadePresets(); };
@@ -3533,7 +3580,8 @@ class AdiApplication final : public juce::JUCEApplication,
             const auto recordFolder = settings_->get("files.recordFolder").get<std::string>();
             const auto format = recordingWavFormat(settings_->get("record.bitDepth").get<int>());
             if (!document_->startRecording(insertTick, inputs, playing, correction, recordFolder, format, overdub,
-                                           settings_->get("record.importEdgeFades").get<bool>())) {
+                                           settings_->get("record.importEdgeFades").get<bool>(),
+                                           root_->needsFirstSave && document_->canRetireUntitled() ? untitledIdentity_ : std::nullopt)) {
                 root_->say(document_->error());
                 return false;
             }
@@ -3823,6 +3871,12 @@ class AdiApplication final : public juce::JUCEApplication,
             reason = document_->error();
             return false;
         };
+        root->beforeUngroupTrack = [this](std::int64_t track, std::string &reason) {
+            const std::array<std::int64_t, 1> removed{track};
+            if (document_->requireTrackPluginState(removed, false)) return true;
+            reason = document_->error();
+            return false;
+        };
         root->beforeClipTrackDrop = [this](std::string &reason) {
             if (document_->requirePluginState())
                 return true;
@@ -3872,6 +3926,8 @@ class AdiApplication final : public juce::JUCEApplication,
         root->undoHistory.rootLabel = std::string(create ? "New Project: \u201c" : "Open Project: \u201c") +
                                       file.getFileName().toStdString() + "\u201d";
         window_ = std::make_unique<AdiWindow>(std::move(root), *commands_, !headlessProbe());
+        if (settingsWindow_)
+            settingsWindow_->setOwner(window_.get());
         applyWindowRenderer();
         window_->onClose = [this] { systemRequestedQuit(); };
         window_->setName("ADI - " + file.getFileNameWithoutExtension());
@@ -3921,8 +3977,8 @@ class AdiApplication final : public juce::JUCEApplication,
                 why = "The plug-in is not loaded, so it has no window.";
                 return out;
             }
+            const auto openingInstance = owner->session().deviceRuntimeToken(id);
             if (!owner->store().readOnly()) {
-                const auto openingInstance = owner->session().deviceRuntimeToken(id);
                 const bool alreadyTracked = owner->hasPluginEditorState(id);
                 if (!owner->beginPluginEditorState(id)) {
                     why = owner->error();
@@ -3931,8 +3987,6 @@ class AdiApplication final : public juce::JUCEApplication,
                 if (document_.get() != owner || generation != installGeneration_)
                     return out;
                 if (!openingInstance.sameInstance(owner->session().deviceRuntimeToken(id))) {
-                    if (!alreadyTracked)
-                        owner->abandonPluginEditorState(id);
                     why = "The plug-in changed before its window could open.";
                     return out;
                 }
@@ -3940,8 +3994,9 @@ class AdiApplication final : public juce::JUCEApplication,
                     if (document_.get() != owner)
                         return;
                     const auto current = owner->session().deviceRuntimeToken(id);
-                    if (generation != installGeneration_ || !openingInstance.sameInstance(current) ||
-                        (!opened && !alreadyTracked)) {
+                    if (generation != installGeneration_ || !openingInstance.sameInstance(current)) {
+                        // ParamOps cleared the displaced instance on detach/attach; leave any replacement intact.
+                    } else if (!opened && !alreadyTracked) {
                         owner->abandonPluginEditorState(id);
                     } else if (opened && !owner->endPluginEditorState(id) && root_) {
                         root_->say(owner->error());
@@ -3959,6 +4014,10 @@ class AdiApplication final : public juce::JUCEApplication,
                 return raw->error();
             };
             out.gone = [raw] { return !raw->editor() || !raw->editor()->valid(); };
+            out.alive = [this, owner, generation, id, openingInstance] {
+                return document_.get() == owner && generation == installGeneration_ &&
+                       openingInstance.sameInstance(owner->session().deviceRuntimeToken(id));
+            };
             out.resizable = raw->editor() && raw->editor()->resizable(); // SC-328
             out.view = std::move(editor);
             return out;
@@ -4129,6 +4188,14 @@ class AdiApplication final : public juce::JUCEApplication,
             root_->say(error.toStdString());
         applyInputChannels();
     }
+    void selectPlatformAudioDriver() {
+#if JUCE_LINUX
+        // Use the same preference and fallback on startup and with the engine off.
+        (void)selectDefaultAudioDriver(manager_, settings_->get("audio.linuxBackend").get<std::string>());
+#else
+        (void)selectDefaultAudioDriver(manager_);
+#endif
+    }
     void attachAudio() {
         const auto setup = audioStartupSetup(*settings_);
         const auto requested = audioStartupDriver(*settings_);
@@ -4152,12 +4219,8 @@ class AdiApplication final : public juce::JUCEApplication,
             root_->say(std::move(message));
         };
         const bool matched = requested.empty() || selectAudioDriver(manager_, requested);
-#if JUCE_LINUX
-        // Prefer PipeWire/JACK on a fresh installation, with ALSA still available
-        // when the server is absent or its outputs will not open.
         if (requested.empty())
-            (void)selectAudioDriver(manager_, settings_->get("audio.linuxBackend").get<std::string>());
-#endif
+            selectPlatformAudioDriver();
         // SC-375: a driver or device that will not open is said, and the rest goes on: the callback below
         // is attached whatever opened, so a device chosen afterwards in Settings plays at once. Returning
         // here left it unattached, and a device chosen later opened, showed its latency and stayed
@@ -4541,10 +4604,11 @@ class AdiApplication final : public juce::JUCEApplication,
     // its folder and its media, and stops being unnamed, so closing it no longer discards it or
     // removes its folder. Plug-in states are written into the file as a save does.
     void keepUnnamedProjectInPlace(const juce::File &file) {
-        if (!document_->capturePluginState()) {
+        if (!document_->keepUnnamedInPlace()) {
             root_->say(document_->error());
             return;
         }
+        startupRecoveryPending_ = false;
         untitledIdentity_.reset();
         untitledFolder_.clear();
         root_->needsFirstSave = false;
@@ -6178,6 +6242,28 @@ class AdiApplication final : public juce::JUCEApplication,
                             midiPorts_->refresh();
                     });
                 };
+                settingsWindow_->panel().canRestoreAudioDefaults = [this](std::string &why) {
+                    if (audioExport_ || (document_ && (document_->recording() || document_->landingTake()))) {
+                        why = "Stop recording or export before restoring Audio defaults.";
+                        report(why);
+                        return false;
+                    }
+                    return true;
+                };
+                settingsWindow_->panel().onRestoreAudioDefaults = [this] {
+                    if (noAudio_)
+                        return;
+                    holdingDevice_ = false;
+                    systemRecordingInput_ = true;
+                    if (root_)
+                        root_->status.setAudioDeviceProblem({});
+                    if (audioEngineOff_) {
+                        selectPlatformAudioDriver();
+                        return;
+                    }
+                    detachAudio();
+                    attachAudio();
+                };
             }
             // A test launch's Settings window (--smoke-settings) shows without the foreground too (WTS-01).
             settingsWindow_->quiet = testLaunch();
@@ -6379,8 +6465,12 @@ class AdiApplication final : public juce::JUCEApplication,
             appControl_->configure(std::move(options));
         }
         appControl_->attach(document_.get());
-        std::string error;
-        if (enabled == true && !appControl_->start(error)) juce::Logger::writeToLog(juce::String(error));
+        const auto notice = appControl_->syncListener(enabled == true);
+        if (!notice.empty()) {
+            juce::Logger::writeToLog(juce::String(notice));
+            if (root_) root_->say(notice);
+            else startupProblem(notice);
+        }
     }
 
     void reloadStoredHistory() {
@@ -6535,11 +6625,14 @@ class AdiApplication final : public juce::JUCEApplication,
             root_->transport.capture.setEnabled(document_->canCaptureMidi());
             // A take landed (MX-09): its outcome in the Status Bar, its clips selected.
             if (auto landed = document_->takeLanded()) {
+                if (std::exchange(startupRecoveryPending_, false) &&
+                    (landed->warns() || !document_->canRetireUntitled()))
+                    clearUnadoptedUntitled();
                 if (projectSave_ && !ProjectDocument::savesCopy(projectSave_->kind) && landed->warns())
                     projectSave_->takeWarning = landed->message + " ";
                 root_->say(withWarning(std::exchange(startupTakeOpeningNotice_, {}), landed->message));
                 if (landed->ok && !landed->clips.empty())
-                    root_->selectClip(landed->clips.front());
+                    root_->selectLandedClips(landed->clips);
             }
             if (auto rendered = document_->takeTrackRenderStatus())
                 root_->say(std::move(*rendered));
@@ -6551,12 +6644,18 @@ class AdiApplication final : public juce::JUCEApplication,
             // SC-59. Only the message thread resolves the stable port id and touches
             // the project. Reject buffered messages belonging to a previous song.
             MidiInputFeed::RemoteMessage move;
+            std::vector<MidiPortListing> remoteInputs;
             for (int n = 0; n < 256 && midiFeed_.popRemote(move); ++n) {
                 if (!std::isfinite(move.timeMs) || std::remainder(move.timeMs - remoteOpenedMs_, 4294967296.) < 0)
                     continue;
+                if (remoteInputs.empty())
+                    for (const auto &listed : midiPorts_->ports())
+                        if (listed.input)
+                            remoteInputs.push_back({listed.id, listed.name});
                 for (const auto &port : midiPorts_->ports())
                     if (port.input && port.open && port.switches.remote && engine::midiInputKey(port.id) == move.portKey) {
-                        root_->remoteMidi(port.id, move.channel, move.number, move.value, move.note, move.timeMs);
+                        const auto device = midiRemoteDeviceName(port.id, port.name, remoteInputs);
+                        root_->remoteMidi(device, move.channel, move.number, move.value, move.note, move.timeMs, port.id);
                         break;
                     }
             }
@@ -6704,6 +6803,7 @@ class AdiApplication final : public juce::JUCEApplication,
     using InterruptedTake = engine::recording_recovery::LaunchTake;
     std::future<std::vector<InterruptedTake>> interruptedRecordings_;
     std::optional<InterruptedTake> startupTake_;
+    bool startupRecoveryPending_ = false;
     std::string startupTakeOpeningNotice_;
     juce::File startupProject_;
     juce::Component::SafePointer<juce::AlertWindow> recordingRecoveryPrompt_;

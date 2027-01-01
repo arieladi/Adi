@@ -88,6 +88,8 @@ bool parameter(dsp::Redux& core, int id, float value) noexcept {
 }
 
 template <class Core> void midiMessage(Core&, const engine::MpeOut&) noexcept {}
+template <class Core> void resetMidiState(Core&) noexcept {}
+void resetMidiState(dsp::Shifter& core) noexcept { core.bend(0.0); }
 void midiMessage(dsp::Shifter& core, const engine::MpeOut& message) noexcept {
     // Match pd_engine's MIDI wire quantisation and the canvas's notein/bendin
     // wiring. The patch merges channels and ignores other MIDI messages.
@@ -287,6 +289,7 @@ template <class Core> class NativeDevice final : public NativePdDevice {
     }
     bool usesTransportPosition() const noexcept override { return position_ != nullptr; }
     void midi(const engine::MpeOut& message) noexcept override { midiMessage(core_, message); }
+    void resetMidi() noexcept override { resetMidiState(core_); }
     void process(const engine::NodeIo& io, const PdTransport* fallback) noexcept override {
         if (io.frames <= 0 || io.blockOffset < 0 || capacity_ == 0) return;
         if (position_) position_(core_, io, fallback);
@@ -382,6 +385,9 @@ class OneShotNative final : public NativePdDevice {
     }
     bool usesTypedMidi() const noexcept override { return true; }
     void resetTypedMidi() noexcept override { core_.resetVoices(); core_.setMidiChannels({}); }
+    void setTypedMidiMpeZone(bool allowed, int master, std::uint16_t members) noexcept override {
+        core_.setMpeZone(allowed, master, members);
+    }
     // OneShot keeps its own transport for the tempo; the Pd fallback is not used.
     void process(const engine::NodeIo& io, const PdTransport*) noexcept override {
         const auto* buffer = PdSampleBlock::get(1);
@@ -435,6 +441,9 @@ class SamplerNative final : public NativePdDevice {
     }
     bool usesTypedMidi() const noexcept override { return true; }
     void resetTypedMidi() noexcept override { core_.resetVoices(); }
+    void setTypedMidiMpeZone(bool allowed, int master, std::uint16_t members) noexcept override {
+        core_.setMpeZone(allowed, master, members);
+    }
     void process(const engine::NodeIo& io, const PdTransport*) noexcept override {
         std::array<Sampler::SlotSample, Sampler::kSlots> slots{};
         for (std::size_t i = 0; i < slots.size(); ++i) {

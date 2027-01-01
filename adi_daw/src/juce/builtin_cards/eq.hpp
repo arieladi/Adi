@@ -117,7 +117,7 @@ struct Response {
 };
 
 inline Response response(const DevicePanelData &data, int curve, double rate) noexcept {
-    const auto effectiveRate = std::clamp(std::isfinite(rate) ? rate : defaultRate, 8000., 384000.) *
+    const auto effectiveRate = std::clamp(std::isfinite(rate) ? rate : defaultRate, 8000., 768000.) *
                                (value(data, numericId(qualityId)) >= .5 ? 2. : 1.);
     const bool adaptive = value(data, numericId(adaptiveId), 1.) >= .5;
     const double scale = 4. * value(data, numericId(scaleId), .75) - 2.;
