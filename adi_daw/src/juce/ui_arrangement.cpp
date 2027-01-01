@@ -6173,12 +6173,22 @@ void TrackHeaderList::mouseDown(const juce::MouseEvent &e) {
             view.geometry.selectedTracks(view.reader()).size() > 1)
             selectOnUp_ = t->id;
         else if (e.mods.isCommandDown() && sel.track != 0 && !popup) {
+            if (sel.toTrack != 0) {
+                auto range = view.geometry.selectedTracks(view.reader());
+                sel.toTrack = 0;
+                std::erase(range, sel.track);
+                sel.picked = std::move(range);
+            }
             auto &picked = sel.picked;
-            if (t->id != sel.track) {
-                if (const auto pickedAt = std::find(picked.begin(), picked.end(), t->id); pickedAt != picked.end())
-                    picked.erase(pickedAt);
-                else
-                    picked.push_back(t->id);
+            if (t->id == sel.track) {
+                if (!picked.empty()) {
+                    sel.track = picked.front();
+                    picked.erase(picked.begin());
+                }
+            } else if (const auto pickedAt = std::find(picked.begin(), picked.end(), t->id); pickedAt != picked.end()) {
+                picked.erase(pickedAt);
+            } else {
+                picked.push_back(t->id);
             }
         } else if (e.mods.isShiftDown() && sel.track != 0 && !popup)
             sel.toTrack = t->id == sel.track ? 0 : t->id;

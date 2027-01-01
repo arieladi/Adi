@@ -1376,3 +1376,4 @@ Faults and small gaps found by checking ADI against the Live 12 public manual (c
 | SC-1784 | A typed fade length survives a switch, tab change or Done without requiring Return. | B | **Done on branch** | `src/juce/ui_arrangement.cpp` | clips | 2 | `test_ui_shell.cpp` |
 | SC-1785 | Dragging a held automation segment changes only its starting value. | B | **Done on branch** | `src/juce/ui_arrangement.cpp` | automation | 2 | `test_ui_shell.cpp` |
 | SC-1786 | With snapping off or bypassed, a loop edge can move within a grid step. | B | **Done on branch** | `src/juce/ui_arrangement.cpp` | transport | 2 | `test_ui_shell.cpp` |
+| SC-1787 | Ctrl or Cmd clicking a track in a range removes just that track, including the anchor, in either view. | C | **Done on branch** | `src/juce/ui_arrangement.cpp`, `src/juce/ui_mixer.cpp` | edit | 2 | `test_ui_shell.cpp` |

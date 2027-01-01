@@ -2460,12 +2460,22 @@ void MixerStrip::mouseDown(const juce::MouseEvent &e) {
             }
         }
         if (e.mods.isCommandDown() && selection.track != 0) {
+            if (selection.toTrack != 0) {
+                auto range = geometry.selectedTracks(reader);
+                selection.toTrack = 0;
+                std::erase(range, selection.track);
+                selection.picked = std::move(range);
+            }
             auto &picked = selection.picked;
-            if (track_ != selection.track) {
-                if (const auto at = std::find(picked.begin(), picked.end(), track_); at != picked.end())
-                    picked.erase(at);
-                else
-                    picked.push_back(track_);
+            if (track_ == selection.track) {
+                if (!picked.empty()) {
+                    selection.track = picked.front();
+                    picked.erase(picked.begin());
+                }
+            } else if (const auto at = std::find(picked.begin(), picked.end(), track_); at != picked.end()) {
+                picked.erase(at);
+            } else {
+                picked.push_back(track_);
             }
         } else if (e.mods.isShiftDown() && selection.track != 0)
             selection.toTrack = track_ == selection.track ? 0 : track_;
