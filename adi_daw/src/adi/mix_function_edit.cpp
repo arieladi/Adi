@@ -158,12 +158,7 @@ PreparedFunctionEdit prepareFunctionMove(Store &store, std::int64_t device, std:
             edit.chainId = destination.getColumn(0).getInt64();
         } else edit.chainId = rootChain(db, track);
         if (!edit.chainId || owner(db, edit.chainId) != track) throw std::runtime_error("destination belongs to another channel");
-        SQLite::Statement parentRack(db, "SELECT d.rack_kind FROM device_chains c "
-                                         "JOIN devices d ON d.id=c.parent_device_id WHERE c.id=?");
-        parentRack.bind(1, edit.chainId);
-        if (parentRack.executeStep() && !parentRack.getColumn(0).isNull() &&
-            parentRack.getColumn(0).getString() == "midi_effect")
-            throw std::runtime_error("Mix View functions are audio effects and cannot move into a MIDI Effect Rack.");
+        adi::detail::requireDeviceChainRole(db, edit.chainId, adi::detail::DeviceRole::AudioEffect);
         if (before == device) { edit.ok = true; return edit; }
         auto from = adi::detail::deviceChainOrder(db, sourceChain);
         auto to = edit.chainId == sourceChain ? from : adi::detail::deviceChainOrder(db, edit.chainId);

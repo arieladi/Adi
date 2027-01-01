@@ -58,6 +58,40 @@ void requireDeviceInsertTrack(const SQLite::Database& db, std::int64_t track, De
         throw std::runtime_error(std::string(deviceName) + " is an instrument: load it onto a MIDI track");
     throw std::runtime_error(std::string(deviceName) + " is a MIDI effect: load it onto a MIDI track");
 }
+void requireDeviceChainRole(const SQLite::Database& db, std::int64_t chain, DeviceRole role) {
+    SQLite::Statement ancestors(db,
+        "WITH RECURSIVE tree(chain_id,rack_id,rack_kind) AS ("
+        " SELECT c.id,d.id,d.rack_kind FROM device_chains c"
+        " JOIN devices d ON d.id=c.parent_device_id WHERE c.id=?"
+        " UNION"
+        " SELECT parent.id,d.id,d.rack_kind FROM tree t"
+        " JOIN devices cur ON cur.id=t.rack_id"
+        " JOIN device_chains parent ON parent.id=cur.chain_id"
+        " JOIN devices d ON d.id=parent.parent_device_id)"
+        " SELECT rack_kind FROM tree WHERE rack_kind IS NOT NULL");
+    ancestors.bind(1, chain);
+    while (ancestors.executeStep()) {
+        const auto kind = ancestors.getColumn(0).getString();
+        if (kind == "midi_effect" && role != DeviceRole::MidiEffect)
+            throw std::runtime_error("Only MIDI effects can go inside a MIDI Effect Rack.");
+        if (kind == "audio_effect" && role != DeviceRole::AudioEffect)
+            throw std::runtime_error("Only audio effects can go inside an Audio Effect Rack.");
+    }
+    if (role != DeviceRole::AudioEffect && db.tableExists("rack_drum_chains")) {
+        SQLite::Statement drumReturn(db,
+            "WITH RECURSIVE chains(id) AS ("
+            " SELECT ?1"
+            " UNION"
+            " SELECT cur.chain_id FROM chains ch"
+            " JOIN device_chains dc ON dc.id=ch.id"
+            " JOIN devices cur ON cur.id=dc.parent_device_id)"
+            " SELECT 1 FROM chains ch JOIN rack_drum_chains m ON m.chain_id=ch.id"
+            " WHERE m.is_return=1 LIMIT 1");
+        drumReturn.bind(1, chain);
+        if (drumReturn.executeStep())
+            throw std::runtime_error("Only audio effects belong on a drum return.");
+    }
+}
 DeviceRole deviceRole(std::string_view subtype) noexcept {
     if (subtype == "midi_effect") return DeviceRole::MidiEffect;
     if (subtype == "instrument" || subtype == "drum") return DeviceRole::Instrument;
@@ -301,6 +335,7 @@ static PreparedBuiltinInsert prepareInsert(Store& store,const rows::PluginRef& r
                 append("chain.create",{{"id",result.chainId},{"track",track},{"ord",0},{"name","Devices"}},"chain",result.chainId);
             }
         }
+        if (!replace) detail::requireDeviceChainRole(db, result.chainId, insertionRole);
         auto order = detail::deviceChainOrder(db, result.chainId);
         if(!std::in_range<std::int64_t>(order.size()))throw std::runtime_error("device order is exhausted");
         const auto anchor = replace ? replace : before;
@@ -610,6 +645,7 @@ preset::RackLoad preset::prepareChain(Store &store, Preset &preset, std::int64_t
             prepared.chainId = existing.getColumn(0).getInt64();
             if (detail::deviceChainOwner(db, prepared.chainId) != track)
                 throw std::runtime_error("The selected rack changed tracks.");
+            detail::requireDeviceChainRole(db, prepared.chainId, detail::deviceRole(root->rackKind));
             prepared.sourceFile = identity(db);
             prepared.options.expectHead.emplace(OpJournal(store).headSeq());
             prepared.deviceId = *selected;
@@ -817,6 +853,9 @@ PreparedDeviceMove prepareDeviceMove(Store& store, std::span<const DeviceMoveSou
             root.bind(1, track);
             if (root.executeStep()) destination = root.getColumn(0).getInt64();
         }
+        if (destination)
+            for (const auto& member : moved)
+                detail::requireDeviceChainRole(db, *destination, member.role);
         const auto originalPosition = static_cast<std::size_t>(first - from.begin());
         from.erase(first, last);
         const bool sameChain = destination == source.chain;
