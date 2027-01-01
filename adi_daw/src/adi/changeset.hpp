@@ -27,6 +27,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -34,6 +35,7 @@
 
 namespace adi {
 class Store;
+namespace rows { struct Model; }
 }
 
 namespace adi::agent {
@@ -97,9 +99,13 @@ struct Preview {
     std::optional<bool> bulkClipEdit;
 };
 
+/// Check the resulting model while preview or Apply can still roll back.
+using CandidateValidator = std::function<bool(const rows::Model&, std::string&)>;
+
 /// Runs every op inside a transaction that is always rolled back, projects
 /// the result, and throws the writes away (ADR-0148). The file is not written.
-[[nodiscard]] Preview preview(Store&, const Changeset&, const Limits& = {});
+[[nodiscard]] Preview preview(Store&, const Changeset&, const Limits& = {},
+                              const CandidateValidator& = {});
 
 struct ApplyResult {
     bool ok = false;
@@ -111,7 +117,8 @@ struct ApplyResult {
 
 /// Commits the whole changeset as one transaction, actor `agent`, with its
 /// agent_requests row in that same transaction; or refuses and writes nothing.
-[[nodiscard]] ApplyResult apply(Store&, const Changeset&, const Limits& = {});
+[[nodiscard]] ApplyResult apply(Store&, const Changeset&, const Limits& = {},
+                                const CandidateValidator& = {});
 
 /// The allowlist. Project edits only (Scope::Edit, not ephemeral), and of
 /// the media ops only those that change a reference, never a file. Never an
@@ -119,9 +126,19 @@ struct ApplyResult {
 /// operation that sets a marker's prompt (ADR-0261 d8).
 [[nodiscard]] bool agentMayEmit(std::string_view opType);
 
+/// The Session View's ops: scenes, slots, launch settings, Follow Actions, Capture into a new
+/// scene and the launches themselves. An agent may not use them while ADI has no Session View (29 December).
+[[nodiscard]] bool isSessionViewOp(std::string_view opType);
+/// The one sentence an agent gets for such an op.
+[[nodiscard]] std::string sessionViewRefusal(std::string_view opType);
+
 /// Payload-level restrictions in addition to the op allowlist. Marker prompts
 /// cannot be written through marker creation or a captured Arrangement edit.
+/// No captured image may hold a slot, scene or launch row while ADI has no
+/// Session View: track.create with contents would restore it.
 [[nodiscard]] bool agentMayEmitPayload(std::string_view opType, const Payload&);
+/// The sentence for a payload agentMayEmitPayload refuses; empty when it passes.
+[[nodiscard]] std::string agentPayloadRefusal(std::string_view opType, const Payload&);
 
 /// A unified diff of two texts, line by line (Myers), with `context` lines
 /// around each hunk. Empty when the texts are equal.

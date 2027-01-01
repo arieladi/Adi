@@ -453,6 +453,28 @@ void testRefusals() {
     };
     check(refusalOf(propose({{{"op", "transport.play"}, {"payload", Json::object()}}})) == "op not allowed",
           "transport is the user's: op not allowed");
+    // The lead's answer of 29 December: no Session View op while ADI has no Session View, in one sentence.
+    const Json slot = propose({{{"op", "session.setSlotClip"}, {"payload", {{"track", 3}, {"scene", 1}, {"clip", 1}}}}});
+    check(refusalOf(slot) == "op not allowed" &&
+              slot.at("content").at(0).value("text", "").find(
+                  "'session.setSlotClip' is a Session View op. ADI has no Session View yet, so an agent may not use it.") !=
+                  std::string::npos,
+          "a Session View op is refused with one sentence: " + slot.dump().substr(0, 300));
+    // A captured track image with a slot row is refused at the boundary too: track.create restores it.
+    const Json slotRow = {{"table", "clip_slots"},
+                          {"key", {{"track_id", 3}, {"scene_id", 1}}},
+                          {"before", {{"track_id", 3}, {"scene_id", 1}, {"clip_id", 1}, {"has_stop", 1}}},
+                          {"after", nullptr}};
+    const Json image = propose({{{"op", "track.create"},
+                                 {"payload", {{"id", 3}, {"kind", "audio"},
+                                              {"contents", {{"version", 1}, {"root", 3}, {"rows", {slotRow}}}}}}}});
+    check(refusalOf(image) == "op not allowed" &&
+              image.at("content").at(0).value("text", "").find(
+                  "'track.create' would write a Session View slot, scene or launch setting. ADI has no Session View "
+                  "yet, so an agent may not do that.") != std::string::npos,
+          "a track image with a slot row is refused with one sentence: " + image.dump().substr(0, 300));
+    const Json described = b.tool("ops_describe", {{"query", "scene"}});
+    check(described.at("structuredContent").at("ops").empty(), "ops_describe lists no Session View op");
     const Json bogus = propose({{{"op", "routing.connect"},
                                  {"payload", {{"id", 1}, {"srcKind", "track"}, {"src", 1}, {"dstKind", "track"},
                                               {"dst", 3}, {"kind", "bogus"}}}}});
@@ -751,6 +773,140 @@ void testIdempotentPropose() {
               reused.at("content").at(0).value("text", "").find("idempotencyKey reused") != std::string::npos &&
               q.queue.size() == 1,
           "the same key with other arguments is refused, never answered with the old proposal");
+
+    // With default Service caching enabled (local adi-mcp path), mismatched
+    // retries (both valid and schema-invalid) are refused without poisoning
+    // the cache for subsequent legitimate replays, and replays report live
+    // stale, awaiting_review (after undo), applied and expired states.
+    Json changedDefault = args;
+    changedDefault["ops"][0]["payload"]["db"] = -3.0;
+    const Json reusedDefault = b.tool("changeset_propose", changedDefault, key);
+    check(refusalOf(reusedDefault) == "invalid" &&
+              reusedDefault.at("content").at(0).value("text", "").find("idempotencyKey reused") != std::string::npos &&
+              b.queue.size() == 2,
+          "under default Service cache, the same key with other valid arguments is refused");
+    Json invalidDefault = args;
+    invalidDefault["ops"] = Json::array();
+    const Json reusedInvalid = b.tool("changeset_propose", invalidDefault, key);
+    check(refusalOf(reusedInvalid) == "invalid" &&
+              reusedInvalid.at("content").at(0).value("text", "").find("idempotencyKey reused") != std::string::npos &&
+              b.queue.size() == 2,
+          "under default Service cache, a schema-invalid retry under a queued key is refused without poisoning the cache");
+    // Unkeyed traffic fills the review queue without touching Service's cache.
+    for (const auto disposition : {Review::Rejected, Review::Applied, Review::AwaitingReview}) {
+        Bridge crowded(openHeadless(f.path));
+        crowded.initialize();
+        const auto original = crowded.tool("changeset_propose", args, key).at("structuredContent");
+        const auto originalId = original.at("id").get<std::string>();
+        if (disposition != Review::AwaitingReview)
+            check(crowded.queue.setState(originalId, crowded.session.credential, disposition),
+                  "settle the proposal without asking the service to replay it");
+        for (std::size_t i = 0; i < ChangesetQueue::kCapacity; ++i) {
+            QueuedChangeset filler;
+            filler.id = "unkeyed-" + std::to_string(i);
+            crowded.queue.add(std::move(filler));
+        }
+        check(!crowded.queue.find(originalId, crowded.session.credential), "review queue evicted the original");
+        const auto expected = disposition == Review::AwaitingReview ? Review::Expired : disposition;
+        const auto replay = crowded.tool("changeset_propose", args, key).at("structuredContent");
+        check(replay.value("id", "") == originalId && replay.value("status", "") == toString(expected) &&
+                  !replay.contains("apply") && crowded.ids == 1,
+              "a retained key survives queue eviction without a duplicate: " + std::string(toString(expected)));
+    }
+
+    // In the other order, a failed call with a different key fills a one-slot
+    // service cache. A malformed retry must leave the queued original usable.
+    ServiceOptions smallCache;
+    smallCache.idempotencyEntries = 1;
+    Bridge retained(openHeadless(f.path), Tier::Propose, std::move(smallCache));
+    retained.initialize();
+    const auto saved = retained.tool("changeset_propose", args, key).at("structuredContent");
+    const Json otherKey = {{std::string(McpEndpoint::kMetaPrefix) + "idempotencyKey", "other"}};
+    auto staleArgs = args;
+    staleArgs["baseHead"] = 999;
+    check(refusalOf(retained.tool("changeset_propose", staleArgs, otherKey)) == "stale",
+          "a failed keyed call displaces the proposal from the service cache");
+    const int idsAfterStale = retained.ids;
+    check(isToolError(retained.tool("changeset_propose", invalidDefault, key)),
+          "a malformed retry of the queued proposal is refused");
+    auto wrongProject = args;
+    wrongProject["project"] = "no-such-project";
+    check(isToolError(retained.tool("changeset_propose", wrongProject, key)),
+          "a retry with an unknown project handle is refused");
+    const auto retried = retained.tool("changeset_propose", args, key);
+    check(!isToolError(retried), "a missing project retry leaves the saved proposal available");
+    if (isToolError(retried)) return;
+    const auto restored = retried.at("structuredContent");
+    check(restored.value("id", "") == saved.value("id", "") && restored.value("status", "") == "awaiting_review" &&
+              retained.ids == idsAfterStale && retained.queue.size() == 1,
+          "after service eviction a malformed retry cannot displace the queue's original key");
+
+    const Json afterMismatch = b.tool("changeset_propose", args, key).at("structuredContent");
+    check(afterMismatch.value("id", "") == first && afterMismatch.value("status", "") == "awaiting_review" &&
+              afterMismatch.contains("apply"),
+          "replaying the original valid arguments still succeeds after mismatched retries under default Service cache");
+
+    {
+        StoreError e = StoreError::Ok;
+        auto store = Store::open(f.path, e);
+        check(store != nullptr, "open project to move head for stale replay");
+        if (store) {
+            OpJournal j(*store);
+            OpRequest rename;
+            rename.opType = "track.rename";
+            rename.payload = {{"id", 1}, {"name", "Moved Head"}};
+            check(j.commit(rename).ok, "move project head while proposal awaits review");
+            store->close();
+        }
+    }
+    const Json staleReplay = b.tool("changeset_propose", args, key).at("structuredContent");
+    check(staleReplay.value("id", "") == first && staleReplay.value("status", "") == "stale" &&
+              !staleReplay.contains("apply"),
+          "replaying a key after head moves reports stale without an apply hint");
+    {
+        StoreError e = StoreError::Ok;
+        auto store = Store::open(f.path, e);
+        check(store != nullptr && History(*store).undo().ok, "undo external edit back to baseHead");
+        if (store) store->close();
+    }
+    const Json currentReplay = b.tool("changeset_propose", args, key).at("structuredContent");
+    check(currentReplay.value("id", "") == first && currentReplay.value("status", "") == "awaiting_review" &&
+              currentReplay.contains("apply"),
+          "replaying a key once undo restores baseHead becomes awaiting_review again");
+    check(b.queue.setState(first, b.session.credential, Review::Applied), "mark queued proposal applied");
+    const Json appliedReplay = b.tool("changeset_propose", args, key).at("structuredContent");
+    check(appliedReplay.value("status", "") == "applied" && !appliedReplay.contains("apply"),
+          "replaying an applied key reports applied without an apply hint even with default Service cache");
+
+    Bridge exp(openHeadless(f.path));
+    exp.initialize();
+    std::int64_t steadyNow = 1000;
+    exp.ctx.steadyMs = [&steadyNow] { return steadyNow; };
+    const Json expKey = {{std::string(McpEndpoint::kMetaPrefix) + "idempotencyKey", "req-exp"}};
+    const Json expArgs = {{"request", "quieter"},
+                          {"baseHead", exp.head()},
+                          {"ops", {{{"op", "mixer.setVolume"}, {"payload", {{"id", 1}, {"db", -4.0}}}}}}};
+    const std::string expId = exp.tool("changeset_propose", expArgs, expKey).at("structuredContent").value("id", "");
+    check(!expId.empty(), "queued proposal for expiry replay");
+    steadyNow += ChangesetQueue::kReviewWindowMs + 1;
+    const Json expiredReplay = exp.tool("changeset_propose", expArgs, expKey).at("structuredContent");
+    check(expiredReplay.value("status", "") == "expired" && !expiredReplay.contains("apply"),
+          "replaying an expired key reports expired without an apply hint under default Service cache");
+
+    // An expired proposal applied externally (for example via adi_tool) must
+    // replay as applied, matching changeset_status.
+    const auto expEntry = exp.queue.find(expId, exp.session.credential);
+    check(expEntry.has_value() && expEntry->state == Review::Expired, "expired entry stays in queue for external apply check");
+    if (expEntry) {
+        StoreError e = StoreError::Ok;
+        auto store = Store::open(f.path, e);
+        check(store != nullptr && agent::apply(*store, expEntry->changeset).ok,
+              "apply expired proposal externally with its recorded actorDetail");
+        if (store) store->close();
+    }
+    const Json appliedAfterExpiry = exp.tool("changeset_propose", expArgs, expKey).at("structuredContent");
+    check(appliedAfterExpiry.value("status", "") == "applied" && !appliedAfterExpiry.contains("apply"),
+          "replaying an expired key that was applied externally reports applied, matching changeset_status");
 }
 
 void testSidechainIsOneUndo() {
@@ -1219,6 +1375,48 @@ void testTwoProjects() {
     check(fileBytes(fa.path) == bytesA, "A's bytes are unchanged");
 }
 
+
+// The lead's answer of 29 December: the agent's view of a track reports the arm the Arm button shows as
+// its own item. Read from the file, that is the Arm switch the song keeps over its stored arm, and never
+// a frozen track's.
+void testArmShownFromFile() {
+    section("29 December: armShown, the arm the button shows, beside the stored arm");
+    ProjectFile f("arm_shown");
+    {
+        StoreError e = StoreError::Ok;
+        auto s = Store::open(f.path, e);
+        OpJournal j(*s);
+        // Kick stored armed, its button clicked off; Snare stored off, its button clicked on; Bass stored
+        // armed and frozen.
+        for (auto [type, payload] : std::vector<std::pair<const char*, Payload>>{
+                 {"track.setArm", {{"id", 1}, {"armed", true}}},
+                 {"session.setTrackArm", {{"id", 1}, {"armed", false}}},
+                 {"session.setTrackArm", {{"id", 2}, {"armed", true}}},
+                 {"track.setArm", {{"id", 3}, {"armed", true}}}}) {
+            OpRequest r;
+            r.opType = type;
+            r.payload = std::move(payload);
+            check(j.commit(r).ok, std::string("fixture: ") + type);
+        }
+        s->db().exec("UPDATE tracks SET frozen=1 WHERE id=3");
+        s->close();
+    }
+    Bridge b(openHeadless(f.path));
+    b.initialize();
+    const Json l0 = b.tool("project_read", Json::object()).at("structuredContent");
+    const auto row = [&](std::int64_t id) {
+        for (const auto& t : l0.at("tracks"))
+            if (t.value("id", 0) == id) return t;
+        return Json::object();
+    };
+    check(row(1).value("armed", false) && !row(1).value("armShown", true),
+          "Kick: stored armed, and the button clicked off shows no arm: " + row(1).dump());
+    check(!row(2).value("armed", true) && row(2).value("armShown", false),
+          "Snare: stored off, and the button clicked on shows the arm: " + row(2).dump());
+    check(row(3).value("armed", false) && !row(3).value("armShown", true),
+          "Bass: stored armed but frozen, so the button shows no arm: " + row(3).dump());
+}
+
 void testProjectionDetails() {
     section("the projection: devices inside racks, key events, the next free ids");
     ProjectFile f("racks");
@@ -1249,6 +1447,40 @@ void testProjectionDetails() {
     for (const auto& prm : l1.at("params")) cutoff = cutoff || (prm.value("device", 0) == 11 && prm.value("param", "") == "cutoff");
     check(cutoff, "level 1 reads the racked synth's parameters (tracks given as 3.0, an integer)");
     check(l1.contains("remarks") && l1.contains("tunings"), "level 1 carries remarks and tunings");
+
+    {
+        StoreError e = StoreError::Ok;
+        auto s = Store::open(f.path, e);
+        if (!s) throw std::runtime_error("open project for scoped remarks");
+        s->db().exec("INSERT INTO clips(id, track_id, kind, name, pos_ticks, length_ticks) "
+                     "VALUES (200, 3, 'midi', 'Bass Clip', 0, 960)");
+        s->db().exec("INSERT INTO remarks(id, target_kind, target_id, author, text, created_utc) "
+                     "VALUES (10, 'clip', 200, 'user', 'Private clip note', 0)");
+        s->db().exec("INSERT INTO remarks(id, target_kind, target_id, author, text, created_utc) "
+                     "VALUES (11, 'device', 11, 'user', 'Private synth note', 0)");
+        s->close();
+    }
+    RequestMeta track1Run;
+    track1Run.runPolicy = std::make_shared<RunPolicy>(false);
+    Outcome track1Out;
+    (void)b.service.call({b.session.credential, "Tester"}, "project.read", {{"level", 1}, {"tracks", {1}}}, track1Run,
+                         [&](Outcome o) { track1Out = std::move(o); });
+    check(!track1Out.error && track1Out.result.at("remarks").empty() && !track1Run.runPolicy->readRemarks.load(),
+          "scoped read of track 1 excludes clip and device remarks on track 3 and does not taint the run");
+
+    RequestMeta track3Run;
+    track3Run.runPolicy = std::make_shared<RunPolicy>(false);
+    Outcome track3Out;
+    (void)b.service.call({b.session.credential, "Tester"}, "project.read", {{"level", 1}, {"tracks", {3}}}, track3Run,
+                         [&](Outcome o) { track3Out = std::move(o); });
+    check(!track3Out.error && track3Out.result.at("remarks").size() == 2 && track3Run.runPolicy->readRemarks.load(),
+          "scoped read of track 3 returns its clip and device remarks and taints the run");
+
+    const auto later = b.tool("project_read", {{"level", 1}, {"fromBar", 2}}).at("structuredContent");
+    check(later.at("remarks").size() == 1 && later.at("remarks").at(0).at("id") == 11,
+          "a bar-only read after the clip keeps the device remark but excludes the clip remark");
+    const auto first = b.tool("project_read", {{"level", 1}, {"fromBar", 1}, {"toBar", 2}}).at("structuredContent");
+    check(first.at("remarks").size() == 2, "the first bar includes both the device and clip remarks");
 }
 
 void testStatusStaleAndExpired() {
@@ -1631,6 +1863,7 @@ int runAll() {
     testJobTools();
     testApplyBoundary();
     testRefusals();
+    testArmShownFromFile();
     testEchoesAreClipped();
     testExpectHead();
     testFreshSnapshot();

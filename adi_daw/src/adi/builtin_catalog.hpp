@@ -111,5 +111,6 @@ std::size_t deviceInsertPosition(std::span<const ChainDevice>, DeviceRole, std::
 std::int64_t deviceChainOwner(const SQLite::Database&, std::int64_t chain);
 void requireDeviceInsertTrack(const SQLite::Database&, std::int64_t track,
                               DeviceRole = DeviceRole::AudioEffect, std::string_view deviceName = {});
+void requireDeviceChainRole(const SQLite::Database&, std::int64_t chain, DeviceRole);
 }
 }

@@ -1071,6 +1071,66 @@ void captureRetargetWaitsForTheRenderedView() {
     check(mismatched.readStatus(status,header) && status[0].clip == 11 && status[1].clip == 21,
           "duplicates cannot partially retarget a scene");
 }
+
+void legatoPreservesPhaseWhenStartInsideLoop() {
+    constexpr int rate = 48000;
+    // Looped clips [0, 2 quarters) with Start inside the loop at 1 quarter.
+    auto makeLooped = [](std::int64_t sceneId, std::int64_t clipId, std::int64_t start,
+                         bool legato, bool physical) {
+        auto value = slot(1, sceneId, clipId);
+        value.startTick = start;
+        value.endTick = 2 * quarter;
+        value.loopStartTick = 0;
+        value.loopEndTick = 2 * quarter;
+        value.legato = legato;
+        if (physical) {
+            value.physicalStartFrame = start == 0 ? 0 : 24000;
+            value.physicalFrames = 48000 - value.physicalStartFrame;
+            value.physicalLoopBeginFrame = 0;
+            value.physicalLoopEndFrame = 48000;
+        }
+        return value;
+    };
+    for (const bool physical : {false, true}) {
+        const std::array slots{
+            makeLooped(1, 11, quarter, false, physical),
+            makeLooped(2, 12, quarter, true, physical),
+            makeLooped(3, 13, 0, true, physical)};
+        const LaunchView view{std::span(tracks).first(1), slots, scenes};
+        // After 1.5 quarters (36000 samples at 120 BPM/48 kHz), clip 11 wrapped from 2*quarter to 0
+        // and is now at quarter/2 (< startTick). Its elapsed phase modulo loop length is 3*quarter/2.
+        {
+            Launcher launcher(1);
+            Output out;
+            check(post(launcher, request(LaunchRequestKind::SlotPress, 1, 1, 11)) &&
+                  launcher.process(block(0, 24001, rate, LaunchQuantization::Eighth), view, out.sink()) &&
+                  post(launcher, request(LaunchRequestKind::SlotPress, 1, 2, 12)) &&
+                  launcher.process(block(24001, 1000, rate, LaunchQuantization::Eighth), view, out.sink()),
+                  "arm Legato switch onto wrapped start-inside-loop phase");
+            LaunchStatusHeader header;
+            std::array<LaunchTrackStatus, 1> status{};
+            check(launcher.readStatus(status, header) && status[0].queued.clip == 12 &&
+                  status[0].queued.legatoSourceTick == quarter / 2 &&
+                  (!physical || status[0].queued.legatoSourceFrame == 12000),
+                  "queued Legato hint preserves wrapped phase before Start");
+            check(launcher.process(block(25001, 12000, rate, LaunchQuantization::Eighth), view, out.sink()) &&
+                  out.edgeCount == 2 && out.edges[1].sample == 36000 && out.edges[1].newClip == 12 &&
+                  out.edges[1].sourceTick == quarter / 2,
+                  "Legato takeover keeps beat sync when previous clip wrapped before its Start marker");
+        }
+        {
+            Launcher launcher(1);
+            Output out;
+            check(post(launcher, request(LaunchRequestKind::SlotPress, 1, 1, 11)) &&
+                  launcher.process(block(0, 36000, rate, LaunchQuantization::None), view, out.sink()) &&
+                  post(launcher, request(LaunchRequestKind::SlotPress, 1, 3, 13)) &&
+                  launcher.process(block(36000, 1000, rate, LaunchQuantization::None), view, out.sink()) &&
+                  out.edgeCount == 2 && out.edges[1].sample == 36000 && out.edges[1].newClip == 13 &&
+                  out.edges[1].sourceTick == 3 * quarter / 2,
+                  "Legato takeover into a zero-start clip preserves 3/2-quarter elapsed phase");
+        }
+    }
+}
 }
 
 int main() {
@@ -1093,6 +1153,7 @@ int main() {
     arrangementBetweenLaunches();
     repeatedDeadlinesDontDrift();
     captureRetargetWaitsForTheRenderedView();
+    legatoPreservesPhaseWhenStartInsideLoop();
     if (!failed) std::printf("Session launcher: %d checks, zero scene sample error across 28 rate/block combinations and zero callback allocations\n",checks);
     return failed != 0;
 }

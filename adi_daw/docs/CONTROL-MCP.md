@@ -199,6 +199,14 @@ read is refused as stale if anything moved, so the stale check keeps `nextIds` f
    - Of the ops that exist to replay a captured inverse, `automation.restoreLane`,
      `automation.restoreData`, `cc.restoreStream`, `note.restoreNotes` and
      `track.restoreRecording` are refused as `op not allowed`.
+   - While ADI has no Session View, every Session View op is refused as `op not allowed` with
+     one sentence: "'session.setSlotClip' is a Session View op. ADI has no Session View yet, so
+     an agent may not use it." These are the 22 ops of OPS.md §9.13 from `scene.create` to
+     `capture.sessionPerformance`, without the two Arm ops. `ops.describe` leaves them out of
+     its index. An op whose payload holds a captured row of `clip_slots`, `clip_launch` or
+     `scenes`, such as `track.create` with `contents`, is refused the same way: "'track.create'
+     would write a Session View slot, scene or launch setting. ADI has no Session View yet, so
+     an agent may not do that." *[29 December 2026: the lead's answer of that day.]*
 2. **The hop.** The call waits PENDING until the owner TAKES it with a compare-and-swap.
    - A transport whose deadline fires first ABANDONS it, and it never runs.
    - A call that waited past its deadline without being abandoned is taken and answered −32003,
@@ -398,6 +406,11 @@ when both are given. The schema's `level` runs from 0 to 2.
   - every track: its id, kind, name, parent, mute, solo and arm state, volume and pan, and its
     devices with ids, including the devices inside racks (marked `inRack`); each device gives
     its plug-in reference's id as `ref`;
+  - per track, `armed` is the arm stored in the song, and `armShown`, an item of its own, is the
+    arm the track's Arm button shows: the Arm switch the user clicked, or in an open window
+    Auto-arm's arm of the selected track; a frozen track shows none. A song read from its file
+    gives the switch the song keeps. The consent question counts it with the parameters, as it
+    counts `armed`. *[29 December 2026: added at the lead's answer of that day.]*
   - `pluginRefs`: the project's plug-in references `{id, format, uid, vendor, name, version,
     subtype}`, so `device.insert` can insert another instance of a plug-in already in the project;
   - every routing row: its id, kind, source, destination, gain, pre-fader flag and enabled flag;

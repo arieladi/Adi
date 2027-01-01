@@ -202,6 +202,7 @@ std::int64_t endWithLatency(std::int64_t end, std::int64_t latency) {
 }
 struct Sink {
     engine::OfflineOutput endpoint;
+    std::optional<std::int64_t> nodeLatency;
     std::int64_t rawEnd = 0;
     std::uint64_t written = 0;
     std::unique_ptr<audio::WavWriter> writer;
@@ -469,6 +470,7 @@ FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engi
             for (unsigned point = 0; point < 2; ++point) {
                 Sink sink;
                 sink.endpoint = point ? *post : *pre;
+                sink.nodeLatency = graph->outputLatencyOf(sink.endpoint.node);
                 sink.rawEnd = endWithLatency(spec.endSample, sink.endpoint.latency);
                 lastFrame = (std::max)(lastFrame, sink.rawEnd);
                 sink.writer = std::make_unique<audio::WavWriter>(
@@ -512,7 +514,8 @@ FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engi
                 throw std::runtime_error(
                     "device latency or topology changed during freeze; retry after it settles");
             for (const auto &sink : sinks)
-                if (graph->outputLatencyOf(sink.endpoint.node) != sink.endpoint.latency)
+                if (graph->outputLatencyOf(sink.endpoint.node) != sink.nodeLatency ||
+                    graph->offlineOutputLatencyOf(sink.endpoint.node) != sink.endpoint.latency)
                     throw std::runtime_error("freeze source latency changed during capture");
         };
         for (std::int64_t at = 0; at < lastFrame;) {

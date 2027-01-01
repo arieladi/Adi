@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <optional>
 #include <stdexcept>
 #include <thread>
@@ -965,6 +966,71 @@ void largeSceneLaunchAndOverflowKeepUnlaunchedOverrides() {
     }
     std::printf("PASS -- SC-549 261-track scene launch and overflow fallback keep unlaunched overrides, 0 callback allocs\n");
 }
+
+void saveAsDuringPendingSceneClockKeepsLaunchAudits() {
+    test::TempDirectory base{"session_launch_persisted", "save_as_pending"};
+    const auto origDir = base.path() / "orig";
+    std::filesystem::create_directories(origDir);
+    const auto writeTone = [&](const char* name, float value) {
+        std::vector<float> samples(static_cast<std::size_t>(2 * barFrames) * 2, value);
+        audio::WavWriter wav(origDir / name, 48'000, 2, audio::WavFormat::Float32);
+        wav.write(samples.data(), static_cast<std::uint32_t>(2 * barFrames));
+        wav.close();
+    };
+    writeTone("tone1.wav", 0.25f);
+    writeTone("tone2.wav", -0.25f);
+    StoreError error{};
+    auto store = Store::createEmpty(origDir / "song.adi", error);
+    require(static_cast<bool>(store), "create Save As pending-clock fixture");
+    store->db().exec(
+        "INSERT INTO project(id,name,sample_rate) VALUES(1,'SaveAsPending',48000);"
+        "INSERT INTO tempo_map(id,pos_ticks,bpm) VALUES(1,0,120);"
+        "INSERT INTO time_signature_map(id,pos_ticks,numerator,denominator) VALUES(1,0,4,4);"
+        "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'audio','Slot',0),(9,'master','Main',1);"
+        "INSERT INTO scenes(id,ord,name,tempo_bpm,tempo_enabled) VALUES(10,0,'S1',120,0),(20,1,'S2',140,1);"
+        "INSERT INTO media_files(id,hash_blake3,rel_path,format) VALUES(1,'t1','tone1.wav','wav'),(2,'t2','tone2.wav','wav');"
+        "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(101,1,'audio',0,46126080),(102,1,'audio',0,46126080);"
+        "INSERT INTO audio_clips(clip_id,media_id,src_len_frames) VALUES(101,1,192000),(102,2,192000);"
+        "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(1,10,101),(1,20,102);"
+        "INSERT INTO clip_launch(clip_id,ram_mode) VALUES(101,1),(102,1);");
+    Session session;
+    session.graph().setFadeFrames(0);
+    if (!session.load(*store, {}, {2, 48'000, blockSize})) throw std::runtime_error(session.error());
+    const auto stamp = session.launchIncarnation();
+    require(stamp != 0, "load Save As pending-clock fixture with active Session incarnation");
+    const auto allocBefore = allocations.load();
+    const auto ioBefore = audio::callbackFileIo.load();
+    session.transport().play();
+    Render render{session};
+    render.block();
+    require(OpJournal(*store).commit(scene(20, stamp)).ok, "audit tempo scene 20 before Save As");
+    render.block();
+    bool tempoPending = false;
+    {
+        const auto clock = session.beginRender();
+        tempoPending = clock.bpmAtTick(4 * textproj::kPPQ - 1) == 120 &&
+                       clock.bpmAtTick(4 * textproj::kPPQ) == 140;
+    }
+    require(render.size == 0 && tempoPending, "scene 20 tempo change awaits the first bar boundary");
+    const auto saved = store->saveAs(base.path() / "copy.adi");
+    require(saved.ok, "Save As to parent folder succeeds: " + saved.error);
+    require(!session.refresh(*store),
+            "refresh during a pending scene clock refuses moved launch sources");
+    while (render.stream < barFrames + 1024) render.block();
+    require(render.size == 1 && render.edges[0].newClip == 102 && render.edges[0].sample == barFrames &&
+            std::abs(render.left.back() + 0.25f) < 0.0005f,
+            "pending scene 20 still performs on its prepared boundary after Save As");
+    require(session.refresh(*store), "refresh succeeds once the pending scene clock performs");
+    require(OpJournal(*store).commit(scene(10, session.launchIncarnation())).ok,
+            "audit scene 10 on the Save As connection");
+    while (render.stream < 2 * barFrames + 1024) render.block();
+    require(render.size == 2 && render.edges[1].newClip == 101 &&
+            std::abs(render.left.back() - 0.25f) < 0.0005f,
+            "audited scene launches stay subscribed after Save As during a pending scene clock");
+    require(allocations.load() == allocBefore && audio::callbackFileIo.load() == ioBefore,
+            "Save As pending-clock recovery allocates and reads nothing on the audio thread");
+    std::printf("PASS -- Save As during pending scene clock keeps audited Session launches subscribed\n");
+}
 } // namespace
 
 int main() {
@@ -981,6 +1047,7 @@ int main() {
         pagedLegatoWithoutLead(immediateLegato);
         relaunchReenablesClipAutomation();
         largeSceneLaunchAndOverflowKeepUnlaunchedOverrides();
+        saveAsDuringPendingSceneClockKeepsLaunchAudits();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL -- %s\n", error.what());
         return 1;

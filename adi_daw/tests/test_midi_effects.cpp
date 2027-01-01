@@ -474,6 +474,68 @@ void noteLength() {
     check(!f.instrument.count, "off latch waits for all held keys");
     f.play({note(EventType::NoteOff, 13, 63, 2)});
     check(f.instrument.count == 2 && f.instrument.received[0].frame == 13, "off latch starts the held chord together");
+    // Trigger = Note Off + Latch + 100% Release Velocity with vel-0 NoteOff must retire voices instead of leaking all 64 slots.
+    set(*d, "Release Velocity", 1.0);
+    for (int i = 0; i < 70; ++i) {
+        const auto id = static_cast<std::uint64_t>(100 + i);
+        f.play({note(EventType::NoteOn, 0, 60, id, 0.8), note(EventType::NoteOff, 4, 60, id, 0.0)});
+    }
+    set(*d, "Release Velocity", 0.0);
+    f.play({note(EventType::NoteOn, 0, 64, 500, 0.8), note(EventType::NoteOff, 4, 64, 500, 0.0)});
+    check(f.instrument.count == 1 && f.instrument.received[0].type == EventType::NoteOn &&
+              f.instrument.received[0].dim == 64,
+          "Note Length off-latch retires zero-velocity releases without leaking slots or firing ghost notes");
+}
+void unlatchNoteLength() {
+    for (const bool releaseTrigger : {false, true}) {
+        for (const bool automate : {false, true}) {
+            auto d = load("note-length");
+            if (!d) return;
+            Fixture f(*d);
+            set(*d, "Trigger", releaseTrigger ? 1 : 0);
+            set(*d, "Latch", 1);
+            set(*d, "Time", 1);
+            if (releaseTrigger)
+                f.play({note(EventType::NoteOn, 1), note(EventType::NoteOn, 3, 65, 2),
+                        note(EventType::NoteOff, 8), note(EventType::NoteOff, 9, 65, 2)});
+            else
+                f.play({note(EventType::NoteOn, 1), note(EventType::NoteOff, 9)});
+            const int sounding = releaseTrigger ? 2 : 1;
+            const auto attacks = f.instrument.received;
+            check(f.instrument.count == sounding, "SC-753: the expected notes sound before Latch is disabled");
+            if (automate)
+                f.play({{37, EventType::ParamValue, 0, 0, 0, 9, 0.}});
+            else {
+                set(*d, "Latch", 0);
+                f.play({});
+            }
+            bool exact = f.instrument.count == sounding;
+            for (int i = 0; i < sounding; ++i) {
+                const auto& off = f.instrument.received[static_cast<std::size_t>(i)];
+                exact &= off.type == EventType::NoteOff && off.frame == (automate ? 37 : 0) &&
+                         off.noteId == attacks[static_cast<std::size_t>(i)].noteId;
+            }
+            check(exact, automate ? "SC-753: Latch automation releases each voice at the event frame"
+                                  : "SC-753: switching Latch off releases each voice at the next block start");
+            f.play({note(EventType::NoteOn, 2, 68, 3), note(EventType::NoteOff, 11, 68, 3)});
+            check(f.instrument.count == 2 && f.instrument.received[0].type == EventType::NoteOn &&
+                      f.instrument.received[1].type == EventType::NoteOff &&
+                      f.instrument.received[1].frame == (releaseTrigger ? 59 : 50),
+                  "SC-753: the next note uses its duration with no duplicate release");
+        }
+    }
+    auto d = load("note-length");
+    if (!d) return;
+    Fixture f(*d);
+    set(*d, "Latch", 1);
+    set(*d, "Trigger", 1);
+    set(*d, "Time", 1);
+    f.play({note(EventType::NoteOn, 0), note(EventType::NoteOn, 1, 65, 2), note(EventType::NoteOff, 3),
+            {9, EventType::ParamValue, 0, 0, 0, 9, 0.}, note(EventType::NoteOff, 13, 65, 2)});
+    check(f.instrument.count == 2 && f.instrument.received[0].dim == 65 &&
+              f.instrument.received[0].frame == 13 && f.instrument.received[1].type == EventType::NoteOff &&
+              f.instrument.received[1].frame == 61,
+          "SC-753: a key still down at Latch off triggers a timed note without replaying earlier releases");
 }
 void echoRepeats() {
     auto d = load("note-echo");
@@ -577,6 +639,22 @@ void arpClock() {
     f.play({note(EventType::NoteOn, 0, 60, 1), note(EventType::NoteOn, 0, 67, 2)}, 192);
     check(f.instrument.count == 4 && f.instrument.received[2].dim == 60,
           "Beat retrigger restarts the order at the quarter boundary");
+    // Chord Trigger (Style 14) with Repeats = 2 on a 3-note chord fires 2 chords (6 attacks), not 2 * 3 = 6 chords.
+    auto chordArp = load("arpeggiator");
+    if (chordArp) {
+        Fixture cf(*chordArp);
+        set(*chordArp, "Sync", 0);
+        set(*chordArp, "Time", 2);
+        set(*chordArp, "Style", 14);
+        set(*chordArp, "Repeats", 2);
+        cf.play({note(EventType::NoteOn, 0, 60, 1), note(EventType::NoteOn, 0, 64, 2),
+                 note(EventType::NoteOn, 0, 67, 3)}, 960);
+        int chordOns = 0;
+        for (int i = 0; i < cf.instrument.count; ++i)
+            if (cf.instrument.received[static_cast<std::size_t>(i)].type == EventType::NoteOn)
+                ++chordOns;
+        check(chordOns == 6, "Arpeggiator Chord Trigger with Repeats=2 plays 2 chords (6 notes), not 6 chords");
+    }
 }
 void ccControl() {
     auto d = load("cc-control");
@@ -639,6 +717,93 @@ void mpeControl() {
     f.play({note(EventType::NoteOff, 7)});
     check(!f.instrument.heldNotes().any(), "MPE release stays with its transformed identity");
 }
+void disarmFlushesThroughMidiEffect() {
+    struct Probe final : DeviceInstance {
+        DeviceIdentity id{"vst3", "test.probe", "Probe", "ADI", "1"};
+        int ons = 0, offs = 0;
+        std::array<int,128> held{};
+        bool pedal = false;
+        const DeviceIdentity& identity() const noexcept override { return id; }
+        bool loaded() const noexcept override { return true; }
+        EventFlow eventFlow() const noexcept override { return EventFlow::Consume; }
+        void process(const NodeIo& io) noexcept override {
+            for (const auto& e : io.events) {
+                if (e.type == EventType::Controller && e.paramId == 64) pedal = e.value >= .5;
+                if (e.dim >= held.size()) continue;
+                if (e.type == EventType::NoteOn) { ++ons; ++held[e.dim]; }
+                else if (e.type == EventType::NoteOff && held[e.dim] > 0) { ++offs; --held[e.dim]; }
+            }
+            if (io.out)
+                for (std::int32_t c = 0; c < io.channels; ++c)
+                    if (io.out[c])
+                        for (std::int32_t i = 0; i < io.frames; ++i)
+                            io.out[c][io.blockOffset + i] = 0.f;
+        }
+    };
+    for (const char* slug : {"pitch", "arpeggiator"}) {
+        test::TempDirectory dir{"midi_effects", slug};
+        StoreError error{};
+        auto store = Store::createNewProject(dir.path() / "song.adi", error);
+        if (!store) { check(false, "create disarm test song"); return; }
+        auto& db = store->db();
+        db.exec("UPDATE tracks SET monitor_mode=2, record_armed=1 WHERE id=2;"
+                "INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(90,'vst3','test.probe','Probe','instrument');"
+                "INSERT INTO device_chains(id,track_id) VALUES(90,2);"
+                "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(91,90,0,90,'Probe');");
+        const auto insert = prepareBuiltinInsert(*store, std::string("org.adidaw.builtin.") + slug, 2);
+        check(insert.ok && commitBuiltinInsert(*store, insert).ok, "insert MIDI effect ahead of instrument");
+        const bool pitchEffect = std::string_view(slug) == "pitch";
+        if (pitchEffect) {
+            OpRequest transpose;
+            transpose.opType = "device.setParam";
+            transpose.payload = {{"dev", insert.deviceId}, {"param", "1"}, {"norm", 140. / 256.}};
+            check(OpJournal(*store).commit(transpose).ok, "transpose live notes up an octave");
+        } else {
+            OpRequest fast;
+            fast.opType = "device.setParam";
+            fast.payload = {{"dev", insert.deviceId}, {"param", "2"}, {"norm", 0.0}}; // Sync off
+            check(OpJournal(*store).commit(fast).ok, "turn off arpeggiator sync");
+            OpRequest rate;
+            rate.opType = "device.setParam";
+            rate.payload = {{"dev", insert.deviceId}, {"param", "3"}, {"norm", 0.0}}; // fast free rate
+            check(OpJournal(*store).commit(rate).ok, "set fast arpeggiator rate");
+        }
+        Probe* probe = nullptr;
+        Session session;
+        auto loader = withBuiltinDevices([&](const DeviceRequest&, std::string&) -> std::unique_ptr<DeviceInstance> {
+            auto p = std::make_unique<Probe>();
+            probe = p.get();
+            return p;
+        });
+        check(session.load(*store, loader, {2, 48000, 128}), "load live MIDI effect session");
+        if (!probe) return;
+        std::array<float, 128> l{}, r{};
+        float* out[]{l.data(), r.data()};
+        std::int64_t sample = 0;
+        const auto step = [&](int blocks) {
+            for (int b = 0; b < blocks; ++b) {
+                AudioIo io;
+                io.out = out; io.numOut = 2; io.frames = 128; io.streamTimeSamples = sample;
+                session.process(io);
+                sample += 128;
+            }
+        };
+        check(session.enqueueMidiInput(sample, {0, EventType::NoteOn, 0, 60, 1, 0, .75}), "play live key");
+        check(session.enqueueMidiInput(sample, {0, EventType::Controller, 0, 0, 0, 64, 1}), "press pedal");
+        step(6);
+        check(probe->pedal && probe->ons >= 1 && (!pitchEffect || probe->held[72] == 1),
+              "MIDI effect delivers the pedal and the processed attack to the instrument");
+        // Both ways of ending monitoring must release the effect's transformed voices.
+        db.exec(pitchEffect ? "UPDATE tracks SET monitor_mode=0 WHERE id=2"
+                            : "UPDATE tracks SET record_armed=0 WHERE id=2");
+        check(session.refresh(*store), "stop monitoring while key and pedal are held");
+        step(2);
+        const int onsAfterDisarm = probe->ons;
+        step(16);
+        check(!probe->pedal && probe->offs == probe->ons && probe->ons == onsAfterDisarm,
+              "disarming flushes through the MIDI effect with no hanging note or runaway arpeggiator");
+    }
+}
 } // namespace
 void adi::test::countReplacedNew() noexcept { if (audio::onAudioThread) ++allocations; }
 int main() {
@@ -657,6 +822,7 @@ int main() {
     chordVoices();
     lifetime("chord");
     noteLength();
+    unlatchNoteLength();
     lifetime("note-length");
     echoRepeats();
     lifetime("note-echo");
@@ -668,6 +834,7 @@ int main() {
     lifetime("midi-monitor");
     mpeControl();
     lifetime("mpe-control");
+    disarmFlushesThroughMidiEffect();
     check(!allocations, "MIDI effects allocate nothing on the audio thread");
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

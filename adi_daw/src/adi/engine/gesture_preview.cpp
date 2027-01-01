@@ -686,12 +686,9 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
         timing->stripLanes=out->controls->lanes;
         timing->tempo = TempoMap::fromRows(playback.tempo);
         owner->prepareMidiInput(*timing, image->model, *out->midi);
-        if (reusedReaders) timing->inputMonitors = previousTiming->inputMonitors;
-        else owner->prepareInputMonitors(*timing,image->model,*out->clips);
         timing->inputSlice.resize(64);
         timing->outputSlice.resize(static_cast<std::size_t>(std::max(64,owner->spec_.channels)));
         timing->outputSlice64.resize(timing->outputSlice.size());
-        owner->prepareSourceReadiness(*timing, *out->clips);
         auto sample=[&](std::int64_t tick){
             const long double value=static_cast<long double>(timing->tempo.ticksToSeconds(tick))*owner->spec_.sampleRate;
             if(!std::isfinite(value) || value<0 || value>static_cast<long double>(std::numeric_limits<std::int64_t>::max()))
@@ -704,16 +701,21 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
         if (reusedReaders) {
             timing->launchAudio = previousTiming->launchAudio;
             timing->preparedScene = previousTiming->preparedScene;
+            timing->inputMonitors = previousTiming->inputMonitors;
         }
         else {
             owner->prepareLaunchAudio(*timing, image->model, *out->clips);
             if (timing->launchAudio) out->midi->attachLaunchPlayback(timing->launchAudio);
+            owner->prepareInputMonitors(*timing,image->model,*out->clips);
         }
+        owner->prepareSourceReadiness(*timing, *out->clips);
         if (!reusedReaders)
             owner->primeWhilePlaying(out->clips, *timing);
         else if (previousTiming->readerSwap == out->clips) {
             timing->readerSwap = previousTiming->readerSwap;
             timing->checkReplacement = true;
+            timing->primedPlaying = previousTiming->primedPlaying;
+            timing->primedRevision = previousTiming->primedRevision;
         }
         out->timing=timing;
         RealizeOptions options;options.channels=owner->spec_.channels;
@@ -724,7 +726,6 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
         // The GUI publishes both preview and committed generations through here.
         // Keep auxiliary edges when an ordinary edit replaces the playing graph.
         options.keyTapFor=[owner, layout](std::int64_t track,Tap tap)->std::optional<Node*> {
-            if(tap==Tap::PreFx && owner->frozenSources_.contains(track))return std::nullopt;
             return owner->tapFor(track,tap,layout->devices);
         };
         options.keyDeviceFor=[owner](std::int64_t device)->Node* {
