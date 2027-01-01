@@ -6339,7 +6339,8 @@ bool TrackHeaderList::keyPressed(const juce::KeyPress &key) {
     }
     if (key == juce::KeyPress(juce::KeyPress::F10Key, juce::ModifierKeys::shiftModifier, 0))
         return view.selectionMenu(true);
-    if (key == juce::KeyPress::deleteKey || key == juce::KeyPress::backspaceKey)
+    if (view.root.commands().manager.getKeyMappings()->findCommandForKeyPress(
+            view.root.computerMidiShortcut(key)) == AppCommands::DeleteTrack)
         return view.root.keyPressed(key);
     const auto code = key.getKeyCode();
     const auto &selection = view.geometry.selection;
@@ -7215,15 +7216,41 @@ void ArrangementCanvas::paintAutomation(juce::Graphics &g) const {
             g.setColour(envelopeColour);
             strokeEnvelope(projection.path(draft, left, std::max(rightEdge, left + 1.f)));
         };
-        if (dragLane && drag->spliceBounds && drag->valueDelta != 0) {
+        if (dragLane && drag->spliceBounds && (drag->valueDelta != 0 || drag->timeDelta != 0)) {
+            if (drag->timeDelta != 0 && env.data) {
+                const auto [begin, end] = *drag->spliceBounds;
+                const auto &stored = env.data->points;
+                const auto floor = automationFloor(target);
+                const auto first = std::lower_bound(stored.begin(), stored.end(), begin,
+                                                    [](const auto &p, auto tick) { return p.time < tick; });
+                const double beforeVal = first == stored.begin()
+                    ? (stored.empty() ? view.root.automationCurrent(target) : stored.front().value)
+                    : first != stored.end() && first->time == begin ? first->value
+                    : envelopeValue(*env.data, begin, target.stepped, floor).value_or(stored.front().value);
+                const auto atEnd = std::lower_bound(stored.begin(), stored.end(), end,
+                                                    [](const auto &p, auto tick) { return p.time < tick; });
+                const bool exactEnd = atEnd != stored.end() && atEnd->time == end;
+                const double afterVal = exactEnd ? atEnd->value
+                    : envelopeValue(*env.data, end, target.stepped, floor).value_or(beforeVal);
+                std::erase_if(points, [&](const auto &p) { return p.time >= begin && p.time < end; });
+                points.push_back(projection.mark(begin, beforeVal, kAutomationLinear));
+                if (!exactEnd) {
+                    const auto prevEnd = atEnd == stored.begin() ? stored.end() : std::prev(atEnd);
+                    const auto endCurve = prevEnd != stored.end() ? prevEnd->curve : kAutomationLinear;
+                    const auto endTension = prevEnd != stored.end() ? prevEnd->tension : 0.f;
+                    points.push_back(projection.mark(end, afterVal, endCurve, endTension));
+                }
+                std::stable_sort(points.begin(), points.end(),
+                                 [](const auto &a, const auto &b) { return a.time < b.time; });
+            }
             std::vector<AutomationMark> draft;
             draft.reserve(dragLane->points.size());
             for (const auto &point : dragLane->points) {
                 const auto value = automationDragValue(*env.lane, target, point.value, drag->valueDelta);
-                draft.push_back(projection.mark(point.time, value, point.curve, point.tension));
+                draft.push_back(projection.mark(point.time + drag->timeDelta, value, point.curve, point.tension));
             }
-            paintReplacement(draft, static_cast<float>(geo.x(drag->spliceBounds->first)),
-                             static_cast<float>(geo.x(drag->spliceBounds->second)));
+            paintReplacement(draft, static_cast<float>(geo.x(drag->spliceBounds->first + drag->timeDelta)),
+                             static_cast<float>(geo.x(drag->spliceBounds->second + drag->timeDelta)));
             continue;
         }
         const auto *stroke = automationStroke_ ? &*automationStroke_ : nullptr;
@@ -7243,7 +7270,8 @@ void ArrangementCanvas::paintAutomation(juce::Graphics &g) const {
         std::vector<AutomationMark> draft;
         draft.reserve(stroke->values.size());
         for (const auto &[tick, value] : stroke->values)
-            draft.push_back(projection.mark(tick, value, stroke->stepped ? kAutomationHold : kAutomationLinear));
+            draft.push_back(projection.mark(tick, value, stroke->target.stepped || stroke->held.contains(tick)
+                                                             ? kAutomationHold : kAutomationLinear));
         paintReplacement(draft, left, end);
     }
 }
@@ -7278,8 +7306,6 @@ bool ArrangementCanvas::beginAutomationStroke(const juce::MouseEvent &e) {
         stroke.track = body.track->id;
         stroke.generation = view.root.committedGeneration();
         stroke.target = std::move(target);
-        // The grid key of every Arrangement gesture: Alt, Cmd on the Mac, where Option bends a segment.
-        stroke.stepped = view.snaps(e.mods);
         stroke.top = body.top;
         stroke.bottom = body.scaleBottom;
         stroke.lastY = stroke.valueY = e.position.y;
@@ -7294,23 +7320,30 @@ void ArrangementCanvas::updateAutomationStroke(const juce::MouseEvent &e) {
         return;
     const auto &geometry = view.geometry;
     const auto raw = geometry.tick(e.position.x);
-    const auto tick = stroke.stepped ? geometry.snap(raw, false) : raw;
+    // SC-772: keep the shape of each written step when the grid key changes mid-stroke.
+    const bool stepped = view.snaps(e.mods);
+    const auto tick = stepped ? geometry.snap(raw, false) : raw;
     // Shift reduces the vertical travel without jumping when pressed or released.
-    stroke.valueY = std::clamp(stroke.valueY + (e.position.y - stroke.lastY) * (e.mods.isShiftDown() ? .1f : 1.f),
+    stroke.valueY = std::clamp(stroke.valueY + (e.position.y - stroke.lastY) * (e.mods.isShiftDown() ? 1.f / 25.f : 1.f),
                                stroke.top, stroke.bottom);
     stroke.lastY = e.position.y;
+    last = e.position;
     const auto range = automationRange(stroke.target);
     const double value = automationValue(stroke.valueY, range, stroke.top, stroke.bottom);
     constexpr std::size_t kMaxStrokePoints = 16'384;
     const auto put = [&](std::int64_t at, double v) {
         stroke.values.insert_or_assign(at, v);
+        if (stepped)
+            stroke.held.insert(at);
+        else
+            stroke.held.erase(at);
         if (stroke.values.size() <= kMaxStrokePoints)
             return true;
         stroke.cancelled = true;
         view.root.say("Draw Mode stroke crossed too many grid cells.");
         return false;
     };
-    if (stroke.stepped && !stroke.values.empty() && raw != stroke.lastTick) {
+    if (stepped && !stroke.values.empty() && raw != stroke.lastTick) {
         const auto previousCell = geometry.snap(stroke.lastTick, false);
         const auto low = std::min(previousCell, tick), high = std::max(previousCell, tick);
         // Pointer events can skip cells in either direction. Fill the crossed cells from the
@@ -7329,7 +7362,7 @@ void ArrangementCanvas::updateAutomationStroke(const juce::MouseEvent &e) {
         stroke.lastTick = raw;
         stroke.lastValue = value;
         const auto lastTick = stroke.values.rbegin()->first;
-        stroke.end = stroke.stepped ? geometry.nextGridLine(lastTick, true) : lastTick + 1;
+        stroke.end = stroke.held.contains(lastTick) ? geometry.nextGridLine(lastTick, true) : lastTick + 1;
     }
     repaint();
 }
@@ -7674,9 +7707,48 @@ void ArrangementCanvas::commitAutomationValue() {
         view.root.say("Enter a value within the automation control's range.");
         return;
     }
-    const bool done=address.point
-        ? view.root.moveAutomationPoint(address.track,address.target,*address.point,address.tick,*value,true)
-        : view.root.addAutomationPoint(address.track,address.target,address.tick,*value,true);
+    const auto &selection = view.geometry.selection;
+    const auto [begin, end] = std::minmax(selection.start, selection.end);
+    const bool selected = address.point && envelope.data && envelope.lane && hasAutomationSelection() &&
+        begin <= address.tick && address.tick < end &&
+        std::ranges::find(automationSelectionTargets_, AutomationLaneKey{address.track, address.target}) !=
+            automationSelectionTargets_.end();
+    bool done = false;
+    if (selected) {
+        const auto range = automationRange(address.target);
+        const auto delta = steppedAutomationValue(range, *value) - address.value;
+        std::vector<engine::AutomationPointNode> tempo;
+        auto moved = Payload::array();
+        for (auto point : envelope.data->points) {
+            if (point.time < begin || point.time >= end)
+                continue;
+            const auto next = steppedAutomationValue(range, point.value + delta);
+            if (!validExactAutomationValue(envelope, address.target, next)) {
+                view.root.say("That change would move a selected breakpoint out of range.");
+                return;
+            }
+            if (point.value == next)
+                continue;
+            if (isSongTempo(address.target)) {
+                point.value = next;
+                tempo.push_back(point);
+            } else {
+                moved.push_back({{"id", point.id}, {"time", point.time}, {"value", next}});
+            }
+        }
+        if (!tempo.empty())
+            done = view.root.editSongTempo(std::move(tempo), {}, "Edit Automation Point Value");
+        else if (!moved.empty()) {
+            auto request = automation::movePoints(address.data, address.lane, nullptr, std::move(moved));
+            request.label = "Edit Automation Point Value";
+            done = view.root.submitAutomationMove({std::move(request)}, std::array{envelope});
+        } else
+            done = true;
+    } else {
+        done = address.point
+            ? view.root.moveAutomationPoint(address.track,address.target,*address.point,address.tick,*value,true)
+            : view.root.addAutomationPoint(address.track,address.target,address.tick,*value,true);
+    }
     if(!done)return;
     endAutomationValueEdit();
     showAutomationValue(address.target,*value,address.anchor.toFloat());
@@ -7774,7 +7846,7 @@ constexpr float kAutomationTransformHandleSize = 7.f;
 constexpr float kAutomationTransformHandleHit = 6.f;
 constexpr float kAutomationTransformFineScale = .1f;
 constexpr double kAutomationFineValueScale = 1. / 25.; // SC-551: Live's measured Shift drag
-constexpr double kAutomationTransformMinSpanningValue = .01;
+
 } // namespace
 
 std::optional<ArrangementCanvas::AutomationTransformBounds> ArrangementCanvas::automationTransformBounds() const {
@@ -7896,7 +7968,7 @@ void ArrangementCanvas::updateAutomationTransform(const juce::MouseEvent &e) {
                            handle == AutomationTransformHandle::TopRight;
         const bool centre = handle == AutomationTransformHandle::Top || handle == AutomationTransformHandle::Bottom;
         const bool left = handle == AutomationTransformHandle::TopLeft || handle == AutomationTransformHandle::BottomLeft;
-        const auto maximumInward = (1.0 - kAutomationTransformMinSpanningValue) / (centre && mirrored ? 2.0 : 1.0);
+        const auto maximumInward = centre && mirrored ? .5 : 1.;
         const auto raw = -static_cast<double>(drag.distance.y) / (source.bottom - source.top);
         const auto delta = upper ? std::clamp(raw, -maximumInward, 1.0) : std::clamp(raw, -1.0, maximumInward);
         const std::size_t chosenEdge = upper ? 1u : 0u, oppositeEdge = 1u - chosenEdge;
@@ -8251,7 +8323,8 @@ bool ArrangementCanvas::beginAutomationSegmentDrag(const juce::MouseEvent &e) {
     drag.anchorTick = geometry.tick(at.x);
     drag.height = std::max(1.f, body.scaleBottom - body.top);
     drag.generation = view.root.committedGeneration();
-    drag.verticalOnly = true;
+    drag.segment = AutomationSegmentPick{segment->left, segment->right};
+    drag.anchorData = envelope.data->id;
     AutomationDragLane lane{body.track->id, envelope.lane->id, envelope.data->id, body.target, {}, {}, {}};
     const auto [begin, end] = std::minmax(geometry.selection.start, geometry.selection.end);
     if (hasAutomationSelection() && automationLaneSelected(body) &&
@@ -8284,6 +8357,7 @@ bool ArrangementCanvas::beginAutomationSegmentDrag(const juce::MouseEvent &e) {
             lane.points.push_back({point->id, point->time, point->value, point->curve, point->tension});
         lane.points.push_back(boundary(end, beforeEnd));
     } else {
+        lane.pointTimes = {leftPoint.time, rightPoint.time};
         lane.points = {{leftPoint.id, leftPoint.time, leftPoint.value, leftPoint.curve, leftPoint.tension},
                        {rightPoint.id, rightPoint.time, rightPoint.value, rightPoint.curve, rightPoint.tension}};
         if (lane.points[0].id > lane.points[1].id)
@@ -8304,6 +8378,15 @@ void ArrangementCanvas::updateOverwrittenAutomationPoints(AutomationDrag &drag, 
         const auto low = lane.pointTimes.front() + std::min<std::int64_t>(0, delta);
         const auto high = lane.pointTimes.back() + std::max<std::int64_t>(0, delta);
         const auto &points = envelope.data->points;
+        std::optional<std::size_t> leftIndex, rightIndex;
+        if (drag.segment && !drag.spliceBounds) {
+            for (std::size_t i = 0; i < points.size(); ++i) {
+                if (points[i].id == drag.segment->left.point)
+                    leftIndex = i;
+                if (points[i].id == drag.segment->right.point)
+                    rightIndex = i;
+            }
+        }
         auto point = std::lower_bound(points.begin(), points.end(), low, [](const auto &entry, auto tick) {
             return entry.time < tick;
         });
@@ -8311,15 +8394,21 @@ void ArrangementCanvas::updateOverwrittenAutomationPoints(AutomationDrag &drag, 
             if (std::ranges::binary_search(lane.points, point->id, {}, &AutomationDragPoint::id))
                 continue;
             const auto &times = lane.pointTimes;
-            // Erase only stationary points swept by at least one moved point,
-            // including its destination but excluding its original tick.
+            // Erase stationary points swept by a moved point, plus any coincident step point
+            // on the side a horizontally dragged segment crosses over.
             bool crossed;
             if (delta > 0) {
                 const auto after = std::lower_bound(times.begin(), times.end(), point->time);
                 crossed = after != times.begin() && point->time - *std::prev(after) <= delta;
+                if (!crossed && rightIndex && static_cast<std::size_t>(point - points.begin()) > *rightIndex &&
+                    point->time <= points[*rightIndex].time + delta)
+                    crossed = true;
             } else {
                 const auto next = std::upper_bound(times.begin(), times.end(), point->time);
                 crossed = next != times.end() && *next - point->time <= -delta;
+                if (!crossed && leftIndex && static_cast<std::size_t>(point - points.begin()) < *leftIndex &&
+                    point->time >= points[*leftIndex].time + delta)
+                    crossed = true;
             }
             if (crossed)
                 lane.overwritten.push_back(point->id);
@@ -8342,7 +8431,7 @@ void ArrangementCanvas::updateAutomationDrag(const juce::MouseEvent &e) {
     if (!e.mods.isShiftDown()) {
         drag.shiftAxis = AutomationDrag::Axis::Undecided;
         drag.pendingShift = {};
-    } else if (!drag.verticalOnly) {
+    } else {
         if (drag.shiftAxis == AutomationDrag::Axis::Undecided) {
             drag.pendingShift += step;
             if (drag.pendingShift.getDistanceFromOrigin() < kAutomationDragSlop)
@@ -8376,17 +8465,18 @@ void ArrangementCanvas::updateAutomationDrag(const juce::MouseEvent &e) {
         minimumTime = std::max(minimumTime, -std::min(geo.selection.start, geo.selection.end));
         maximumTime = std::min(maximumTime, limit - std::max(geo.selection.start, geo.selection.end));
     }
-    if (!drag.verticalOnly && step.x != 0) {
+    if (step.x != 0) {
         drag.horizontalTravel += step.x;
         const auto travelled = geo.tick(drag.origin.x + drag.horizontalTravel) - geo.tick(drag.origin.x);
         const auto wanted = drag.anchorTick + std::clamp(travelled, -drag.anchorTick, limit - drag.anchorTick);
         auto tick = wanted;
-        if (travelled != 0 && view.snaps(e.mods)) {
-            tick = geo.snap(wanted, false);
+        if (travelled != 0) {
+            if (view.snaps(e.mods))
+                tick = geo.snap(wanted, false);
             const auto anchor = std::find_if(drag.lanes.begin(), drag.lanes.end(), [&](const auto &lane) {
                 return lane.data == drag.anchorData;
             });
-            if (anchor != drag.lanes.end()) {
+            if (anchor != drag.lanes.end() && !drag.spliceBounds) {
                 const auto envelope = envelopeOf(*current, anchor->target);
                 if (envelope.data) {
                     const auto x = geo.x(wanted);
@@ -8416,7 +8506,7 @@ void ArrangementCanvas::updateAutomationDrag(const juce::MouseEvent &e) {
     const auto vertical = -static_cast<double>(step.y) / std::max(1.f, drag.height);
     drag.valueDelta = std::clamp(drag.valueDelta + vertical * (e.mods.isShiftDown() ? kAutomationFineValueScale : 1.),
                                  minimumValue, maximumValue);
-    if (!drag.movesSelection && !drag.verticalOnly) {
+    if (!drag.movesSelection && !drag.segment) {
         const auto &lane = drag.lanes.front();
         const auto envelope = envelopeOf(*current, lane.target);
         if (envelope.lane)
@@ -8448,9 +8538,17 @@ bool ArrangementCanvas::commitAutomationDrag(const AutomationDrag &drag) {
             knots.reserve(lane.points.size());
             for (const auto &point : lane.points) {
                 const auto value = automationDragValue(*envelope.lane, lane.target, point.value, drag.valueDelta);
-                knots.push_back({{point.time, value, point.tension, point.curve, 0, 0, 0}, {}});
+                knots.push_back({{point.time + drag.timeDelta, value, point.tension, point.curve, 0, 0, 0}, {}});
             }
-            return view.root.replaceAutomationRange(lane.lane, begin, end, knots, "Move Automation Segment");
+            const auto from = begin + drag.timeDelta, to = end + drag.timeDelta;
+            const bool movedRange = drag.timeDelta != 0
+                ? view.root.moveAutomationRange(lane.lane, begin, end, from, to, knots, "Move Automation Segment")
+                : view.root.replaceAutomationRange(lane.lane, from, to, knots, "Move Automation Segment");
+            if (!movedRange)
+                return false;
+            if (drag.timeDelta != 0)
+                selectAutomationSpan(from, to);
+            return true;
         }
 
         if (isSongTempo(lane.target)) {
@@ -8464,7 +8562,7 @@ bool ArrangementCanvas::commitAutomationDrag(const AutomationDrag &drag) {
                 moved.push_back({point.id, point.time + drag.timeDelta, value, point.tension, point.curve});
             }
             return view.root.editSongTempo(std::move(moved), lane.overwritten,
-                                           drag.verticalOnly ? "Move Automation Segment" : "Moving Breakpoints");
+                                           drag.segment ? "Move Automation Segment" : "Moving Breakpoints");
         }
         auto points = Payload::array();
         for (const auto &point : lane.points) {
@@ -8474,7 +8572,7 @@ bool ArrangementCanvas::commitAutomationDrag(const AutomationDrag &drag) {
         }
         if (!points.empty()) {
             envelopes.push_back(envelope);
-            const char *label = drag.verticalOnly ? "Move Automation Segment" : "Moving Breakpoints";
+            const char *label = drag.segment ? "Move Automation Segment" : "Moving Breakpoints";
             if (!lane.overwritten.empty()) {
                 auto remove = automation::deletePoints(lane.data, lane.lane, nullptr, Payload(lane.overwritten));
                 remove.label = label;
@@ -8578,10 +8676,6 @@ bool ArrangementCanvas::automationDown(const juce::MouseEvent &e) {
         return false;
     if (view.root.drawMode())
         return beginAutomationStroke(e);
-    if (suppressAutomationDoubleClick_ && e.getNumberOfClicks() > 1) {
-        ignoringAutomationClick_ = true;
-        return true;
-    }
     const auto at = e.position;
     const auto current = view.root.current();
     if (!current)
@@ -8625,8 +8719,7 @@ bool ArrangementCanvas::automationDown(const juce::MouseEvent &e) {
     // Shift extends and Ctrl/Cmd picks, as without the mode.
     if (e.mods.isShiftDown() || e.mods.isCommandDown())
         return false;
-    // Between two knots, a click selects the segment. A drag still places a new breakpoint.
-    // Outside authored segments a click on the line places the breakpoint as before.
+    // A click splits the authored curve in place. A drag can place the new point off the line.
     const auto line = automationLineAt(at);
     if (!line)
         return false;
@@ -8644,8 +8737,7 @@ bool ArrangementCanvas::automationDown(const juce::MouseEvent &e) {
     // The draft is painted with the envelope, and only the final point becomes an edit.
     automationAddDrag_ = AutomationAddDrag{target, track, tick, value, view.root.committedGeneration(),
                                           !editableEnvelope(env), {}};
-    if (const auto segment = automationSegmentAt(at, 4.f))
-        automationAddDrag_->segment = AutomationSegmentPick{segment->left, segment->right};
+    automationAddDrag_->segment = automationSegmentAt(at, 4.f).has_value();
     repaint();
     return true;
 }
@@ -8667,7 +8759,7 @@ void ArrangementCanvas::updateAutomationAddDrag(const juce::MouseEvent &e) {
         return;
     }
     auto &drag = *automationAddDrag_;
-    drag.segment.reset();
+    drag.segment = false;
     for (const auto &body : laneBodies())
         if (body.track->id == drag.track && body.target == drag.target) {
             const auto raw = std::max<std::int64_t>(0, view.geometry.tick(e.position.x));
@@ -10669,6 +10761,11 @@ void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
     ignoringAutomationClick_ = false;
     if (e.getNumberOfClicks() == 1)
         suppressAutomationDoubleClick_ = false;
+    else if (suppressAutomationDoubleClick_ && e.getNumberOfClicks() > 1 && view.root.automationMode() &&
+             !e.mods.isPopupMenu() && !view.root.drawMode()) {
+        ignoringAutomationClick_ = true;
+        return;
+    }
     chosenSegment_.reset();
     chosenPoint_.reset(); // chosen again below when the press is on a breakpoint
     if (view.root.automationMode())
@@ -11439,14 +11536,15 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
     }
     if (automationStroke_) {
         const bool drawing = view.root.automationMode() && view.root.drawMode();
-        if (drawing)
+        if (drawing && e.position != last)
             updateAutomationStroke(e);
         auto stroke = std::move(*automationStroke_);
         automationStroke_.reset();
         if (drawing && !stroke.cancelled && !stroke.values.empty() && view.geometry.shown(stroke.track) &&
             !view.geometry.foldedTracks.contains(stroke.track))
             view.root.drawAutomationStroke(stroke.track, stroke.target, stroke.values.begin()->first,
-                                            stroke.end, stroke.values, stroke.stepped, stroke.generation);
+                                            stroke.end, stroke.values, stroke.held.size() == stroke.values.size(),
+                                            stroke.generation, stroke.held);
         repaint();
         return;
     }
@@ -11472,11 +11570,17 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
         }
         if (dragged)
             commitAutomationDrag(drag);
+        else if (drag.segment && !drag.cancelled && drag.generation == view.root.committedGeneration()) {
+            const auto &lane = drag.lanes.front();
+            focusAutomationKeyboardLane({lane.track, lane.target}, drag.anchorTick);
+            chosenSegment_ = drag.segment;
+        }
         repaint();
         return;
     }
     if (automationAddDrag_) {
-        if (pressMoved(e)) {
+        const bool moved = pressMoved(e);
+        if (moved) {
             updateAutomationAddDrag(e);
             clearAutomationValueReadout();
         }
@@ -11484,17 +11588,18 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
         auto draft = std::move(*automationAddDrag_);
         automationAddDrag_.reset();
         if (current && draft.segment) {
-            focusAutomationKeyboardLane({draft.track, draft.target}, draft.tick);
-            chosenSegment_ = std::move(draft.segment);
+            suppressAutomationDoubleClick_ = addAutomationKnotAt(draft.track, draft.target, draft.tick);
             repaint();
             return;
         }
-        if (current && view.root.addAutomationPoint(draft.track, draft.target, draft.tick, draft.value))
+        if (current && view.root.addAutomationPoint(draft.track, draft.target, draft.tick, draft.value)) {
+            suppressAutomationDoubleClick_ = !moved;
             if (const auto snapshot = view.root.current())
                 if (const auto env = envelopeOf(*snapshot, draft.target); env.lane && env.data)
                     for (const auto &point : env.data->points)
                         if (point.time == draft.tick && (!chosenPoint_ || point.id > chosenPoint_->point))
                             chosenPoint_ = AutomationPick{draft.track, point.id, draft.target, env.lane->id, env.data->id};
+        }
         repaint();
         return;
     }
@@ -12032,29 +12137,9 @@ void ArrangementCanvas::mouseDoubleClick(const juce::MouseEvent &e) {
         }
         if (!e.mods.withoutMouseButtons().isAnyModifierKeyDown()) {
             if (const auto segment = automationSegmentAt(e.position, 4.f)) {
-                const auto current = view.root.current();
-                const auto &target = segment->body.target;
-                const auto track = segment->body.track->id;
                 const auto raw = std::max<std::int64_t>(0, view.geometry.tick(e.position.x));
                 const auto tick = view.snaps(e.mods) ? view.geometry.snap(raw, false) : raw;
-                // Between the authored breakpoints the new one is cut into its segment, which keeps its curve
-                // on both sides (SC-518); on a stepped lane it goes in at the held value. A snap onto a
-                // breakpoint adds nothing; one past the first or last adds it at the held value, as a click
-                // there would.
-                const auto data = envelopeOf(*current, target).data;
-                if (data == nullptr || data->points.empty())
-                    return;
-                const auto &points = data->points;
-                if (std::ranges::binary_search(points, tick, {}, &engine::AutomationPointNode::time))
-                    return;
-                const bool added = tick > points.front().time && tick < points.back().time
-                    ? view.root.insertAutomationKnot(track, target, tick)
-                    : [&] {
-                          const auto value = envelopeValue(*data, tick, target.stepped, automationFloor(target));
-                          return value && view.root.addAutomationPoint(track, target, tick, *value);
-                      }();
-                if (added)
-                    chooseAddedAutomationPoint(track, target, tick);
+                addAutomationKnotAt(segment->body.track->id, segment->body.target, tick);
                 return;
             }
         }
@@ -12125,6 +12210,25 @@ std::optional<ArrangementCanvas::AutomationLaneKey> ArrangementCanvas::automatio
             if (view.root.automationTargetShown(track, lane.target))
                 return AutomationLaneKey{track, lane.target};
     return std::nullopt;
+}
+
+bool ArrangementCanvas::addAutomationKnotAt(std::int64_t track, const AutomationTarget &target, std::int64_t tick) {
+    const auto snapshot = view.root.current();
+    const auto data = snapshot ? envelopeOf(*snapshot, target).data : nullptr;
+    if (!data || data->points.empty() ||
+        std::ranges::binary_search(data->points, tick, {}, &engine::AutomationPointNode::time))
+        return false;
+    // Keep the curve on both sides of a split. A snap beyond the ends gets the held value.
+    if (tick > data->points.front().time && tick < data->points.back().time) {
+        if (!view.root.insertAutomationKnot(track, target, tick))
+            return false;
+    } else {
+        const auto value = envelopeValue(*data, tick, target.stepped, automationFloor(target));
+        if (!value || !view.root.addAutomationPoint(track, target, tick, *value))
+            return false;
+    }
+    chooseAddedAutomationPoint(track, target, tick);
+    return true;
 }
 
 void ArrangementCanvas::chooseAddedAutomationPoint(std::int64_t track, const AutomationTarget &target,
@@ -12383,7 +12487,8 @@ bool ArrangementCanvas::automationKeyPressed(const juce::KeyPress &key) {
         return true;
     }
 
-    if (code == juce::KeyPress::deleteKey && keyboardAutomationDraft_ && !keyboardAutomationDraft_->address.point) {
+    if (keyboardAutomationDraft_ && !keyboardAutomationDraft_->address.point &&
+        view.root.commands().manager.getKeyMappings()->findCommandForKeyPress(key) == AppCommands::DeleteTrack) {
         keyboardAutomationDraft_.reset();
         repaint();
         return true;
@@ -12421,6 +12526,54 @@ bool ArrangementCanvas::automationKeyPressed(const juce::KeyPress &key) {
     return false;
 }
 
+bool ArrangementCanvas::deleteSelectedHandle() {
+    // Delete takes the chosen breakpoint away (Automation Mode).
+    if (chosenPoint_ && !view.geometry.foldedTracks.contains(chosenPoint_->track) && view.root.automationMode() &&
+        !view.loopSelected && view.selectedLocator == 0 && view.selectedMeter < 0) {
+        const auto chosen = *chosenPoint_;
+        chosenPoint_.reset();
+        if (automationPickIsCurrent(chosen))
+            view.root.deleteAutomationPoint(chosen.track, chosen.target, chosen.point);
+        repaint();
+        return true;
+    }
+    const auto &sel = view.geometry.selection;
+    // Delete with a fade's handle chosen deletes that fade (manual 6.8): to nothing, or back to the
+    // 4 ms default fade while Create Fades on Clip Edges is on (ADR-0283 d9; off by default, ADR-0132 d6).
+    if (selectedFade_) {
+        // Only while that fade's clip is still what is chosen, nothing else is (a locator, a marker,
+        // the brace), and the fade has a length; else Delete is the selection's, as without one.
+        const auto h = *selectedFade_;
+        selectedFade_.reset();
+        const engine::ClipNode *clip = nullptr;
+        for (const auto &b : clipBodies())
+            if (b.clip->id == h.clip)
+                clip = b.clip;
+        const bool stillChosen = clip != nullptr && sel.clip == h.clip && !view.loopSelected && view.selectedLocator == 0 &&
+                                 view.selectedMeter < 0;
+        // With the switch on, a fade of no length is the default fade's too: Delete restores it.
+        const bool edgeFades = stillChosen && edit_plan::capturePolicy(view.root.commandSettings()).edgeFades;
+        if (stillChosen && (edgeFades || (h.in ? clip->fadeInTicks : clip->fadeOutTicks) > 0)) {
+            if (edgeFades) {
+                auto prepared = clip_edit::prepareDefaultFade(view.root.editStore(), h.clip, h.in);
+                // Already the default: nothing changes, and the key is still the fade's, not the clip's.
+                if (prepared.ok && (prepared.requests.empty() || view.root.commitEdit(std::move(prepared)))) {
+                    view.changed();
+                    return true;
+                }
+            } else if (const auto current = view.root.current()) {
+                auto edit = dragFades(current->tracks, {h.clip}, h.in, std::int64_t{0}, std::nullopt);
+                for (auto &op : edit.ops)
+                    op.label = "Delete Fade";
+                if (!edit.ops.empty() && view.root.submitEdits(std::move(edit.ops))) {
+                    view.changed();
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
 bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
     const auto command = view.root.commands().manager.getKeyMappings()->findCommandForKeyPress(pressed);
     if (command == AppCommands::ShowTakeLanes || command == AppCommands::InsertTakeLane)
@@ -12510,18 +12663,11 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
     }
     if (automationKeyPressed(k))
         return true;
-    // Delete or Backspace takes the chosen breakpoint away (Automation Mode).
-    if (chosenPoint_ && !view.geometry.foldedTracks.contains(chosenPoint_->track) && view.root.automationMode() &&
-        !view.loopSelected && view.selectedLocator == 0 &&
-        view.selectedMeter < 0 && (code == juce::KeyPress::deleteKey || code == juce::KeyPress::backspaceKey) &&
-        !mods.isAnyModifierKeyDown()) {
-        const auto chosen = *chosenPoint_;
-        chosenPoint_.reset();
-        if (automationPickIsCurrent(chosen))
-            view.root.deleteAutomationPoint(chosen.track, chosen.target, chosen.point);
-        repaint();
+    const auto mapped = view.root.commands().manager.getKeyMappings()->findCommandForKeyPress(k);
+    const bool isDelete = mapped == AppCommands::DeleteTrack;
+    const bool isDeactivate = mapped == AppCommands::DeactivateSelected;
+    if (isDelete && deleteSelectedHandle())
         return true;
-    }
     auto &sel = view.geometry.selection;
     // F held shows every audio clip's fade handles (manual 6.8).
     if ((code == 'f' || code == 'F') && !mods.isAnyModifierKeyDown()) {
@@ -12530,41 +12676,6 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
             repaint();
         }
         return true;
-    }
-    // Delete with a fade's handle chosen deletes that fade (manual 6.8): to nothing, or back to the
-    // 4 ms default fade while Create Fades on Clip Edges is on (ADR-0283 d9; off by default, ADR-0132 d6).
-    if ((code == juce::KeyPress::deleteKey || code == juce::KeyPress::backspaceKey) && !mods.isAnyModifierKeyDown() &&
-        selectedFade_) {
-        // Only while that fade's clip is still what is chosen, nothing else is (a locator, a marker,
-        // the brace), and the fade has a length; else Delete is the selection's, as without one.
-        const auto h = *selectedFade_;
-        selectedFade_.reset();
-        const engine::ClipNode *clip = nullptr;
-        for (const auto &b : clipBodies())
-            if (b.clip->id == h.clip)
-                clip = b.clip;
-        const bool stillChosen = clip != nullptr && sel.clip == h.clip && !view.loopSelected && view.selectedLocator == 0 &&
-                                 view.selectedMeter < 0;
-        // With the switch on, a fade of no length is the default fade's too: Delete restores it.
-        const bool edgeFades = stillChosen && edit_plan::capturePolicy(view.root.commandSettings()).edgeFades;
-        if (stillChosen && (edgeFades || (h.in ? clip->fadeInTicks : clip->fadeOutTicks) > 0)) {
-            if (edgeFades) {
-                auto prepared = clip_edit::prepareDefaultFade(view.root.editStore(), h.clip, h.in);
-                // Already the default: nothing changes, and the key is still the fade's, not the clip's.
-                if (prepared.ok && (prepared.requests.empty() || view.root.commitEdit(std::move(prepared)))) {
-                    view.changed();
-                    return true;
-                }
-            } else if (const auto current = view.root.current()) {
-                auto edit = dragFades(current->tracks, {h.clip}, h.in, std::int64_t{0}, std::nullopt);
-                for (auto &op : edit.ops)
-                    op.label = "Delete Fade";
-                if (!edit.ops.empty() && view.root.submitEdits(std::move(edit.ops))) {
-                    view.changed();
-                    return true;
-                }
-            }
-        }
     }
     // The arrows move the active edge by the grid. Enter keeps it as one undo step; Escape cancels.
     if (keyResizing()) {
@@ -12639,7 +12750,7 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
                 view.root.moveLocator(l->id, view.geometry.nextGridLine(l->pos, code == juce::KeyPress::rightKey));
         return true;
     }
-    if (view.selectedLocator != 0 && (k == juce::KeyPress::deleteKey || k == juce::KeyPress::backspaceKey)) {
+    if (view.selectedLocator != 0 && isDelete) {
         view.root.deleteLocator(view.selectedLocator);
         view.repaint();
         return true;
@@ -12729,26 +12840,25 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
             }
         }
     // Delete on a selected time signature marker (Live 12 manual 6.5).
-    if (view.selectedMeter >= 0 && (k == juce::KeyPress::deleteKey || k == juce::KeyPress::backspaceKey)) {
+    if (view.selectedMeter >= 0 && isDelete) {
         view.root.deleteMeter(view.selectedMeter);
         return true;
     }
     if (hasAutomationSelection()) {
-        if (k == juce::KeyPress::deleteKey || k == juce::KeyPress::backspaceKey) {
+        if (isDelete) {
             view.root.deleteAutomationRange();
             return true;
         }
-        if (k == juce::KeyPress('0'))
+        if (isDeactivate)
             return true;
     }
     // Live's Delete, and 0 to deactivate (§6.9), on a time selection: every selected track's
     // material, as one undo step.
-    const bool erase = k == juce::KeyPress::deleteKey || k == juce::KeyPress::backspaceKey;
-    if (erase || (k == juce::KeyPress('0') && (sel.clip != 0 || sel.start != sel.end))) {
-        editMaterialSelection(!erase);
+    if (isDelete || (isDeactivate && (sel.clip != 0 || sel.start != sel.end))) {
+        editMaterialSelection(!isDelete);
         return true;
     }
-    return view.root.keyPressed(k);
+    return view.root.keyPressed(pressed);
 }
 bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
 #if JUCE_MAC

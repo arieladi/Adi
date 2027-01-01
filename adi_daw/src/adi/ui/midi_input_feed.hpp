@@ -137,7 +137,6 @@ class MidiInputFeed {
         if (restarted) {
             for (auto &p : *parsers_)
                 p.reset();
-            seen_.fill(0);
             last_ = -1;
         }
         // Announce the list, then confirm it is still the one in force; until a load after the store
@@ -167,14 +166,20 @@ class MidiInputFeed {
         // The block's budget is shared in turn: the port served first rotates, and each takes at most an
         // equal share of what is left, so one busy port cannot starve the others.
         const std::size_t n = list.count;
+        bool portOverflowed = false;
         for (std::size_t j = 0; j < n; ++j) {
             const auto &s = list.items[(start_ + j) % n];
             auto &parser = (*parsers_)[s.port];
             // A slot that now holds another input starts with a clean parser; a change of its MPE
             // switch changes the zone only, so the keys held keep their releases.
-            if (seen_[s.port] != s.serial) {
+            const bool newPort = seen_[s.port] != s.serial;
+            if (newPort || restarted) {
                 parser.reset();
                 seen_[s.port] = s.serial;
+                // A new ring may have overflowed before its first callback. A clock
+                // restart on the same ring keeps the count of losses already handled.
+                if (newPort)
+                    dropped_[s.port] = 0;
                 mpe_[s.port] = !s.mpe;
                 mpeZone_[s.port] = {};
             }
@@ -185,6 +190,17 @@ class MidiInputFeed {
                 parser.setAcceptMcm(s.mpe);
                 mpe_[s.port] = s.mpe;
                 mpeZone_[s.port] = s.mpeZone;
+            }
+            // A dropped message on a Track port may be a NoteOff or sustain release:
+            // discard the truncated prefix, reset this port's parser, and flush live voices.
+            if (const auto dropped = s.ring->dropped(); dropped != dropped_[s.port]) {
+                dropped_[s.port] = dropped;
+                if (s.track) {
+                    s.ring->discardPending();
+                    parser.reset();
+                    portOverflowed = true;
+                    continue;
+                }
             }
             const std::size_t share = (kMaxPerBlock - pending_) / (n - j);
             MidiPortEvent e;
@@ -199,6 +215,8 @@ class MidiInputFeed {
             }
         }
         start_ = n > 0 ? (start_ + 1) % n : 0;
+        if (portOverflowed && !restarted && !overflowed)
+            resetComputerMidi();
         // Time order across the ports; a port's own order where the times are equal. In place and stable:
         // `std::stable_sort` may allocate, which the audio thread must not, and a block holds a few events.
         for (std::size_t i = 1; i < pending_; ++i) {
@@ -319,6 +337,7 @@ class MidiInputFeed {
         std::make_unique<std::array<engine::MpeParser, kMaxSources>>();
     std::size_t start_ = 0;
     std::array<std::uint64_t, kMaxSources> seen_{};
+    std::array<std::uint64_t, kMaxSources> dropped_{};
     std::array<bool, kMaxSources> mpe_{};
     std::array<engine::MpeZone, kMaxSources> mpeZone_{};
     std::array<PendingInput, kMaxPerBlock> buffer_{};

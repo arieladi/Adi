@@ -54,13 +54,14 @@ struct PreparedEnvelopeSplice {
 /// trailer/SQL columns survive; future layouts refuse before any write. Outside
 /// original point IDs survive literally, incoming and guard IDs are fresh in
 /// this stream; split range rows retain their identity on at most one piece.
-/// With `endsAt`, no knot after that native time is kept: the envelope ends there.
+/// With `beginsAt` or `endsAt`, no knot before or after that native time (nor its outer guard) is kept.
 [[nodiscard]] PreparedEnvelopeSplice
 prepareEnvelopeSplice(Store &, std::int64_t laneId, std::int64_t begin, std::int64_t end,
                       std::span<const NativeSpliceKnot> replacement, double sampleRate,
                       std::size_t pointBudget = kSplicePointBudget,
                       std::string_view label = "Replace Automation", std::optional<Payload> selection = {},
-                      std::optional<std::int64_t> endsAt = {}, bool menuInput = false);
+                      std::optional<std::int64_t> endsAt = {}, bool menuInput = false,
+                      std::optional<std::int64_t> beginsAt = {});
 /// One breakpoint cut into the segment of the lane's stream that holds `at` (native clock), strictly
 /// between two points, at the value the engine plays there, as one sealed edit (SC-518). Both pieces
 /// keep their part of the segment's curve in a retained range, so the lane plays as before; every
@@ -77,4 +78,11 @@ inline constexpr double kSimplifyRelativeTolerance = .005;
 [[nodiscard]] PreparedEnvelopeSplice
 prepareSimplifyEnvelope(Store &, std::int64_t laneId, std::int64_t begin, std::int64_t end,
                         double sampleRate, double maxValueError, std::optional<Payload> selection = {});
+/// Vacate `[sourceBegin, sourceEnd]` and splice `replacement` into `[begin, end]` in one sealed edit.
+[[nodiscard]] PreparedEnvelopeSplice
+prepareEnvelopeMove(Store &, std::int64_t laneId, std::int64_t sourceBegin, std::int64_t sourceEnd,
+                    std::int64_t begin, std::int64_t end, std::span<const NativeSpliceKnot> replacement,
+                    double sampleRate, std::size_t pointBudget = kSplicePointBudget,
+                    std::string_view label = "Move Automation Segment", std::optional<Payload> selection = {},
+                    bool menuInput = false);
 } // namespace adi::automation

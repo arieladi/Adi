@@ -135,6 +135,7 @@ struct PublishResult {
     std::string digest{}; // BLAKE3 hex when supplied or captured at publication.
     bool flushUnsupported = false; // Unconfirmed only because this volume cannot flush.
     bool diskFull = false; // Failed or unconfirmed because the disk or the quota is full (publishFile).
+    bool busy = false; // Failed because a peer held the destination lease or replaced it concurrently.
 };
 // CheckedRenameFallback is for a private file returning to a name it left
 // moments ago (an export rollback on exFAT, FAT32 or SMB), or taking a name

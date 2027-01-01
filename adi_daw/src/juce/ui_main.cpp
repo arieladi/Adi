@@ -4150,6 +4150,14 @@ class AdiApplication final : public juce::JUCEApplication,
             root_->say(error.toStdString());
         applyInputChannels();
     }
+    void selectPlatformAudioDriver() {
+#if JUCE_LINUX
+        // Use the same preference and fallback on startup and with the engine off.
+        (void)selectDefaultAudioDriver(manager_, settings_->get("audio.linuxBackend").get<std::string>());
+#else
+        (void)selectDefaultAudioDriver(manager_);
+#endif
+    }
     void attachAudio() {
         const auto setup = audioStartupSetup(*settings_);
         const auto requested = audioStartupDriver(*settings_);
@@ -4173,12 +4181,8 @@ class AdiApplication final : public juce::JUCEApplication,
             root_->say(std::move(message));
         };
         const bool matched = requested.empty() || selectAudioDriver(manager_, requested);
-#if JUCE_LINUX
-        // Prefer PipeWire/JACK on a fresh installation, with ALSA still available
-        // when the server is absent or its outputs will not open.
         if (requested.empty())
-            (void)selectAudioDriver(manager_, settings_->get("audio.linuxBackend").get<std::string>());
-#endif
+            selectPlatformAudioDriver();
         // SC-375: a driver or device that will not open is said, and the rest goes on: the callback below
         // is attached whatever opened, so a device chosen afterwards in Settings plays at once. Returning
         // here left it unattached, and a device chosen later opened, showed its latency and stayed
@@ -6200,6 +6204,28 @@ class AdiApplication final : public juce::JUCEApplication,
                             midiPorts_->refresh();
                     });
                 };
+                settingsWindow_->panel().canRestoreAudioDefaults = [this](std::string &why) {
+                    if (audioExport_ || (document_ && (document_->recording() || document_->landingTake()))) {
+                        why = "Stop recording or export before restoring Audio defaults.";
+                        report(why);
+                        return false;
+                    }
+                    return true;
+                };
+                settingsWindow_->panel().onRestoreAudioDefaults = [this] {
+                    if (noAudio_)
+                        return;
+                    holdingDevice_ = false;
+                    systemRecordingInput_ = true;
+                    if (root_)
+                        root_->status.setAudioDeviceProblem({});
+                    if (audioEngineOff_) {
+                        selectPlatformAudioDriver();
+                        return;
+                    }
+                    detachAudio();
+                    attachAudio();
+                };
             }
             // A test launch's Settings window (--smoke-settings) shows without the foreground too (WTS-01).
             settingsWindow_->quiet = testLaunch();
@@ -6580,12 +6606,18 @@ class AdiApplication final : public juce::JUCEApplication,
             // SC-59. Only the message thread resolves the stable port id and touches
             // the project. Reject buffered messages belonging to a previous song.
             MidiInputFeed::RemoteMessage move;
+            std::vector<MidiPortListing> remoteInputs;
             for (int n = 0; n < 256 && midiFeed_.popRemote(move); ++n) {
                 if (!std::isfinite(move.timeMs) || std::remainder(move.timeMs - remoteOpenedMs_, 4294967296.) < 0)
                     continue;
+                if (remoteInputs.empty())
+                    for (const auto &listed : midiPorts_->ports())
+                        if (listed.input)
+                            remoteInputs.push_back({listed.id, listed.name});
                 for (const auto &port : midiPorts_->ports())
                     if (port.input && port.open && port.switches.remote && engine::midiInputKey(port.id) == move.portKey) {
-                        root_->remoteMidi(port.id, move.channel, move.number, move.value, move.note, move.timeMs);
+                        const auto device = midiRemoteDeviceName(port.id, port.name, remoteInputs);
+                        root_->remoteMidi(device, move.channel, move.number, move.value, move.note, move.timeMs, port.id);
                         break;
                     }
             }

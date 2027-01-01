@@ -46,6 +46,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <type_traits>
 #include <variant>
@@ -1189,7 +1190,8 @@ class AdiRootComponent final : public juce::Component,
     bool midiMapMode() const noexcept;
     bool toggleMidiMap();
     bool armMidiMap(const AutomationTarget &);
-    void remoteMidi(const std::string &port, int channel, int number, int value, bool note, double timeMs);
+    void remoteMidi(const std::string &port, int channel, int number, int value, bool note, double timeMs,
+                    const std::string &legacyPort = {});
     // Ends every mapped turn. True when a mixer's was still open: a save may have ended it before.
     bool settleRemoteMidi();
     // Before Undo, Redo, a restored step, a latch's way back, a tap's replaced step, Compare, and the save of
@@ -1301,6 +1303,9 @@ class AdiRootComponent final : public juce::Component,
     bool submitAutomationMove(std::vector<OpRequest> requests, std::span<const TrackEnvelope> envelopes);
     bool replaceAutomationRange(std::int64_t lane, std::int64_t begin, std::int64_t end,
                                 std::span<const automation::NativeSpliceKnot>, const char *label);
+    bool moveAutomationRange(std::int64_t lane, std::int64_t sourceBegin, std::int64_t sourceEnd,
+                             std::int64_t begin, std::int64_t end,
+                             std::span<const automation::NativeSpliceKnot>, const char *label);
     // A breakpoint cut into the authored segment holding `tick`, at the value played there; the segment
     // keeps its curve on both sides of it (SC-518). On a stepped lane, which holds every segment, it goes in at
     // the held value. One Undo step.
@@ -1310,7 +1315,7 @@ class AdiRootComponent final : public juce::Component,
     bool drawAutomationStroke(std::int64_t track, const AutomationTarget &target,
                               std::int64_t begin, std::int64_t end,
                               const std::map<std::int64_t, double> &points, bool stepped,
-                              std::uint64_t generation);
+                              std::uint64_t generation, const std::set<std::int64_t> &held = {});
     bool canDeleteShownAutomation() const;
     // Live's Solo in Place (manual 18.6): soloing leaves the returns audible. The project's one
     // field, which the Solo button's menu and the Options menu's entry share (`mixer.setSoloInPlace`,
@@ -1455,7 +1460,7 @@ class AdiRootComponent final : public juce::Component,
     std::int64_t titleDevicePasteTrack() const;
     std::int64_t stoppedSetLocatorTick() const noexcept;
     bool restoreHistoryHead(std::optional<std::int64_t> head);
-    bool quantizeArrangement();
+    bool quantizeArrangement(QuantizeSettings);
     std::vector<const rows::Track *> audioOutputSources(const rows::Model &, std::int64_t clicked) const;
     bool restoreHistory(const std::function<History::Result()> &, const std::function<bool()> &reload);
     clip_edit::MidiConsolidation prepareMidiConsolidation() const;
