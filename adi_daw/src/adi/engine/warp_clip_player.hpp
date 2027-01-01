@@ -288,7 +288,8 @@ private:
                 const auto frame = self.framesPerTick != 0 ? tick * self.framesPerTick :
                     self.tempo->frameAtTick(tick + self.originTick) - self.originFrame;
                 return self.reverseEndTick > 0 ? static_cast<double>(self.reverseFrames)-frame : frame;
-            }, tempo->maxTicksPerFrame(), textureGridShift, causalTextureCenters};
+            }, framesPerTick > 0 ? 1. / framesPerTick : tempo->maxTicksPerFrame(),
+               textureGridShift, causalTextureCenters};
             if (modulation && modulation->pitched()) {
                 result.pitchBound = modulation->pitchBound();
                 result.meanPitch = [](const void* context,double a,double b) noexcept {
