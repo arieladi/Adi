@@ -14,6 +14,7 @@
 #include "adi/ui/project_document.hpp"
 #include "temp_directory.hpp"
 #include "older_minor_fixture.hpp"
+#include "chain_mix_fixture.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
 #include <miniz.h>
@@ -764,6 +765,43 @@ void ownedPublicationRemoval() {
               read(linked)=="owned bytes", "a symbolic link to the expected inode and its referent survive");
     }
 }
+void exportRackSwitches() {
+    test::TempDirectory temp{"collect_export", "rack"};
+    std::string error;
+    auto document = ui::ProjectDocument::open(temp.path() / "rack.adi", true, {}, error);
+    check(document != nullptr, "open Rack export project");
+    if (!document) return;
+    auto& store = document->store();
+    test::installRackAutoSelect(store);
+    store.db().exec(
+        "INSERT INTO device_chains(id,track_id) VALUES(70,4);"
+        "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(80,70,'FX',1,'audio_effect');"
+        "INSERT INTO rack_auto_select(device_id,enabled) VALUES(80,0)");
+    check(document->synchronise(), "publish Rack for Collect and Export");
+    const auto head = History(store).head();
+    const auto enabled = [](Store& song) {
+        return song.db().execAndGet("SELECT enabled FROM rack_auto_select WHERE device_id=80").getInt();
+    };
+    for (bool history : {false, true}) {
+        auto& switches = document->views().rackAutoSelect();
+        switches.set(80, true);
+        ui::ProjectDocument::ExportJob job;
+        const auto zip = temp.path() / (history ? "history.zip" : "share.zip");
+        check(document->prepareCollectAndExport(zip, job, history), "prepare the export with Auto Select enabled");
+        switches.set(80, false);
+        const auto result = ui::ProjectDocument::runCollectAndExport(job);
+        if (!result.ok) std::printf("Collect and Export: %s\n", result.error.c_str());
+        const auto folder = temp.path() / (history ? "history" : "share");
+        ZipReader archive(zip);
+        check(result.ok && archive.ready && archive.extract(folder), "extract the exported Rack project");
+        StoreError opened{};
+        auto copy = Store::open(folder / "rack.adi", opened, true);
+        check(copy && enabled(*copy) == 1, "SC-744: archive has the Auto Select switch from export preparation");
+        check(enabled(store) == 0 && History(store).head() == head,
+              "SC-744: exporting an unsaved switch leaves the open project and history untouched");
+    }
+}
+
 void documentRollbackWarning() {
     Fixture f;f.add("source.bin","document-owned bytes",10);
     f.store->db().exec("INSERT INTO tracks(id,kind,name) VALUES(9,'master','Main')");
@@ -1094,6 +1132,7 @@ int main() {
         networkFirstSave();
         networkSongToLocal();
         extractAfterMove();
+        exportRackSwitches();
         publication(); collection(); collectionCancellation(); collectTakeLaneMedia(); collectActiveAndHistory();
         collectionRefusals(); collectRelink(); collectKeptAudio(); outsideArchive(); exportHistory(); linkedOutputFolder(); extraction(false); extraction(true);
         resolution(); rollbackAndCli(); replacementDuringRollback(); ownedPublicationRemoval(); documentRollbackWarning();

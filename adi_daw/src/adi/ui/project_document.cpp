@@ -2182,12 +2182,14 @@ bool ProjectDocument::prepareCollectAndExport(const std::filesystem::path &zip, 
     out.zip = zip;
     out.stateWarning = pluginStateWarning_;
     out.keepUndoHistory = keepUndoHistory;
+    const auto& switches = views_.rackAutoSelect();
+    out.rackAutoSelect = switches.empty() ? nullptr : std::make_shared<const RackAutoSelect>(switches);
     error_.clear();
     return true;
 }
 StoreFileResult ProjectDocument::runCollectAndExport(const ExportJob &job, const media::ArchiveControl &control) {
     try {
-        auto result = media::collectExport(job.project, job.zip, control, job.keepUndoHistory);
+        auto result = media::collectExport(job.project, job.zip, control, job.keepUndoHistory, job.rackAutoSelect.get());
         appendWarning(result.warning, job.stateWarning);
         return {result.ok, result.error, result.warning};
     } catch (const std::exception &e) {

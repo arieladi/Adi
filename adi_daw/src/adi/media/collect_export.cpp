@@ -6,6 +6,7 @@
 #include "publish_file.hpp"
 #include "published_rollback.hpp"
 #include "adi/store.hpp"
+#include "adi/rack_auto_select.hpp"
 #include "adi/check.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <SQLiteCpp/Backup.h>
@@ -184,7 +185,7 @@ FileResult extractMedia(Store& store) {
     } catch (const std::exception& e) { return {false, e.what(),published.rollback()}; }
 }
 FileResult collectExport(const fs::path& input, const fs::path& output,
-                         const ArchiveControl& control, bool keepUndoHistory) {
+                         const ArchiveControl& control, bool keepUndoHistory, const RackAutoSelect* switches) {
     try {
         const auto target = fs::absolute(output);
         if (fs::exists(target) || fs::is_symlink(fs::symlink_status(target))) return {false, "output already exists: " + pathUtf8(target)};
@@ -209,6 +210,8 @@ FileResult collectExport(const fs::path& input, const fs::path& output,
         advanceArchive(control, {ArchivePhase::CollectMedia});
         auto copy = Store::open(copyPath, error);
         if (!copy || copy->readOnly()) throw std::runtime_error("cannot open snapshot for relocation");
+        // Only the archive's private copy gets the switches frozen by the owner.
+        if (switches) switches->write(copy->db());
         const auto extraction = extractMedia(*copy);
         if (!extraction.ok) throw std::runtime_error(extraction.error);
         const auto collected=copy->collectAllAndSave();

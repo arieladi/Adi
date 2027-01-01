@@ -6,7 +6,7 @@
 #include <stop_token>
 #include <string>
 #include <string_view>
-namespace adi { class Store; }
+namespace adi { class Store; class RackAutoSelect; }
 namespace adi::media {
 namespace detail {
 std::string portableFilename(std::string name, std::string_view fallback);
@@ -40,5 +40,6 @@ struct ArchiveControl {
 FileResult collectExport(const std::filesystem::path& input,
                          const std::filesystem::path& output,
                          const ArchiveControl& control = {},
-                         bool keepUndoHistory = false);
+                         bool keepUndoHistory = false,
+                         const RackAutoSelect* switches = nullptr);
 } // namespace adi::media

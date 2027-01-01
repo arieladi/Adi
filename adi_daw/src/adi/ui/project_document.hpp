@@ -179,6 +179,7 @@ class ProjectDocument final : public engine::BlockProcessor {
         std::filesystem::path project, zip;
         std::string stateWarning;
         bool keepUndoHistory = false;
+        std::shared_ptr<const RackAutoSelect> rackAutoSelect{};
     };
     bool prepareCollectAndExport(const std::filesystem::path &zip, ExportJob &out, bool keepUndoHistory = false);
     static StoreFileResult runCollectAndExport(const ExportJob &, const media::ArchiveControl & = {});
