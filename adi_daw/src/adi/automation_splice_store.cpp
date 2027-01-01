@@ -397,7 +397,11 @@ void stageFilterKnots(Store& store, edit::RowEdits& rows, clip_edit::CopyIds& id
                       std::int64_t lane, std::span<NativeSpliceKnot> knots) {
     const auto target = rows.current("automation_lanes", lane);
     if (!target || !filter_scale::isType(store.db(), *target) || filter_scale::expanded(store.db(),lane,&rows)) return;
-    if (std::any_of(knots.begin(), knots.end(), [](const auto& knot) { return knot.point.value >= .95; }))
+    const auto needsEleven = [](const NativeSpliceKnot& knot) {
+        return knot.point.value >= .95 ||
+               (knot.slice && (knot.slice->sourceFirst >= .95 || knot.slice->sourceLast >= .95));
+    };
+    if (std::any_of(knots.begin(), knots.end(), needsEleven))
         filter_scale::promote(store.db(), rows, lane, ids.next("extensions"));
     else
         mapFilterKnots(knots, filter_scale::previous);

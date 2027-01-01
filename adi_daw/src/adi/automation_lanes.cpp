@@ -14,10 +14,12 @@
 #include <array>
 #include <cmath>
 #include <climits>
+#include <cstddef>
 #include <iterator>
 #include <cstring>
 #include <map>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -107,12 +109,16 @@ std::optional<Payload> marker(SQLite::Database& db, std::int64_t lane) {
 }
 bool expanded(SQLite::Database& db, std::int64_t lane, const edit::RowEdits* plan) {
     if (plan) {
-        const auto changes = plan->changes();
-        for (const auto& change : changes) {
-            if (change.at("table") != "extensions") continue;
-            const auto& next = change.at("after");
-            if (isMarker(next) && next.at("scope_id") == lane) return true;
-        }
+        bool stagedAdd = false;
+        bool stagedRemove = false;
+        plan->visitChanges("extensions", [&](const Payload&, const Payload& before, const Payload& after) {
+            if (isMarker(after) && after.at("scope_id") == lane)
+                stagedAdd = true;
+            else if (isMarker(before) && before.at("scope_id") == lane)
+                stagedRemove = true;
+        });
+        if (stagedAdd) return true;
+        if (stagedRemove) return false;
     }
     return marker(db, lane).has_value();
 }
@@ -126,12 +132,18 @@ void promote(SQLite::Database& db, edit::RowEdits& rows, std::int64_t id, std::i
     (*lane)["default_value"] = current(lane->at("default_value").get<double>());
     rows.set("automation_lanes", id, *lane);
     // Keep point identities, curve bytes, record tails and the stream header.
+    // Include streams and ranges staged in `rows` alongside stored ones.
+    std::set<std::int64_t> dataIds;
     SQLite::Statement streams(db, "SELECT id FROM automation_data WHERE lane_id=?");
     streams.bind(1, id);
-    while (streams.executeStep()) {
-        const auto dataId = streams.getColumn(0).getInt64();
+    while (streams.executeStep()) dataIds.insert(streams.getColumn(0).getInt64());
+    rows.visitChanges("automation_data", [&](const Payload& key, const Payload&, const Payload& after) {
+        if (!after.is_null() && detail::signedInteger(after.at("lane_id")) == id)
+            dataIds.insert(detail::signedInteger(key.at("id")));
+    });
+    for (const auto dataId : dataIds) {
         auto data = rows.current("automation_data", dataId);
-        if (!data) continue;
+        if (!data || detail::signedInteger(data->at("lane_id")) != id) continue;
         auto& bytes = data->at("data").get_binary();
         const StreamReader<AutomationPoint> reader(std::as_bytes(std::span(bytes)), FourCC::Automation);
         if (!reader.ok() || reader.header().rec_size < sizeof(AutomationPoint))
@@ -144,10 +156,16 @@ void promote(SQLite::Database& db, edit::RowEdits& rows, std::int64_t id, std::i
             std::memcpy(bytes.data() + offset + offsetof(AutomationPoint, value), &next, sizeof next);
         }
         rows.set("automation_data", dataId, *data);
-        for (const auto& range : automation::range_rows::capture(db, dataId)) {
-            const auto rangeId = detail::signedInteger(range.at("id"));
+        std::set<std::int64_t> rangeIds;
+        for (const auto& range : automation::range_rows::capture(db, dataId))
+            rangeIds.insert(detail::signedInteger(range.at("id")));
+        rows.visitChanges("automation_segment_ranges", [&](const Payload& key, const Payload&, const Payload& after) {
+            if (!after.is_null() && detail::signedInteger(after.at("data_id")) == dataId)
+                rangeIds.insert(detail::signedInteger(key.at("id")));
+        });
+        for (const auto rangeId : rangeIds) {
             auto slice = rows.current("automation_segment_ranges", rangeId);
-            if (!slice) continue;
+            if (!slice || detail::signedInteger(slice->at("data_id")) != dataId) continue;
             for (const auto* edge : {"source_first", "source_last"})
                 (*slice)[edge] = current(slice->at(edge).get<double>());
             rows.set("automation_segment_ranges", rangeId, *slice);
@@ -389,6 +407,10 @@ bool restore(OpContext& c,const Payload& p,std::string& err) {
             if (!filter_scale::isMarker(scale) || scale.at("scope_id") != id || !filter_scale::isType(c.db, row))
                 throw std::runtime_error("Invalid Auto Filter Type lane scale.");
             if (!filter_scale::expanded(c.db, id)) detail::restoreRow(c.db, "extensions", scale);
+        } else if (const auto existing = filter_scale::marker(c.db, id)) {
+            SQLite::Statement removeScale(c.db, "DELETE FROM extensions WHERE id=?");
+            removeScale.bind(1, detail::signedInteger(existing->at("id")));
+            removeScale.exec();
         }
         return true;
     } catch (const std::exception& e) { err=e.what(); return false; }
