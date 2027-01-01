@@ -327,6 +327,21 @@ int main() {
     routing();
     partitions();
     upstream();
+    {
+        R res;
+        setup(res);
+        res.set(R::Note, 69); // 440 Hz => period ~1745 samples at 768 kHz (~873 if clamped to 384 kHz)
+        res.set(R::Mix, 100);
+        res.prepare(768000);
+        std::vector<float> imp(4096, 0.f);
+        imp[0] = 0.5f;
+        const auto out = render(res, imp);
+        double earlyPeak = 0, truePeak = 0;
+        for (std::size_t i = 840; i <= 910; ++i) earlyPeak = std::max(earlyPeak, std::abs(static_cast<double>(out[i])));
+        for (std::size_t i = 1710; i <= 1780; ++i) truePeak = std::max(truePeak, std::abs(static_cast<double>(out[i])));
+        check(truePeak > earlyPeak * 4.0 && truePeak > 0.05,
+              "Resonators at 768 kHz tunes A4 (440 Hz) to ~1745 samples instead of an octave sharp at ~873");
+    }
     std::printf("%s -- %d checks, %d failure(s)\n", failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;
 }

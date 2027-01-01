@@ -496,7 +496,15 @@ bool applyPatch(OpContext& context, const Payload& packet, std::string& error) {
         const auto& table = change.at("table");
         const auto known = std::any_of(clip_edit::childTables().begin(),clip_edit::childTables().end(),
             [&](const auto& child) { return table == child.table; });
-        if (table != "clips" && !known) throw std::runtime_error("unexpected captured clip table");
+        const auto hasKind = [&](const char* column, const char* expected) {
+            for (const auto* row : {&change.at("before"), &change.at("after")})
+                if (!row->is_null() && (!row->is_object() || !row->contains(column) || row->at(column) != expected))
+                    return false;
+            return true;
+        };
+        const bool clipOwned = (table == "automation_lanes" && hasKind("owner_kind", "clip")) ||
+                               (table == "controller_maps" && hasKind("target_kind", "clip"));
+        if (table != "clips" && !known && !clipOwned) throw std::runtime_error("unexpected captured clip table");
     }
     if (!clips.empty() && !edit::applyRows(context,{{"changes",clips}},error)) return false;
     stageSceneOrdinals(db,rows);

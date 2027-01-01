@@ -439,12 +439,16 @@ void preparation() {
     check(project.unchanged(), "preparation, stale rejection and performance leave authored tempo and history unchanged");
 }
 
-void latencyBoundary() {
+std::array<float, blockSize * 2> distantWarpReference(const Project& project);
+void latencyBoundary(bool compensated) {
     Project project(Precision::Float64);
     project.instrument->delayFrames = 37;
-    check(project.session.rebuild() && project.session.graph().currentGraph()->latencySamples() == 37,
-          "actual delayed instrument makes a nonzero compensated native graph");
+    const bool rebuilt = compensated ? project.session.rebuild() : project.session.setDelayCompensation(false);
+    check(rebuilt && project.session.spec().delayCompensation == compensated &&
+              project.session.graph().currentGraph() && project.session.graph().currentGraph()->latencySamples() == 37,
+          "the delayed instrument reports its physical latency in both compensation modes");
     project.prime();
+    const auto reference = distantWarpReference(project);
     auto link = participant();
     LinkPlayback playback(project.session, *link);
     Buffer buffer(Precision::Float64);
@@ -453,10 +457,19 @@ void latencyBoundary() {
     Audit audit;
     LinkPlayback::Result result;
     { audio::CallbackScope callback; result = playback.process(buffer.io, timing, play); }
-    check(result.valid && result.frame.audibleMicros == timing.callbackMicros + 4000 + microsForFrames(37),
+    check(result.valid && result.frame.audibleMicros == timing.callbackMicros + 4000 + (compensated ? microsForFrames(37) : 0),
           "actual SDK capture adds physical latency and the pinned graph compensation exactly once");
-    check(buffer.silent(0, 37) && buffer.sounds(37, 64),
-          "real instrument delay and compensation align MIDI and Warp PCM at the same sample");
+    if (compensated)
+        check(buffer.silent(0, 37) && buffer.sounds(37, 64),
+              "real instrument delay and compensation align MIDI and Warp PCM at the same sample");
+    else {
+        bool separate = true;
+        for (int frame = 0; frame < 64; ++frame)
+            separate = separate &&
+                       buffer.sample(0, frame) == static_cast<double>(reference[static_cast<std::size_t>(frame) * 2]) &&
+                       buffer.sample(1, frame) == (frame < 37 ? 0. : .125);
+        check(separate, "without compensation dry audio starts at zero and MIDI sounds 37 frames later");
+    }
     check(audit.clean() && project.sqlOnCallback == 0,
           "actual SDK-to-native callback with nonzero graph latency remains realtime clean");
 }
@@ -1377,7 +1390,7 @@ void peers() {
 
 int main(int argc, char** argv) {
     try {
-        launchStop(); preparation(); latencyBoundary(); continuity(); warpedLoopFollowsPeerTempo("re-pitch");
+        launchStop(); preparation(); latencyBoundary(true); latencyBoundary(false); continuity(); warpedLoopFollowsPeerTempo("re-pitch");
         warpedLoopFollowsPeerTempo("complex"); optOutAndValidation(); drift();
         pendingLaunchUpdates(); restartClearsPerformedHistory(); cancelPendingIntent();
         captureTimeAdmission(); slowOwnerAndLoops(); repeatedLocalPlay(); localPlayCancelsPendingPeerStop();

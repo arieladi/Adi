@@ -6,6 +6,7 @@
 #include "adi/ui/library_folder_settings.hpp"
 #include "adi/ui/recording_edits.hpp"
 #include "adi/ui/settings_availability.hpp"
+#include <algorithm>
 #include <cmath>
 namespace adi::ui {
 namespace {
@@ -525,15 +526,33 @@ void SettingsPanel::componentMovedOrResized(juce::Component &component, bool, bo
         layoutRows();
 }
 void SettingsPanel::restoreDefaults() {
+    if (page_ == "Audio" && canRestoreAudioDefaults) {
+        std::string refused;
+        if (!canRestoreAudioDefaults(refused)) {
+            if (!refused.empty())
+                setHelp(juce::String::fromUTF8(refused.c_str()));
+            return;
+        }
+        setHelp({}); // Clear the reason from a refused attempt before retrying.
+    }
     // The tab's own settings, the application's (a project's are its ops', a device's its own).
     const settings::ChangeContext who{settings::Actor::User, {}, juce::Time::currentTimeMillis() * 1000};
+    bool anyReset = false;
+    std::string resetError;
     if (const auto *tab = settingsTab(page_))
         for (const auto &group : tab->groups)
             for (const auto *setting : group.settings)
                 if (setting->scope == settings::Scope::App && settingAvailable(setting->key)) {
-                    std::string ignored;
-                    store.reset(setting->key, who, ignored);
+                    std::string refused;
+                    if (store.reset(setting->key, who, refused))
+                        anyReset = true;
+                    else if (resetError.empty())
+                        resetError = std::move(refused);
                 }
+    if (!anyReset && !resetError.empty()) {
+        setHelp("Not saved: " + juce::String::fromUTF8(resetError.c_str()));
+        return;
+    }
     if (page_ == "Audio")
         testTone_ = false;
     if (onChange)
@@ -541,6 +560,12 @@ void SettingsPanel::restoreDefaults() {
     std::string why;
     if (!store.save(why))
         setHelp("Not saved: " + juce::String::fromUTF8(why.c_str()));
+    if (page_ == "Audio") {
+        if (onRestoreAudioDefaults)
+            onRestoreAudioDefaults();
+        if (auto *head = dynamic_cast<SettingsPageHead *>(audio_.get()))
+            head->refreshFromSettings();
+    }
     for (auto &row : rows_)
         row->refresh();
 }
@@ -723,6 +748,8 @@ void SettingsPanel::layoutRows() {
 void SettingsPanel::refreshValues() {
     for (auto &row : rows_)
         row->refresh();
+    if (auto *head = dynamic_cast<SettingsPageHead *>(audio_.get()))
+        head->refreshFromSettings();
 }
 void SettingsPanel::setHelp(const juce::String &text) {
     if (text == help_)
@@ -934,10 +961,29 @@ void SettingsWindow::visibilityChanged() {
     if (isVisible()) {
         if (isFullScreen())
             setFullScreen(false);
+        const auto &displays = juce::Desktop::getInstance().getDisplays();
+        const auto *display = owner_ ? displays.getDisplayForRect(owner_->getScreenBounds())
+                                     : displays.getPrimaryDisplay();
+        int width = getWidth();
+        int height = getHeight();
+        juce::Rectangle<int> area;
+        if (display != nullptr) {
+            area = display->userBounds.toNearestInt();
+            if (!area.isEmpty()) {
+                const int minW = std::min(500, area.getWidth());
+                const int minH = std::min(560, area.getHeight());
+                setResizeLimits(minW, minH, 2000, 1600);
+                width = std::clamp(width, minW, area.getWidth());
+                height = std::clamp(height, minH, area.getHeight());
+            }
+        }
         if (owner_)
-            centreAroundComponent(owner_, getWidth(), getHeight());
+            centreAroundComponent(owner_, width, height);
         else
-            centreWithSize(getWidth(), getHeight());
+            centreWithSize(width, height);
+        if (!area.isEmpty())
+            setBounds(getBounds().constrainedWithin(area));
+        keepReachable(*this);
     }
     if (!quiet)
         DocumentWindow::visibilityChanged();

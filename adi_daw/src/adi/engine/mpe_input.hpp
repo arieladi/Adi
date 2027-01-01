@@ -145,7 +145,7 @@ private:
 
     bool emit(Sink sink, void* ctx, const Event& e) noexcept;
     bool emitExpression(std::uint8_t channel,std::uint64_t noteId,ExpressionDim dim,
-                        double value,Sink,void*) noexcept;
+                        double value,Sink,void*,std::uint32_t paramId=0) noexcept;
     int sendInitial(HeldNote&,std::uint8_t channel,Sink,void*) noexcept;
     static std::size_t activeNoteIndex(const ChannelState&) noexcept;
     bool releaseNote(const HeldNote&,std::uint8_t channel,std::uint8_t velocity,Sink,void*) noexcept;

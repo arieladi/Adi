@@ -166,12 +166,13 @@ void joinMoveEdges(std::vector<SplicedKnot> &knots, std::size_t incoming, ClipMo
 }
 
 struct SpliceWork {
-    std::optional<double> simplification;
+    std::optional<double> simplification = std::nullopt;
     bool knot = false;
-    // The native time the envelope ends at: no knot after it is kept (SC-552).
-    std::optional<std::int64_t> endsAt;
+    // The native times the envelope begins/ends at: outer guards and points outside are dropped.
+    std::optional<std::int64_t> endsAt = std::nullopt;
     ClipMove move = ClipMove::None;
     bool deleteRange = false;
+    std::optional<std::int64_t> beginsAt = std::nullopt;
 };
 } // namespace
 
@@ -294,6 +295,16 @@ static void stageSplice(Store &store, edit::RowEdits &edits, clip_edit::CopyIds 
         return;
     if (work.move != ClipMove::None)
         joinMoveEdges(splice.knots, incoming.size(), work.move);
+    if (work.beginsAt) {
+        // The moved head has no preceding segment to guard. Keep both sides of an authored step.
+        auto first = splice.knots.begin();
+        while (std::next(first) != splice.knots.end() &&
+               (first->knot.point.time < *work.beginsAt ||
+                (first->knot.point.time == *work.beginsAt &&
+                 first->pointOrigin.part == SplicePart::Guard)))
+            ++first;
+        splice.knots.erase(splice.knots.begin(), first);
+    }
     if (work.endsAt) {
         // The moved tail has no following segment to guard. Keep both sides of an authored step.
         while (splice.knots.size() > 1 &&
@@ -404,7 +415,7 @@ void stageEnvelopeDelete(Store &store, edit::RowEdits &edits, clip_edit::CopyIds
                          const edit::TimeMap &time, std::int64_t laneId, std::int64_t begin,
                          std::int64_t end, double rate) {
     stageSplice(store, edits, ids, time, laneId, begin, end, {}, rate, nullptr, kSplicePointBudget,
-                {std::nullopt, false, std::nullopt, ClipMove::None, true});
+                {std::nullopt, false, std::nullopt, ClipMove::None, true, std::nullopt});
 }
 
 static PreparedEnvelopeSplice prepareSplice(Store &store, std::int64_t laneId, std::int64_t begin,
@@ -469,21 +480,89 @@ PreparedEnvelopeSplice prepareEnvelopeSplice(Store &store, std::int64_t laneId, 
                                              std::span<const NativeSpliceKnot> replacement,
                                              double rate, std::size_t budget, std::string_view label,
                                              std::optional<Payload> selection,
-                                             std::optional<std::int64_t> endsAt, bool menuInput) {
+                                             std::optional<std::int64_t> endsAt, bool menuInput,
+                                             std::optional<std::int64_t> beginsAt) {
     return prepareSplice(store, laneId, begin, end, replacement, rate, budget, label,
-                         std::move(selection), {std::nullopt, false, endsAt}, menuInput);
+                         std::move(selection), {std::nullopt, false, endsAt, ClipMove::None, false, beginsAt},
+                         menuInput);
 }
 
 PreparedEnvelopeSplice prepareSimplifyEnvelope(Store &store, std::int64_t laneId, std::int64_t begin,
                                                 std::int64_t end, double rate, double maxValueError,
                                                 std::optional<Payload> selection) {
     return prepareSplice(store, laneId, begin, end, {}, rate, kSplicePointBudget, "Simplify Envelope",
-                         std::move(selection), {maxValueError, false, std::nullopt});
+                         std::move(selection),
+                         {maxValueError, false, std::nullopt, ClipMove::None, false, std::nullopt});
 }
 
 PreparedEnvelopeSplice prepareEnvelopeKnot(Store &store, std::int64_t laneId, std::int64_t at, double rate,
                                            std::string_view label, std::optional<Payload> selection) {
     return prepareSplice(store, laneId, at, at, {}, rate, kSplicePointBudget, label, std::move(selection),
-                         {std::nullopt, true, std::nullopt});
+                         {std::nullopt, true, std::nullopt, ClipMove::None, false, std::nullopt});
+}
+
+PreparedEnvelopeSplice prepareEnvelopeMove(Store &store, std::int64_t laneId, std::int64_t sourceBegin,
+                                           std::int64_t sourceEnd, std::int64_t begin, std::int64_t end,
+                                           std::span<const NativeSpliceKnot> replacement, double rate,
+                                           std::size_t budget, std::string_view label,
+                                           std::optional<Payload> selection, bool menuInput) {
+    if (sourceBegin == begin && sourceEnd == end)
+        return prepareEnvelopeSplice(store, laneId, begin, end, replacement, rate, budget, label,
+                                     std::move(selection), {}, menuInput);
+    PreparedEnvelopeSplice result;
+    try {
+        require(!audio::onAudioThread, "automation splice belongs off the audio callback");
+        require(!store.readOnly(), "project is read-only");
+        require(sourceBegin >= 0 && sourceEnd > sourceBegin, "automation move needs an ordered source span");
+        auto &db = store.db();
+        std::optional<SQLite::Transaction> read;
+        if (sqlite3_get_autocommit(db.getHandle()) != 0)
+            read.emplace(db, SQLite::TransactionBehavior::DEFERRED);
+        const auto head = OpJournal(store).headSeq();
+        OpTransactionInputs inputs;
+        const edit::TimeMap time(db);
+        clip_edit::CopyIds ids(db);
+        edit::RowEdits edits(db);
+        const auto lane = edits.current("automation_lanes", laneId);
+        require(lane.has_value(), "automation lane is missing");
+        const auto base64 = integer(lane->at("time_base"));
+        require(base64 == 0 || base64 == 1, "automation lane clock is unknown");
+        const auto base = static_cast<int>(base64);
+        std::vector<NativeSpliceKnot> menu;
+        if (menuInput && filter_scale::isType(db, *lane)) {
+            menu.assign(replacement.begin(), replacement.end());
+            stageFilterKnots(store, edits, ids, laneId, menu);
+            replacement = menu;
+        }
+        if (sampleAt(time, base, sourceBegin, rate) < sampleAt(time, base, sourceEnd, rate)) {
+            const double fill = replacement.empty() ? lane->at("default_value").get<double>()
+                                                    : replacement.front().point.value;
+            const NativeSpliceKnot vacant[2]{{{sourceBegin, fill, 0.f, 0, 0, 0, 0}, {}},
+                                             {{sourceEnd, fill, 0.f, 0, 0, 0, 0}, {}}};
+            stageEnvelopeSplice(store, edits, ids, time, laneId, sourceBegin, sourceEnd, vacant, rate,
+                                &inputs, budget, ClipMove::Vacate);
+        }
+        stageSplice(store, edits, ids, time, laneId, begin, end, replacement, rate, &inputs, budget, {});
+        const auto changes = edits.changes();
+        OpContext context{store, db};
+        std::string validation;
+        require(edit::validateRows(context, {{"changes", changes}}, validation), validation.c_str());
+        OpRequest request;
+        request.opType = "arranger.splice";
+        request.payload = {{"id", 0}, {"changes", changes}};
+        request.label = label;
+        request.selBefore = std::move(selection);
+        request.targetKind = "automation";
+        request.targetId = laneId;
+        result.requests.push_back(std::move(request));
+        const auto token = CapturedTransactionAccess::seal(appliedSource(store), head,
+                                                           result.requests, std::move(inputs));
+        result.requests.front().capturedTransaction = token;
+        result.ok = true;
+    } catch (const std::exception &error) {
+        result.error = error.what();
+        result.requests.clear();
+    }
+    return result;
 }
 } // namespace adi::automation

@@ -333,6 +333,17 @@ void liveHistoryConsumption() {
     if (more.size() != 1 || more.front().events.size() != 2)
         return;
     capture::MidiSpec choice{7, 0, 129, 192, "Captured Pitch Wheels", true};
+    {
+        auto tagged = more.front();
+        auto &wheel = tagged.events.back().event;
+        wheel.channel = 0;
+        wheel.paramId = 0xfffe0000u;
+        check(capture::prepareMidi(*fixture.store, tagged, choice, error).has_value(),
+              "Capture accepts the MPE master member mask on a channel pitch wheel");
+        wheel.paramId |= 1u;
+        check(!capture::prepareMidi(*fixture.store, tagged, choice, error),
+              "Capture still rejects a pitch expression addressed to a parameter");
+    }
     const auto prepared = capture::prepareMidi(*fixture.store, more.front(), choice, error);
     check(prepared && capture::commitMidi(*fixture.store, *prepared).ok,
           "Capture can create a clip from channel pitch movements alone");

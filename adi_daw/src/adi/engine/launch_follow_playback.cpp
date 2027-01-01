@@ -209,8 +209,10 @@ std::optional<LaunchFollowRequest> LaunchFollowPlayer::followOnLaunch(
         return {};
 
     FollowClipClock clock{transition.tick, transition.sourceTick, slot->endTick, {}};
-    if (slot->loopEndTick > slot->loopStartTick)
+    if (slot->loopEndTick > slot->loopStartTick) {
+        clock.sourceEnd = std::max(clock.sourceEnd, slot->loopEndTick);
         clock.loop = FollowSourceLoop{slot->loopStartTick, slot->loopEndTick};
+    }
     const auto due = clipFollowDueTick(entry->settings, clock, globallyEnabled);
     if (!due)
         return {};

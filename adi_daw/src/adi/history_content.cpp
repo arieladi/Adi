@@ -9,6 +9,7 @@
 #include <map>
 #include <set>
 #include <stdexcept>
+#include <string>
 namespace adi::history_detail {
 namespace {
 std::string contentHash(const std::vector<std::byte>& bytes) {
@@ -180,10 +181,21 @@ std::optional<std::string> keptRedoStateHash(SQLite::Database& db, std::int64_t 
 bool hasPendingRedoTip(SQLite::Database& db, std::int64_t tip) {
     return redoStateHash(db, pendingRedoKey(tip)).has_value();
 }
-std::optional<PendingRedoTip> capturePendingRedoTip(Store& store, std::optional<std::int64_t> tip) {
+std::optional<PendingRedoTip> capturePendingRedoTip(Store& store, std::optional<std::int64_t> tip, bool atTip) {
     if (!tip) return {};
+    auto& db = store.db();
+    if (hasPendingRedoTip(db, *tip)) return {};
     try {
-        return PendingRedoTip{*tip, checkpointState(store)};
+        if (atTip)
+            return PendingRedoTip{*tip, checkpointState(store), std::nullopt};
+        SQLite::Statement kept(db,
+            "SELECT m.value FROM op_branches b JOIN adi_meta m ON m.key='history.kept_redo.' || b.id "
+            "JOIN history_state_manifests h ON h.hash=m.value "
+            "WHERE b.is_current=0 AND b.head_seq=? LIMIT 1");
+        kept.bind(1, *tip);
+        if (kept.executeStep())
+            return PendingRedoTip{*tip, Payload{}, kept.getColumn(0).getString()};
+        return PendingRedoTip{*tip, checkpointAt(store, *tip), std::nullopt};
     } catch (const std::exception&) {
         return {};
     }
@@ -191,7 +203,7 @@ std::optional<PendingRedoTip> capturePendingRedoTip(Store& store, std::optional<
 void recordPendingRedoTip(SQLite::Database& db, const std::optional<PendingRedoTip>& tip) {
     if (!tip) return;
     optionalRedoUpdate(db, [&] {
-        const auto hash = storeCheckpointContent(db, tip->state);
+        const auto hash = tip->stateHash ? *tip->stateHash : storeCheckpointContent(db, tip->state);
         SQLite::Statement record(db, "INSERT INTO adi_meta(key,value) VALUES(?,?) "
                                      "ON CONFLICT(key) DO UPDATE SET value=excluded.value");
         record.bind(1, pendingRedoKey(tip->seq));
@@ -202,6 +214,66 @@ void recordPendingRedoTip(SQLite::Database& db, const std::optional<PendingRedoT
 void finishPendingRedoTip(SQLite::Database& db, std::int64_t tip) {
     if (removeRedoHash(db, pendingRedoKey(tip)))
         optionalRedoUpdate(db, [&] { pruneCheckpointContent(db, [] {}); });
+}
+// A successful Undo already records the departing leaf and its state.
+// Follow that leaf only when it still belongs to the requested line.
+std::optional<std::int64_t> activeRedoTip(SQLite::Database& db) {
+    SQLite::Statement tip(db,
+        "SELECT o.seq FROM adi_meta m CROSS JOIN ops o ON o.seq=CAST(substr(m.key,length('history.pending_redo.')+1) AS INTEGER) "
+        "WHERE m.key GLOB 'history.pending_redo.*' AND m.key='history.pending_redo.' || o.seq "
+        "AND o.tags<>'ephemeral' AND o.op_type<>'history.root' AND NOT EXISTS("
+        "SELECT 1 FROM ops c WHERE c.parent_seq=o.seq AND c.tags<>'ephemeral' AND c.op_type<>'history.root') "
+        "ORDER BY o.seq DESC LIMIT 1");
+    if (!tip.executeStep()) return std::nullopt;
+    return tip.getColumn(0).getInt64();
+}
+namespace {
+using Point = std::optional<std::int64_t>;
+Point toward(SQLite::Database& db, Point head, Point leaf) {
+    if (!leaf || head == leaf) return {};
+    // UNION bounds the traversal on a damaged parent cycle. A stored root
+    // is not a child of the pre-compaction null head.
+    SQLite::Statement child(db,
+        "WITH RECURSIVE path(seq,parent) AS ("
+        "SELECT seq,parent_seq FROM ops WHERE seq=?1 AND tags<>'ephemeral' AND op_type<>'history.root' "
+        "UNION SELECT o.seq,o.parent_seq FROM ops o JOIN path p ON o.seq=p.parent "
+        "WHERE o.tags<>'ephemeral' AND o.op_type<>'history.root') "
+        "SELECT seq FROM path WHERE parent IS ?2 LIMIT 1");
+    child.bind(1, *leaf);
+    if (head) child.bind(2, *head);
+    else child.bind(2);
+    if (!child.executeStep()) return {};
+    return child.getColumn(0).getInt64();
+}
+Point newestChild(SQLite::Database& db, Point head) {
+    SQLite::Statement child(db, "SELECT seq FROM ops WHERE parent_seq IS ? AND tags<>'ephemeral' "
+                               "AND op_type<>'history.root' ORDER BY seq DESC LIMIT 1");
+    if (head) child.bind(1, *head);
+    else child.bind(1);
+    if (!child.executeStep()) return {};
+    return child.getColumn(0).getInt64();
+}
+} // namespace
+bool isAncestorOf(SQLite::Database& db, Point ancestor, Point descendant) {
+    return ancestor == descendant || toward(db, ancestor, descendant).has_value();
+}
+Point redoChildOf(SQLite::Database& db, Point head) {
+    const auto newest = newestChild(db, head);
+    if (!newest) return {};
+    if (const auto child = toward(db, head, activeRedoTip(db))) return child;
+    return newest;
+}
+Point redoTipOf(SQLite::Database& db, Point from) {
+    auto next = newestChild(db, from);
+    if (!next) return from;
+    if (const auto tip = activeRedoTip(db); tip && isAncestorOf(db, from, tip)) return tip;
+    auto remaining = db.execAndGet("SELECT COUNT(*) FROM ops").getInt64();
+    while (next) {
+        if (remaining-- == 0) throw std::runtime_error("the redo chain loops");
+        from = next;
+        next = newestChild(db, from);
+    }
+    return from;
 }
 std::int64_t keepRedoState(Store& store, std::int64_t tip, std::string_view name, std::int64_t nowUtc) {
     auto& db = store.db();
