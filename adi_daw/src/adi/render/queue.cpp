@@ -86,20 +86,83 @@ std::map<std::int64_t, bool> offlineTracks(const rows::Model& model, std::span<c
     std::vector<std::vector<const engine::PlannedEdge*>> inputs(plan.nodes.size());
     for (const auto& edge : plan.edges)
         if (!edge.feedback) inputs[edge.to].push_back(&edge);
+    const auto inFrozenGroup = [&](const rows::Track& track) {
+        auto parent = &track;
+        for (std::size_t depth = 0; parent->parentId && depth < byId.size(); ++depth) {
+            const auto found = byId.find(*parent->parentId);
+            if (found == byId.end()) break;
+            parent = found->second;
+            if (parent->kind == "group" && parent->frozen) return true;
+        }
+        return false;
+    };
+    std::set<std::int64_t> hardwareMidiOut;
+    for (const auto& route : model.routing) {
+        if (route.enabled && route.srcKind == "track" && route.dstKind == "hw_out" &&
+            route.kind != "vca" && route.midiOutput)
+            hardwareMidiOut.insert(route.srcId);
+    }
+    std::vector<std::vector<std::size_t>> midiInputs(plan.nodes.size());
+    for (const auto& track : model.tracks) {
+        if (!track.midiTrackOutput || track.frozen || inFrozenGroup(track) ||
+            hardwareMidiOut.contains(track.id))
+            continue;
+        if (track.kind != "midi" && track.kind != "instrument") continue;
+        const auto from = plan.indexOf(track.id);
+        const auto to = plan.indexOf(track.midiTrackOutput->destination);
+        if (from && to) midiInputs[*to].push_back(*from);
+    }
+    std::vector<std::vector<std::size_t>> drumReturnInputs(plan.nodes.size());
+    if (model.drumRackStorage && !model.deviceChains.empty()) {
+        const engine::DeviceLayout layout(model);
+        std::vector<std::int64_t> pendingChains;
+        std::set<std::int64_t> visited;
+        const auto collectSends = [&](std::size_t fromIndex, std::int64_t chainId) {
+            for (const auto* device : layout.devices(chainId)) {
+                if (!device->isRack) continue;
+                if (!device->enabled && !automates(model, "device", device->id, kDeviceActivatorParamRef)) continue;
+                const bool isDrum = device->rackKind == "drum";
+                const auto chains = layout.rackChains(device->id);
+                const auto isReturn = [isDrum](const rows::DeviceChain* chain) {
+                    return isDrum && chain->drum && chain->drum->isReturn;
+                };
+                const bool solo = std::any_of(chains.begin(), chains.end(),
+                    [&](const rows::DeviceChain* chain) { return !isReturn(chain) && chain->soloed; });
+                const bool soloReturn = std::any_of(chains.begin(), chains.end(),
+                    [&](const rows::DeviceChain* chain) { return isReturn(chain) && chain->soloed; });
+                for (const auto* child : chains) {
+                    const bool groupSolo = isReturn(child) ? soloReturn : solo;
+                    if (child->muted || (groupSolo && !child->soloed)) continue;
+                    pendingChains.push_back(child->id);
+                    if (!isReturn(child)) continue;
+                    for (const auto& send : child->drumSends) {
+                        if (!send.returnTrack || !(send.gainDb > engine::kSilenceDb)) continue;
+                        const auto to = plan.indexOf(*send.returnTrack);
+                        if (to && plan.nodes[*to].kind == engine::PlannedKind::Return)
+                            drumReturnInputs[*to].push_back(fromIndex);
+                    }
+                }
+            }
+        };
+        for (std::size_t fromIndex = 0; fromIndex < plan.nodes.size(); ++fromIndex) {
+            const auto found = byId.find(plan.nodes[fromIndex].trackId);
+            if (found == byId.end() || found->second->frozen || inFrozenGroup(*found->second)) continue;
+            for (const auto* chain : layout.trackChains(plan.nodes[fromIndex].trackId))
+                pendingChains.push_back(chain->id);
+            while (!pendingChains.empty()) {
+                const auto chain = pendingChains.back();
+                pendingChains.pop_back();
+                if (visited.insert(chain).second) collectSends(fromIndex, chain);
+            }
+        }
+    }
     std::map<std::int64_t, bool> tracks;
     while (!pending.empty()) {
         const auto use = pending.back();
         pending.pop_back();
         const auto& track = *byId.at(plan.nodes[use.track].trackId);
         if (use.throughMute && !canUnmute(model, track)) continue;
-        auto parent = &track;
-        for (std::size_t depth = 0; parent->parentId && depth < byId.size(); ++depth) {
-            const auto found = byId.find(*parent->parentId);
-            if (found == byId.end()) break;
-            parent = found->second;
-            if (parent->kind == "group" && parent->frozen) break;
-        }
-        if (parent != &track && parent->kind == "group" && parent->frozen) continue;
+        if (inFrozenGroup(track)) continue;
         const auto [at, inserted] = tracks.try_emplace(track.id, use.afterEffects);
         if (!inserted && (at->second || !use.afterEffects)) continue;
         at->second = use.afterEffects;
@@ -108,6 +171,12 @@ std::map<std::int64_t, bool> offlineTracks(const rows::Model& model, std::span<c
             (track.monitorMode == 1 || (track.monitorMode == 2 && (armed ? armed(track) : track.recordArmed))))
             if (const auto source = plan.indexOf(track.audioInput->sourceTrack))
                 pending.push_back({*source, true, false});
+        if (!track.frozen) {
+            for (const auto from : midiInputs[use.track])
+                pending.push_back({from, true, true});
+            for (const auto from : drumReturnInputs[use.track])
+                pending.push_back({from, true, true});
+        }
         for (const auto* edge : inputs[use.track]) {
             const auto send = sends.find(edge->routingId);
             const bool isSend = edge->kind == "send" && send != sends.end();
