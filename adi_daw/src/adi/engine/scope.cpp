@@ -63,7 +63,9 @@ void ScopeTap::store(const T* l, const T* r, std::int32_t frames, std::int64_t s
         spans_[static_cast<std::size_t>(lastSpan_ % spanCapacity_)].end.store(w + frames);
     }
     if (!advancing && !l && !r) {
-        if (!contiguous || quietEnd_.load(std::memory_order_relaxed) != w) quietBegin_.store(w);
+        const auto prevEnd = quietEnd_.load(std::memory_order_relaxed);
+        if (prevEnd != w) silentSince_.store(w, std::memory_order_relaxed);
+        if (!contiguous || prevEnd != w) quietBegin_.store(w);
         quietEnd_.store(w + frames);
     }
     lastEnd_ = w + frames;
@@ -73,9 +75,11 @@ void ScopeTap::store(const T* l, const T* r, std::int32_t frames, std::int64_t s
 ScopeTap::ParkedSilence ScopeTap::lastParkedSilence() const noexcept {
     const auto begin = quietBegin_.load();
     const auto end = quietEnd_.load();
+    const auto silentSince = silentSince_.load(std::memory_order_relaxed);
     // A new run's start always comes after the previous run's end. In case the
     // source changes during the read, return an empty range and let the reader proceed.
-    return begin < end && begin == quietBegin_.load() ? ParkedSilence{begin, end} : ParkedSilence{};
+    return begin < end && begin == quietBegin_.load()
+        ? ParkedSilence{begin, end, silentSince <= begin ? silentSince : begin} : ParkedSilence{};
 }
 
 bool ScopeTap::loadSpan(std::int64_t record, Stamp& result) const noexcept {

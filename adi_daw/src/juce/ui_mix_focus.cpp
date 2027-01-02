@@ -271,7 +271,7 @@ void MixFocus::updateMatchControls() {
     if (match_) {
         const auto replaced = [](const Member &member, std::uint64_t generation) {
             if (member.data) return member.data->generation != generation;
-            return member.lease.available() && member.lease.sourcePosition().generation != generation;
+            return member.lease.available() && member.lease.sourceGeneration() != generation;
         };
         if (!pair[0] || !pair[1] || match_->main != pair[0]->id || match_->target != pair[1]->id ||
             replaced(*pair[0], match_->mainGeneration) || replaced(*pair[1], match_->targetGeneration))
@@ -379,7 +379,7 @@ void MixFocus::learnMatchPreview() {
     const auto &transport = reader.transport();
     if (transport.loopEnabled && transport.hasLoop) return;
     for (const auto *member : pair)
-        if (member->lease.sourcePosition().generation != member->data->generation) return;
+        if (member->lease.sourceGeneration() != member->data->generation) return;
     auto learned = focusReadMatch(*pair[0]->data, *pair[1]->data);
     if (!learned) return;
     const auto *main = reader.findTrack(learned->main);

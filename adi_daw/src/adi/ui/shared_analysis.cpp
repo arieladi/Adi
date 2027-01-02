@@ -11,6 +11,8 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <new>
+#include <stop_token>
 #include <thread>
 #include <utility>
 #include <variant>
@@ -280,7 +282,8 @@ struct SharedAnalysis::Domain {
     };
     std::deque<PendingColumn> pendingHistory;
     std::size_t retiredForPending = 0;
-    std::atomic<std::int64_t> consumedSequence{0}, completedWindowEnd{-1};
+    std::atomic<std::int64_t> consumedSequence{0}, completedWindowEnd{-1}, freshAfterSequence{-1};
+    std::int64_t settledQuietBegin = -1;
     std::atomic<bool> dirty{true}, historyBlocked{false};
     engine::ScopeTap::Cursor cursor;
     std::mutex mutex;
@@ -386,6 +389,7 @@ struct SharedAnalysis::Domain {
     }
     void resetWindow(bool epoch, bool resetFilled = true) {
         position = filled = sinceWindow = 0;
+        settledQuietBegin = -1;
         completedWindowEnd.store(-1, std::memory_order_release);
         hasWindow = false; spectralWindow = historyWindow = 0;
         pendingHistory.clear(); retiredForPending = 0;
@@ -424,6 +428,7 @@ struct SharedAnalysis::Domain {
         }
         if (colour) colourPrepared = usable(tap, request.fftSize) && colour->prepare(tap->sampleRate());
         updateAvailability();
+        freshAfterSequence.store(-1, std::memory_order_release);
         resetWindow(false);
         consumedSequence.store(cursor.next, std::memory_order_release);
         dirty.store(true, std::memory_order_release);
@@ -541,13 +546,29 @@ struct SharedAnalysis::Domain {
         const auto windowEnd = completedWindowEnd.load(std::memory_order_acquire);
         if ((bits & PeriodScope) && (!periodReady.load(std::memory_order_acquire) ||
             static_cast<double>(windowEnd - quiet.begin) < tap->sampleRate() * .04)) return false;
-        return windowEnd <= quiet.end && windowEnd - quiet.begin >= request.fftSize &&
+        return windowEnd > freshAfterSequence.load(std::memory_order_acquire) &&
+               windowEnd <= quiet.end && windowEnd - quiet.begin >= request.fftSize &&
                !(bits & (Average1s | FilledSpectrum)) && (!(bits & RealtimeMaximum) || neutralMaximum.load(std::memory_order_acquire));
     }
     bool settledParkedSilence(engine::ScopeTap::ParkedSilence quiet) const noexcept {
         const auto bits = outputs.load(std::memory_order_acquire);
         return parkedWindowSettled(quiet, bits) &&
                (!(bits & CumulativeMaximum) || cumulativeReady.load(std::memory_order_acquire));
+    }
+    void skipSettledParkedSilence(std::int64_t sequence) noexcept {
+        if (settledQuietBegin < 0 || !tap) return;
+        const auto quiet = tap->lastParkedSilence();
+        if (quiet.begin >= quiet.end || quiet.contiguousSilenceBegin > settledQuietBegin || cursor.next >= quiet.end)
+            return;
+        const auto oldest = tap->oldest();
+        const auto target = quiet.begin == settledQuietBegin
+            ? std::min(quiet.end, std::max(sequence, oldest))
+            : std::max(quiet.begin, oldest);
+        if (target <= cursor.next) return;
+        const auto skipped = target - cursor.next;
+        cursor.next = target;
+        consumedSequence.store(cursor.next, std::memory_order_release);
+        if (period) period->capture.skipSilence(skipped, tap->sampleRate());
     }
     void skipParkedBeforeCumulative(engine::ScopeTap::ParkedSilence quiet) noexcept {
         const auto bits = outputs.load(std::memory_order_acquire);
@@ -1286,6 +1307,38 @@ struct SharedAnalysis::State {
         return tap && std::isfinite(tap->sampleRate()) && tap->sampleRate() > 0 ?
             std::max(.25, 4. * size / tap->sampleRate()) : .25;
     }
+    double barSkewSeconds(std::span<const BarScopeDomain::Lane> lanes, engine::ScopeSource key) const noexcept {
+        double rate = 0.;
+        std::int64_t ownLatency = 0, maxLatency = 0;
+        bool present = false, any = false;
+        for (const auto &lane : lanes) {
+            const auto found = taps.find(lane.source);
+            if (found == taps.end() || !found->second.value) return 0.;
+            const auto &tap = *found->second.value;
+            const auto r = tap.sampleRate();
+            if (!std::isfinite(r) || r <= 0.) return 0.;
+            if (rate == 0.) rate = r;
+            else if (rate != r) return 0.;
+            const auto latency = static_cast<std::int64_t>(tap.latency());
+            if (lane.source == key) { ownLatency = latency; present = true; }
+            maxLatency = any ? std::max(maxLatency, latency) : latency;
+            any = true;
+        }
+        if (!present || maxLatency <= ownLatency) return 0.;
+        // Lower-latency lanes emit a bar's heard stamp before slower lanes do;
+        // retain enough ring headroom for the latency skew plus a quarter-second margin.
+        return std::min(kTapSeconds, static_cast<double>(maxLatency - ownLatency) / rate + .25);
+    }
+    double barHistorySeconds(engine::ScopeSource key) const noexcept {
+        double seconds = 0.;
+        for (const auto &bar : bars)
+            seconds = std::max(seconds, barSkewSeconds(bar->lanes, key));
+        return seconds;
+    }
+    double requiredSeconds(engine::ScopeSource key, std::int32_t size,
+                           const std::shared_ptr<const engine::ScopeTap> &tap, double extraSeconds = 0.) const noexcept {
+        return std::max({historySeconds(size, tap), barHistorySeconds(key), extraSeconds});
+    }
     void bindSource(engine::ScopeSource key, const Tap &tap) {
         for (auto &[request, domain] : domains) if (request.source() == key) {
             std::lock_guard domainLock(domain->mutex);
@@ -1305,15 +1358,15 @@ struct SharedAnalysis::State {
         }
         return size;
     }
-    void resolveTap(engine::ScopeSource key, Tap &tap, std::int32_t size, bool refresh) {
+    void resolveTap(engine::ScopeSource key, Tap &tap, std::int32_t size, bool refresh, double extraSeconds = 0.) {
         if (!acquire) return;
-        const auto seconds = historySeconds(size, tap.value);
+        const auto seconds = requiredSeconds(key, size, tap.value, extraSeconds);
         if (!refresh && tap.attached && tap.value && seconds == tap.seconds) return;
         tap.attached = true;
         auto next = acquire(key, seconds);
         const auto discovered = next;
         const auto firstSequence = next ? next->written() : 0;
-        auto actualSeconds = historySeconds(size, next);
+        auto actualSeconds = requiredSeconds(key, size, next, extraSeconds);
         // Initial rate discovery uses only the minimum lease. Correct its demand
         // before binding a cursor, and never reset an unchanged physical ring.
         if (next && actualSeconds != seconds) next = acquire(key, actualSeconds);
@@ -1424,7 +1477,7 @@ struct SharedAnalysis::State {
                 // Renegotiate only on a real decrease; an external longer lease can retain
                 // the same ring, in which case no publication/epoch needs invalidation.
                 const auto size = maximumFft(key);
-                if (historySeconds(size, at->second.value) < at->second.seconds) {
+                if (requiredSeconds(key, size, at->second.value) < at->second.seconds) {
                     try { resolveTap(key, at->second, size, false); }
                     catch (...) { /* retain the earlier history */ }
                 }
@@ -1469,7 +1522,14 @@ struct SharedAnalysis::State {
             std::erase(bars, bar);
             for (const auto &lane : bar->lanes) {
                 const auto at = taps.find(lane.source);
-                if (--at->second.domains) continue;
+                if (--at->second.domains) {
+                    const auto size = maximumFft(lane.source);
+                    if (acquire && requiredSeconds(lane.source, size, at->second.value) < at->second.seconds) {
+                        try { resolveTap(lane.source, at->second, size, false); }
+                        catch (...) { /* retain the earlier history */ }
+                    }
+                    continue;
+                }
                 if (at->second.attached) detach[detached++] = lane.source;
                 taps.erase(at);
             }
@@ -1536,12 +1596,38 @@ struct SharedAnalysis::State {
             // Resume at the end of a previously parked range. Its omitted samples
             // are identical to those in the retained window. The regular cursor
             // still detects a seek, playback start, or another stamp at the join.
-            if (quiet.end < end && quiet.end > d.cursor.next && d.settledParkedSilence(quiet))
+            if (d.settledQuietBegin >= 0 && quiet.begin < quiet.end &&
+                quiet.contiguousSilenceBegin <= d.settledQuietBegin) {
+                if (quiet.begin > d.settledQuietBegin && d.cursor.next < quiet.begin) {
+                    d.cursor.next = std::max(d.cursor.next, std::max(quiet.begin, d.tap->oldest()));
+                } else if (quiet.begin == d.settledQuietBegin && d.cursor.next < quiet.end) {
+                    if (quiet.end < end && d.settledParkedSilence(quiet)) {
+                        d.cursor.next = quiet.end;
+                    } else if (!d.settledParkedSilence(quiet)) {
+                        auto target = d.tap->oldest();
+                        const auto fresh = d.freshAfterSequence.load(std::memory_order_acquire);
+                        if (fresh >= 0) target = std::max(target, fresh);
+                        const auto bits = d.outputs.load(std::memory_order_acquire);
+                        if (bits & CumulativeMaximum) {
+                            auto first = quiet.end;
+                            for (const auto &history : d.cumulativeHistories)
+                                if (!history->lastWindow) first = std::min(first, history->afterSequence);
+                            if (first < quiet.end) target = std::min(target, first);
+                        }
+                        const auto next = std::min(quiet.end, std::max(target, d.tap->oldest()));
+                        d.cursor.next = std::max(d.cursor.next, next);
+                    }
+                }
+            } else if (quiet.end < end && quiet.end > d.cursor.next && d.settledParkedSilence(quiet)) {
                 d.cursor.next = quiet.end;
+            }
             if (d.period && d.cursor.next > beforeQuiet)
                 d.period->capture.skipSilence(d.cursor.next - beforeQuiet, d.tap->sampleRate());
             while (d.cursor.next < end && windows < kMaxWindowsPerFrame && samples < kMaxSamplesPerFrame && reads < kMaxReadsPerFrame) {
-                if (quiet.end >= end && d.settledParkedSilence(quiet)) break;
+                if (quiet.end >= end && d.settledParkedSilence(quiet)) {
+                    if (quiet.begin < quiet.end) d.settledQuietBegin = quiet.begin;
+                    break;
+                }
                 const auto need = d.filled < n ? n - d.filled : hop - d.sinceWindow;
                 const auto length = std::min({need, kMaxSamplesPerFrame - samples, readLeft.size(),
                                                static_cast<std::size_t>(end - d.cursor.next)});
@@ -1587,6 +1673,10 @@ struct SharedAnalysis::State {
                 latest = d.analyse(historyBudget, done);
                 if (latest) d.completedWindowEnd.store(d.cursor.next, std::memory_order_release);
             }
+            if (quiet.begin < quiet.end && d.cursor.next <= quiet.end && d.settledParkedSilence(quiet))
+                d.settledQuietBegin = quiet.begin;
+            else if (d.cursor.next > quiet.end || quiet.begin >= quiet.end)
+                d.settledQuietBegin = -1;
             d.consumedSequence.store(d.cursor.next, std::memory_order_release);
             // New output demand can reuse the retained completed window even at idle.
             // A partial hop never replaces that completed window's raw sample pair.
@@ -1754,14 +1844,20 @@ bool SharedAnalysis::Lease::restartStereoMeter() noexcept {
     domain_->resetMeter();
     return true;
 }
-SharedAnalysis::Lease::SourcePosition SharedAnalysis::Lease::sourcePosition() const noexcept {
+SharedAnalysis::Lease::SourcePosition SharedAnalysis::Lease::position(bool requireFresh) const noexcept {
     const auto state = state_.lock();
     if (!state || !domain_) return {};
     state->ownerOnly();
     std::lock_guard lock(domain_->mutex);
     if (!domain_->active.load(std::memory_order_acquire) ||
         !usable(domain_->tap, domain_->request.fftSize)) return {};
-    return {domain_->tap->generation(), domain_->tap->written()};
+    if (!requireFresh) return {domain_->tap->generation(), 0};
+    const auto written = domain_->tap->written();
+    domain_->skipSettledParkedSilence(written);
+    const auto prior = domain_->freshAfterSequence.load(std::memory_order_relaxed);
+    if (written > prior)
+        domain_->freshAfterSequence.store(written, std::memory_order_release);
+    return {domain_->tap->generation(), written};
 }
 SharedAnalysis::CaptureLease::CaptureLease(std::weak_ptr<State> state, std::shared_ptr<CaptureDomain> domain)
     : state_(std::move(state)), domain_(std::move(domain)) {}
@@ -1959,6 +2055,8 @@ SharedAnalysis::Lease SharedAnalysis::acquire(const Request &request) {
         if (!found->second->prepareOutputs(request.outputs)) return {};
         const auto newlyRequested = request.outputs & ~found->second->outputs.load(std::memory_order_acquire);
         const auto sequence = found->second->tap ? found->second->tap->written() : 0;
+        if (cumulative || filled || (newlyRequested & (Average1s | RealtimeMaximum | FilledSpectrum | PeriodScope)))
+            found->second->skipSettledParkedSilence(sequence);
         found->second->addCumulative(cumulative, sequence);
         if (filled) {
             filled->afterSequence = sequence;
@@ -2071,6 +2169,12 @@ SharedAnalysis::BarScopeLease SharedAnalysis::acquireBarScope(std::span<const en
             if (inserted) fresh[created++] = source;
             state_->resolveTap(source, at->second, state_->maximumFft(source), false);
         }
+        for (const auto &source : sources) {
+            auto &tap = state_->taps.at(source);
+            const auto skew = state_->barSkewSeconds(bar->lanes, source);
+            if (skew > tap.seconds)
+                state_->resolveTap(source, tap, state_->maximumFft(source), false, skew);
+        }
     } catch (...) {
         std::size_t detached = 0;
         for (std::size_t i = 0; i < created; ++i) {
@@ -2102,6 +2206,11 @@ void SharedAnalysis::refreshSources(bool forceEpoch) {
         tap.freshSequence = tap.value ? tap.value->written() : 0;
         tap.binding = ++state_->nextTapBinding;
         state_->bindSource(key, tap);
+    }
+    for (auto &[key, tap] : state_->taps) {
+        const auto needed = state_->requiredSeconds(key, state_->maximumFft(key), tap.value);
+        if (needed != tap.seconds)
+            state_->resolveTap(key, tap, state_->maximumFft(key), false);
     }
     state_->refreshBarSources();
 }

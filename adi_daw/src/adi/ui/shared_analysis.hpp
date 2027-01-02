@@ -171,8 +171,11 @@ class SharedAnalysis final {
         // Owner-only activation barrier, not a paint/audio query. A nonzero
         // generation identifies the currently usable tap; written is its completed
         // sample count, independent of analysis backlog or publication revisions.
-        SourcePosition sourcePosition() const noexcept;
+        SourcePosition sourcePosition() const noexcept { return position(true); }
+        // Owner-only generation checks must leave parked silence asleep.
+        std::uint64_t sourceGeneration() const noexcept { return position(false).generation; }
       private:
+        SourcePosition position(bool requireFresh) const noexcept;
         Lease(std::weak_ptr<State>, std::shared_ptr<Domain>, std::uint32_t, std::shared_ptr<CumulativeHistory>,
               std::shared_ptr<FilledHistory>);
         std::weak_ptr<State> state_;

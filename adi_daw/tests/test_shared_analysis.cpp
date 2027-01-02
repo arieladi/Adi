@@ -1399,6 +1399,13 @@ void parkedSilenceFreshBarrierAndRollover() {
     f.tap->write(quiet, quiet, 1024, 0, false, 1);
     f.broker.pump();
     check(meters.read() && sibling.read(), "parked silence settles before Reset");
+    const auto parked = f.broker.stats();
+    check(meters.sourceGeneration() == f.tap->generation(), "generation query observes the active tap");
+    f.tap->write(quiet, quiet, 256, 0, false, 1);
+    f.broker.pump();
+    const auto idle = f.broker.stats();
+    check(idle.cursorReads == parked.cursorReads && idle.publications == parked.publications,
+          "checking a generation leaves parked silence asleep");
 
     // Reset barrier after ring rollover wakes one fresh quiet hop without overrunning sibling.
     f.tap->write(quiet, quiet, static_cast<std::int32_t>(f.tap->capacity()) + 2048, 0, false, 1);

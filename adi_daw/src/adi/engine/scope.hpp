@@ -75,6 +75,7 @@ public:
     };
     struct ParkedSilence {
         std::int64_t begin = 0, end = 0;
+        std::int64_t contiguousSilenceBegin = 0;
     };
     /// Message thread: `seconds` of stereo at `sampleRate`, allocated here.
     ScopeTap(double sampleRate, double seconds);
@@ -149,7 +150,7 @@ private:
     std::uint64_t lastRevision_ = 0;
     std::atomic<std::int64_t> written_{0};    ///< frames complete, published with release
     std::atomic<std::int64_t> pending_{0};    ///< frames complete or being written now
-    std::atomic<std::int64_t> quietBegin_{0}, quietEnd_{0};
+    std::atomic<std::int64_t> quietBegin_{0}, quietEnd_{0}, silentSince_{0};
     std::atomic<std::int32_t> latency_{0};
 };
 
