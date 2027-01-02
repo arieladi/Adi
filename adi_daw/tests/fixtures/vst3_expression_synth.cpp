@@ -312,6 +312,11 @@ public:
     tresult PLUGIN_API getState(IBStream* stream) override {
         if (stream == nullptr) return kInvalidArgument;
         const auto refused = g_refusedStateStreams.load(std::memory_order_relaxed);
+        if ((refused & 4u) != 0) {
+            // Seek only: the host must reject the snapshot before any state change.
+            (void)stream->seek(int64{1} << 40, IBStream::kIBSeekSet, nullptr);
+            return kResultFalse;
+        }
         if (refused != 0) {
             const auto call = g_stateCalls.fetch_add(1, std::memory_order_relaxed);
             if ((refused & (1u << (call % 2u))) != 0) return kResultFalse;

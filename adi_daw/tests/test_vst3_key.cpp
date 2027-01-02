@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Owned SDK fixture only. No editor, desktop input or audio device.
 #include "adi/blob.hpp"
+#include "adi/audio/io_audit.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/freeze_commands.hpp"
 #include "adi/history.hpp"
@@ -594,7 +595,8 @@ class KeyHalfGain final : public device::DeviceInstance {
 using RefuseStateStreams = void (*)(unsigned);
 constexpr unsigned componentStream = 1, controllerStream = 2;
 
-void quietProgramContract(device::Vst3Host &host, const juce::PluginDescription &desc, int (*processorProgram)()) {
+void quietProgramContract(device::Vst3Host &host, const juce::PluginDescription &desc,
+                          int (*processorProgram)(), RefuseStateStreams refuseStreams) {
     std::string error;
     auto instance = host.instantiate(desc, 48000., 32, error);
     if (!instance) throw std::runtime_error(error);
@@ -606,6 +608,15 @@ void quietProgramContract(device::Vst3Host &host, const juce::PluginDescription 
     check(!seven.empty() && vst.selectProgram(3) && vst.currentProgram() == 3 && vst.loadState("chunk", seven),
           "SC-1692: silently restore program seven after selecting three");
     check(vst.currentProgram() == 7, "SC-1692: program display follows a silent state load");
+    const std::string programId = "4004";
+    double cached = 0.0;
+    {
+        audio::CallbackScope callback;
+        cached = vst.getParam(programId).normalized;
+    }
+    check(std::abs(cached * 127.0 - 3.0) < 1e-5 &&
+              std::abs(vst.getParam(programId).normalized * 127.0 - 7.0) < 1e-5,
+          "SC-1692: a callback can read only the cached value, while the host sees the silent change");
     check(vst.selectProgram(3), "SC-1692: select the previous program again");
     std::array<float, 32> inL{}, inR{}, outL{}, outR{};
     const float *input[]{inL.data(), inR.data()};
@@ -620,6 +631,11 @@ void quietProgramContract(device::Vst3Host &host, const juce::PluginDescription 
     check(processorProgram() == 3, "SC-1692: returning to the cached program reaches the raw processor");
 
     const auto before = vst.saveState("chunk");
+    refuseStreams(4u);
+    const bool loaded = vst.loadState("chunk", seven);
+    refuseStreams(0);
+    check(!loaded && vst.saveState("chunk") == before,
+          "SC-1692: an oversized rollback seek stops the load without changing the plug-in");
     juce::XmlElement corrupt("VST3PluginState");
     const char badMagic[16] = "BAD!corruptdata";
     corrupt.createNewChildElement("IEditController")->addTextElement(
@@ -1067,7 +1083,7 @@ void contract() {
     const auto processorProgram = reinterpret_cast<int (*)()>(module.getFunction("adiFixtureProcessorProgram"));
     if (!quietPrograms || !processorProgram) throw std::runtime_error("missing program fixture");
     quietPrograms(1);
-    quietProgramContract(host, *expression, processorProgram);
+    quietProgramContract(host, *expression, processorProgram, refuseStreams);
     quietPrograms(0);
     mpeWire(host, *expression, *mapped, readLegacyMidi, mappedMemberBend);
     mpeSwitchReleases(host, *mapped, readNoteWire);
