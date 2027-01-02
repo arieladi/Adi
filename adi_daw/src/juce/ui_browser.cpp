@@ -2594,7 +2594,8 @@ bool BrowserPanel::acceptsDeviceDrop(const juce::DragAndDropTarget::SourceDetail
 bool BrowserPanel::dropOnDrum(const juce::DragAndDropTarget::SourceDetails &details, const DrumTarget &target) {
     if (!root_.loadDrumDevice) return false;
     rows::PluginRef ref;
-    if (const auto *builtin = findBuiltin(droppedDevice(details.description))) {
+    const auto uid = droppedDevice(details.description);
+    if (const auto *builtin = uid == kDrumRackUid ? &kDrumRackInfo : findBrowserDevice(uid)) {
         ref.format = "internal";
         ref.uid = builtin->uid;
         ref.name = builtin->name;

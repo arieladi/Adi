@@ -725,7 +725,8 @@ PreparedBuiltinInsert prepareDrumDevice(Store& store, DrumTarget target, const r
         const bool output = target.returnChain!=0;
         if (!output && (target.key<0 || target.key>127)) throw std::runtime_error("Choose a drum pad.");
 
-        const auto* builtin = ref.format=="internal" ? findBuiltin(ref.uid) : nullptr;
+        const auto* builtin = ref.format=="internal"
+            ? (ref.uid==kDrumRackUid ? &kDrumRackInfo : findBrowserDevice(ref.uid)) : nullptr;
         if (ref.format=="internal" && !builtin) throw std::runtime_error("Choose an instrument or effect.");
         const auto role = builtin ? (builtin->instrument ? detail::DeviceRole::Instrument :
                                      builtin->category=="MIDI Effects" ? detail::DeviceRole::MidiEffect :
