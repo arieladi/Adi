@@ -71,7 +71,7 @@ double normal(int i, double v) {
     return std::clamp((v - specs[i].lo) / (specs[i].hi - specs[i].lo), 0., 1.);
 }
 } // namespace
-OneShot::OneShot() {
+OneShot::OneShot() : noteGains_(512, 0.) {
     for (int i = 0; i < Count; ++i) {
         const auto &s = specs[i];
         auto &p = params_[static_cast<std::size_t>(i)];
@@ -349,10 +349,17 @@ void OneShot::readBoth(const Sample &s, double position, double *x) const noexce
         x[c] = y + (s.data[b * stride + ch] - y) * t;
     }
 }
-void OneShot::queueNoteGain(double gain) noexcept {
-    if (noteGainCount_ == noteGains_.size() || !std::isfinite(gain)) return;
+bool OneShot::queueNoteGain(double gain) noexcept {
+    if (noteGainCount_ == noteGains_.size() || !std::isfinite(gain)) return false;
     noteGains_[(noteGainHead_ + noteGainCount_) % noteGains_.size()] = std::max(0., gain);
     ++noteGainCount_;
+    return true;
+}
+void OneShot::reserveNoteGains(std::size_t count) {
+    if (noteGains_.size() < count) {
+        noteGains_.assign(count, 0.);
+        noteGainHead_ = noteGainCount_ = 0;
+    }
 }
 
 // DF-E46: the source region a Slice-mode key plays, or false for a key with

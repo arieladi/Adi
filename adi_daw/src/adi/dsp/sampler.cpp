@@ -136,9 +136,18 @@ bool Sampler::publishSlotZones(std::span<const Zone, kSlots> zones) {
 }
 void Sampler::resetVoices() noexcept {
     midiChannels_ = {};
-    for (auto &engine : slotEngines_) {
-        if (engine) {
-            engine->resetVoices();
+    if (slotMode_) {
+        for (auto &engine : slotEngines_) {
+            if (engine) {
+                engine->resetVoices();
+            }
+        }
+        return;
+    }
+    engine::SnapshotPublisher<Bank>::AudioRead bank(publisher_);
+    if (bank.valid()) {
+        for (const auto &layer : bank->layers) {
+            layer.engine->resetVoices();
         }
     }
 }
@@ -161,6 +170,7 @@ void Sampler::configure(Layer &l) {
     set(OneShot::Detune, z.detune);
     set(OneShot::Gain, 0);
     l.engine->prepare(rate_, maxFrames_);
+    l.engine->reserveNoteGains(std::max(events_.size(), kEventCapacity));
 }
 void Sampler::publish(std::unique_ptr<Bank> bank) {
     messageBank_ = bank.get();
@@ -215,11 +225,13 @@ void Sampler::prepare(double rate, std::int32_t frames) {
             // own prepare() is idempotent now (DF-E37 f).
             l.engine->release();
             l.engine->prepare(rate_, maxFrames_);
+            l.engine->reserveNoteGains(events_.size());
         }
     for (auto &engine : slotEngines_) {
         if (engine) {
             engine->release();
             engine->prepare(rate_, maxFrames_);
+            engine->reserveNoteGains(events_.size());
         }
     }
 }
@@ -261,6 +273,10 @@ void Sampler::playLayer(const engine::NodeIo &io, OneShot &engine, const Zone &z
             }
             e.paramId = destinations_[e.paramId];
         } else if (e.type == engine::EventType::NoteOn && e.value > 0) {
+            if (e.frame >= io.blockOffset + io.frames || e.dim > 127 || !std::isfinite(e.value) ||
+                static_cast<std::size_t>(e.channel) >= midiChannels_.size()) {
+                continue;
+            }
             const double w = weight(z.key, e.dim, z.constantPower) *
                              weight(z.velocity, e.value * 127, z.constantPower) *
                              weight(z.select, std::clamp(select + selectMod, 0., 1.) * 127,
@@ -272,8 +288,8 @@ void Sampler::playLayer(const engine::NodeIo &io, OneShot &engine, const Zone &z
             // at note-on -- not a scaled velocity, which Vel > Vol would
             // squeeze (0.825 for a 0.5 fade at 35 %). Queued only for a
             // note-on the layer will see, so later notes keep their own.
-            if (events.push(e)) {
-                engine.queueNoteGain(w);
+            if (events.size() < events.capacity() && engine.queueNoteGain(w)) {
+                (void)events.push(e);
                 notes = true;
             }
             continue;

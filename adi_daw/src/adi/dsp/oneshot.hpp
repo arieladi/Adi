@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <limits>
 #include <span>
+#include <vector>
 namespace adi::device {
 class OneShot final : public DeviceInstance {
   public:
@@ -83,7 +84,10 @@ class OneShot final : public DeviceInstance {
     /// order, one per note-on; a note-on with none queued plays at 1. The
     /// Sampler sends each zone's crossfade weight this way, so Vel > Vol acts
     /// on the played velocity only.
-    void queueNoteGain(double gain) noexcept;
+    bool queueNoteGain(double gain) noexcept;
+    /// Message thread, during prepare()/configure(): ensure the per-note gain
+    /// FIFO can match the caller's block event capacity without audio-thread allocation.
+    void reserveNoteGains(std::size_t count);
     // Audio thread. The caller owns sample for the whole call; no ownership is
     // retained. Use a single publication source per instance until prepare().
     // A changed nonzero generation resets voices. Null or generation zero
@@ -181,7 +185,7 @@ class OneShot final : public DeviceInstance {
         Filter filters[2][2];
     };
     /// Gains for the next note-ons, in order (a zone weight from the Sampler).
-    std::array<double, 256> noteGains_{};
+    std::vector<double> noteGains_;
     std::size_t noteGainHead_ = 0, noteGainCount_ = 0;
     void event(const engine::Event &, const Sample *, std::array<double, Count> &) noexcept;
     static bool slice(int key, const Sample &s, const std::array<double, Count> &p, double &begin,
