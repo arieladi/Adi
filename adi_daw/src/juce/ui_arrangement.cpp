@@ -8500,10 +8500,10 @@ void ArrangementCanvas::rememberAutomationSelection(const AutomationLaneKey &des
     const auto from = std::find(lanes.begin(), lanes.end(), *automationSelectionAnchor_);
     if (from == lanes.end())
         return;
-    const auto first = static_cast<std::size_t>(from - lanes.begin());
-    const auto last = static_cast<std::size_t>(to - lanes.begin());
+    const auto anchorIndex = static_cast<std::size_t>(from - lanes.begin());
+    const auto destinationIndex = static_cast<std::size_t>(to - lanes.begin());
     automationSelectionTargets_.clear();
-    for (std::size_t i = std::min(first, last); i <= std::max(first, last); ++i)
+    for (std::size_t i = std::min(anchorIndex, destinationIndex); i <= std::max(anchorIndex, destinationIndex); ++i)
         automationSelectionTargets_.push_back(lanes[i]);
     automationSelection_ = view.geometry.selection;
 }
