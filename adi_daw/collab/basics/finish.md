@@ -4873,3 +4873,16 @@ Linux on da98a6805 passed 446 of 447 tests with one skipped loudness reference. 
 Windows on da98a6805 passed 6 validators, 18 window tests, 4 Export tests and 4 plug-in tests. The full core run had 440 passes, one skipped loudness reference and three failures in 444 entries. The failures were adi_ui_document_tests_large (automation during Bounce and Freeze), adi_ui_document_tests_render (render stalls) and adi_consent_tests (concurrent approvals). Each failed suite then passed three consecutive isolated runs on da98a6805, nine verified passes in total.
 
 For win: codex/document-and-warp at da98a6805f54f74abd2b9f0dced9b62f6e9d218e is ready.
+
+## Settings that work · recorder · 2027-01-02
+
+CLAIMED SC-2061, recorder, 2027-01-02
+CLAIMED SC-2062, recorder, 2027-01-02
+CLAIMED SC-2063, recorder, 2027-01-02
+CLAIMED SC-2064, recorder, 2027-01-02
+CLAIMED SC-2065, recorder, 2027-01-02
+CLAIMED SC-2066, recorder, 2027-01-02
+CLAIMED SC-2067, recorder, 2027-01-02
+CLAIMED SC-2068, recorder, 2027-01-02
+CLAIMED SC-2069, recorder, 2027-01-02
+CLAIMED SC-2070, recorder, 2027-01-02
