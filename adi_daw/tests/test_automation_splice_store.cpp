@@ -1423,6 +1423,26 @@ void filterSlicePromotion(const std::filesystem::path &directory) {
                   "undoing pasteAutomationTime promotion restores the 10-step lane");
         }
     }
+    {
+        // Copy on the eleven-step scale, then paste after the same lane
+        // has returned to ten steps and its default has changed.
+        db.exec("UPDATE automation_lanes SET default_value=1.0 WHERE id=2");
+        edit::RowEdits pasteRows(db);
+        clip_edit::CopyIds pasteIds(db);
+        edit::pasteAutomationTime(*store, pasteRows, pasteIds, copiedTime, 0, 5765760, 0, 300000000, 48000);
+        OpRequest req;
+        req.opType = "arranger.splice";
+        req.payload = {{"id", 0}, {"changes", pasteRows.changes()}};
+        const auto result = OpJournal(*store).commit(req);
+        check(result.ok && filter_scale::expanded(db, 2) &&
+              std::abs(db.execAndGet("SELECT default_value FROM automation_lanes WHERE id=2").getDouble() - 0.9) < 1e-12 &&
+              db.execAndGet("SELECT source_last FROM automation_segment_ranges WHERE data_id=4").getDouble() == 1.0,
+              "Paste Time promotes the changed default once and preserves the eleven-step segment endpoint");
+        check(result.ok && History(*store).undo().ok && !filter_scale::expanded(db, 2) &&
+              db.execAndGet("SELECT default_value FROM automation_lanes WHERE id=2").getDouble() == 1.0,
+              "undo preserves the default chosen after Copy Time");
+        db.exec("UPDATE automation_lanes SET default_value=0.0 WHERE id=2");
+    }
     stream(*srcStore, std::vector{point(0, 0.0, 2, 10), point(300000000, 0.4, 1, 11)}, 1, 6, true);
     srcDb.exec("INSERT INTO automation_segment_ranges(id,data_id,clip_id,record_index,progress_begin,progress_end,source_first,source_last) "
                "VALUES(7,6,1,0,0.0,0.5,0.0,1.0)");

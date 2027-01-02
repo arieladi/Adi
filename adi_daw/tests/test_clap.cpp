@@ -4135,7 +4135,9 @@ void testTheAnswerIsReadAgainAtEachActivation() {
 
 void testBypassedParamCapture() {
     section("SC-719: save a parameter change while the active plug-in is bypassed");
-    for (const bool silent : {false, true}) {
+    enum class Path { Sounding, Silent, Rescanned };
+    for (const auto path : {Path::Sounding, Path::Silent, Path::Rescanned}) {
+        const bool silent = path == Path::Silent;
         Fake fake;
         fake.paramValue = 10010.0;
         fake.applyParamValues = true;
@@ -4145,7 +4147,23 @@ void testBypassedParamCapture() {
         };
         DeviceIdentity identity;
         identity.format = "clap";
+        const auto count = fake.params.count;
+        if (path == Path::Rescanned)
+            fake.params.count = [](const clap_plugin_t*) -> std::uint32_t { return 0; };
         ClapDevice device(&fake.plugin, identity);
+        if (path == Path::Rescanned) {
+            check(device.paramCount() == 0, "the bypass fixture starts without a parameter");
+            fake.params.count = count;
+            auto glue = std::make_unique<ClapHostGlue>();
+            glue->registerPlugin(&fake.plugin);
+            const auto* host = glue->host();
+            device.adoptGlue(std::move(glue));
+            const auto* params = static_cast<const clap_host_params_t*>(host->get_extension(host, CLAP_EXT_PARAMS));
+            params->rescan(host, CLAP_PARAM_RESCAN_ALL);
+            device.pumpMainThread();
+            check(device.paramCount() == 1 && device.paramAt(0) && !device.paramAt(0)->missing,
+                  "an inactive rescan makes the new control available for the bypass queue");
+        }
         DeviceNode node(device);
         WideConst source;
         engine::Graph graph;
