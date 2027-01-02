@@ -159,7 +159,8 @@ bool ParameterControl::keyPressed(const juce::KeyPress &k) {
             returnToDefault();
         return true; // A refused reset must not bubble into deleting the device or its track.
     }
-    return record && record->shape == panel::Shape::Continuous && slider.keyPressed(k);
+    return record && !record->missing && (record->shape == panel::Shape::Continuous || slider.isVisible()) &&
+           slider.keyPressed(k);
 }
 device::ParameterTextValue ParameterControl::parseValue(const juce::String &text) const {
     const auto *owner = findParentComponentOfClass<DevicePanelView>();
@@ -167,7 +168,7 @@ device::ParameterTextValue ParameterControl::parseValue(const juce::String &text
         ? strip.parseParameterText(*owner->data, parameter, text.toStdString()) : device::ParameterTextValue{};
 }
 void ParameterControl::openValueEntry(juce::juce_wchar first) {
-    if (!record || record->missing || record->shape != panel::Shape::Continuous)
+    if (!record || record->missing || (record->shape != panel::Shape::Continuous && !slider.isVisible()))
         return;
     const SafePointer<ParameterControl> alive(this);
     const auto shown = juce::String(record->text);
@@ -311,7 +312,7 @@ void ParameterControl::mouseDoubleClick(const juce::MouseEvent &e) {
     if (e.eventComponent == this && name.getBounds().contains(e.getPosition()))
         if (const auto *panel = dynamic_cast<DevicePanelView *>(getParentComponent()); panel && panel->configureSession_)
             return;
-    if (!e.mods.isPopupMenu() && record && record->shape == panel::Shape::Continuous)
+    if (!e.mods.isPopupMenu() && record && (record->shape == panel::Shape::Continuous || slider.isVisible()))
         returnToDefault();
 }
 juce::PopupMenu ParameterControl::menuItems() {
@@ -5035,10 +5036,8 @@ bool DeviceChainStrip::editExpected(const DevicePanelData &expected, const std::
         return guardedGesture(expected.id, parameter, kind, value, expected.runtime, expected.instance);
     const auto latest = publication ? publication() : nullptr;
     if (!latest) return false;
-    const auto found = std::find_if(latest->begin(), latest->end(), [&](const auto &d) {
-        return d.id == expected.id && d.instance == expected.instance && d.available;
-    });
-    if (found == latest->end()) return false;
+    const auto *found = publishedDevice(*latest, expected.id, expected.instance);
+    if (!found || !found->available) return false;
     if (guardedGesture)
         return guardedGesture(expected.id, parameter, kind, value, expected.runtime, expected.instance);
     // Component/fake-host clients may not expose a Session token. Their publication stamp is

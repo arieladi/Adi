@@ -12958,7 +12958,7 @@ void oneShotTile(AppCommands &commands, const std::filesystem::path &dir) {
         }();
         check(transpose && transpose->slider.isVisible() && transpose->menu.getNumItems() == 97 &&
                   transpose->menu.getItemText(0) == "-48 st" && transpose->menu.getItemText(48) == "0 st" &&
-                  transpose->menu.getItemText(60) == "12 st",
+                  transpose->menu.getItemText(60) == "12 st" && transpose->menu.getItemText(96) == "48 st",
               "Sampler integer Transpose exposes real semitone labels and a visible card slider");
         if (transpose) {
             root.devices.gesture = [&](std::int64_t id, const std::string &param, engine::ParamEventKind kind, double v) {

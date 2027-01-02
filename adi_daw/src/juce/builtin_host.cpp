@@ -392,8 +392,21 @@ public:
                 descriptor.shape=descriptor.stepCount==2?ParamShape::Switch:ParamShape::Menu;descriptor.domain=ParamDomain::Enum;
                 if (info.uid == "org.adidaw.builtin.auto-filter" && declaration.id == 2)
                     descriptor.shape = ParamShape::Menu;
-                if (descriptor.shape == ParamShape::Menu && declaration.curve == PdCurve::Menu)
+                if (descriptor.shape == ParamShape::Menu && declaration.curve == PdCurve::Menu) {
                     descriptor.choiceLabels = declaration.items;
+                } else if (descriptor.shape == ParamShape::Menu && declaration.curve == PdCurve::Int &&
+                           descriptor.stepCount > 2 && descriptor.stepCount <= 256) {
+                    descriptor.choiceLabels.reserve(static_cast<std::size_t>(descriptor.stepCount));
+                    const auto first = static_cast<std::int64_t>(std::llround(declaration.min));
+                    for (std::int32_t step = 0; step < descriptor.stepCount; ++step) {
+                        auto label = std::to_string(first + step);
+                        if (!declaration.unit.empty()) {
+                            label.push_back(' ');
+                            label += declaration.unit;
+                        }
+                        descriptor.choiceLabels.push_back(std::move(label));
+                    }
+                }
             }
             targets_[i].store(static_cast<float>(descriptor.defaultValue.normalized),std::memory_order_relaxed);
             descriptors_.push_back(std::move(descriptor));
