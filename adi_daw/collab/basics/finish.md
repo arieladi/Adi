@@ -4517,6 +4517,30 @@ CLAIMED SC-1806, core-2, 1 January 2027. codex/clips-and-notes ui_shell, planned
 CLAIMED SC-1807, core-2, 1 January 2027. codex/clips-and-notes ui_shell, planned +20/-18 plus register and shared tests.
 CLAIMED SC-1808, core-2, 1 January 2027. codex/clips-and-notes ui_shell, planned +5/-5 plus register and shared tests.
 CLAIMED SC-1809, core-2, 1 January 2027. codex/clips-and-notes ui_shell, planned +8/-6 plus register and shared tests.
+SC-1790 14ebb9c64 adi_clip_edit_tests, planned +64/-0 plus register, final +70/-0 including register. Advance unlinked envelopes at a cut or trim.
+SC-1791 df9cce906 adi_warp_actions_tests, planned +76/-11 plus register, final +77/-11 including register. Update unwarped source and loop limits on sample replacement.
+SC-1792 62248b863 adi_warp_actions_tests, planned +26/-0 plus register, final +27/-0 including register. Retime linked envelopes with Warp and Stretch.
+SC-1793 277fa20bd adi_warp_actions_tests, planned +12/-1 plus register, final +4/-0 including register. Follow the Warp From Here map in linked envelopes.
+SC-1794 d6dd31afa adi_clip_edit_tests, planned +65/-0 plus register, final +66/-0 including register. Mirror linked modulation when reversing warped audio.
+SC-1795 9322d43ef adi_clip_edit_tests, planned +9/-1 plus register, final +10/-1 including register. Keep shared MIDI grooves through Consolidate.
+SC-1796 982ce197d adi_material_commands_tests, planned +9/-5 plus register, final +10/-5 including register. Distinguish dry renders under automated groove amount.
+SC-1797 6746cecbb adi_note_diff_tests, planned +36/-7 plus register, final +37/-7 including register. Clear variations on ordered note replacement.
+SC-1798 e9b4d2213 adi_ui_shell_tests, planned +5/-3 plus register, final +6/-3 including register. Guard the middle stretch handle on one-tick spans.
+SC-1799 11cc62af7 adi_ui_shell_tests, planned +51/-25 plus register, final +56/-25 including register. Cancel Note Editor drags and restore marquee selections.
+SC-1800 4dfceeed4 adi_ui_shell_tests, planned +22/-9 plus register, final +33/-11 including register. Finish pending MIDI tool previews before Clip View edits.
+SC-1801 10ff35cbc adi_ui_shell_tests, planned +1/-1 plus register, final +2/-1 including register. Keep background notes out of Focus mode hit tests.
+SC-1802 405e6755a adi_ui_shell_tests, planned +5/-12 plus register, final +7/-12 including register. Resolve velocity marker ties by height and selection.
+SC-1803 a52f5d8e8 adi_ui_shell_tests, planned +2/-2 plus register, final +3/-2 including register. Hide MIDI strips while editing envelopes.
+SC-1804 c9dc4988b adi_ui_shell_tests, planned +16/-2 plus register, final +17/-2 including register. Keep stepped fields open and close stale editors.
+SC-1805 c964853f5 adi_ui_shell_tests, planned +7/-2 plus register, final +8/-2 including register. Place an unwarped split clip's End in its source clock.
+SC-1806 d3a572450 adi_ui_shell_tests, planned +161/-31 plus register, final +162/-31 including register. Apply Warp and Warp Mode across selected audio clips.
+SC-1807 544df944c adi_ui_shell_tests, planned +20/-18 plus register, final +21/-18 including register. Paint Note Stretch pointers within the stretch strip.
+SC-1808 6bd35cee4 adi_ui_shell_tests, planned +5/-5 plus register, final +6/-5 including register. Respect the snap bypass modifier on Trim strokes.
+SC-1809 7fcab73ff adi_ui_shell_tests, planned +8/-6 plus register, final +9/-6 including register. Use the shared decimal reader for MIDI Map percentages.
+Shared tests dfd6455af +1098/-1. Whole Mac 473 passes, one optional skip. Whole Linux 445 passes, one optional skip, metronome failed then passed 3/3 alone. Merged landing 42, Linux 7/7, both GCC versions 9/9 and Mac 14/14.
+Windows ea90a6e58 passed six validators, 18 UI, four export and four plug-in checks. The core build stopped on four warnings about shadowed locals in test_clip_edit.cpp.
+SC-1790 and SC-1794 4fd7887f8 adi_clip_edit_tests, test fixture scope +4/-1. Linux passed, both GCC versions passed. Windows core 442 passes, one optional skip and consent failed on concurrent grants. Consent passed 3/3 alone on the same commit.
+For win: codex/clips-and-notes at 4fd7887f8 is ready.
 
 ## Arrangement clock hand-back · Codex Pro recorder · 1 January 2027
 SC-2046 · adi_session_scene_clock_tests · planned +280 / -40, final +180 / -19 including shared Session code. Global return keeps the playing beat, click and 24 PPQN grid while the written map resumes. Stop, seek, loop turn and map edits retire elapsed history. Track return leaves the clock alone.
