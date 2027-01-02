@@ -4743,3 +4743,28 @@ The test-only commit 43dc3d157 failed in 5 core and 6 window suites on Windows. 
 46a326489 passed 14 focused Windows and 15 focused Mac checks. Windows place 5 passed 6 validators, 443 core, 18 window, 4 export and 4 plug-in checks. Mac passed 473 tests including all 27 GUI targets. Linux passed 446 tests. Each full run skipped only the optional FFmpeg loudness test. GCC 13.4 and 15.2 each compiled all 11 changed core and test translation units with warnings as errors.
 
 For win: codex/instruments-and-settings at 46a3264894427087f2af6fb1a499c52273e6b2f9 is ready.
+
+## Recording MIDI and playing on stage · core-2 · 2027-01-02
+
+CLAIMED SC-1500, core-2, 2027-01-02 (planned +279/-21 plus register)
+CLAIMED SC-1280, core-2, 2027-01-02 (planned +53/-8 plus register)
+CLAIMED SC-1281, core-2, 2027-01-02 (planned +142/-6 plus register)
+CLAIMED SC-1282, core-2, 2027-01-02 (planned +118/-3 plus register)
+CLAIMED SC-1283, core-2, 2027-01-02 (planned +441/-47 plus register)
+CLAIMED SC-1284, core-2, 2027-01-02 (planned +68/-0 plus register)
+CLAIMED SC-1285, core-2, 2027-01-02 (planned +253/-16 plus register)
+CLAIMED SC-1286, core-2, 2027-01-02 (planned +203/-16 plus register)
+CLAIMED SC-1287, core-2, 2027-01-02 (planned +75/-2 plus register)
+CLAIMED SC-1505, core-2, 2027-01-02 (planned +4/-3 plus register)
+CLAIMED SC-1290, core-2, 2027-01-02 (planned +114/-19 plus register)
+CLAIMED SC-1291, core-2, 2027-01-02 (planned +105/-0 plus register)
+CLAIMED SC-1292, core-2, 2027-01-02 (planned +54/-0 plus register)
+CLAIMED SC-1293, core-2, 2027-01-02 (planned +136/-4 plus register)
+CLAIMED SC-1294, core-2, 2027-01-02 (planned +33/-0 plus register)
+CLAIMED SC-1295, core-2, 2027-01-02 (planned +70/-1 plus register)
+CLAIMED SC-1502, core-2, 2027-01-02 (planned +136/-15 plus register)
+CLAIMED SC-1501, core-2, 2027-01-02 (planned +75/-6 plus register)
+CLAIMED SC-1288, core-2, 2027-01-02 (planned +118/-6 plus register)
+CLAIMED SC-1289, core-2, 2027-01-02 (planned +30/-0 plus register)
+CLAIMED SC-1503, core-2, 2027-01-02 (planned +41/-7 plus register)
+CLAIMED SC-1504, core-2, 2027-01-02 (planned +26/-6 plus register)
