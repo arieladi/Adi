@@ -2511,21 +2511,14 @@ void chaseControlsPitchProgramSwitch() {
               "SC-08: re-enabling chasePitchBend chases pitch bend on the next Locate");
     }
 
-    // Part 2: midi.chaseProgramChange
+    // Part 2: midi.chaseProgramChange (schema 1.33 holds the clips' programs)
     {
-        const auto ddl = std::filesystem::path(__FILE__).parent_path().parent_path() /
-                         "docs/format/pending/midi-clip-program-1.33.sql";
-        std::ifstream sql(ddl);
-        const std::string migration{std::istreambuf_iterator<char>{sql}, {}};
-        if (migration.empty())
-            throw std::runtime_error("missing clip program migration");
         Fixture f(48000, 64);
         // Clip 1: [100, 24100) with Bank 1, Sub-Bank 17, Program 128; Clip 2: [48000, 72000) with Program 5.
         f.clip(1, 0, quarter, quarter);
         f.clip(2, 0, quarter, quarter);
         f.store->db().exec("UPDATE clips SET pos_ticks=24024 WHERE id=1");
         f.store->db().exec("UPDATE clips SET pos_ticks=" + std::to_string(2 * quarter) + " WHERE id=2");
-        f.store->db().exec(migration);
         f.store->db().exec(
             "INSERT INTO midi_clip_programs(clip_id,bank,sub_bank,program) VALUES(1,1,17,128),(2,NULL,NULL,5)");
         f.load();
@@ -3880,11 +3873,10 @@ void expressionKnotFollowsNoteClock() {
                     static_cast<long long>(chased),static_cast<long long>(chasedValue));
 }
 
-// SC-56. The migration is staged; exercise the same DDL without changing today's format.
-void consolidatePrograms(const std::string& migration) {
+// SC-56, ADR-0299. Every song of schema 1.33 holds midi_clip_programs.
+void consolidatePrograms() {
     Fixture f;
     auto& db = f.store->db();
-    db.exec(migration);
     f.clip(1);
     f.clip(2);
     db.exec("UPDATE clips SET pos_ticks=length_ticks WHERE id=2");
@@ -3929,12 +3921,7 @@ void consolidatePrograms(const std::string& migration) {
 }
 
 void clipPrograms() {
-    const auto ddl = std::filesystem::path(__FILE__).parent_path().parent_path() /
-                     "docs/format/pending/midi-clip-program-1.33.sql";
-    std::ifstream sql(ddl);
-    const std::string migration{std::istreambuf_iterator<char>{sql}, {}};
-    if (migration.empty()) throw std::runtime_error("missing clip program migration");
-    consolidatePrograms(migration);
+    consolidatePrograms();
     Fixture f(48000, 64);
     f.clip(1, 0, 24024);
     auto& db = f.store->db();
@@ -3945,8 +3932,17 @@ void clipPrograms() {
         return OpJournal(*f.store).commit(op).ok;
     };
     const Payload full{{"id", 1}, {"bank", 1}, {"subBank", 17}, {"program", 128}};
-    check(!set(full), "current format cannot save staged program changes");
-    db.exec(migration);
+    check(db.tableExists("midi_clip_programs"), "a new song holds the 1.33 program table");
+    {
+        // A 1.31 song as an older build saved it has no such table; the op refuses there.
+        Fixture older(48000, 64);
+        older.clip(1, 0, 24024);
+        older.store->db().exec("DROP TABLE midi_clip_programs");
+        OpRequest op;
+        op.opType = "clip.setProgram";
+        op.payload = full;
+        check(!OpJournal(*older.store).commit(op).ok, "a song without the 1.33 table refuses program changes");
+    }
     check(!set({{"id", 1}, {"bank", 0}}) && !set({{"id", 1}, {"subBank", 129}}) &&
           !set({{"id", 1}, {"program", -1}}) && !set({{"id", 2}, {"program", 1}}),
           "clip program fields require a MIDI clip and 1 through 128");
@@ -3997,7 +3993,6 @@ void clipPrograms() {
     Fixture slots(48000, 64);
     auto& sd = slots.store->db();
     slots.clip(11, 0, 12012);
-    sd.exec(migration);
     sd.exec("INSERT INTO scenes(id,ord,name) VALUES(100,0,'One');"
             "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(1,100,11);"
             "INSERT INTO clip_launch(clip_id,launch_quant) VALUES(11,8);"

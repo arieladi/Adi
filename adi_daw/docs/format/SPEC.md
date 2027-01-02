@@ -78,7 +78,7 @@ is merely advisory is a trap. See ADR-0029.
 
 ```sql
 PRAGMA application_id = 1094994225;
-PRAGMA user_version   = 1031;          -- schema 1.31
+PRAGMA user_version   = 1033;          -- schema 1.33
 PRAGMA page_size      = 4096;          -- set before the first write; see §3.4
 PRAGMA encoding       = 'UTF-8';
 PRAGMA foreign_keys   = ON;
@@ -419,6 +419,20 @@ are projected on their clip; an empty optional row is permitted. Inverses retain
 row presence, unknown columns and SQLite types without a scalar delete/reinsert.
 Deleting a clip captures its whole row, native stream/expression/audio/envelope/
 property child rows and the alias links the foreign key would set NULL.
+
+### Bank, Sub-Bank and Program (schema 1.33, SC-56)
+
+`midi_clip_programs` is an optional row keyed by a MIDI clip's id, removed with
+its clip, absent when Bank, Sub-Bank and Program are all unset (Live 12 manual,
+8.3.2). Each selector is NULL (no message) or 1 to 128, as the Clip View shows
+it; at least one is set. Playback sends the set ones zero-based, Bank as
+controller 0, Sub-Bank as controller 32, then Program, at the start of an
+Arrangement clip or on a Session launch, before the clip's notes; a loop seam
+sends nothing again (`docs/ENGINE-CLIP-PROPERTIES.md`). `clip.setProgram`
+replaces the whole selection in one undoable edit. Copies, splits and
+duplicates carry the row with the clip; Consolidate keeps it only when every
+source holds the same three values, and is refused when they differ
+(ADR-0299). The row has no text syntax yet.
 
 ### 6.3 Event streams — the BLOB contract
 
@@ -1621,7 +1635,7 @@ own minor writes. Restoring it, by any path, writes them again: from 1.30,
 `org.adidaw.track-routing/audio_io` at id -1031 (§6.7). No allocator hands
 out either id and neither marker moves max(id), so the edits recorded
 around that state still Undo and Redo, and a row inserted with no id gets
-the id it got before.
+the id it got before. 1.33 writes no marker, so it has none to put back.
 
 ### 8.7 Agent requests (schema 1.4)
 
@@ -1903,6 +1917,18 @@ every track of an older song keeps its destination, its input and its
 sends. An older ADI without the track-routing code names the marker and
 refuses to play or render a 1.31 song. ADI has not been released, so no
 build of that kind is in anybody's hands.
+
+1.32 stays empty (ADR-0318 d12). SC-562's triplet table, staged under that
+number, stays in `pending/` and takes a free number when it lands.
+
+Schema 1.33 adds only `midi_clip_programs`, empty, and writes no row: no
+clip of an older song gains a Bank, Sub-Bank or Program, so every clip
+sends what it sent before. As staged, it has no marker. A build of 1.31
+opens a 1.33 song under §11 for writing, with the sentence for a newer
+format, and keeps every row; main's builds read the table and send the
+selectors. A reader without the SC-56 code would play the clips without
+their selectors. ADI has not been released, so no build of that kind is in
+anybody's hands.
 
 Schema 1.14 adds only track_recording_options, keyed by track_id. It stores
 record_enabled/record_grid, play_enabled/play_grid/play_forgiveness_ms and

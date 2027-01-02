@@ -24,7 +24,7 @@
 -- ============================================================================
 
 PRAGMA application_id = 1094994225;   -- 0x41444931 = 'ADI1'
-PRAGMA user_version   = 1031;         -- schema_major*1000 + schema_minor
+PRAGMA user_version   = 1033;         -- schema_major*1000 + schema_minor
 PRAGMA encoding       = 'UTF-8';
 PRAGMA foreign_keys   = ON;
 
@@ -41,7 +41,7 @@ CREATE TABLE adi_meta (
 -- user_version remains authoritative.
 INSERT INTO adi_meta(key, value) VALUES
     ('schema_major',        '1'),
-    ('schema_minor',        '31'),
+    ('schema_minor',        '33'),
     ('project_uuid',        ''),      -- stable identity across Save As
     ('created_utc',         ''),
     ('created_by',          ''),      -- "ADI DAW 0.1.0 (win32-x64)"
@@ -1467,3 +1467,19 @@ INSERT INTO extensions(id,ns,key,criticality,min_reader)
 VALUES(-1031,'org.adidaw.track-routing','audio_io','essential',1031)
 ON CONFLICT(ns,key,scope_kind,IFNULL(scope_id,-1)) DO UPDATE SET
     criticality=excluded.criticality,min_reader=max(extensions.min_reader,excluded.min_reader);
+
+-- 1.32 stays empty (ADR-0318 d12).
+-- 1.33: a MIDI clip's Bank, Sub-Bank and Program (SC-56; Live 12 manual
+-- 8.3.2; ADR-0299). One empty table. No marker: a clip without a row sends
+-- no selector, as every clip of an older song did.
+
+-- SC-56. One optional row per MIDI clip, absent when all three are unset.
+-- Each selector is 1 to 128 as the Clip View shows it; playback sends it
+-- zero-based. NULL means no message for this selector.
+CREATE TABLE midi_clip_programs (
+    clip_id  INTEGER PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE,
+    bank     INTEGER CHECK (bank BETWEEN 1 AND 128),
+    sub_bank INTEGER CHECK (sub_bank BETWEEN 1 AND 128),
+    program  INTEGER CHECK (program BETWEEN 1 AND 128),
+    CHECK (bank IS NOT NULL OR sub_bank IS NOT NULL OR program IS NOT NULL)
+) STRICT;

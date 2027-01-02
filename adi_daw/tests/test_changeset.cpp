@@ -367,6 +367,14 @@ void testBulkClipImpact() {
     check(sideTable.ok && sideTable.bulkClipEdit == true,
           "editing clip properties in a child table touches both clips: " + sideTable.error);
 
+    // Schema 1.33 (SC-56): Bank, Sub-Bank and Program live in their own table.
+    auto programs = begin(s, "change clip programs", "m", kT0);
+    programs.ops = {op("clip.setProgram", {{"id", 1}, {"program", 5}}),
+                    op("clip.setProgram", {{"id", 2}, {"bank", 2}, {"program", 9}})};
+    const auto programTable = preview(s, programs, limits);
+    check(programTable.ok && programTable.bulkClipEdit == true,
+          "setting Bank and Program on two clips touches both clips: " + programTable.error);
+
     auto marker = begin(s, "rename a marker", "m", kT0);
     marker.ops.push_back(op("marker.create", {{"id", 1}, {"pos", 0}, {"name", "Intro"}}));
     const auto nonClip = preview(s, marker, limits);

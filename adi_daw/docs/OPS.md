@@ -632,11 +632,12 @@ takes all three fields, or none to inherit: root 0..11, a nonempty scale id and
 root-relative 12-bit mask including the tonic. Fields apply to this clip only.
 These ops capture the full clip and optional property row for exact undo,
 updating in place without cascading children; clearing retains extensions.
-SC-56 stages `clip.setProgram {id,bank?,subBank?,program?}` for MIDI clips
-in 1.33. Each selector takes 1–128. The edit replaces the selection, so
-omitting a field clears it and providing only the id removes the row.
-Undo restores the previous selection. A project without the staged table
-hides these controls and rejects this edit.
+SC-56 gives MIDI clips `clip.setProgram {id,bank?,subBank?,program?}`,
+stored in `midi_clip_programs` since schema 1.33. Each selector takes 1–128.
+The edit replaces the selection, so omitting a field clears it and providing
+only the id removes the row. Undo restores the previous selection. Every new
+and upgraded song holds the table; in a song that lacks it, the Clip View
+hides these controls and the edit is refused.
 `clip.delete` also captures all native clip cascade rows and external alias
 links. Legacy captured create payloads remain readable. No unknown child-table
 capture is claimed. It also takes the automation lanes the clip owns

@@ -77,7 +77,7 @@ struct ClipDetails {
     bool endMarkerLocal = false;
     ClipSignature signature;
     ClipScale scale;
-    std::optional<MidiProgram> midiProgram; // available with the staged 1.33 table
+    std::optional<MidiProgram> midiProgram; // a MIDI clip in a song of schema 1.33 or later (SC-56)
     bool variationsAvailable = false; // staged 1.45
     std::optional<ClipScale> rememberedScale; // Last authored 12-TET scale while the clip inherits.
     std::vector<ClipNote> notes;

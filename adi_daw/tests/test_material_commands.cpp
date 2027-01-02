@@ -205,16 +205,17 @@ void duplicateAndDeleteWarpRows() {
 }
 // Every staged clip child table stays behind when the receiving project lacks
 // it, and the paste says it left settings out. clip_warp_settings has been in
-// the schema since 1.30 (no fixture); its receiver is shaped as a 1.28 song.
+// the schema since 1.30 and midi_clip_programs since 1.33 (no fixture); their
+// receivers are shaped as a 1.28 and a 1.31 song.
 void pasteStagedTablesIntoPlainProject() {
-    struct Staged { const char* fixture; const char* table; bool midi; std::string row; };
+    struct Staged { const char* fixture; const char* table; bool midi; std::string row; int olderMinor; };
     const std::array<Staged,4> cases{{
-        {"midi-clip-program-1.33.sql","midi_clip_programs",true,"INSERT INTO midi_clip_programs(clip_id,program) VALUES(7,5)"},
-        {"clip-ram-1.34.sql","clip_ram",false,"INSERT INTO clip_ram(clip_id) VALUES(7)"},
-        {nullptr,"clip_warp_settings",false,"INSERT INTO clip_warp_settings(clip_id,preserve) VALUES(7,1)"},
+        {nullptr,"midi_clip_programs",true,"INSERT INTO midi_clip_programs(clip_id,program) VALUES(7,5)",31},
+        {"clip-ram-1.34.sql","clip_ram",false,"INSERT INTO clip_ram(clip_id) VALUES(7)",0},
+        {nullptr,"clip_warp_settings",false,"INSERT INTO clip_warp_settings(clip_id,preserve) VALUES(7,1)",28},
         {"clip-pitch-edits-1.27.sql","clip_pitch_edits",false,
          "INSERT INTO clip_pitch_edits(clip_id,source_hash,sample_rate,source_frames,analysis_version,analysis_configuration,edits) "
-         "VALUES(7,'"+std::string(64,'a')+"',48000,1024,1,0,X'01')"},
+         "VALUES(7,'"+std::string(64,'a')+"',48000,1024,1,0,X'01')",0},
     }};
     for(const auto& staged:cases) try {
         Project source,target;
@@ -241,7 +242,7 @@ void pasteStagedTablesIntoPlainProject() {
               "SC-190: the copy carries the staged clip table's row");
         source.store.reset();
         auto& plain=target.store->db();
-        if(!staged.fixture)shapeAs128(plain);
+        if(staged.olderMinor)test::dropObjectsAddedAfter(plain,staged.olderMinor);
         check(!plain.tableExists(staged.table),"SC-190: the receiving project has no such table");
         const auto paste=clip_edit::preparePaste(*target.store,copy,9,21,{0,0},48000);
         if(!paste.ok)std::printf("%s paste: %s\n",staged.table,paste.error.c_str());
