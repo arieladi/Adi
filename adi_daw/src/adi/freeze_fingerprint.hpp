@@ -31,4 +31,5 @@ enum class CacheMatch { Current, VolumeStale, SourceChanged };
 [[nodiscard]] Payload cacheIdentities(Payload devices, const Fingerprint &);
 [[nodiscard]] Payload cachedDeviceIdentities(const Payload &render);
 [[nodiscard]] CacheMatch cacheMatch(const Payload &render, const Fingerprint &);
+[[nodiscard]] CacheMatch cacheMatch(Store &, const FingerprintSpec &, const Payload &render);
 } // namespace adi::freeze

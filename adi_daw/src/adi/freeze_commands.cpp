@@ -353,7 +353,7 @@ CommitResult unfreeze(Store &store, std::span<const std::int64_t> tracks, bool a
                 FingerprintSpec spec;
                 spec.root = id;
                 spec.subtree = scopes.contains(id);
-                if (cacheMatch(row, fingerprint(store, spec)) == CacheMatch::SourceChanged)
+                if (cacheMatch(store, spec, row) == CacheMatch::SourceChanged)
                     throw std::runtime_error(
                         "frozen source changed outside native edits; acknowledge before unfreezing");
                 const auto devices = cachedDeviceIdentities(row);
@@ -429,7 +429,7 @@ CommitResult flatten(Store &store, std::int64_t track, std::int64_t clip, Actor 
         }
         FingerprintSpec spec;
         spec.root = track;
-        if (fingerprint(store, spec).hash != cache.at("fingerprint").get<std::string>())
+        if (cacheMatch(store, spec, cache) != CacheMatch::Current)
             throw std::runtime_error("The frozen source changed. Unfreeze and freeze it again before flattening.");
         const auto mediaId = detail::signedInteger(cache.at("post_media_id"));
         const auto frames = detail::signedInteger(cache.at("frames"));
