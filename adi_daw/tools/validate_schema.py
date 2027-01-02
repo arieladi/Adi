@@ -68,11 +68,16 @@ Checks, in order:
      org.adidaw.track-routing/audio_io at minimum reader 1031, under id
      -1031, beside the 1.30 marker at 0, so max(id) stays as it was. Its
      staged files in pending/ are gone.
+  9k. Schema 1.33 (SC-56, ADR-0299) adds only midi_clip_programs over the
+     frozen 1.31, passing over the empty 1.32: STRICT, owned by its clip,
+     each selector 1 to 128 or NULL and at least one set, empty in a new
+     song, and no marker. Its staged file in pending/ is gone; the triplet
+     table staged under the empty 1.32 stays staged (9f).
   9h. Check 9 itself fails when a used lower minor has no frozen file or an
      empty number has one, and passes over only the six empty numbers. It
      removes the highest used frozen minor, here and again one used number
-     on. At 1.31 the highest used minor below is 1.30; one used number on
-     is 1.33, above the empty 1.32. The empty numbers are those the table
+     on. At 1.33 the highest used minor below is 1.31, under the empty
+     1.32; one used number on is 1.34. The empty numbers are those the table
      of collab/RESERVATIONS.md marks "stays empty (ADR-0318 d12)", and
      kEmptySchemaMinors in src/adi/store.hpp, which the migration passes over.
 """
@@ -87,7 +92,7 @@ import sys
 import tempfile
 
 SPEC_APPLICATION_ID = 1094994225  # 0x41444931 == 'ADI1'
-SPEC_USER_VERSION = 1031   # schema 1.31 (a track's Audio From and Audio To mode, SC-277, SC-331, ADR-0288); SPEC §3.1 and the DDL say the same
+SPEC_USER_VERSION = 1033   # schema 1.33 (a MIDI clip's Bank, Sub-Bank and Program, SC-56, ADR-0299); SPEC §3.1 and the DDL say the same
 ADI_PPQ = 5765760  # SPEC 4.2
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -898,8 +903,8 @@ def main() -> int:
     if accepted:
         fail(f"check 9 accepted a history without {accepted}")
     # The same proof one used number on, built from this history and the
-    # current schema. At 1.31 the second proof passes over the empty 1.32:
-    # the next used minor is 1.33.
+    # current schema. At 1.33 the first proof removes 1.31, under the empty
+    # 1.32; the second asks for 1.33 at 1.34.
     next_minor = next(m for m in range(spec_minor + 1, 1000) if m not in EMPTY_MINORS)
     with tempfile.TemporaryDirectory() as scratch:
         ahead = pathlib.Path(scratch) / "ahead"
@@ -1366,8 +1371,84 @@ def main() -> int:
         ok("1.31 only adds Audio From and Audio To over 1.30, with non-owning sources, output_ref "
            "and the audio_io marker at 1031 under id -1031")
 
+    print("[9k] MIDI clip programs 1.33")
+    before_program = fail.count  # type: ignore[attr-defined]
+    program_minor = 33
+    if spec_minor >= program_minor:
+        if (SCHEMA.parent / "pending" / "midi-clip-program-1.33.sql").exists():
+            fail("docs/format/pending/midi-clip-program-1.33.sql is back: since 1.33 schema.sql is its only home")
+        if frozen_minors(program_minor)[-1] != 31 or 32 not in EMPTY_MINORS:
+            fail("1.33 must follow 1.31 directly, over the empty 1.32")
+        try:
+            with sqlite3.connect(":memory:") as before_program_db:
+                before_program_db.executescript((history / "schema-1.31.sql").read_text(encoding="utf-8"))
+                before_objects = objects(before_program_db)
+                before_markers = before_program_db.execute(
+                    "SELECT id, ns, key, criticality, min_reader FROM extensions ORDER BY id").fetchall()
+            released = SCHEMA if spec_minor == program_minor else history / f"schema-1.{program_minor}.sql"
+            program = sqlite3.connect(":memory:")
+            try:
+                program.executescript(released.read_text(encoding="utf-8"))
+                program.execute("PRAGMA foreign_keys = ON")
+                after_objects = objects(program)
+                wanted = {"midi_clip_programs"}
+                added = {name for _type, name, _table, _sql in after_objects - before_objects
+                         if not name.startswith("sqlite_")}
+                if not before_objects <= after_objects or added != wanted:
+                    fail(f"schema 1.33 must only add {sorted(wanted)} over 1.31, not {sorted(added)}")
+                if ({obj for obj in after_objects if obj[1] in wanted}
+                        != {obj for obj in cur_objects if obj[1] in wanted}):
+                    fail("a later minor changed the table that 1.33 released")
+                if program.execute("PRAGMA user_version").fetchone()[0] != 1000 + program_minor:
+                    fail("the schema that releases clip programs is not 1.33")
+                info = program.execute("PRAGMA table_list(midi_clip_programs)").fetchone()
+                if info is None or info[5] != 1:
+                    fail("midi_clip_programs is not STRICT")
+                if program.execute("SELECT count(*) FROM midi_clip_programs").fetchone()[0]:
+                    fail("the schema authors rows in midi_clip_programs")
+                # No marker, as staged: a clip without a row sends no selector,
+                # as every clip of an older song did.
+                if program.execute("SELECT id, ns, key, criticality, min_reader FROM extensions "
+                                   "ORDER BY id").fetchall() != before_markers:
+                    fail("1.33 writes no marker: a new song must carry exactly the markers of 1.31")
+                program.executescript("""
+                    INSERT INTO tracks(id, kind) VALUES (1, 'midi');
+                    INSERT INTO clips(id, track_id, kind, pos_ticks, length_ticks)
+                        VALUES (11, 1, 'midi', 0, 5765760), (12, 1, 'midi', 5765760, 5765760);
+                    INSERT INTO midi_clip_programs(clip_id, bank, sub_bank, program) VALUES (11, 1, 128, 64);
+                    INSERT INTO midi_clip_programs(clip_id, program) VALUES (12, 1);
+                """)
+                for sql in (
+                    "INSERT INTO midi_clip_programs(clip_id) VALUES (13)",
+                    "UPDATE midi_clip_programs SET bank=NULL, sub_bank=NULL, program=NULL WHERE clip_id=11",
+                    "UPDATE midi_clip_programs SET bank=0 WHERE clip_id=11",
+                    "UPDATE midi_clip_programs SET sub_bank=129 WHERE clip_id=11",
+                    "UPDATE midi_clip_programs SET program=0 WHERE clip_id=12",
+                    "UPDATE midi_clip_programs SET program='x' WHERE clip_id=12",
+                    "INSERT INTO midi_clip_programs(clip_id, program) VALUES (99, 1)",
+                ):
+                    try:
+                        with program:
+                            program.execute(sql)
+                    except sqlite3.IntegrityError:
+                        continue
+                    fail(f"midi_clip_programs accepted an invalid write: {sql}")
+                with program:
+                    program.execute("DELETE FROM clips WHERE id=11")
+                if (program.execute("SELECT clip_id FROM midi_clip_programs").fetchall() != [(12,)]
+                        or program.execute("PRAGMA foreign_key_check").fetchall()):
+                    fail("deleting a clip must take its program row with it, and only its own")
+            finally:
+                program.close()
+        except (OSError, sqlite3.Error) as exc:
+            fail(f"MIDI clip program schema could not be validated: {exc}")
+    if fail.count == before_program:  # type: ignore[attr-defined]
+        ok("1.33 only adds a MIDI clip's Bank, Sub-Bank and Program over 1.31, owned by the clip, with no marker")
+
     print("[9f] reserved record quantize 1.32")
-    if spec_minor < 32:
+    # 1.32 stays empty (ADR-0318 d12), so the triplet table stays staged under
+    # its old number past 1.32 until it lands under a free one (DF-E136).
+    if spec_minor < 32 or (SCHEMA.parent / "pending" / "track-record-quantize-1.32.sql").exists():
         before_triplets = fail.count  # type: ignore[attr-defined]
         staged_triplets = sqlite3.connect(":memory:")
         try:

@@ -52,7 +52,7 @@ const RecordQuantizeEntry *recordQuantizeEntry(const settings::Setting &setting,
 }
 bool stagedTripletChoice(const settings::Setting &setting, const Value &choice) {
     const auto *entry = recordQuantizeEntry(setting, choice);
-    return kUserVersion < kRecordQuantizeSchemaUserVersion && entry && !entry->triplets.empty();
+    return !kRecordQuantizeTripletsReleased && entry && !entry->triplets.empty();
 }
 juce::String choiceLabel(const settings::Setting &setting, const Value &choice) {
     if (const auto *entry = recordQuantizeEntry(setting, choice))

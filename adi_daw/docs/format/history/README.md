@@ -19,6 +19,7 @@ byte for byte, taken from git history:
 | `schema-1.25.sql` | `06fa088ae` | Session View's data (TM-SV-02, ADR-0318 d12); frozen when 1.28 took the MPE zone of a MIDI output |
 | `schema-1.28.sql` | `78626b20f` | the MPE zone of a hardware MIDI output (SC-406, ADR-0309 d6); frozen when 1.30 took a clip's beat origin and Warp settings |
 | `schema-1.30.sql` | `5840674ba` | a clip's beat origin and its own Warp settings (SC-210, SC-211, TM-WT-02); frozen when 1.31 took a track's Audio From and Audio To mode |
+| `schema-1.31.sql` | `82368a866` | a track's Audio From and its Audio To mode (SC-277, SC-331, ADR-0288, ADR-0292); frozen when 1.33 took a MIDI clip's Bank, Sub-Bank and Program |
 
 They are test inputs, never edited. `tests/test_migrate.cpp` builds real 1.N
 files from them and upgrades each one. `tools/validate_schema.py` check 9 proves
@@ -122,6 +123,23 @@ rules. `adi_migrate_tests` proves that a 1.30 song with groups, returns,
 sends, an MPE output, warped clips with their settings, Session data and
 fades opens unchanged apart from that marker, with a safety copy beside
 it.
+
+**1.33 is a MIDI clip's Bank, Sub-Bank and Program** (SC-56, ADR-0299):
+`midi_clip_programs`, one optional row per MIDI clip, deleted with it. It
+was staged in `../pending/midi-clip-program-1.33.sql`; the table moved into
+`schema.sql` and the file was removed. `schema-1.31.sql` was frozen, and the
+1.33 entry of `migrationSteps()` creates the empty table in an older song,
+passing over the empty 1.32. As staged, it has no marker and writes no row:
+every clip of an older song keeps sending what it sent, which is no
+selector. The triplet table of SC-562, staged under the empty 1.32, stays in
+`../pending/` and is not released by passing that number
+(`kRecordQuantizeTripletsReleased`, DF-E136). Main's builds read the table
+when a song has it, so they open a 1.33 song under SPEC §11 with the
+sentence for a newer format, and keep its rows. Check 9k proves that 1.33
+only adds its table over 1.31 and keeps its rules. `adi_migrate_tests`
+proves that a 1.31 song with MIDI clips in the Arrangement and a Session
+slot, an MPE output, Audio From and Ext. Out, Warp settings and fades opens
+unchanged, with a safety copy beside it.
 
 **The empty numbers.** ADR-0318 d12 leaves 1.26, 1.27, 1.29, 1.32, 1.40 and
 1.49 empty. An empty number has no frozen file here and no step in

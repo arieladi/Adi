@@ -1015,11 +1015,16 @@ const std::vector<MigrationStep>& migrationSteps() {
         // org.adidaw.track-routing/audio_io with minimum reader 1031, as
         // staged (below, in migrateSchema()). No route is written.
         {kTrackRoutingSchemaUserVersion % 1000, {"track_inputs", "track_inputs_source", "track_outputs"}},
+        // 1.32 stays empty (ADR-0318 d12). SC-562's staged triplet table keeps
+        // that number in docs/format/pending/ and is not released by it
+        // (kRecordQuantizeTripletsReleased, DF-E136).
+        // 1.33 (SC-56, ADR-0299): a MIDI clip's Bank, Sub-Bank and Program.
+        // One empty table and no marker: every clip of an older song stays
+        // without selectors and sends none.
+        {kClipProgramSchemaUserVersion % 1000, {"midi_clip_programs"}},
         };
-        if constexpr (kUserVersion >= kRecordQuantizeSchemaUserVersion)
+        if constexpr (kRecordQuantizeTripletsReleased)
             released.push_back({kRecordQuantizeSchemaUserVersion % 1000, {"track_record_quantize_triplets"}});
-        if constexpr (kUserVersion >= kClipProgramSchemaUserVersion)
-            released.push_back({kClipProgramSchemaUserVersion % 1000, {"midi_clip_programs"}});
         if constexpr (kUserVersion >= 1034)
             released.push_back({34, {"clip_ram"}});
         if constexpr (kUserVersion >= kClipModulationSchemaUserVersion)

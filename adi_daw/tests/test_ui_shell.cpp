@@ -24565,14 +24565,20 @@ class ClipFieldGesture {
     juce::Point<float> at_;
     ValueSlider *slider_;
 };
-void escapeClipField(AdiRootComponent &root, OpSubmitter &ops, ClipViewPanel::Field field, float delta = -8.f) {
-    auto &panel = root.clipView;
-    // On a low screen the column scrolls, and its lowest fields must be brought into view first.
+// On a low screen the column scrolls, and its lowest fields must be brought into view before a drag, as
+// the user scrolls to them. A MIDI clip's Bank, Sub-Bank and Program row (schema 1.33) makes the column
+// taller. Returns the scroll it found, to put back.
+int bringFieldIntoView(ClipViewPanel &panel, ClipViewPanel::Field field) {
     const int scrolled = panel.columnScroll();
     if (const auto view = panel.columnArea(), box = panel.fieldBox(field);
         !view.isEmpty() && box.getRight() <= view.getRight() && !view.contains(box))
         panel.scrollColumn(scrolled + (box.getY() < view.getY() ? box.getY() - view.getY() - 2
                                                                 : box.getBottom() - view.getBottom() + 2));
+    return scrolled;
+}
+void escapeClipField(AdiRootComponent &root, OpSubmitter &ops, ClipViewPanel::Field field, float delta = -8.f) {
+    auto &panel = root.clipView;
+    const int scrolled = bringFieldIntoView(panel, field);
     const auto point = panel.fieldBox(field).getCentre().toFloat();
     const ClipFieldGesture gesture(panel, point);
     auto *slider = gesture.slider();
@@ -25616,11 +25622,13 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
           "Scale at 50 per cent halves them");
     // A field dragged: four pixels a step.
     {
+        const int scrolled = bringFieldIntoView(panel, Field::VelocityLow);
         const auto box = panel.fieldBox(Field::VelocityLow).getCentre().toFloat();
         const ClipFieldGesture adjustLimit(panel, box);
         adjustLimit.down();
         adjustLimit.drag(box.translated(0.f, -120.f));
         adjustLimit.up(box.translated(0.f, -120.f));
+        panel.scrollColumn(scrolled);
     }
     check(panel.velocityLow == 31 && submitter.nextUndo()->label == "Compress Velocities", "the low limit dragged up by thirty steps: 31");
     check(panel.typeField(Field::VelocityHigh, "60") && panel.velocityHigh == 60, "the high limit typed");
@@ -25662,10 +25670,10 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
             juce::PNGImageFormat{}.writeImageToStream(picture, *stream);
     }
 
-    // SC-56, Live 12 section 8.3.2. Only MIDI clips with the staged table have these choosers.
-    check(panel.programBox(0).isEmpty() && !panel.chooseProgram(0, 1), "current format hides Bank");
-    store->db().exec("CREATE TABLE midi_clip_programs(clip_id INTEGER PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE,"
-                     "bank INTEGER,sub_bank INTEGER,program INTEGER) STRICT");
+    // SC-56, Live 12 section 8.3.2. Every song of schema 1.33 holds midi_clip_programs, so every MIDI clip
+    // has these choosers, each unset until chosen.
+    check(!panel.programBox(0).isEmpty() && panel.details()->midiProgram == MidiProgram{},
+          "a new song's MIDI clip shows Bank, Sub-Bank and Program, all three unset");
     open(2);
     check(panel.audio() && panel.programBox(2).isEmpty(), "audio clips have no Program chooser");
     open(1);
@@ -28372,11 +28380,13 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
         check(panel.typeField(Field::Stretch, "150") && note(3).durationTicks == 3 * beat && note(3).startTicks == 2 * beat && undoIs("Stretch Notes"),
               "Stretch typed as 150 makes the selected two-beat note three beats long");
         {
+            const int scrolled = bringFieldIntoView(panel, Field::Stretch);
             const auto box = panel.fieldBox(Field::Stretch).getCentre().toFloat();
             const ClipFieldGesture adjustStretch(panel, box);
             adjustStretch.down();
             adjustStretch.drag(box.translated(0.f, 40.f));
             adjustStretch.up(box.translated(0.f, 40.f));
+            panel.scrollColumn(scrolled);
         }
         check(note(3).durationTicks == 3 * beat / 2 && undoIs("Stretch Notes"), "dragged down ten steps it is 50 per cent: a beat and a half");
         const auto beforeBad = submitter.nextUndo()->txnId;
@@ -62128,7 +62138,7 @@ void settingsAvailabilityAndTestTone(const std::filesystem::path &dir) {
         // staged it offers only the five straight choices, as the menu does; the key still takes all nine.
         auto *quantizeRow = rowFor("record.quantize");
         auto *quantize = quantizeRow ? dynamic_cast<juce::ComboBox *>(quantizeRow->control.get()) : nullptr;
-        constexpr bool tripletsStaged = kUserVersion < kRecordQuantizeSchemaUserVersion;
+        constexpr bool tripletsStaged = !kRecordQuantizeTripletsReleased;
         const std::vector<juce::String> straight{"No Quantization", "Quarter-Note Quantization", "Eighth-Note Quantization",
                                                  "Sixteenth-Note Quantization", "Thirty-Second Note Quantization"};
         const std::vector<juce::String> nine{"No Quantization", "Quarter-Note Quantization", "Eighth-Note Quantization",

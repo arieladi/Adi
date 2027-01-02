@@ -29,6 +29,7 @@
 #include "adi/store_rows.hpp"
 #include "adi/track_audio_input.hpp"
 #include "adi/track_audio_output.hpp"
+#include "adi/track_image.hpp"
 #include "adi/warp_commands.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -2648,6 +2649,317 @@ fs::path buildSongAt23(const fs::path& dir, const char* name) {
     return file;
 }
 
+/// A 1.31 song as that format made it, from the frozen schema: the song of
+/// buildSongAt30() with its Warp settings and beat origin, plus an Audio From
+/// on another track, a plug-in output route and an Ext. Out. It has two MIDI
+/// clips, one of them in a Session slot, and no 1.33 table.
+fs::path buildSongAt31(const fs::path& dir, const char* name) {
+    const auto file = dir / name;
+    SQLite::Database old(media::pathUtf8(file), SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
+    fillWarpEraSong(old, "schema-1.31.sql", "Song before clip programs");
+    old.exec("INSERT INTO tracks(id,kind,name,parent_id,index_in_parent) VALUES(14,'audio','Vox',13,0),"
+             "(15,'return','Echo',NULL,0),(16,'instrument','Sampler',NULL,0),(17,'audio','Kick',NULL,0);"
+             "INSERT INTO mixer_strip(track_id,volume_db,pan) VALUES(14,-3.0,-0.5),(15,0,0),(16,0,0),(17,0,0);"
+             "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,gain_db,pre_fader) VALUES"
+             "(204,'track',11,'track',15,'send',-6.0,0),(205,'track',14,'track',15,'send',-12.0,1);"
+             "INSERT INTO plugin_refs(id,format,uid,name) VALUES(61,'vst3','stand-in-sampler','Sampler');"
+             "INSERT INTO device_chains(id,track_id) VALUES(62,16);"
+             "INSERT INTO devices(id,chain_id,plugin_ref_id,name) VALUES(63,62,61,'Sampler');"
+             "INSERT INTO clip_warp_settings(clip_id,preserve,loop_mode,transient_envelope) VALUES(21,8,1,40);"
+             "INSERT INTO track_inputs(track_id,source_track_id,tap) VALUES(14,11,'post_fx');"
+             "INSERT INTO track_inputs(track_id,source_track_id,tap,source_device_id,output_index) "
+             "VALUES(17,16,'plugin_output',63,2);"
+             "INSERT INTO track_outputs(track_id,mode,output_ref) VALUES(11,'ext_out','ext:stereo:3');");
+    SQLite::Statement origin(old, "INSERT INTO clip_beat_origins(clip_id,origin_ticks) VALUES(22,?)");
+    origin.bind(1, kQuarter);
+    origin.exec();
+    return file;
+}
+
+/// What the player reads of every MIDI clip's Bank, Sub-Bank and Program, in
+/// the Arrangement and in Session slots.
+std::string playedPrograms(const Store& store) {
+    std::string out;
+    const auto model = rows::readModel(store);
+    for (const auto* clips : {&model.clips, &model.slotClips})
+        for (const auto& clip : *clips)
+            if (clip.kind == "midi")
+                out += std::to_string(clip.id) + ":" + std::to_string(clip.midiProgram.bank) + "/" +
+                       std::to_string(clip.midiProgram.subBank) + "/" + std::to_string(clip.midiProgram.program) + " ";
+    return out;
+}
+
+/// The song's program rows as text, ordered by clip.
+std::string programRows(SQLite::Database& db) {
+    std::string out;
+    const auto rows = allRows(db);
+    for (const auto& row : rows.at("midi_clip_programs")) out += row + " ";
+    return out;
+}
+
+void testProgramMigration() {
+    section("schema 1.33: a 1.31 song opens and nothing in it changes (step test a)");
+    const auto& steps = migrationSteps();
+    const auto programStep = std::find_if(steps.begin(), steps.end(), [](const auto& step) {
+        return step.toMinor == kClipProgramSchemaUserVersion % 1000;
+    });
+    check(kClipProgramSchemaUserVersion == 1033 && kUserVersion >= kClipProgramSchemaUserVersion &&
+              programStep != steps.end() && std::prev(programStep)->toMinor == 31 &&
+              programStep->objects == std::vector<std::string>{"midi_clip_programs"} &&
+              std::none_of(steps.begin(), steps.end(), [](const auto& step) { return step.toMinor == 32; }) &&
+              !kRecordQuantizeTripletsReleased,
+          "the 1.33 step follows 1.31, passes over the empty 1.32 and adds only midi_clip_programs; the "
+          "triplet table staged under 1.32 stays unreleased");
+
+    adi::test::TempDirectory temp("migrate", "program");
+    const auto file = buildSongAt31(temp.path(), "before-programs.adi");
+    std::set<Object> objectsBefore;
+    std::map<std::string, std::vector<std::string>> rowsBefore;
+    {
+        SQLite::Database old(media::pathUtf8(file), SQLite::OPEN_READONLY);
+        objectsBefore = objectsOf(old);
+        rowsBefore = allRows(old);
+        check(old.execAndGet("PRAGMA user_version").getInt() == 1031 && !old.tableExists("midi_clip_programs") &&
+                  old.execAndGet("SELECT count(*) FROM clips WHERE kind='midi'").getInt() == 2 &&
+                  old.execAndGet("SELECT count(*) FROM clip_slots WHERE clip_id IS NOT NULL").getInt() == 1 &&
+                  old.execAndGet("SELECT count(*) FROM track_inputs").getInt() == 2 &&
+                  old.execAndGet("SELECT count(*) FROM track_outputs").getInt() == 1 &&
+                  old.execAndGet("SELECT count(*) FROM clip_warp_settings").getInt() == 1 &&
+                  old.execAndGet("SELECT count(*) FROM clip_beat_origins").getInt() == 1 &&
+                  old.execAndGet("SELECT count(*) FROM routing WHERE dst_kind='hw_out'").getInt() == 1 &&
+                  old.execAndGet("SELECT count(*) FROM extensions WHERE criticality='essential'").getInt() == 5,
+              "the fixture is a real 1.31 song: MIDI clips in the Arrangement and a slot, an MPE output, "
+              "Audio From and Ext. Out, Warp settings, Session data, fades and both markers");
+    }
+    std::string programsBefore, routingBefore;
+    {
+        StoreError error{};
+        auto reader = Store::open(file, error, true);
+        check(reader && reader->readOnly() && error == StoreError::Ok, "the 1.31 song opens read-only as it is");
+        if (reader) {
+            programsBefore = playedPrograms(*reader);
+            routingBefore = playedRouting(*reader);
+        }
+    }
+    const auto bytesBefore = readFile(file);
+    check(programsBefore == "24:0/0/0 26:0/0/0 " && userVersion(file) == 1031,
+          "read-only, the MIDI clips have no selectors and nothing was written: " + programsBefore);
+
+    StoreError error{};
+    auto project = Store::open(file, error);
+    check(project && error == StoreError::Ok && !project->readOnly(), "the 1.31 song opens for writing");
+    if (!project) return;
+    auto& db = project->db();
+    check(project->schemaMinor() == kSchemaMinor && db.execAndGet("PRAGMA user_version").getInt() == kUserVersion &&
+              db.execAndGet("SELECT value FROM adi_meta WHERE key='schema_minor'").getString() ==
+                  std::to_string(kSchemaMinor),
+          "both version fields advance to the current minor");
+    const auto objectsAfter = objectsOf(db);
+    check(std::includes(objectsAfter.begin(), objectsAfter.end(), objectsBefore.begin(), objectsBefore.end()) &&
+              namesAdded(objectsBefore, objectsAfter) == objectsAddedAfter(31) &&
+              objectsAddedAfter(31).count("midi_clip_programs") == 1,
+          "the step adds its table and rewrites no definition:" + describeDiff(objectsBefore, objectsAfter));
+    auto rowsAfter = allRows(db);
+    check(rowsAfter.count("midi_clip_programs") && rowsAfter.at("midi_clip_programs").empty() &&
+              rowsAfter.at("extensions") == rowsBefore.at("extensions"),
+          "the new table is empty and the step writes no marker: no clip gains a Bank, Sub-Bank or Program");
+    auto expected = rowsBefore;
+    const auto changed = takeUpgradeRows(expected, rowsAfter, 31);
+    check(changed.empty(), "every other row of every table is unchanged, the version stamp aside:" +
+                               (changed.empty() ? std::string(" <none>") : changed));
+    check(playedPrograms(*project) == programsBefore && playedRouting(*project) == routingBefore,
+          "the player reads every MIDI clip and every route as the 1.31 song had them");
+    check(project->essentialExtensionProblem().empty(), "the song has nothing this build must be warned of");
+
+    section("schema 1.33: a safety copy of the 1.31 file lies beside it (step test b)");
+    const auto backup = project->upgradeBackupPath();
+    std::error_code ec;
+    check(project->upgradedFromMinor() == 31 && !backup.empty() && fs::is_regular_file(backup) &&
+              fs::canonical(backup.parent_path(), ec) == fs::canonical(file.parent_path(), ec) &&
+              backup.filename().string().rfind("Before upgrade from 1.31-", 0) == 0,
+          "the upgrade is reported and its copy sits in the song's own folder" + refusalOf(project));
+    if (!backup.empty() && fs::is_regular_file(backup)) {
+        // SQLite's backup writes its header counters anew (as in step 1.31's test).
+        auto copyBytes = readFile(backup);
+        auto originalBytes = bytesBefore;
+        const bool sized = copyBytes.size() == originalBytes.size() && copyBytes.size() > 100;
+        if (sized) {
+            for (const std::ptrdiff_t at :
+                 {std::ptrdiff_t{24}, std::ptrdiff_t{40}, std::ptrdiff_t{92}, std::ptrdiff_t{96}}) {
+                std::fill_n(copyBytes.begin() + at, 4, '\0');
+                std::fill_n(originalBytes.begin() + at, 4, '\0');
+            }
+        }
+        check(sized && copyBytes == originalBytes,
+              "the safety copy is byte for byte the 1.31 file, SQLite's header bookkeeping aside");
+        SQLite::Database original(media::pathUtf8(backup), SQLite::OPEN_READONLY);
+        check(original.execAndGet("PRAGMA user_version").getInt() == 1031 &&
+                  !original.tableExists("midi_clip_programs") && allRows(original) == rowsBefore,
+              "the copy is still a 1.31 song with every row it had");
+    }
+    check(project->close(), "the upgraded song closes");
+    project.reset();
+    auto again = Store::open(file, error);
+    check(again && error == StoreError::Ok && !again->upgradedFromMinor().has_value() &&
+              again->upgradeBackupPath().empty() && playedPrograms(*again) == programsBefore,
+          "the next open finds a current file, makes no second copy and reads the same clips");
+}
+
+void testProgramSongSavesAndReopens() {
+    section("schema 1.33: a new song with clip programs saves, closes and opens again with Undo (step test c)");
+    adi::test::TempDirectory temp("migrate", "program-new");
+    const auto file = temp.path() / "program-song.adi";
+    StoreError error{};
+    auto project = Store::create(file, error);
+    check(project && error == StoreError::Ok && project->schemaMinor() == kSchemaMinor &&
+              project->db().tableExists("midi_clip_programs"),
+          "a new song is created at the current minor with midi_clip_programs");
+    if (!project) return;
+    project->db().exec("INSERT INTO tracks(id,kind,name) VALUES(12,'midi','Keys'),(11,'audio','Voice');"
+                       "INSERT INTO mixer_strip(track_id) VALUES(12),(11);"
+                       "INSERT INTO clips(id,track_id,kind,name,pos_ticks,length_ticks) VALUES"
+                       "(31,12,'midi','Verse',0,23063040),(32,12,'midi','Chorus',23063040,23063040),"
+                       "(33,11,'audio','Take',0,5765760)");
+    std::vector<std::string> states{programRows(project->db())};
+    const auto record = [&](bool ok, const std::string& what) {
+        check(ok, what);
+        if (ok) states.push_back(programRows(project->db()));
+        return ok;
+    };
+    const auto program = [&](Payload payload) {
+        return OpJournal(*project).commit(sessionOp("clip.setProgram", std::move(payload))).ok;
+    };
+    // The edits as the Clip View's choosers send them: each names the selectors that stay set.
+    bool made = record(program({{"id", 31}, {"bank", 1}}), "Bank 1 on the Verse") &&
+                record(program({{"id", 31}, {"bank", 1}, {"subBank", 17}}), "Sub-Bank 17") &&
+                record(program({{"id", 31}, {"bank", 1}, {"subBank", 17}, {"program", 128}}), "Program 128") &&
+                record(program({{"id", 32}, {"program", 5}}), "Program 5 alone on the Chorus");
+    if (!made) return;
+    const auto duplicate = clip_edit::prepareDuplicate(*project, 31, 34, 12, {0, 46126080}, 48000);
+    made = record(duplicate.ok && clip_edit::commitPrepared(*project, duplicate).ok &&
+                      project->db().execAndGet("SELECT count(*) FROM midi_clip_programs WHERE clip_id=34 AND bank=1 "
+                                               "AND sub_bank=17 AND program=128").getInt() == 1,
+                  "Duplicate gives the copy the same three selectors: " + duplicate.error);
+    if (!made) return;
+    const auto split = clip_edit::prepareSplit(*project, 34, 35, {0, 46126080 + 5765760}, 48000);
+    made = record(split.ok && clip_edit::commitPrepared(*project, split).ok &&
+                      project->db().execAndGet("SELECT count(*) FROM midi_clip_programs WHERE clip_id=35 AND bank=1 "
+                                               "AND sub_bank=17 AND program=128").getInt() == 1,
+                  "Split gives the right-hand piece the same three selectors: " + split.error);
+    if (!made) return;
+    // Duplicate Track, as the window's track copy makes it: its clips keep their selectors.
+    const auto trackCopy = detail::copyTrackContents(project->db(), detail::captureTrackForCopy(project->db(), 12), 0, 2);
+    const auto copiedTrack = trackCopy.at("root").get<std::int64_t>();
+    made = record(OpJournal(*project).commit(sessionOp("track.create", {{"id", copiedTrack}, {"kind", "midi"},
+                                                                        {"contents", trackCopy}})).ok &&
+                      project->db().execAndGet("SELECT group_concat(IFNULL(m.bank,0)||'/'||IFNULL(m.sub_bank,0)||'/'||"
+                                               "IFNULL(m.program,0), ' ') FROM (SELECT p.* FROM midi_clip_programs p "
+                                               "JOIN clips c ON c.id=p.clip_id WHERE c.track_id=" +
+                                               std::to_string(copiedTrack) + " ORDER BY c.pos_ticks) m").getString() ==
+                          "1/17/128 0/0/5 1/17/128 1/17/128",
+                  "Duplicate Track gives the copied clips their selectors");
+    if (!made) return;
+    made = record(OpJournal(*project).commit(sessionOp("track.delete", {{"id", copiedTrack}})).ok &&
+                      programRows(project->db()).find("|5|") != std::string::npos &&
+                      project->db().execAndGet("SELECT count(*) FROM midi_clip_programs").getInt() == 4,
+                  "deleting the copied track takes its clips' rows with it") &&
+           record(program({{"id", 32}}), "unsetting every selector of the Chorus removes its row") &&
+           record(OpJournal(*project).commit(sessionOp("clip.delete", {{"id", 31}})).ok,
+                  "deleting the Verse takes its row");
+    if (!made) return;
+    const auto authored = states.back();
+    check(authored == "34|1|17|128| 35|1|17|128| ", "two rows are left, the copy's pieces: " + authored);
+    check(!program({{"id", 34}, {"bank", 0}}) && !program({{"id", 34}, {"subBank", 129}}) &&
+              !program({{"id", 34}, {"program", -1}}) && !program({{"id", 33}, {"program", 1}}) &&
+              !program({{"id", 99}, {"program", 1}}) && programRows(project->db()) == authored,
+          "Bank 0, Sub-Bank 129, Program -1, an audio clip and a missing clip are refused and change nothing");
+    const auto heard = playedPrograms(*project);
+    check(project->close(), "the song closes");
+    project.reset();
+
+    project = Store::open(file, error);
+    check(project && error == StoreError::Ok && !project->readOnly() && !project->upgradedFromMinor(),
+          "the song opens again for writing, with no upgrade");
+    if (!project) return;
+    check(programRows(project->db()) == authored && playedPrograms(*project) == heard &&
+              heard == "32:0/0/0 34:1/17/128 35:1/17/128 ",
+          "the copy's Bank, Sub-Bank and Program are intact, and the player reads them: " + heard);
+    History history(*project);
+    bool undone = true;
+    for (auto step = states.size() - 1; step > 0 && undone; --step) {
+        const auto result = history.undo();
+        undone = result.ok && programRows(project->db()) == states[step - 1];
+        check(undone, "Undo after reopen restores step " + std::to_string(step - 1) + ": " + result.error);
+    }
+    check(undone && programRows(project->db()).empty() && !history.canUndo(),
+          "after reopening, Undo takes every edit back, one by one, to the song without selectors");
+    bool redone = true;
+    for (std::size_t step = 1; step < states.size() && redone; ++step)
+        redone = history.redo().ok && programRows(project->db()) == states[step];
+    check(redone && programRows(project->db()) == authored && playedPrograms(*project) == heard,
+          "Redo brings every selector back");
+    check(project->close(), "the song closes after Undo and Redo");
+    project.reset();
+    project = Store::open(file, error);
+    check(project && programRows(project->db()) == authored && project->close(), "and opens once more with them");
+}
+
+/// Step test d. 1.33 carries no marker, as staged: a clip without a row
+/// sends no selector, as every clip of an older song did. So the gate a 1.31
+/// reader runs has nothing to name, and SPEC 11 decides: a build one minor
+/// older opens the song for writing with the sentence for a newer format
+/// (test_ui_document's clipProgramsSaveAndReopen) and keeps every row. This
+/// build stands in for it by opening a song one minor newer than itself.
+void testOlderReaderAndProgramSong() {
+    section("schema 1.33: an older reader and a song with clip programs (step test d)");
+    adi::test::TempDirectory temp("migrate", "program-older");
+    const auto file = temp.path() / "program-song.adi";
+    {
+        StoreError error{};
+        auto project = Store::create(file, error);
+        check(project != nullptr, "create a song with clip programs");
+        if (!project) return;
+        project->db().exec("INSERT INTO tracks(id,kind,name) VALUES(12,'midi','Keys');"
+                           "INSERT INTO mixer_strip(track_id) VALUES(12);"
+                           "INSERT INTO clips(id,track_id,kind,name,pos_ticks,length_ticks) VALUES"
+                           "(31,12,'midi','Verse',0,23063040)");
+        check(OpJournal(*project).commit(sessionOp("clip.setProgram",
+                                                   {{"id", 31}, {"bank", 3}, {"subBank", 2}, {"program", 64}})).ok,
+              "store Bank 3, Sub-Bank 2 and Program 64");
+        check(project->db().execAndGet("SELECT count(*) FROM extensions WHERE min_reader > 1031").getInt() == 0 &&
+                  project->essentialExtensionProblem(kTrackRoutingSchemaUserVersion).empty(),
+              "the song carries no marker above 1.31, so a 1.31 reader's gate names nothing");
+        check(project->close(), "the song closes");
+    }
+    const auto rows = [&] {
+        SQLite::Database db(media::pathUtf8(file), SQLite::OPEN_READONLY);
+        return programRows(db);
+    };
+    check(rows() == "31|3|2|64| ", "the row is saved");
+    {
+        SQLite::Database newer(media::pathUtf8(file), SQLite::OPEN_READWRITE);
+        newer.exec("PRAGMA user_version = " + std::to_string(kUserVersion + 1));
+    }
+    StoreError error{};
+    auto project = Store::open(file, error);
+    check(project && error == StoreError::Ok && !project->readOnly() && !project->upgradedFromMinor() &&
+              project->schemaMinor() == kSchemaMinor + 1,
+          "a build that knows the table opens the newer song for writing and upgrades nothing");
+    if (!project) return;
+    check(playedPrograms(*project) == "31:3/2/64 ", "it plays the clip's selectors: " + playedPrograms(*project));
+    const auto rename = OpJournal(*project).commit(sessionOp("clip.setName", {{"id", 31}, {"name", "Verse 2"}}));
+    const auto cleared = OpJournal(*project).commit(sessionOp("clip.setProgram", {{"id", 31}}));
+    History history(*project);
+    const auto restored = history.undo();
+    check(rename.ok && cleared.ok && restored.ok && programRows(project->db()) == "31|3|2|64| ",
+          "an edit, clearing the selectors and its Undo keep the row byte for byte: " + rename.error +
+              cleared.error + restored.error);
+    check(project->close(), "the newer song closes");
+    project.reset();
+    check(userVersion(file) == kUserVersion + 1 && rows() == "31|3|2|64| ",
+          "and keeps its newer version stamp and its row");
+}
+
 std::string clipRows(SQLite::Database& db) {
     std::string out;
     SQLite::Statement rows(db, "SELECT id,track_id,kind,name,pos_ticks,length_ticks,fade_in_ticks,fade_out_ticks,"
@@ -3163,6 +3475,9 @@ int runAll(int argc, char **argv) {
     groups.run("routing", "testRoutingMarkerKeepsOlderUndo", testRoutingMarkerKeepsOlderUndo);
     groups.run("routing", "testRoutingMarkerKeepsOlderRedo", testRoutingMarkerKeepsOlderRedo);
     groups.run("routing", "testRoutingMarkerBesideForeignRows", testRoutingMarkerBesideForeignRows);
+    groups.run("program", "testProgramMigration", testProgramMigration);
+    groups.run("program", "testProgramSongSavesAndReopens", testProgramSongSavesAndReopens);
+    groups.run("program", "testOlderReaderAndProgramSong", testOlderReaderAndProgramSong);
     groups.run("warp", "testFadeMigration", testFadeMigration);
     groups.run("warp", "testFadeTablesInANewProject", testFadeTablesInANewProject);
     groups.run("warp", "testUpgradeSafety", testUpgradeSafety);
