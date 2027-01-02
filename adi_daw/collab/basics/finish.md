@@ -4552,3 +4552,7 @@ CLAIMED SC-1847, recorder, 2027-01-01 · Prepare silent sends for new tracks and
 CLAIMED SC-1848, recorder, 2027-01-01 · Locate restored Places by configured root. Plan +14 / -7.
 CLAIMED SC-1849, recorder, 2027-01-01 · Preserve search and refresh scan notices. Plan +18 / -7.
 Shared regression tests planned +1250 / -35. Only proven defects need a repair.
+
+## Freeze preparation · core-4 · 2 January 2027
+
+CLAIMED SC-2060, core-4, 2 January 2027 · preparing Freeze on Windows · planned +60/-8 including tests
