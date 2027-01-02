@@ -4637,3 +4637,12 @@ Full runs at 127bdbad6 with warnings as errors passed on Windows and Linux. Wind
 On e61869818 after merging landing 42, Windows passed the six validators and 22 focused tests, including the separate adi_session_tests. Linux passed all four focused suites (session_ops, session_scene_clock, session_performance_graph and warp_launch). GCC 13 again compiled the ten changed translation units with warnings as errors.
 
 For win: codex/follow-scene-clock at e61869818dcec09f0cd308ff7573dfdadb850674 is ready
+
+## Window tests under AddressSanitizer · Codex Pro inspector · 2 January 2027
+
+- K17l · ADI window regression check for SC-1865 · no line budget assigned. Added 100 lines to the workflow, validator and landing tools and 46 to their tests. Removed 13 and 18 respectively. No DAW source changed.
+- GUI memory check runs the nine shell and seven document parts on Ubuntu for full-ci, main and dispatch under the existing changes rule. A full landing or a prior run used as proof needs this result as well as the three shells.
+- Historical workflow dispatch on the trial branch. [Before the repair](https://github.com/arieladi/Adi/actions/runs/53235223085) only adi_ui_shell_tests_browser failed. [After the repair](https://github.com/arieladi/Adi/actions/runs/53235249542) all 16 passed. UBSan stopped the repaired reference too, so this job uses ASan alone. Removed the trial branch.
+- At 5c1817f51 on main 7b85aa81b, validate_ci passed 11 sections, test_land_checks 305 and test_already_proven 129. Windows slot 4 all passed with six validators, 444 core, 18 window, four export and four plug-in tests listed. The other 24 GUI targets passed. Linux debug-all listed 447 with zero failures. Both systems skipped adi_loudness_ffmpeg_tests.
+
+For win: codex/window-memory-check at 5c1817f516f8b75eacb5c7ecd592b17111948fe6 is ready
