@@ -363,7 +363,10 @@ ClipPitchRenderResult preparePitch(const ClipPitchRenderPlan& plan, std::stop_to
     if (plan.source.empty() || plan.sourceFrames == 0 || plan.sourceStart > saved.sourceFrames ||
         plan.sourceFrames > saved.sourceFrames - plan.sourceStart)
         return fail(ClipPitchRenderProblem::Source, "Pitch Editor playback window exceeds source");
-    if ((outputRate && (outputRate < 44100 || outputRate > 768000)) ||
+    const auto nativePlaybackRate = !plan.warp && plan.playbackRate ? plan.playbackRate : saved.sampleRate;
+    const bool nativeComparisonRate = !plan.warp && outputRate != 0 && outputRate == nativePlaybackRate &&
+                                      nativePlaybackRate >= 8000 && nativePlaybackRate <= 768000;
+    if ((outputRate && !nativeComparisonRate && (outputRate < 44100 || outputRate > 768000)) ||
         (outputRate && plan.warp && outputRate != plan.warp->outputRate))
         return fail(ClipPitchRenderProblem::Unsupported, "Pitch Editor comparison rate differs from the Warp clock or device range");
     if (saved.analysisVersion != kPitchAnalysisVersion || saved.analysisConfiguration != kPitchAnalysisConfiguration)

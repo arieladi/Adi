@@ -1023,8 +1023,9 @@ PitchMidiResult<ClipCopy> copyPitchMidi(Store& store, const media::ClipPitchAnal
         if (!path.executeStep()) throw std::runtime_error("MIDI clipboard needs a project connection");
         copy.sourceFile = path.getColumn(0).getString();
         path.reset();
-        copy.image = midiImage(store, midi, source.clip.trackId, source.clip.id, ids.next("event_streams"),
+        copy.image = midiImage(store, midi, 0, source.clip.id, ids.next("event_streams"),
                                titleFor(source, labelFor(options.content)), ids);
+        copy.image["tuning"] = nullptr;
         cancellation(options.stop);
         if (read) read->commit();
         return {PitchMidiProblem::None, std::move(copy), {}};
