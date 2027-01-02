@@ -2649,14 +2649,10 @@ fs::path buildSongAt23(const fs::path& dir, const char* name) {
     return file;
 }
 
-/// A 1.31 song as that format made it, from the frozen schema: the song of
-/// buildSongAt30() with its Warp settings and beat origin, plus an Audio From
-/// on another track, a plug-in output route and an Ext. Out. It has two MIDI
-/// clips, one of them in a Session slot, and no 1.33 table.
-fs::path buildSongAt31(const fs::path& dir, const char* name) {
-    const auto file = dir / name;
-    SQLite::Database old(media::pathUtf8(file), SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
-    fillWarpEraSong(old, "schema-1.31.sql", "Song before clip programs");
+/// The rows of buildSongAt31() written into `old` from the frozen schema
+/// `frozen` (1.31 or later).
+void fillRoutingEraSong(SQLite::Database& old, const char* frozen, const char* projectName) {
+    fillWarpEraSong(old, frozen, projectName);
     old.exec("INSERT INTO tracks(id,kind,name,parent_id,index_in_parent) VALUES(14,'audio','Vox',13,0),"
              "(15,'return','Echo',NULL,0),(16,'instrument','Sampler',NULL,0),(17,'audio','Kick',NULL,0);"
              "INSERT INTO mixer_strip(track_id,volume_db,pan) VALUES(14,-3.0,-0.5),(15,0,0),(16,0,0),(17,0,0);"
@@ -2673,6 +2669,15 @@ fs::path buildSongAt31(const fs::path& dir, const char* name) {
     SQLite::Statement origin(old, "INSERT INTO clip_beat_origins(clip_id,origin_ticks) VALUES(22,?)");
     origin.bind(1, kQuarter);
     origin.exec();
+}
+/// A 1.31 song as that format made it, from the frozen schema: the song of
+/// buildSongAt30() with its Warp settings and beat origin, plus an Audio From
+/// on another track, a plug-in output route and an Ext. Out. It has two MIDI
+/// clips, one of them in a Session slot, and no 1.33 table.
+fs::path buildSongAt31(const fs::path& dir, const char* name) {
+    const auto file = dir / name;
+    SQLite::Database old(media::pathUtf8(file), SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
+    fillRoutingEraSong(old, "schema-1.31.sql", "Song before clip programs");
     return file;
 }
 
@@ -2957,6 +2962,323 @@ void testOlderReaderAndProgramSong() {
     check(project->close(), "the newer song closes");
     project.reset();
     check(userVersion(file) == kUserVersion + 1 && rows() == "31|3|2|64| ",
+          "and keeps its newer version stamp and its row");
+}
+
+/// A 1.33 song as that format made it, from the frozen schema: the song of
+/// buildSongAt31() with a MIDI clip's Bank, Sub-Bank and Program, plus three
+/// Session clips on a second scene: an audio clip that plays from RAM, an
+/// audio clip that streams and a MIDI clip whose launch row has RAM mode on
+/// (the launch settings do not refuse it). It has no 1.34 table.
+fs::path buildSongAt33(const fs::path& dir, const char* name) {
+    const auto file = dir / name;
+    SQLite::Database old(media::pathUtf8(file), SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
+    fillRoutingEraSong(old, "schema-1.33.sql", "Song before clip RAM");
+    old.exec("INSERT INTO midi_clip_programs(clip_id,bank,sub_bank,program) VALUES(24,2,NULL,17);"
+             "INSERT INTO scenes(id,ord,name) VALUES(2,1,'Drop');"
+             "INSERT INTO clips(id,track_id,kind,name,pos_ticks,length_ticks) VALUES"
+             "(27,11,'audio','Resident',0,5765760),(28,17,'audio','Streamed',0,5765760),"
+             "(29,12,'midi','Pad',0,5765760);"
+             "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) VALUES"
+             "(27,70,0,48000),(28,70,48000,48000);"
+             "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(11,2,27),(17,2,28),(12,2,29);"
+             "INSERT INTO clip_launch(clip_id,ram_mode) VALUES(27,1),(28,0),(29,1);");
+    return file;
+}
+
+/// Which audio clips the player reads as resident, by their own flag, and
+/// which Session clips launch from RAM.
+std::string playedRam(const Store& store) {
+    std::string out = "own:";
+    for (const auto& clip : rows::readModel(store).audioClips)
+        if (clip.ramMode) out += " " + std::to_string(clip.clipId);
+    out += " launch:";
+    SQLite::Statement launch(store.db(), "SELECT clip_id FROM clip_launch WHERE ram_mode=1 ORDER BY clip_id");
+    while (launch.executeStep()) out += " " + launch.getColumn(0).getString();
+    return out;
+}
+
+/// The song's clip_ram rows and the Session launch rows in RAM mode, as text.
+std::string ramRows(SQLite::Database& db) {
+    std::string out = "ram:";
+    SQLite::Statement ram(db, "SELECT clip_id FROM clip_ram ORDER BY clip_id");
+    while (ram.executeStep()) out += " " + ram.getColumn(0).getString();
+    out += " launch:";
+    SQLite::Statement launch(db, "SELECT clip_id FROM clip_launch WHERE ram_mode=1 ORDER BY clip_id");
+    while (launch.executeStep()) out += " " + launch.getColumn(0).getString();
+    return out;
+}
+
+void testRamMigration() {
+    section("schema 1.34: a 1.33 song opens and nothing in it changes (step test a)");
+    const auto& steps = migrationSteps();
+    const auto ramStep = std::find_if(steps.begin(), steps.end(), [](const auto& step) {
+        return step.toMinor == kClipRamSchemaUserVersion % 1000;
+    });
+    check(kClipRamSchemaUserVersion == 1034 && kUserVersion >= kClipRamSchemaUserVersion &&
+              ramStep != steps.end() && ramStep != steps.begin() &&
+              std::prev(ramStep)->toMinor == kClipProgramSchemaUserVersion % 1000 &&
+              ramStep->objects == std::vector<std::string>{"clip_ram"},
+          "the 1.34 step follows 1.33 and adds only clip_ram");
+
+    adi::test::TempDirectory temp("migrate", "ram");
+    const auto file = buildSongAt33(temp.path(), "before-ram.adi");
+    std::set<Object> objectsBefore;
+    std::map<std::string, std::vector<std::string>> rowsBefore;
+    {
+        SQLite::Database old(media::pathUtf8(file), SQLite::OPEN_READONLY);
+        objectsBefore = objectsOf(old);
+        rowsBefore = allRows(old);
+        check(old.execAndGet("PRAGMA user_version").getInt() == 1033 && !old.tableExists("clip_ram") &&
+                  old.execAndGet("SELECT count(*) FROM midi_clip_programs").getInt() == 1 &&
+                  old.execAndGet("SELECT count(*) FROM audio_clips").getInt() == 5 &&
+                  old.execAndGet("SELECT count(*) FROM clip_slots WHERE clip_id IS NOT NULL").getInt() == 4 &&
+                  old.execAndGet("SELECT count(*) FROM track_inputs").getInt() == 2 &&
+                  old.execAndGet("SELECT count(*) FROM clip_warp_settings").getInt() == 1 &&
+                  old.execAndGet("SELECT count(*) FROM extensions WHERE criticality='essential'").getInt() == 5,
+              "the fixture is a real 1.33 song: a clip program, Session audio clips in and out of RAM, "
+              "a MIDI slot with RAM mode, Audio From, Warp settings, fades and both markers");
+    }
+    std::string ramBefore, programsBefore, routingBefore;
+    {
+        StoreError error{};
+        auto reader = Store::open(file, error, true);
+        check(reader && reader->readOnly() && error == StoreError::Ok, "the 1.33 song opens read-only as it is");
+        if (reader) {
+            ramBefore = playedRam(*reader);
+            programsBefore = playedPrograms(*reader);
+            routingBefore = playedRouting(*reader);
+        }
+    }
+    const auto bytesBefore = readFile(file);
+    check(ramBefore == "own: launch: 27 29" && userVersion(file) == 1033,
+          "read-only, no clip has a RAM flag of its own, the Session launch rows keep theirs, and nothing "
+          "was written: " + ramBefore);
+
+    StoreError error{};
+    auto project = Store::open(file, error);
+    check(project && error == StoreError::Ok && !project->readOnly(), "the 1.33 song opens for writing");
+    if (!project) return;
+    auto& db = project->db();
+    check(project->schemaMinor() == kSchemaMinor && db.execAndGet("PRAGMA user_version").getInt() == kUserVersion &&
+              db.execAndGet("SELECT value FROM adi_meta WHERE key='schema_minor'").getString() ==
+                  std::to_string(kSchemaMinor),
+          "both version fields advance to the current minor");
+    const auto objectsAfter = objectsOf(db);
+    check(std::includes(objectsAfter.begin(), objectsAfter.end(), objectsBefore.begin(), objectsBefore.end()) &&
+              namesAdded(objectsBefore, objectsAfter) == objectsAddedAfter(33) &&
+              objectsAddedAfter(33).count("clip_ram") == 1,
+          "the step adds its table and rewrites no definition:" + describeDiff(objectsBefore, objectsAfter));
+    auto rowsAfter = allRows(db);
+    check(rowsAfter.count("clip_ram") && rowsAfter.at("clip_ram") == std::vector<std::string>{"27|"} &&
+              rowsAfter.at("extensions") == rowsBefore.at("extensions"),
+          "the step copies RAM mode of the Session audio clip into clip_ram, passes over the streamed clip and "
+          "the MIDI slot, and writes no marker");
+    rowsAfter["clip_ram"].clear();
+    auto expected = rowsBefore;
+    const auto changed = takeUpgradeRows(expected, rowsAfter, 33);
+    check(changed.empty(), "every other row of every table is unchanged, the version stamp aside:" +
+                               (changed.empty() ? std::string(" <none>") : changed));
+    check(playedRam(*project) == "own: 27 launch: 27 29" && playedPrograms(*project) == programsBefore &&
+              playedRouting(*project) == routingBefore,
+          "the Session clips launch as before, every Arrangement clip still streams, and programs and routes "
+          "read as the 1.33 song had them: " + playedRam(*project));
+    check(project->essentialExtensionProblem().empty(), "the song has nothing this build must be warned of");
+
+    section("schema 1.34: a safety copy of the 1.33 file lies beside it (step test b)");
+    const auto backup = project->upgradeBackupPath();
+    std::error_code ec;
+    check(project->upgradedFromMinor() == 33 && !backup.empty() && fs::is_regular_file(backup) &&
+              fs::canonical(backup.parent_path(), ec) == fs::canonical(file.parent_path(), ec) &&
+              backup.filename().string().rfind("Before upgrade from 1.33-", 0) == 0,
+          "the upgrade is reported and its copy sits in the song's own folder" + refusalOf(project));
+    if (!backup.empty() && fs::is_regular_file(backup)) {
+        // SQLite's backup writes its header counters anew (as in step 1.31's test).
+        auto copyBytes = readFile(backup);
+        auto originalBytes = bytesBefore;
+        const bool sized = copyBytes.size() == originalBytes.size() && copyBytes.size() > 100;
+        if (sized) {
+            for (const std::ptrdiff_t at :
+                 {std::ptrdiff_t{24}, std::ptrdiff_t{40}, std::ptrdiff_t{92}, std::ptrdiff_t{96}}) {
+                std::fill_n(copyBytes.begin() + at, 4, '\0');
+                std::fill_n(originalBytes.begin() + at, 4, '\0');
+            }
+        }
+        check(sized && copyBytes == originalBytes,
+              "the safety copy is byte for byte the 1.33 file, SQLite's header bookkeeping aside");
+        SQLite::Database original(media::pathUtf8(backup), SQLite::OPEN_READONLY);
+        check(original.execAndGet("PRAGMA user_version").getInt() == 1033 && !original.tableExists("clip_ram") &&
+                  allRows(original) == rowsBefore,
+              "the copy is still a 1.33 song with every row it had");
+    }
+    check(project->close(), "the upgraded song closes");
+    project.reset();
+    auto again = Store::open(file, error);
+    check(again && error == StoreError::Ok && !again->upgradedFromMinor().has_value() &&
+              again->upgradeBackupPath().empty() && playedRam(*again) == "own: 27 launch: 27 29",
+          "the next open finds a current file, makes no second copy and reads the same flags");
+}
+
+void testRamSongSavesAndReopens() {
+    section("schema 1.34: a new song with clips in RAM saves, closes and opens again with Undo (step test c)");
+    adi::test::TempDirectory temp("migrate", "ram-new");
+    const auto file = temp.path() / "ram-song.adi";
+    StoreError error{};
+    auto project = Store::create(file, error);
+    check(project && error == StoreError::Ok && project->schemaMinor() == kSchemaMinor &&
+              project->db().tableExists("clip_ram") &&
+              project->db().execAndGet("SELECT count(*) FROM clip_ram").getInt() == 0,
+          "a new song is created at the current minor with an empty clip_ram");
+    if (!project) return;
+    project->db().exec("INSERT INTO tracks(id,kind,name) VALUES(11,'audio','Loops'),(12,'midi','Keys');"
+                       "INSERT INTO mixer_strip(track_id) VALUES(11),(12);"
+                       "INSERT INTO media_files(id,hash_blake3,orig_name,sample_rate,channels,frames) "
+                       "VALUES(70,'ram-song-source','loop.wav',48000,2,96000);"
+                       "INSERT INTO clips(id,track_id,kind,name,pos_ticks,length_ticks) VALUES"
+                       "(31,11,'audio','Verse',0,23063040),(32,11,'audio','Chorus',23063040,23063040),"
+                       "(33,12,'midi','Riff',0,5765760);"
+                       "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) VALUES"
+                       "(31,70,0,96000),(32,70,0,96000);");
+    std::vector<std::string> states{ramRows(project->db())};
+    const auto record = [&](bool ok, const std::string& what) {
+        check(ok, what);
+        if (ok) states.push_back(ramRows(project->db()));
+        return ok;
+    };
+    const auto commit = [&](const char* type, Payload payload) {
+        const auto result = OpJournal(*project).commit(sessionOp(type, std::move(payload)));
+        return result.ok;
+    };
+    // The edit the Clip View's RAM switch sends, one clip at a time.
+    bool made = record(commit("audioClip.setRam", {{"id", 31}, {"ram", true}}), "RAM on for the Verse") &&
+                record(commit("audioClip.setRam", {{"id", 32}, {"ram", true}}), "RAM on for the Chorus") &&
+                record(commit("audioClip.setRam", {{"id", 32}, {"ram", false}}), "RAM off again for the Chorus");
+    if (!made) return;
+    const auto duplicate = clip_edit::prepareDuplicate(*project, 31, 34, 11, {0, 46126080}, 48000);
+    made = record(duplicate.ok && clip_edit::commitPrepared(*project, duplicate).ok &&
+                      ramRows(project->db()) == "ram: 31 34 launch:",
+                  "Duplicate gives the copy the RAM flag: " + duplicate.error + " " + ramRows(project->db()));
+    if (!made) return;
+    const auto split = clip_edit::prepareSplit(*project, 34, 35, {0, 46126080 + 5765760}, 48000);
+    made = record(split.ok && clip_edit::commitPrepared(*project, split).ok &&
+                      ramRows(project->db()) == "ram: 31 34 35 launch:",
+                  "Split gives the right-hand piece the RAM flag: " + split.error);
+    if (!made) return;
+    // Duplicate Track, as the window's track copy makes it: its clips keep their flags.
+    const auto trackCopy = detail::copyTrackContents(project->db(), detail::captureTrackForCopy(project->db(), 11), 0, 2);
+    const auto copiedTrack = trackCopy.at("root").get<std::int64_t>();
+    made = record(commit("track.create", {{"id", copiedTrack}, {"kind", "audio"}, {"contents", trackCopy}}) &&
+                      project->db().execAndGet("SELECT count(*) FROM clip_ram r JOIN clips c ON c.id=r.clip_id "
+                                               "WHERE c.track_id=" + std::to_string(copiedTrack)).getInt() == 3,
+                  "Duplicate Track gives the three copied clips in RAM their flags");
+    if (!made) return;
+    made = record(commit("track.delete", {{"id", copiedTrack}}) && ramRows(project->db()) == "ram: 31 34 35 launch:",
+                  "deleting the copied track takes its clips' rows with it");
+    if (!made) return;
+    // Into a Session slot: the launch settings take the clip's choice, and they rule it there.
+    made = record(commit("scene.create", {{"id", 41}, {"ord", 0}}), "a scene") &&
+           record(commit("session.setSlotClip", {{"track", 11}, {"scene", 41}, {"clip", 35}}) &&
+                      ramRows(project->db()) == "ram: 31 34 35 launch: 35",
+                  "a clip in RAM moved into a slot launches from RAM");
+    if (!made) return;
+    check(!commit("audioClip.setRam", {{"id", 35}, {"ram", false}}),
+          "the clip's own switch cannot go behind its slot's launch settings");
+    made = record(commit("session.setLaunchSettings", {{"clip", 35}, {"ram", false}}) &&
+                      ramRows(project->db()) == "ram: 31 34 launch:",
+                  "switching RAM off in the launch settings takes the clip's own row with it") &&
+           record(commit("clip.delete", {{"id", 31}}), "deleting the Verse takes its row");
+    if (!made) return;
+    const auto authored = states.back();
+    check(authored == "ram: 34 launch:", "one row is left, the copy's left piece: " + authored);
+    check(!commit("audioClip.setRam", {{"id", 33}, {"ram", true}}) &&
+              !commit("audioClip.setRam", {{"id", 99}, {"ram", true}}) && ramRows(project->db()) == authored,
+          "a MIDI clip and a missing clip are refused and change nothing");
+    const auto heard = playedRam(*project);
+    check(project->close(), "the song closes");
+    project.reset();
+
+    project = Store::open(file, error);
+    check(project && error == StoreError::Ok && !project->readOnly() && !project->upgradedFromMinor(),
+          "the song opens again for writing, with no upgrade");
+    if (!project) return;
+    check(ramRows(project->db()) == authored && playedRam(*project) == heard && heard == "own: 34 launch:",
+          "the copy's RAM flag is intact, and the player reads it: " + heard);
+    History history(*project);
+    bool undone = true;
+    for (auto step = states.size() - 1; step > 0 && undone; --step) {
+        const auto result = history.undo();
+        undone = result.ok && ramRows(project->db()) == states[step - 1];
+        check(undone, "Undo after reopen restores step " + std::to_string(step - 1) + ": " + result.error + " " +
+                          ramRows(project->db()));
+    }
+    check(undone && ramRows(project->db()) == "ram: launch:",
+          "after reopening, Undo takes every edit back, one by one, to the song with no clip in RAM");
+    bool redone = true;
+    for (std::size_t step = 1; step < states.size() && redone; ++step)
+        redone = history.redo().ok && ramRows(project->db()) == states[step];
+    check(redone && ramRows(project->db()) == authored && playedRam(*project) == heard, "Redo brings every flag back");
+    check(checkProject(*project).clean() && project->close(), "the song checks clean and closes after Undo and Redo");
+    project.reset();
+    project = Store::open(file, error);
+    check(project && ramRows(project->db()) == authored && project->close(), "and opens once more with it");
+}
+
+/// Step test d. 1.34 carries no marker, as staged: a reader without clip_ram
+/// streams the same sound from disk, and a Session clip keeps its RAM mode in
+/// clip_launch, which every format since 1.25 reads. So the gate a 1.33
+/// reader runs has nothing to name, and SPEC 11 decides: a build one minor
+/// older opens the song for writing with the sentence for a newer format
+/// (test_ui_document's clipRamSaveAndReopen) and keeps every row. This build
+/// stands in for it by opening a song one minor newer than itself.
+void testOlderReaderAndRamSong() {
+    section("schema 1.34: an older reader and a song with a clip in RAM (step test d)");
+    adi::test::TempDirectory temp("migrate", "ram-older");
+    const auto file = temp.path() / "ram-song.adi";
+    {
+        StoreError error{};
+        auto project = Store::create(file, error);
+        check(project != nullptr, "create a song with a clip in RAM");
+        if (!project) return;
+        project->db().exec("INSERT INTO tracks(id,kind,name) VALUES(11,'audio','Loops');"
+                           "INSERT INTO mixer_strip(track_id) VALUES(11);"
+                           "INSERT INTO media_files(id,hash_blake3,orig_name,sample_rate,channels,frames) "
+                           "VALUES(70,'ram-older-source','loop.wav',48000,2,96000);"
+                           "INSERT INTO clips(id,track_id,kind,name,pos_ticks,length_ticks) VALUES"
+                           "(31,11,'audio','Verse',0,23063040);"
+                           "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) "
+                           "VALUES(31,70,0,96000)");
+        check(OpJournal(*project).commit(sessionOp("audioClip.setRam", {{"id", 31}, {"ram", true}})).ok,
+              "load the Verse into RAM");
+        check(project->db().execAndGet("SELECT count(*) FROM extensions WHERE min_reader > 1031").getInt() == 0 &&
+                  project->essentialExtensionProblem(kClipProgramSchemaUserVersion).empty(),
+              "the song carries no marker above 1.31, so a 1.33 reader's gate names nothing");
+        check(project->close(), "the song closes");
+    }
+    const auto rows = [&] {
+        SQLite::Database db(media::pathUtf8(file), SQLite::OPEN_READONLY);
+        return ramRows(db);
+    };
+    check(rows() == "ram: 31 launch:", "the row is saved");
+    {
+        SQLite::Database newer(media::pathUtf8(file), SQLite::OPEN_READWRITE);
+        newer.exec("PRAGMA user_version = " + std::to_string(kUserVersion + 1));
+    }
+    StoreError error{};
+    auto project = Store::open(file, error);
+    check(project && error == StoreError::Ok && !project->readOnly() && !project->upgradedFromMinor() &&
+              project->schemaMinor() == kSchemaMinor + 1,
+          "a build that knows the table opens the newer song for writing and upgrades nothing");
+    if (!project) return;
+    check(playedRam(*project) == "own: 31 launch:", "it reads the clip's RAM flag: " + playedRam(*project));
+    const auto rename = OpJournal(*project).commit(sessionOp("clip.setName", {{"id", 31}, {"name", "Verse 2"}}));
+    const auto cleared = OpJournal(*project).commit(sessionOp("audioClip.setRam", {{"id", 31}, {"ram", false}}));
+    History history(*project);
+    const auto restored = history.undo();
+    check(rename.ok && cleared.ok && restored.ok && rows() == "ram: 31 launch:",
+          "an edit, switching RAM off and its Undo keep the row: " + rename.error + cleared.error + restored.error);
+    check(project->close(), "the newer song closes");
+    project.reset();
+    check(userVersion(file) == kUserVersion + 1 && rows() == "ram: 31 launch:",
           "and keeps its newer version stamp and its row");
 }
 
@@ -3478,6 +3800,9 @@ int runAll(int argc, char **argv) {
     groups.run("program", "testProgramMigration", testProgramMigration);
     groups.run("program", "testProgramSongSavesAndReopens", testProgramSongSavesAndReopens);
     groups.run("program", "testOlderReaderAndProgramSong", testOlderReaderAndProgramSong);
+    groups.run("ram", "testRamMigration", testRamMigration);
+    groups.run("ram", "testRamSongSavesAndReopens", testRamSongSavesAndReopens);
+    groups.run("ram", "testOlderReaderAndRamSong", testOlderReaderAndRamSong);
     groups.run("warp", "testFadeMigration", testFadeMigration);
     groups.run("warp", "testFadeTablesInANewProject", testFadeTablesInANewProject);
     groups.run("warp", "testUpgradeSafety", testUpgradeSafety);

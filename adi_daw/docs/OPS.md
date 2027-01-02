@@ -790,8 +790,10 @@ or removes a first edit. The controls survive switching modes and Warp off.
   View leaves that field out (ADR-0188 d2).
 
 **RAM mode (SC-219).** `audioClip.setRam {id,ram}` adds or removes the
-Arrangement audio clip's `clip_ram` row. The pending 1.34 migration defaults to disk playback
-and carries forward the RAM setting of existing Session clips. Assigning a
+Arrangement audio clip's `clip_ram` row. Schema 1.34's migration defaults to disk playback
+and carries forward the RAM setting of existing Session clips. A song older
+than 1.34 has no `clip_ram`: the op is refused there and the Clip View hides
+the switch. Assigning a
 clip to a slot copies its RAM choice into the launch settings. For a slotted
 clip, `session.setLaunchSettings` updates both rows in one undo step.
 Real-time playback prepares resident pages off the audio thread. If their

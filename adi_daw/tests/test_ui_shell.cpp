@@ -85,7 +85,6 @@
 #include "temp_directory.hpp"
 #include "track_render_wait.hpp"
 #include "chain_mix_fixture.hpp"
-#include "clip_ram_fixture.hpp"
 #include "return_project_fixture.hpp"
 #include "older_minor_fixture.hpp"
 #include "ui_fake_peer.hpp"
@@ -13677,7 +13676,6 @@ void clipViewDeleteKeepsClip(AppCommands &commands, const std::filesystem::path 
         return;
     test::applyClipModulation(document->store().db());
     test::applyGrooves(document->store().db());
-    test::applyClipRamSchema(document->store());
     const auto wav = dir / "clip-view-delete.wav";
     {
         std::vector<float> frames(96000, .3f);
@@ -13937,7 +13935,6 @@ void envelopeBreakpointStaysChosen(AppCommands &commands, const std::filesystem:
         return;
     test::applyClipModulation(document->store().db());
     test::applyGrooves(document->store().db());
-    test::applyClipRamSchema(document->store());
     const auto wav = dir / "envelope-choice.wav";
     {
         std::vector<float> frames(96000, .3f);
@@ -30063,9 +30060,13 @@ void clipViewMulti(AppCommands &commands, const std::filesystem::path &dir) {
               panel.readings().sampleProperties == "48000 Hz   16 bit   1 ch",
           "the single audio clip shows its shared edits and its own sample");
 
-    if (!rows::clipRamAvailable(*store))
-        check(panel.ramBox().isEmpty(), "SC-219: a song without clip RAM storage hides the switch");
-    test::applyClipRamSchema(*store);
+    // A 1.33 song has no clip RAM storage, so the switch stays hidden; the 1.34 step offers it.
+    test::reshapeAsMinor(db, kClipProgramSchemaUserVersion % 1000);
+    view.refresh(*store);
+    root.frame();
+    check(!rows::clipRamAvailable(*store) && panel.ramBox().isEmpty(),
+          "SC-219: a 1.33 song without clip RAM storage hides the switch");
+    test::upgradeInPlace(db, kClipProgramSchemaUserVersion % 1000);
     view.refresh(*store);
     root.frame();
     check(!panel.ramBox().isEmpty(), "SC-219: the single audio clip offers RAM with storage available");
@@ -37180,7 +37181,6 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
         return;
     test::applyClipModulation(document->store().db());
     test::applyGrooves(document->store().db());
-    test::applyClipRamSchema(document->store());
     const auto wav = dir / "clip-warp.wav";
     {
         std::vector<float> frames(96000, .3f);
@@ -38369,7 +38369,6 @@ void sampleEditorMouse(AppCommands &commands, settings::AppSettings &settings, c
     if (!document)
         return;
     auto &ramDb = document->store().db();
-    test::applyClipRamSchema(document->store());
     const auto wav = dir / "sample-gestures.wav";
     {
         std::vector<float> frames(192000, .3f);

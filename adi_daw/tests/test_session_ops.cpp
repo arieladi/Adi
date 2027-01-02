@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cstdio>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
 namespace {
@@ -83,11 +84,13 @@ struct Project {
         auto result = Payload::object();
         for (const auto* table : {"scenes","clip_slots","clip_launch","tracks","lanes","clips","audio_clips","event_streams",
                                   "note_expression","clip_properties","clip_playback_details",
-                                  "clip_warp_fade_domains","extensions","media_files","automation_lanes",
+                                  "clip_warp_fade_domains","clip_ram","clip_warp_settings","clip_beat_origins",
+                                  "extensions","media_files","automation_lanes",
                                   "automation_data","automation_segment_ranges","controller_maps"}) {
             auto& rows = result[table];
             rows = Payload::array();
-            SQLite::Statement query(db(),std::string("SELECT * FROM ") + table + " ORDER BY 1,2");
+            SQLite::Statement query(db(),std::string("SELECT * FROM ") + table +
+                                    (std::string_view(table) == "clip_ram" ? " ORDER BY 1" : " ORDER BY 1,2"));
             while (query.executeStep()) rows.push_back(detail::captureQueryRow(query));
         }
         return result;
@@ -185,6 +188,12 @@ void slotsAndReplacement() {
     p.edit("session.setLaunchMode",{{"clip",41},{"mode",3}});
     p.edit("session.setLaunchQuant",{{"clip",41},{"quant",14}});
     p.edit("session.setLaunchSettings",{{"clip",41},{"legato",true},{"velocity",0.375},{"fade",true},{"ram",true}});
+    // The three tables keyed to audio_clips rather than clips (schema 1.30 and 1.34) come back after
+    // their parent when the replacement below is undone.
+    p.db().exec("INSERT INTO clip_warp_settings(clip_id,preserve) VALUES(41,8);"
+                "INSERT INTO clip_beat_origins(clip_id,origin_ticks) VALUES(41,960)");
+    require(p.scalar("SELECT count(*) FROM clip_ram WHERE clip_id=41")==1,
+            "SC-219: RAM mode in the launch settings gives the clip its own RAM row");
     p.edit("session.setStopButton",{{"track",21},{"scene",11},{"on",true}});
     require(p.scalar("SELECT count(*) FROM clip_launch WHERE clip_id=41 AND launch_mode=3") == 1,
         "editing the occupied slot's Stop button preserves its FK-owned launch settings");

@@ -341,8 +341,12 @@ bool applyRows(OpContext& context,const Payload& payload,std::string& error) {
             if(change.before.is_null() && root(change))detail::restoreRow(context.db,change.spec->table,change.after);
         // A tuning binding is a parent of its composite-key degree overrides.
         for(const auto& change:changes)if(change.before.is_null() && std::string(change.spec->table)=="key_map_tunings")detail::restoreRow(context.db,change.spec->table,change.after);
+        // An audio clip is the parent of its Warp settings, beat origin and
+        // RAM flag (schema 1.30, 1.34). An inverse lists its rows in reverse,
+        // so the audio clip comes back before them whatever the order.
+        for(const auto& change:changes)if(change.before.is_null() && std::string(change.spec->table)=="audio_clips")detail::restoreRow(context.db,change.spec->table,change.after);
         for(const auto& change:changes)if(change.before.is_null()) {
-            if(std::string(change.spec->table)=="key_map_tunings" || lane(change))continue;
+            if(std::string(change.spec->table)=="key_map_tunings" || std::string(change.spec->table)=="audio_clips" || lane(change))continue;
             if(std::string(change.spec->table)=="clips")detail::restoreRow(context.db,"clips",change.after,"id");
             else if(!root(change))detail::restoreRow(context.db,change.spec->table,change.after);
         }

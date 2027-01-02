@@ -78,7 +78,7 @@ is merely advisory is a trap. See ADR-0029.
 
 ```sql
 PRAGMA application_id = 1094994225;
-PRAGMA user_version   = 1033;          -- schema 1.33
+PRAGMA user_version   = 1034;          -- schema 1.34
 PRAGMA page_size      = 4096;          -- set before the first write; see §3.4
 PRAGMA encoding       = 'UTF-8';
 PRAGMA foreign_keys   = ON;
@@ -788,7 +788,7 @@ at a bar below 1. Only the numbers the Clip View shows, and the grid that
 Quantize uses, count from the origin. The row has no marker: a reader that
 ignores it plays the same sound.
 
-**Clip RAM mode (SC-219, reserved 1.34).** An optional `clip_ram` row keyed
+**Clip RAM mode (SC-219, schema 1.34).** An optional `clip_ram` row keyed
 to `audio_clips.clip_id` requests resident playback. No row means streaming.
 Delete, Undo, duplicate and split carry that row with the source. The migration
 seeds the table from existing audio clips whose `clip_launch.ram_mode` is on.
@@ -1635,7 +1635,7 @@ own minor writes. Restoring it, by any path, writes them again: from 1.30,
 `org.adidaw.track-routing/audio_io` at id -1031 (§6.7). No allocator hands
 out either id and neither marker moves max(id), so the edits recorded
 around that state still Undo and Redo, and a row inserted with no id gets
-the id it got before. 1.33 writes no marker, so it has none to put back.
+the id it got before. 1.33 and 1.34 write no marker, so they have none to put back.
 
 ### 8.7 Agent requests (schema 1.4)
 
@@ -1929,6 +1929,17 @@ format, and keeps every row; main's builds read the table and send the
 selectors. A reader without the SC-56 code would play the clips without
 their selectors. ADI has not been released, so no build of that kind is in
 anybody's hands.
+
+Schema 1.34 adds only `clip_ram`. It writes one row for each Session audio
+clip whose `clip_launch.ram_mode` is on, so a copy of it to the Arrangement
+keeps that choice; every other clip gets none and streams as before, and
+the launch rows are not changed. What plays does not change: a Session clip
+still launches by its launch row. As staged, it has no marker: a reader
+without `clip_ram` streams the same sound from disk. A build of 1.33 opens
+a 1.34 song under §11 for writing, with the sentence for a newer format,
+and keeps every row, since main's builds read the table when a song has
+it. ADI has not been released, so no older build that would drop the flag
+is in anybody's hands.
 
 Schema 1.14 adds only track_recording_options, keyed by track_id. It stores
 record_enabled/record_grid, play_enabled/play_grid/play_forgiveness_ms and

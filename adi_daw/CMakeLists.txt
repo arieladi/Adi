@@ -1115,7 +1115,7 @@ add_executable(adi_migrate_tests tests/test_migrate.cpp)
 target_link_libraries(adi_migrate_tests PRIVATE adi_core adi_warnings)
 target_compile_definitions(adi_migrate_tests PRIVATE
     ADI_SCHEMA_HISTORY_DIR="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/history")
-set(_adi_migrate_parts versions files session warp routing program)
+set(_adi_migrate_parts versions files session warp routing program ram)
 foreach(_part IN LISTS _adi_migrate_parts)
     add_test(NAME adi_migrate_tests_${_part}
         COMMAND adi_migrate_tests --part ${_part} ${_adi_migrate_parts})

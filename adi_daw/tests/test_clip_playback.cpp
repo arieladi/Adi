@@ -2,7 +2,6 @@
 #include "test_groups.hpp"
 #include "wait_for_event.hpp"
 #include "temp_directory.hpp"
-#include "clip_ram_fixture.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/engine/late_blocks.hpp"
 #include "adi/engine/audio_recording.hpp"
@@ -1951,9 +1950,8 @@ void absoluteLinearEndSamples() {
 void arrangementRamMode() {
     Fixture f;
     f.add(1,0,90000,7,90000);
-    // Exercise the staged table without changing the default project format.
+    // Schema 1.34 stores the clip's RAM flag.
     auto& db=f.store->db();
-    test::applyClipRamSchema(*f.store);
     db.exec("INSERT INTO clip_ram(clip_id) VALUES(1)");
     const auto copies=[&] { return db.execAndGet("SELECT count(*) FROM clip_ram").getInt(); };
     const auto duplicate=clip_edit::prepareDuplicate(*f.store,1,2,1,{1,ns(96000)},48000);

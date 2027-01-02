@@ -205,6 +205,7 @@ std::span<const TableCoverage> coverage() {
         {"clip_warp_settings", Coverage::Excluded, "a clip's own Warp settings have no text syntax yet (schema 1.30, SC-211)"},
         {"clip_beat_origins", Coverage::Excluded, "a clip's beat origin has no text syntax yet (schema 1.30, SC-210)"},
         {"midi_clip_programs", Coverage::Excluded, "a MIDI clip's Bank, Sub-Bank and Program have no text syntax yet (schema 1.33, SC-56)"},
+        {"clip_ram", Coverage::Excluded, "a clip's RAM flag has no text syntax yet (schema 1.34, SC-219)"},
         {"event_streams", Coverage::Projected, "notes decoded; other stream kinds excluded"},
         {"markers", Coverage::Projected, ""},
         {"marker_details", Coverage::Projected, "inlined on its marker"},

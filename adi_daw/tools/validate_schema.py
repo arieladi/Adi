@@ -73,11 +73,15 @@ Checks, in order:
      each selector 1 to 128 or NULL and at least one set, empty in a new
      song, and no marker. Its staged file in pending/ is gone; the triplet
      table staged under the empty 1.32 stays staged (9f).
+  9l. Schema 1.34 (SC-219) adds only clip_ram over the frozen 1.33: STRICT,
+     one row per audio clip at most, owned by it and gone with it, never on
+     a MIDI clip, empty in a new song, and no marker. Its staged file in
+     pending/ is gone.
   9h. Check 9 itself fails when a used lower minor has no frozen file or an
      empty number has one, and passes over only the six empty numbers. It
      removes the highest used frozen minor, here and again one used number
-     on. At 1.33 the highest used minor below is 1.31, under the empty
-     1.32; one used number on is 1.34. The empty numbers are those the table
+     on. At 1.34 the highest used minor below is 1.33; one used number on
+     is 1.35. The empty numbers are those the table
      of collab/RESERVATIONS.md marks "stays empty (ADR-0318 d12)", and
      kEmptySchemaMinors in src/adi/store.hpp, which the migration passes over.
 """
@@ -92,7 +96,7 @@ import sys
 import tempfile
 
 SPEC_APPLICATION_ID = 1094994225  # 0x41444931 == 'ADI1'
-SPEC_USER_VERSION = 1033   # schema 1.33 (a MIDI clip's Bank, Sub-Bank and Program, SC-56, ADR-0299); SPEC §3.1 and the DDL say the same
+SPEC_USER_VERSION = 1034   # schema 1.34 (a clip's RAM flag, SC-219); SPEC §3.1 and the DDL say the same
 ADI_PPQ = 5765760  # SPEC 4.2
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -903,8 +907,8 @@ def main() -> int:
     if accepted:
         fail(f"check 9 accepted a history without {accepted}")
     # The same proof one used number on, built from this history and the
-    # current schema. At 1.33 the first proof removes 1.31, under the empty
-    # 1.32; the second asks for 1.33 at 1.34.
+    # current schema. At 1.34 the first proof removes 1.33; the second asks
+    # for 1.34 at 1.35.
     next_minor = next(m for m in range(spec_minor + 1, 1000) if m not in EMPTY_MINORS)
     with tempfile.TemporaryDirectory() as scratch:
         ahead = pathlib.Path(scratch) / "ahead"
@@ -1444,6 +1448,80 @@ def main() -> int:
             fail(f"MIDI clip program schema could not be validated: {exc}")
     if fail.count == before_program:  # type: ignore[attr-defined]
         ok("1.33 only adds a MIDI clip's Bank, Sub-Bank and Program over 1.31, owned by the clip, with no marker")
+
+    print("[9l] clip RAM 1.34")
+    before_ram = fail.count  # type: ignore[attr-defined]
+    ram_minor = 34
+    if spec_minor >= ram_minor:
+        if (SCHEMA.parent / "pending" / "clip-ram-1.34.sql").exists():
+            fail("docs/format/pending/clip-ram-1.34.sql is back: since 1.34 schema.sql is its only home")
+        if frozen_minors(ram_minor)[-1] != 33:
+            fail("1.34 must follow 1.33 directly")
+        try:
+            with sqlite3.connect(":memory:") as before_ram_db:
+                before_ram_db.executescript((history / "schema-1.33.sql").read_text(encoding="utf-8"))
+                before_objects = objects(before_ram_db)
+                before_markers = before_ram_db.execute(
+                    "SELECT id, ns, key, criticality, min_reader FROM extensions ORDER BY id").fetchall()
+            released = SCHEMA if spec_minor == ram_minor else history / f"schema-1.{ram_minor}.sql"
+            ram = sqlite3.connect(":memory:")
+            try:
+                ram.executescript(released.read_text(encoding="utf-8"))
+                ram.execute("PRAGMA foreign_keys = ON")
+                after_objects = objects(ram)
+                wanted = {"clip_ram"}
+                added = {name for _type, name, _table, _sql in after_objects - before_objects
+                         if not name.startswith("sqlite_")}
+                if not before_objects <= after_objects or added != wanted:
+                    fail(f"schema 1.34 must only add {sorted(wanted)} over 1.33, not {sorted(added)}")
+                if ({obj for obj in after_objects if obj[1] in wanted}
+                        != {obj for obj in cur_objects if obj[1] in wanted}):
+                    fail("a later minor changed the table that 1.34 released")
+                if ram.execute("PRAGMA user_version").fetchone()[0] != 1000 + ram_minor:
+                    fail("the schema that releases clip RAM is not 1.34")
+                info = ram.execute("PRAGMA table_list(clip_ram)").fetchone()
+                if info is None or info[5] != 1:
+                    fail("clip_ram is not STRICT")
+                if ram.execute("SELECT count(*) FROM clip_ram").fetchone()[0]:
+                    fail("the schema authors rows in clip_ram")
+                # No marker, as staged: a reader without the table streams the
+                # same sound from disk.
+                if ram.execute("SELECT id, ns, key, criticality, min_reader FROM extensions "
+                               "ORDER BY id").fetchall() != before_markers:
+                    fail("1.34 writes no marker: a new song must carry exactly the markers of 1.33")
+                ram.executescript("""
+                    INSERT INTO tracks(id, kind) VALUES (1, 'audio'), (2, 'midi');
+                    INSERT INTO media_files(id, hash_blake3) VALUES (70, 'ram-check');
+                    INSERT INTO clips(id, track_id, kind, pos_ticks, length_ticks)
+                        VALUES (11, 1, 'audio', 0, 5765760), (12, 1, 'audio', 5765760, 5765760),
+                               (13, 2, 'midi', 0, 5765760);
+                    INSERT INTO audio_clips(clip_id, media_id, src_start_frames, src_len_frames)
+                        VALUES (11, 70, 0, 48000), (12, 70, 0, 48000);
+                    INSERT INTO clip_ram(clip_id) VALUES (11), (12);
+                """)
+                for sql in (
+                    "INSERT INTO clip_ram(clip_id) VALUES (11)",
+                    "INSERT INTO clip_ram(clip_id) VALUES (13)",
+                    "INSERT INTO clip_ram(clip_id) VALUES (99)",
+                    "INSERT INTO clip_ram(clip_id) VALUES ('x')",
+                ):
+                    try:
+                        with ram:
+                            ram.execute(sql)
+                    except sqlite3.IntegrityError:
+                        continue
+                    fail(f"clip_ram accepted an invalid write: {sql}")
+                with ram:
+                    ram.execute("DELETE FROM clips WHERE id=11")
+                if (ram.execute("SELECT clip_id FROM clip_ram").fetchall() != [(12,)]
+                        or ram.execute("PRAGMA foreign_key_check").fetchall()):
+                    fail("deleting a clip must take its RAM row with it, and only its own")
+            finally:
+                ram.close()
+        except (OSError, sqlite3.Error) as exc:
+            fail(f"clip RAM schema could not be validated: {exc}")
+    if fail.count == before_ram:  # type: ignore[attr-defined]
+        ok("1.34 only adds a clip's RAM flag over 1.33, owned by its audio clip, with no marker")
 
     print("[9f] reserved record quantize 1.32")
     # 1.32 stays empty (ADR-0318 d12), so the triplet table stays staged under

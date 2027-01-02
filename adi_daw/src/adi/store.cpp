@@ -1190,7 +1190,7 @@ bool migrateSchema(SQLite::Database& db, int fromMinor, std::string& error,
                 step.toMinor == kTrackRoutingSchemaUserVersion % 1000)
                 writeSchemaMarkers(db, step.toMinor);
             // 1.34: a Session audio clip in RAM mode keeps it as its own
-            // flag, so a copy to the Arrangement keeps it (SPEC 8.6).
+            // flag, so a copy to the Arrangement keeps it (SPEC 6.4).
             if (step.toMinor == kClipRamSchemaUserVersion % 1000)
                 db.exec("INSERT INTO clip_ram(clip_id) SELECT l.clip_id FROM clip_launch l "
                         "JOIN audio_clips a ON a.clip_id=l.clip_id WHERE l.ram_mode=1");

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "test_groups.hpp"
 #include "wait_for_event.hpp"
-#include "clip_ram_fixture.hpp"
 #include "midi_destinations_fixture.hpp"
 #include "older_minor_fixture.hpp"
 #include "adi/audio/wav_file.hpp"
@@ -259,6 +258,103 @@ void clipProgramsSaveAndReopen(const std::filesystem::path &dir) {
               after.execAndGet("SELECT count(*) FROM midi_clip_programs WHERE clip_id=92 AND bank=2 AND sub_bank=5 "
                                "AND program=42").getInt() == 1,
           "1.33 test d: the song keeps its newer version stamp and its row");
+}
+// Step 1.34 (SC-219) in the app's own document. Test c: the edit the Clip View's RAM switch sends saves, closes
+// and opens again, and Undo and Redo walk it after the reopen; the engine's picture of the clip follows. Test d:
+// this build stands in for a 1.33 build facing a 1.34 song, one minor newer than itself (SPEC 11). It opens the
+// song for writing, says so in one sentence, and keeps the clip's RAM flag through an edit and a reopen.
+void clipRamSaveAndReopen(const std::filesystem::path &dir) {
+    const auto file = dir / "clip-ram.adi";
+    const auto wav = dir / "clip-ram.wav";
+    {
+        std::vector<float> samples(48000, .25f);
+        audio::WavWriter writer(wav, 48000, 1, audio::WavFormat::Pcm16);
+        writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+    }
+    std::int64_t clip = 0;
+    // What the Clip View reads: the engine's picture of the clip, absent when the song has no clip_ram.
+    const auto ramOf = [&](ui::ProjectDocument &doc) -> int {
+        for (const auto &track : doc.view().current()->tracks)
+            if (track)
+                for (const auto &c : track->clips)
+                    if (c->id == clip && c->audio)
+                        return c->audio->ramMode.has_value() ? (*c->audio->ramMode ? 1 : 0) : -1;
+        return -2;
+    };
+    const auto setRam = [&](ui::ProjectDocument &doc, bool ram) {
+        OpRequest request;
+        request.opType = "audioClip.setRam";
+        request.payload = {{"id", clip}, {"ram", ram}};
+        request.label = "Set RAM Mode";
+        return doc.ops().submit(request).ok && doc.synchronise();
+    };
+    {
+        std::string error;
+        auto doc = ui::ProjectDocument::open(file, true, {}, error);
+        check(doc != nullptr && doc->store().schemaMinor() == kSchemaMinor && doc->store().db().tableExists("clip_ram"),
+              "1.34 test c: a new song holds clip_ram, with no table installed by hand");
+        if (!doc)
+            return;
+        const auto audioTrack = [&] {
+            for (const auto &t : doc->view().current()->tracks)
+                if (t && t->kind == "audio")
+                    return t->id;
+            return std::int64_t{0};
+        }();
+        auto job = doc->materialJob(wav.string(), audioTrack, 0, {}, 1'700'000'000'000'000);
+        auto prepared = ui::ProjectDocument::prepareMaterial(job);
+        clip = doc->commitMaterial(prepared, job);
+        doc->synchronise();
+        check(clip != 0 && ramOf(*doc) == 0, "1.34 test c: a dropped sample streams from disk, and the switch shows off");
+        check(setRam(*doc, true) && ramOf(*doc) == 1 && doc->ops().nextUndo() &&
+                  doc->ops().nextUndo()->label == "Set RAM Mode",
+              "1.34 test c: the switch loads the clip into RAM as one undo step");
+        doc->release();
+    }
+    {
+        std::string error;
+        auto doc = ui::ProjectDocument::open(file, false, {}, error);
+        check(doc != nullptr && !doc->store().readOnly() && !doc->store().upgradedFromMinor() && ramOf(*doc) == 1,
+              "1.34 test c: the song opens again for writing with the clip in RAM");
+        if (!doc)
+            return;
+        check(doc->ops().undo().ok && doc->synchronise() && ramOf(*doc) == 0,
+              "1.34 test c: after the reopen, Undo puts the clip back on disk");
+        check(doc->ops().redo().ok && doc->synchronise() && ramOf(*doc) == 1, "1.34 test c: and Redo loads it again");
+        doc->release();
+    }
+    {
+        SQLite::Database newer(media::pathUtf8(file), SQLite::OPEN_READWRITE);
+        newer.exec("PRAGMA user_version = " + std::to_string(kUserVersion + 1));
+    }
+    const auto expected = "This project was made by a newer ADI (format 1." + std::to_string(kSchemaMinor + 1) +
+                          ", this build supports 1." + std::to_string(kSchemaMinor) +
+                          "). This build cannot show everything in the project. Unseen data is kept as it is.";
+    for (int pass = 0; pass < 2; ++pass) {
+        std::string error;
+        auto doc = ui::ProjectDocument::open(file, false, {}, error);
+        check(doc != nullptr && !doc->store().readOnly(), "1.34 test d: the older build opens the song for writing");
+        if (!doc)
+            return;
+        check(doc->warning().find(expected) != std::string::npos,
+              "1.34 test d: it says in one sentence that a newer ADI made the song");
+        check(ramOf(*doc) == 1, "1.34 test d: it reads the clip's RAM flag");
+        if (pass == 0) {
+            OpRequest rename;
+            rename.opType = "clip.setName";
+            rename.payload = {{"id", clip}, {"name", "Tone 2"}};
+            rename.label = "Rename Clip";
+            check(doc->ops().submit(rename).ok && doc->synchronise() && ramOf(*doc) == 1,
+                  "1.34 test d: an edit in the older build keeps the flag");
+        }
+        doc->release();
+    }
+    SQLite::Database after(media::pathUtf8(file), SQLite::OPEN_READONLY);
+    SQLite::Statement row(after, "SELECT count(*) FROM clip_ram WHERE clip_id=?");
+    row.bind(1, clip);
+    check(after.execAndGet("PRAGMA user_version").getInt() == kUserVersion + 1 && row.executeStep() &&
+              row.getColumn(0).getInt() == 1,
+          "1.34 test d: the song keeps its newer version stamp and its row");
 }
 void detachedTransportStopsPlayback(const std::filesystem::path &dir) {
     std::string error;
@@ -6548,7 +6644,6 @@ void importWithChoices(const std::filesystem::path &dir) {
     gain.payload = {{"id", original}, {"gain", -7.0}};
     check(doc->ops().submit(std::move(gain)).ok, "set the sample's own gain before saving defaults");
     doc->synchronise();
-    test::applyClipRamSchema(doc->store());
     const auto defaultsPath = dir / "import-sample-defaults.sqlite";
     const auto beforeSave = doc->ops().nextUndo();
     check(doc->saveSampleDefaults(original, defaultsPath) && beforeSave && doc->ops().nextUndo() &&
@@ -18935,6 +19030,7 @@ int main(int argc, char **argv) {
     groups.run("devices", "unusableFormatSaid", [&] { unusableFormatSaid(temp.path()); });
     groups.run("devices", "newerSongKeepsMpeOutput", [&] { newerSongKeepsMpeOutput(temp.path()); });
     groups.run("devices", "clipProgramsSaveAndReopen", [&] { clipProgramsSaveAndReopen(temp.path()); });
+    groups.run("devices", "clipRamSaveAndReopen", [&] { clipRamSaveAndReopen(temp.path()); });
     groups.run("devices", "refusedBeginOwnership", [&] { refusedBeginOwnership(temp.path()); });
     groups.run("devices", "playbackProblemProjection", [&] { playbackProblemProjection(); });
     groups.run("devices", "rateChangePreservesContinueAndSelection", [&] { rateChangePreservesContinueAndSelection(temp.path()); });
