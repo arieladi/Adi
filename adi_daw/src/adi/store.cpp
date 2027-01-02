@@ -1022,11 +1022,13 @@ const std::vector<MigrationStep>& migrationSteps() {
         // One empty table and no marker: every clip of an older song stays
         // without selectors and sends none.
         {kClipProgramSchemaUserVersion % 1000, {"midi_clip_programs"}},
+        // 1.34 (SC-219): a clip's RAM flag. One table and no marker: a reader
+        // without it streams the same sound from disk. The step copies the
+        // RAM mode of Session clips into it (below, in migrateSchema()).
+        {kClipRamSchemaUserVersion % 1000, {"clip_ram"}},
         };
         if constexpr (kRecordQuantizeTripletsReleased)
             released.push_back({kRecordQuantizeSchemaUserVersion % 1000, {"track_record_quantize_triplets"}});
-        if constexpr (kUserVersion >= 1034)
-            released.push_back({34, {"clip_ram"}});
         if constexpr (kUserVersion >= kClipModulationSchemaUserVersion)
             released.push_back({kClipModulationSchemaUserVersion % 1000, {"clip_modulation"}});
         if constexpr (kUserVersion >= kGrooveSchemaUserVersion)
@@ -1187,7 +1189,9 @@ bool migrateSchema(SQLite::Database& db, int fromMinor, std::string& error,
             if (step.toMinor == clipWarpSettingsVersion % 1000 ||
                 step.toMinor == kTrackRoutingSchemaUserVersion % 1000)
                 writeSchemaMarkers(db, step.toMinor);
-            if (step.toMinor == 34)
+            // 1.34: a Session audio clip in RAM mode keeps it as its own
+            // flag, so a copy to the Arrangement keeps it (SPEC 6.4).
+            if (step.toMinor == kClipRamSchemaUserVersion % 1000)
                 db.exec("INSERT INTO clip_ram(clip_id) SELECT l.clip_id FROM clip_launch l "
                         "JOIN audio_clips a ON a.clip_id=l.clip_id WHERE l.ram_mode=1");
             if (step.toMinor == kGrooveSchemaUserVersion % 1000)

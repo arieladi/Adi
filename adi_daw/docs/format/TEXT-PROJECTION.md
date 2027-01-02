@@ -476,7 +476,7 @@ of the source clip. A project with unreadable extraction provenance has
 | layer | treatment |
 |---|---|
 | 0 Container | header only: format version, `schema`, `ppq`, `defaults` generation |
-| 1 Core | Arrangement content is projected. Session View's scenes, slots, slotted clips and launch settings (schema 1.25) stay in the saved song only (SPEC §6.5), pending the answer in §6. A clip's own Warp settings and its beat origin (schema 1.30) have no text syntax yet, nor a track's Audio From and Audio To mode (schema 1.31), nor a MIDI clip's Bank, Sub-Bank and Program (schema 1.33). |
+| 1 Core | Arrangement content is projected. Session View's scenes, slots, slotted clips and launch settings (schema 1.25) stay in the saved song only (SPEC §6.5), pending the answer in §6. A clip's own Warp settings and its beat origin (schema 1.30) have no text syntax yet, nor a track's Audio From and Audio To mode (schema 1.31), nor a MIDI clip's Bank, Sub-Bank and Program (schema 1.33), nor a clip's RAM flag (schema 1.34). |
 | 2 Plugin state | identity and parameters projected; opaque bytes as digest only |
 | 3 Session | **excluded entirely** — this is what makes ADR-0021's test possible |
 | 4 Extensions | namespace, key, scope and a digest; `essential` flagged |

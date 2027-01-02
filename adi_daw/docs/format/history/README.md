@@ -20,6 +20,7 @@ byte for byte, taken from git history:
 | `schema-1.28.sql` | `78626b20f` | the MPE zone of a hardware MIDI output (SC-406, ADR-0309 d6); frozen when 1.30 took a clip's beat origin and Warp settings |
 | `schema-1.30.sql` | `5840674ba` | a clip's beat origin and its own Warp settings (SC-210, SC-211, TM-WT-02); frozen when 1.31 took a track's Audio From and Audio To mode |
 | `schema-1.31.sql` | `82368a866` | a track's Audio From and its Audio To mode (SC-277, SC-331, ADR-0288, ADR-0292); frozen when 1.33 took a MIDI clip's Bank, Sub-Bank and Program |
+| `schema-1.33.sql` | `66a85303d` | a MIDI clip's Bank, Sub-Bank and Program (SC-56, ADR-0299); frozen when 1.34 took a clip's RAM flag |
 
 They are test inputs, never edited. `tests/test_migrate.cpp` builds real 1.N
 files from them and upgrades each one. `tools/validate_schema.py` check 9 proves
@@ -140,6 +141,22 @@ only adds its table over 1.31 and keeps its rules. `adi_migrate_tests`
 proves that a 1.31 song with MIDI clips in the Arrangement and a Session
 slot, an MPE output, Audio From and Ext. Out, Warp settings and fades opens
 unchanged, with a safety copy beside it.
+
+**1.34 is a clip's RAM flag** (SC-219): `clip_ram`, one optional row per
+audio clip, deleted with it. It was staged in `../pending/clip-ram-1.34.sql`;
+the table moved into `schema.sql` and the file was removed.
+`schema-1.33.sql` was frozen, and the 1.34 entry of `migrationSteps()`
+creates the table in an older song. As staged, the step then copies the RAM
+mode of each Session audio clip from `clip_launch.ram_mode` into it, and
+writes nothing else: no Arrangement clip gains the flag, the launch rows are
+not changed, and it has no marker, because a reader without the table
+streams the same sound from disk. Main's builds read the table when a song
+has it, so they open a 1.34 song under SPEC §11 with the sentence for a
+newer format, and keep its rows. Check 9l proves that 1.34 only adds its
+table over 1.33 and keeps its rules. `adi_migrate_tests` proves that a 1.33
+song with a clip program, Session audio clips in and out of RAM, a MIDI
+slot with RAM mode, Audio From, Warp settings and fades opens unchanged
+apart from the copied flag, with a safety copy beside it.
 
 **The empty numbers.** ADR-0318 d12 leaves 1.26, 1.27, 1.29, 1.32, 1.40 and
 1.49 empty. An empty number has no frozen file here and no step in

@@ -15,6 +15,7 @@
 #include "adi/media/blake3.hpp"
 #include "adi/media/media_ops.hpp"
 #include "temp_directory.hpp"
+#include "older_minor_fixture.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
 #include <algorithm>
@@ -241,11 +242,14 @@ void envelopeDefaults() {
               std::abs(target.store->db().execAndGet("SELECT gain_db FROM clips WHERE id=7").getDouble() - savedGain) < 1e-9,
           "SC-217: a new drop recalls the previous default after a refused envelope save");
 }
-void sessionRamDefaults() {
-    // Pre-1.34 songs store Session clip RAM mode in clip_launch.ram_mode without a clip_ram table.
+// A 1.33 song stores a Session clip's RAM mode only in clip_launch.ram_mode, without a clip_ram table;
+// since 1.34 the same switch also writes the clip's clip_ram row. Save Default Clip refuses it in both.
+void sessionRamDefaults(bool olderSong) {
     Project source, target;
     original(source, true);
     auto& db = source.store->db();
+    if (olderSong)
+        test::reshapeAsMinor(db, kClipProgramSchemaUserVersion % 1000);
     OpRequest scene;
     scene.opType = "scene.create";
     scene.payload = {{"id", 1}, {"ord", 0}, {"name", "Scene 1"}};
@@ -253,7 +257,7 @@ void sessionRamDefaults() {
     assign.opType = "session.setSlotClip";
     assign.payload = {{"track", 1}, {"scene", 1}, {"clip", 7}};
     check(OpJournal(*source.store).commit(scene).ok && OpJournal(*source.store).commit(assign).ok,
-          "SC-2012: place audio clip in a Session slot without the staged clip_ram table");
+          "SC-2012: place audio clip in a Session slot");
     std::string error;
     auto index = library::Index::open(source.temp.path()/"library.sqlite", error, false);
     if (!index) throw std::runtime_error(error);
@@ -264,9 +268,11 @@ void sessionRamDefaults() {
     OpRequest ram;
     ram.opType = "session.setLaunchSettings";
     ram.payload = {{"clip", 7}, {"ram", true}};
-    check(OpJournal(*source.store).commit(ram).ok && !db.tableExists("clip_ram") &&
-              db.execAndGet("SELECT ram_mode FROM clip_launch WHERE clip_id=7").getInt() == 1,
-          "SC-2012: enable RAM mode in clip_launch without clip_ram table");
+    check(OpJournal(*source.store).commit(ram).ok && db.tableExists("clip_ram") != olderSong &&
+              db.execAndGet("SELECT ram_mode FROM clip_launch WHERE clip_id=7").getInt() == 1 &&
+              (olderSong || db.execAndGet("SELECT count(*) FROM clip_ram WHERE clip_id=7").getInt() == 1),
+          olderSong ? "SC-2012: enable RAM mode in clip_launch without clip_ram table"
+                    : "SC-219: enable RAM mode in clip_launch and the clip's clip_ram row (1.34)");
     error.clear();
     check(clip_edit::saveSampleDefaults(*source.store, 7, 48000, *index, error) == library::SampleSettingsProblem::Invalid &&
               error.find("RAM") != std::string::npos,
@@ -354,4 +360,4 @@ void unwarpedTransposed() {
     }
 }
 }
-int main(){try{ordinary();warped();envelopeDefaults();sessionRamDefaults();warpOnlyValues();unwarpedTransposed();loopsAndMarkers();pinnedEndAndSignedTrim();signedTrimRounding();guards();atomicRecall();}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{ordinary();warped();envelopeDefaults();sessionRamDefaults(true);sessionRamDefaults(false);warpOnlyValues();unwarpedTransposed();loopsAndMarkers();pinnedEndAndSignedTrim();signedTrimRounding();guards();atomicRecall();}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
