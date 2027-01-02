@@ -4719,3 +4719,27 @@ CLAIMED SC-1953, core-2, 2027-01-02 (planned +25/-4 plus shared tests and regist
 CLAIMED SC-1954, core-2, 2027-01-02 (planned +9/-2 plus shared tests and register)
 CLAIMED SC-1955, core-2, 2027-01-02 (planned +1/-0 plus shared tests and register)
 CLAIMED SC-1956, core-2, 2027-01-02 (planned +12/-0 plus shared tests and register)
+
+## Sample instruments and Settings · Codex Pro recorder · 2 January 2027
+
+SC-1850 · dropSampleInstrument · planned +5/-4, final +12/-29 · 99d975192.
+SC-1851 · testRackGateLiveExpression · planned +4/-2, final +12/-29 · 99d975192.
+SC-1852 · dropSampleInstrument and documentLifetime · planned +27/-30, final +12/-29 · 99d975192.
+SC-1853 · dropSampleInstrument · planned +50/-10, final +66/-30 · ca6b932ec.
+SC-1854 · assignmentAndPlayback · planned +35/-8, final +66/-30 · ca6b932ec.
+SC-1855 · builtinInstrumentPlacement · planned +5/-1, final +66/-30 · ca6b932ec.
+SC-1856 · adi_sampler_tests · planned +55/-15, final +37/-10 · c748b95b9.
+SC-1857 · linuxBackendChooser and userShortcuts · planned +125/-35, final +78/-69 · 770dcd187.
+SC-1858 · audioRestoreDefaults · planned +47/-9, final +0/-0 · 2ccb96f8b (SC-1025), test 770dcd187.
+SC-1859 · combinedAudioInputName · planned +12/-6, final +19/-4 · 562c38655.
+SC-1860 · noAudioDeviceGuardsAndOutputNoDevice · planned +20/-5, final +19/-4 · 562c38655.
+SC-1861 · drumPadSample and drumEditor · planned +10/-5, final +4/-2 · fb0829148.
+SC-1862 · builtinPanelWithoutConfigure · planned +6/-5, final +20/-8 · 46a326489.
+SC-1863 · oneShotTile · planned +32/-10, final +20/-8 · 46a326489.
+SC-1864 · highContrastAppearance · planned +8/-2, final +78/-69 · 770dcd187.
+
+Rows sharing a repair show the same source group total. Shared tests planned +575/-12, final +467/-10. Total against 7b85aa81b is +236/-152 in source and +20/-0 in the register, plus tests.
+The test-only commit 43dc3d157 failed in 5 core and 6 window suites on Windows. The Mac also failed appearance and the separate Shortcuts check in Arrangement. SC-1858 was a fixture error. SC-1025 already applies live audio defaults via the application callback. The existing test now checks the device manager buffer size too.
+46a326489 passed 14 focused Windows and 15 focused Mac checks. Windows place 5 passed 6 validators, 443 core, 18 window, 4 export and 4 plug-in checks. Mac passed 473 tests including all 27 GUI targets. Linux passed 446 tests. Each full run skipped only the optional FFmpeg loudness test. GCC 13.4 and 15.2 each compiled all 11 changed core and test translation units with warnings as errors.
+
+For win: codex/instruments-and-settings at 46a3264894427087f2af6fb1a499c52273e6b2f9 is ready.
