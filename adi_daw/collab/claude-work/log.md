@@ -4,6 +4,63 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2027-01-02 10:10 UTC · Job 11, step 1.33: a MIDI clip's Bank, Sub-Bank and Program (SC-56)
+
+**Branch:** `claude-work/schema-1.33-midi-program` at `66a85303d`, stacked on `claude-work/schema-1.31-track-routing` at `82368a866` (step 1.31, which holds main `b9c064597`). Two commits on top of 1.31:
+- `5b0bbb3e3`: step 1.33 (27 files).
+- `66a85303d`: repair, a Browser clip dropped on an existing MIDI track keeps its program.
+
+**Verdict:** ready. 1.33 needs only its own staged table, `midi_clip_programs`. It leans on nothing that is not on main or on 1.31: the op `clip.setProgram`, the Clip View choosers, the playback, Consolidate and most copy lists have been on main since #944. 1.33 writes no marker, as staged (question below). 1.32 stays empty.
+
+**What changed:**
+- **Store and schema:** `kSchemaMinor` is 33. The step `{33, midi_clip_programs}` follows 1.31 and passes over the empty 1.32 (`store.cpp:1021-1024`). `schema.sql` holds the table (user_version 1033). `history/schema-1.31.sql` is frozen, byte-equal to `schema.sql` at `82368a866`. The pending file is gone. `validate_schema.py` check 9k covers 1.33 over the frozen 1.31.
+- **Passing the empty 1.32 releases nothing.** The staged triplet table was gated by `kUserVersion >= 1032`. At 1.33 that gate appended a 1.32 step after 1.33 for a table `schema.sql` does not hold, and every upgrade failed (76 failures, seen). It also made Settings offer four triplet choices no song can store. The migration, Settings Record Quantize (`ui_settings.cpp:55`) and the UI test now ask `kRecordQuantizeTripletsReleased` (`store.hpp:90-94`), which is false while 1.32 is empty. `clip-pitch-edits-1.27.sql` and `track-record-quantize-1.32.sql` stay in pending/ unchanged, per DF-E154.
+- **Older ADI:** a new SPEC 11.1 paragraph states the 1.33 case, with the sentence that ADI has not been released.
+- **Tests on main that installed the table by hand now use the real schema:** `test_midi_clips.cpp` (three places, plus a check that a 1.31 song refuses `clip.setProgram`), `test_material_commands.cpp` (the receiver is shaped as 1.31) and `test_ui_shell.cpp` `clipViewTools`. The migrate suite gains the part `program`.
+
+**Step tests:**
+- (a) A 1.31 song built from `history/schema-1.31.sql` opens and nothing in it changes: `testProgramMigration` (`adi_migrate_tests_program`). The song holds MIDI clips in the Arrangement and in a Session slot, an MPE output, every Audio From tap, Ext. Out, Warp settings, a beat origin, fades, automation and both markers. Read-only opening writes nothing. Opening for writing raises both version fields, adds only the empty table and leaves every other row equal. Without the step, 2 checks in the part fail (seen).
+- (b) A safety copy lies in the song's own folder. It is still a 1031 file with every row, byte for byte apart from the SQLite header counters, and a second open makes no second copy. Without the step no upgrade runs, so no copy is made (seen).
+- (c) A new song saves, closes and reopens with Undo and Redo: `testProgramSongSavesAndReopens` sets Bank, Sub-Bank and Program as the choosers send them, runs Duplicate, Split, Duplicate Track, a track delete, an unset and a clip delete, and checks the refusals (Bank 0, Sub-Bank 129, Program -1, an audio clip, a missing clip). Undo walks back to no rows, Redo brings them back. `clipProgramsSaveAndReopen` (`adi_ui_document_tests`) does the same in the app's document. Without the table in `schema.sql`, all of these fail (seen).
+- (d) An older ADI: 1.33 has no marker, so no reader refuses it. A song stamped one minor newer opens for writing with the SPEC 11 sentence "This project was made by a newer ADI (format 1.34, this build supports 1.33)...", reads the selectors and keeps the row through a rename, a clear and its Undo. A 1.31 gate names nothing. This test cannot fail as a refusal; see the question below.
+- (e) The six validators pass, including 9k.
+
+**Window parts switched on:** the Clip View's Bank, Sub-Bank and Program choosers (on main since #944) now show on every MIDI clip. No window code changed and nothing new is visible; they are Live 12's Program Change choosers (manual 8.3.2). The Main panel grows by the program row, 37 px. The `clip-view-midi` reference was refreshed; only that picture changed. Two UI tests now scroll the stacked column before dragging a low field, through a new helper `bringFieldIntoView`, as `escapeClipField` already did.
+
+**Playback** was already on main (`midi_clips.cpp:1418-1419`): CC 0, CC 32, then Program before the first note, nothing again at a loop seam, again on a Session launch, on the chosen channel for hardware MIDI To. It now runs on the real schema: `adi_midi_clips_tests`, 4 parts.
+
+**Column audit** (win's lesson: which commands rewrite the thing, and which copy it by a list of their own?). Two gaps, both fixed with a test that fails without the fix (seen):
+1. The agent's bulk clip edit count (`changeset.cpp:93-101`, `trackClipWrites`) left the table out, so setting programs on many clips never counted as a bulk edit. Test: `testBulkClipImpact`.
+2. Found by the checker: a Browser clip dropped onto an existing MIDI track lost its Bank, Sub-Bank and Program without a message. `library_transfer.cpp` `placeClip()` copies by its own list, which let through only tables named `clip_...` and a few others. It now lets `midi_clip_programs` through (`:226`). I did not switch it to `clip_edit::childTables()`, because that would also copy `object_info` on such drops, which nothing asks for. Test: `libraryClipKeepsProgram` (`adi_track_delete_tests`), on an empty and a busy track, with Undo; the new-track path still keeps the row. My first report said Browser rows go through the foreign-key walk. That is true only for a drop into empty space.
+
+Also: the table is on the text projection's coverage manifest as Excluded ("no text syntax yet"). Already right: `clip_image.cpp`, `edit_rows.cpp`, `clip_edit_ops.cpp`, `gesture_preview.cpp`, Consolidate, Duplicate Track and Browser track or song import (foreign-key walk), the freeze fingerprint (reads every clip child, so a program change counts) and history restore (refills every digested table). Save Default Clip takes audio clips only.
+
+**Register** (dated 2 January 2027): SC-56 (switched on at 1.33 on this branch; stays Partial until it lands), DF-E154, DF-E136 (`kRecordQuantizeTripletsReleased`) and the ADR-0299 line in DECIDED.md. RESERVATIONS 1.33 row: "finished step ... ready; win marks it landed with its pull request". SPEC 3.1, a new section "Bank, Sub-Bank and Program (schema 1.33, SC-56)", 8.6 and 11.1; the history README; OPS; ENGINE-CLIP-PROPERTIES; TEXT-PROJECTION. Win's text is not rewritten.
+
+**Checks:** two separate checkers, one on the format and one on the user path, each in its own worktree.
+- Format: one important problem, the Browser drop above, repaired in `66a85303d`. One note: the marker question.
+- User path: ok, two nits, not built:
+  - no UI test now checks that the choosers stay hidden in a song without the table (a 1.31 song opened read-only). The op-level refusal is still tested.
+  - no single test drives the choosers, then saves, reopens and undoes; the two halves are tested apart.
+- The user-path checker also probed Undo and Redo across the upgrade into 1.31 edits and back, with a reopen. It passed (74 checks), which covers the history restore my report had listed as not run.
+- Recheck of the repair: ok, no problems. A probe dropped a Browser clip with a program over a MIDI clip with its own program: both split pieces kept theirs, and Undo and Redo were exact.
+
+**Built** (GCC Debug, Pd ON, -Werror, ninja -j2, named targets only).
+
+**Ran** on the final tip, each with a fresh ADI_HOME and no DISPLAY: migrate (all 6 parts; 1071 checks, the parts equal to the full run), track_delete (313), ui_document (7 parts), ui_shell (9 parts), midi_clips (4 parts), builtin_devices, material_commands and changeset. On `5b0bbb3e3` also: store, history_stored, history, textproj_store, ops, clip_properties, track_recording, session_ops, launch_midi, freeze_fingerprint and clip_edit. All passed, as did the six validators.
+
+**Not run:**
+- The full ctest set.
+- macOS, Windows, clang, and builds with Pure Data off. The new tests add no Pure Data device.
+- A real older ADI build.
+- No live reading of Live 12.
+
+QUESTION FOR WIN: 1.33 is staged with no essential marker, and I built it as staged. So no reader refuses a 1.33 song. A 1.31 build opens it under SPEC 11 with the newer-format sentence and keeps and plays the rows, since main has the SC-56 code. A reader older than #944 would play the clips without their selectors and say only the newer-format sentence. ADR-0318 d14 (DECIDED.md:720) keeps essential markers "for what an older ADI would lose or play wrong". Keep 1.33 without a marker, as staged and as 1.28 did? Or give it a marker at a fixed id (-1033, beside -1031, minimum reader 1033, written again on a history restore), as 1.30 and 1.31 have?
+
+Next: 1.34 (SC-219, clip RAM) does not lean on 1.33 and can be stacked on this branch.
+
+For win: ready: claude-work/schema-1.33-midi-program at 66a85303d (stacked on claude-work/schema-1.31-track-routing at 82368a866)
+
 ## 2027-01-01 22:21 UTC · The ready branches take in landing 41 (main b9c064597); the SC-211 branch fixes a Formants gap
 
 Each branch merged main `b9c064597` (landing 41, #1024). Each merge was checked by a separate checker in the other worktree.
