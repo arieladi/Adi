@@ -262,6 +262,42 @@ void immediateAutomationOverride() {
     check(!ops.isAttached(7) && !ops.uiEvent(7,"00000011",ParamEventKind::End,0.7,5,out) && ops.drain(1000,out)==0 && out.empty(),
           "session synchronization cancels retired-device UI state and refuses late frames");
 }
+void nativeEditorImmediateAutomationOverride() {
+    Project project;
+    project.store->db().exec("INSERT INTO tracks(id,kind,name) VALUES(9,'master','Main')");
+    project.store->db().exec("INSERT INTO mixer_strip(track_id) VALUES(1),(9)");
+    project.store->db().exec("INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind) VALUES(1,'track',1,'track',9,'main')");
+    project.store->db().exec("INSERT INTO plugin_params(device_id,param_id,normalized_value) VALUES(7,'00000011',0.2)");
+    project.store->db().exec("INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,value_domain,default_value) VALUES(90,'device',7,'17','normalized',0.8)");
+    Session session;
+    session.graph().setFadeFrames(0);
+    Knobs* device=nullptr;
+    check(session.load(*project.store,[&](const DeviceRequest&,std::string&)->std::unique_ptr<device::DeviceInstance> {
+        auto instance=std::make_unique<Knobs>();instance->renameCutoff("00000011");device=instance.get();return instance;
+    },{2,48000,64}),"session with an automated native plug-in loads");
+    if(!device)return;
+    ParamOps ops;check(ops.attachSession(session)==1,"native editor capture attaches to session");
+    std::array<float,64> left{},right{};float* output[]={left.data(),right.data()};
+    session.transport().play();session.process({output,nullptr,2,0,64,0});
+    check(near(device->getParam("00000011").normalized,0.8) && !session.automationOverridden(),
+          "automation drives the plug-in parameter before the native window drag");
+    std::vector<OpRequest> out;
+    device->begin(0);device->value(0,0.2);
+    (void)ops.drain(1,out);
+    check(out.empty() && session.overriddenLanes().contains(90),
+          "dragging a knob in the plug-in window overrides automation before End");
+    session.process({output,nullptr,2,0,64,0});
+    check(near(device->getParam("00000011").normalized,0.2),
+          "audio-thread automation stops fighting the held plug-in knob");
+    device->end(0);
+    (void)ops.drain(2,out);
+    session.process({output,nullptr,2,0,64,0});
+    check(out.empty() && session.overriddenLanes().contains(90) && near(device->getParam("00000011").normalized,0.2),
+          "releasing a native drag onto the saved value keeps the automation lane overridden");
+    check(session.reenableAutomation(90),"re-enabling restores native plug-in automation");
+    session.process({output,nullptr,2,0,64,0});
+    check(near(device->getParam("00000011").normalized,0.8),"re-enabled automation drives the plug-in again");
+}
 void configurationGesture() {
     Project project;Knobs device;ParamOps ops;ops.attach(7,device);
     std::vector<OpRequest> out;
@@ -318,7 +354,7 @@ void configurationGesture() {
 }
 } // namespace
 int main() {
-    try{explicitGesture();implicitAndRefusal();journalAndDeferred();asynchronousEchoes();cancellationAndState();twoProducers();immediateAutomationOverride();configurationGesture();}
+    try{explicitGesture();implicitAndRefusal();journalAndDeferred();asynchronousEchoes();cancellationAndState();twoProducers();immediateAutomationOverride();nativeEditorImmediateAutomationOverride();configurationGesture();}
     catch(const std::exception& error){check(false,std::string("exception: ")+error.what());}
     std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;
 }

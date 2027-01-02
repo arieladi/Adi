@@ -79,6 +79,25 @@ void transport(){
     check(mono.sampleRate==44100 && mono.frames==11025 && mono.priming==1024 && aacConfig(mono.config).channels==1,"independent mono M4A preserves authored rate, duration, priming and layout");
     check(stereo.sampleRate==48000 && stereo.frames==12000 && stereo.priming==1024 && aacConfig(stereo.config).channels==2,"independent stereo M4A preserves authored duration and priming");
     check(transportProblem([&]{(void)readAacMovie(fixture("mono.m4a"));})==AacTransportProblem::Unsupported,"NI reader retains its stricter stereo contract");
+    {
+        test::TempDirectory isoDir{"aac_import","iso_mono"};
+        auto isoBytes=bytes(fixture("mono.m4a"));
+        const Bytes mp4aTag{'m','p','4','a'};
+        const auto mp4aAt=std::search(isoBytes.begin(),isoBytes.end(),mp4aTag.begin(),mp4aTag.end());
+        if(mp4aAt==isoBytes.end() || static_cast<std::size_t>(isoBytes.end()-mp4aAt)<24)throw std::runtime_error("mono fixture mp4a");
+        // ISO/IEC 14496-14 MP4AudioSampleEntry template channelcount=2 with mono esds.
+        *(mp4aAt+20)=0;*(mp4aAt+21)=2;
+        const auto isoMono=isoDir.path()/"iso-mono.m4a";save(isoMono,isoBytes);
+        const auto parsedIso=readAacAudioMovie(isoMono).tracks.front();
+        check(parsedIso.sampleRate==44100 && parsedIso.frames==11025 && parsedIso.priming==1024 && aacConfig(parsedIso.config).channels==1,
+              "ISO 14496-14 mono M4A with mp4a channelcount=2 reads as mono from esds");
+        check(transportProblem([&]{(void)readAacMovie(isoMono);})==AacTransportProblem::Unsupported,
+              "NI reader still refuses mono M4A even with mp4a channelcount=2");
+        *(mp4aAt+21)=6;
+        const auto badChannels=isoDir.path()/"bad-ch-mono.m4a";save(badChannels,isoBytes);
+        check(transportProblem([&]{(void)readAacAudioMovie(badChannels);})==AacTransportProblem::Corrupt,
+              "bogus mp4a channelcount on mono M4A is still refused");
+    }
     const auto raw=readAdts(fixture("mono.aac"));
     check(raw.priming==0 && raw.frames==raw.packets.size()*1024 && raw.sampleRate==44100 && aacConfig(raw.config).channels==1,"raw ADTS retains every coded frame without inventing gapless trim");
     check(raw.frames==WavReader(fixture("mono-adts-reference.wav")).frames(),"raw transport count agrees with independent ffmpeg decode");
@@ -148,6 +167,15 @@ void decode(){
     }
     DecodeCache reopened(temp.path()/"cache",roomy(),hooks());
     const auto old=reopened.playable(fixture("mono.m4a"));check(reopened.stats().hits==1 && reopened.stats().decodes==0,"cache restart reuses a complete native AAC decode");reopened.release(old);
+    {
+        auto padded=readAacAudioMovie(fixture("mono.m4a")).tracks.front();
+        padded.packets.push_back(padded.packets.back());
+        const auto paddedWav=temp.path()/"padded-mono.wav";
+        decodeAac(padded,paddedWav);
+        WavReader paddedReader(paddedWav);
+        check(paddedReader.frames()==padded.frames && paddedReader.channels()==1 && paddedReader.sampleRate()==padded.sampleRate,
+              "decoding a mono M4A with an extra trailing padding packet trims to exact duration");
+    }
     const auto damaged=temp.path()/"damaged.m4a";auto content=bytes(fixture("stereo.m4a"));content.resize(20);save(damaged,content);
     check(problem([&]{(void)cache.playable(damaged);})==DecodeProblem::Corrupt && clean(cache.folder()),"known damaged MP4 refuses and leaves no private cache file");
     std::stop_source pre;pre.request_stop();check(problem([&]{(void)cache.playable(fixture("mono.m4a"),pre.get_token());})==DecodeProblem::Cancelled,"pre-cancelled cache hit is cancellation, never a silent success");

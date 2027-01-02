@@ -936,6 +936,65 @@ void automationPlays() {
     lane(100,-12.041199826559248);check(f.session.refresh(*f.store),"changed reference lane publishes");f.process(b);f.session.tick(1000);
     check(near(b.wide[0][511],0.25),"newly published reference automation plays after the graph swap");
 }
+void referenceSplitPan() {
+    Fixture f;
+    f.reference.leftFactor = 1.0;
+    f.reference.rightFactor = 0.5;
+    check(f.op("mixer.setPanMode", {{"id", 2}, {"mode", "split"}}) &&
+          f.op("mixer.setPanLeft", {{"id", 2}, {"pan", 1.0}}) &&
+          f.op("mixer.setPanRight", {{"id", 2}, {"pan", -1.0}}) &&
+          f.op("cue.setReference", {{"on", true}, {"id", 2}}) && f.load(Precision::Float64),
+          "split-pan reference track loads");
+    Block b;
+    f.process(b);
+    check(near(b.wide[0][511], 0.25) && near(b.wide[1][511], 0.5),
+          "reference track applies Split Stereo Pan on initial configure");
+    check(f.op("mixer.setPanRight", {{"id", 2}, {"pan", 1.0}}),
+          "live Split Stereo Pan update publishes on reference track");
+    f.process(b);
+    check(near(b.wide[0][511], 0.0) && near(b.wide[1][511], 0.75),
+          "reference track follows live Split Stereo Pan control updates");
+}
+void coldReferenceSwitchFromActive() {
+    Fixture f;
+    f.store->db().exec("INSERT INTO tracks(id,kind,name) VALUES(3,'audio','Reference B');"
+                       "INSERT INTO mixer_strip(track_id,volume_db) VALUES(3,0);"
+                       "UPDATE tracks SET muted=1 WHERE id IN (2,3);"
+                       "UPDATE mixer_strip SET volume_db=0 WHERE track_id=9;");
+    f.effects(400);
+    Tone referenceB{0.75};
+    f.session.setSourcesFor([&](std::int64_t id) {
+        if (id == 1) return std::vector<Node*>{&f.main};
+        if (id == 2) return std::vector<Node*>{&f.reference};
+        if (id == 3) return std::vector<Node*>{&referenceB};
+        return std::vector<Node*>{};
+    });
+    SessionSpec spec;
+    spec.maxFrames = 512;
+    spec.precision = Precision::Float64;
+    check(f.op("cue.setReference", {{"on", true}, {"id", 2}}) &&
+              f.session.load(*f.store,
+                             [&](const DeviceRequest& request, std::string&) {
+                                 return std::make_unique<Effect>(request.device->id == 2 ? 2.0 : 0.1,
+                                                                 request.device->id == 9 ? f.masterDelay : 0,
+                                                                 request.device->id == 2 ? f.refFrames : f.masterFrames);
+                             },
+                             spec),
+          "active reference A loads ahead of switching to cold reference B");
+    Block b;
+    f.process(b);
+    f.process(b);
+    check(near(b.wide[0][511], 1.0), "reference A is active and warm before switching to reference B");
+
+    check(f.op("cue.setReference", {{"on", true}, {"id", 3}}),
+          "switch directly from active reference A to cold reference B");
+    f.process(b);
+    check(near(b.wide[0][239], 0.025) && near(b.wide[0][399], 0.025),
+          "switching to a cold reference fades back to Main during warmup instead of dropping to silence");
+    f.process(b);
+    check(near(b.wide[0][511], 0.75),
+          "cold reference B fades in cleanly once its compensation delay has filled");
+}
 void mainListening(Precision precision, bool exporting) {
     Fixture f;
     f.store->db().exec("UPDATE mixer_strip SET volume_db=0 WHERE track_id=9");
@@ -1451,5 +1510,5 @@ void allocation() {
 }
 
 }
-int main(){try{settings();deletedCueAndReferenceTracks();deletedReferenceRole();restoredCheckpointReconcilesCueTargets();for (const bool mono : {false,true}) {trackExternalOutput(Precision::Float32, mono);trackExternalOutput(Precision::Float64, mono);}referenceSwap(Precision::Float32);referenceSwap(Precision::Float64);soloAndCue();compensatedAndClick();metronomeLevel();samplePreview();sparseCueOutput();metronomeOptions();automationOnlyRecordingClick();compensatedPunchClick();locateOutsideMidiPunchSilencesClick();formatChangeClearsPendingRecordingClick();offline();offlineCueModeIgnoresHiddenSolo();selectionAndRole();defaultRole();for(auto precision:{Precision::Float32,Precision::Float64}) { mainListening(precision,false); mainListening(precision,true); }filterListenLifecycle();automationLifetime();automationPlays();monitorDestinations();hardwareMainOut();inactiveBits();coldReference();dynamicRebuildAndRetapSyncCueTapsAndProblems();allocation();}
+int main(){try{settings();deletedCueAndReferenceTracks();deletedReferenceRole();restoredCheckpointReconcilesCueTargets();for (const bool mono : {false,true}) {trackExternalOutput(Precision::Float32, mono);trackExternalOutput(Precision::Float64, mono);}referenceSwap(Precision::Float32);referenceSwap(Precision::Float64);soloAndCue();compensatedAndClick();metronomeLevel();samplePreview();sparseCueOutput();metronomeOptions();automationOnlyRecordingClick();compensatedPunchClick();locateOutsideMidiPunchSilencesClick();formatChangeClearsPendingRecordingClick();offline();offlineCueModeIgnoresHiddenSolo();selectionAndRole();defaultRole();for(auto precision:{Precision::Float32,Precision::Float64}) { mainListening(precision,false); mainListening(precision,true); }filterListenLifecycle();automationLifetime();automationPlays();referenceSplitPan();coldReferenceSwitchFromActive();monitorDestinations();hardwareMainOut();inactiveBits();coldReference();dynamicRebuildAndRetapSyncCueTapsAndProblems();allocation();}
     catch(const std::exception& e){check(false,e.what());}std::printf("%s -- %d checks, %d failure(s)\n",failures?"FAIL":"PASS",checks,failures);return failures?1:0;}

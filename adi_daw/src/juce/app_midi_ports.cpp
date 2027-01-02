@@ -50,6 +50,7 @@ struct MidiPortHost::Output {
         std::bitset<3> pedals;
     };
     std::string id;
+    std::string name;
     std::uint64_t key;
     OutputConnection connection;
     std::map<std::pair<std::int64_t, std::uint32_t>, Channel> channels;
@@ -126,6 +127,20 @@ struct MidiPortHost::Output {
         }
     }
 
+    bool sharedPedal(std::int64_t track, std::uint32_t wireChannel, std::size_t pedalIndex) const {
+        return std::any_of(channels.begin(), channels.end(), [&](const auto& entry) {
+            return entry.first.first != track && entry.first.second == wireChannel &&
+                   entry.second.pedals.test(pedalIndex);
+        });
+    }
+
+    bool sharedNote(std::int64_t track, std::uint32_t wireChannel, std::uint32_t noteNumber) const {
+        return std::any_of(channels.begin(), channels.end(), [&](const auto& entry) {
+            return entry.first.first != track && entry.first.second == wireChannel &&
+                   entry.second.notes.test(noteNumber);
+        });
+    }
+
     bool send(std::int64_t track, std::uint32_t word) {
         if (word == engine::kMidiHardwareRelease) {
             release(track);
@@ -142,7 +157,7 @@ struct MidiPortHost::Output {
                 channels[{track, channel}].notes.set(data);
         } else if (status == 8 || (status == 9 && value == 0)) {
             if (const auto found = channels.find({track, channel}); found != channels.end()) {
-                if (!sent && found->second.notes.test(data))
+                if (!sent && found->second.notes.test(data) && !sharedNote(track, channel, data))
                     oweRelease(word);
                 found->second.notes.reset(data);
             }
@@ -153,7 +168,7 @@ struct MidiPortHost::Output {
                     if (sent)
                         channels[{track, channel}].pedals.set(index);
                 } else if (const auto found = channels.find({track, channel}); found != channels.end()) {
-                    if (!sent && found->second.pedals.test(index))
+                    if (!sent && found->second.pedals.test(index) && !sharedPedal(track, channel, index))
                         oweRelease(word);
                     found->second.pedals.reset(index);
                 }
@@ -168,23 +183,50 @@ struct MidiPortHost::Output {
                 ++it;
                 continue;
             }
-            const auto channel = it->first.second << 16;
+            const auto wireChannel = it->first.second;
+            const auto channel = wireChannel << 16;
             for (std::size_t i = 0; i < pedals.size(); ++i)
-                if (it->second.pedals.test(i))
+                if (it->second.pedals.test(i) && !(track && sharedPedal(*track, wireChannel, i)))
                     oweRelease(0x20b00000u | channel | (pedals[i] << 8));
             for (std::uint32_t note = 0; note < 128; ++note)
-                if (it->second.notes.test(note))
+                if (it->second.notes.test(note) && !(track && sharedNote(*track, wireChannel, note)))
                     oweRelease(0x20800000u | channel | (note << 8));
             it = channels.erase(it);
         }
+        std::array<std::optional<MidiOutputFeed::ZoneConfiguration>, 2> releasedZones{};
         std::erase_if(zones, [&](const auto& entry) {
             if (track && entry.first != *track)
                 return false;
             if (entry.second.configured)
-                zoneReleaseDebt.set(entry.second.zone.upper);
+                releasedZones[entry.second.zone.upper ? std::size_t{1} : std::size_t{0}] = entry.second.zone;
             return true;
         });
+        bool reconfigure = false;
+        for (std::size_t index = 0; index < releasedZones.size(); ++index) {
+            if (!releasedZones[index])
+                continue;
+            const bool upper = index == 1;
+            bool survivor = false;
+            bool compatible = true;
+            for (const auto& entry : zones) {
+                if (entry.second.zone.upper != upper)
+                    continue;
+                survivor = true;
+                compatible = compatible && entry.second.configured && entry.second.zone == *releasedZones[index];
+            }
+            if (!survivor || !compatible) {
+                zoneReleaseDebt.set(index);
+                if (survivor) {
+                    reconfigure = true;
+                    for (auto& entry : zones)
+                        if (entry.second.zone.upper == upper)
+                            entry.second.configured = false;
+                }
+            }
+        }
         retryReleases();
+        if (reconfigure)
+            retryZoneSetups();
     }
 };
 MidiPortHost::MidiPortHost(std::function<settings::Value()> ports, Writer write, NewInputTrack newInputTrack, Opening opening)
@@ -275,7 +317,7 @@ bool MidiPortHost::refreshOutputs(std::vector<Port>& listed, const OpenOutput& o
         if (!output->connection.send)
             return !output->hasReleaseDebt();
         const auto found = std::find_if(listed.begin(), listed.end(),
-            [&](const Port& port) { return port.output && port.id == output->id; });
+            [&](const Port& port) { return port.output && port.id == output->id && port.name == output->name; });
         if (found != listed.end() && found->switches.track && onePortWithKey(output->key) &&
             (!output->connection.alive || output->connection.alive())) return false;
         output->release();
@@ -288,7 +330,7 @@ bool MidiPortHost::refreshOutputs(std::vector<Port>& listed, const OpenOutput& o
         const auto key = engine::midiPortKey(port.id);
         if (!onePortWithKey(key)) continue;
         const auto existing = std::find_if(outputs_.begin(), outputs_.end(),
-            [&](const auto& output) { return output->id == port.id; });
+            [&](const auto& output) { return output->id == port.id && output->name == port.name; });
         if (existing != outputs_.end() && (*existing)->connection.send) {
             port.open = true;
             continue;
@@ -297,7 +339,7 @@ bool MidiPortHost::refreshOutputs(std::vector<Port>& listed, const OpenOutput& o
         auto connection = open(port);
         if (!connection.send || (connection.alive && !connection.alive())) continue;
         if (existing == outputs_.end()) {
-            outputs_.push_back(std::make_unique<Output>(Output{port.id, key, std::move(connection), {}, {}}));
+            outputs_.push_back(std::make_unique<Output>(Output{port.id, port.name, key, std::move(connection), {}, {}}));
         } else {
             (*existing)->connection = std::move(connection);
             (*existing)->retryReleases();
@@ -367,6 +409,11 @@ void MidiPortHost::runOutput(std::stop_token stop) {
     std::lock_guard guard(outputMutex_);
     for (auto& output : outputs_) output->release();
 }
+void MidiPortHost::setFixedPorts(std::vector<Port> fixed) {
+    if (!fixed_) return;
+    fixedPorts_ = std::move(fixed);
+    refresh();
+}
 void MidiPortHost::endpointsChanged() { refresh(); }
 // The record, brought up to date with the ports listed now (N61) when a writer takes it.
 settings::Value MidiPortHost::reconciled(const std::vector<Port> &listed) {
@@ -392,7 +439,7 @@ void MidiPortHost::refresh() {
         const bool outputsChanged = refreshOutputs(listed, fixedOutput_);
         const bool changed = outputsChanged || listed.size() != ports_.size() ||
                              !std::equal(listed.begin(), listed.end(), ports_.begin(), [](const Port &a, const Port &b) {
-                                 return a.id == b.id && a.switches == b.switches;
+                                 return a.id == b.id && a.name == b.name && a.switches == b.switches;
                              });
         ports_ = std::move(listed);
         if (changed && onChange)

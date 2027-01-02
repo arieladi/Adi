@@ -5775,10 +5775,23 @@ bool AdiRootComponent::canRenderTrack(TrackRenderAction action, const engine::Tr
         break;
     }
     SQLite::Statement state(trackRenderDocument_->store().db(),
-                            "SELECT locked FROM tracks WHERE id=?");
+                            "WITH RECURSIVE enclosing(id,parent_id,locked) AS ("
+                            " SELECT id,parent_id,locked FROM tracks WHERE id=?"
+                            " UNION SELECT t.id,t.parent_id,t.locked FROM tracks t JOIN enclosing e ON t.id=e.parent_id)"
+                            " SELECT MAX(locked) FROM enclosing");
     state.bind(1, track.id);
-    if (!state.executeStep() || state.getColumn(0).getInt() != 0)
+    if (!state.executeStep() || state.getColumn(0).isNull() || state.getColumn(0).getInt() != 0)
         return false;
+    if (track.kind == "group") {
+        SQLite::Statement members(trackRenderDocument_->store().db(),
+                                  "WITH RECURSIVE subtree(id,locked) AS ("
+                                  " SELECT id,locked FROM tracks WHERE id=?"
+                                  " UNION SELECT t.id,t.locked FROM tracks t JOIN subtree s ON t.parent_id=s.id)"
+                                  " SELECT 1 FROM subtree WHERE locked<>0 LIMIT 1");
+        members.bind(1, track.id);
+        if (members.executeStep())
+            return false;
+    }
     if (action == TrackRenderAction::BounceInPlace && !track.frozen) {
         SQLite::Statement incoming(trackRenderDocument_->store().db(),
                                    "SELECT 1 FROM routing WHERE dst_kind='track' AND dst_id=? "

@@ -15,6 +15,8 @@
 #include "adi/blob.hpp"
 #include "adi/clip_commands.hpp"
 #include "adi/engine/clip_details.hpp"
+#include "adi/engine/snapshot.hpp"
+#include "adi/store_rows.hpp"
 #include "adi/tuning_ops.hpp"
 #include "adi/edit_plan.hpp"
 #include "adi/history.hpp"
@@ -23,8 +25,13 @@
 
 #include <SQLiteCpp/SQLiteCpp.h>
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
+#include <limits>
+#include <optional>
+#include <vector>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -573,6 +580,84 @@ void testEphemeralTransport() {
           "transport.seek still requires its position");
 }
 
+void testUnwarpedTempoRampTensionAndLeadIn() {
+    section("unwarped audio clip length follows tempo ramp tension and first-event lead-in");
+    Fixture f("tempo_unwarped_tension");
+    if (!f.store) return;
+    auto& s = *f.store;
+    OpJournal j(s);
+    History h(s);
+    std::string err;
+
+    constexpr std::int64_t kBeat = 5765760;
+    constexpr std::int64_t kRampEnd = 16 * kBeat;
+    constexpr std::int64_t kInitialLength = 8 * kBeat;
+
+    check(run(j, "track.create", {{"id", 1}, {"kind", "audio"}, {"name", "Vocals"}}, err), "audio track: " + err);
+    s.db().exec("INSERT INTO media_files(id, hash_blake3) VALUES (1, 'aaa')");
+    check(run(j, "project.insertTempoEvent", {{"id", 1}, {"pos", 0}, {"bpm", 120.0}, {"curve", 2}, {"tension", 0.0}}, err),
+          "initial bezier tempo point: " + err);
+    check(run(j, "project.insertTempoEvent", {{"id", 2}, {"pos", kRampEnd}, {"bpm", 180.0}, {"curve", 0}, {"tension", 0.0}}, err),
+          "ramp target tempo point: " + err);
+    check(run(j, "clip.create", {{"id", 10}, {"track", 1}, {"kind", "audio"}, {"pos", 0}, {"length", kInitialLength}}, err),
+          "audio clip: " + err);
+    check(run(j, "clip.attachAudio", {{"id", 10}, {"media", 1}, {"frames", 96000}}, err), "attach audio: " + err);
+
+    const auto roundLength = [](const engine::TempoMap& map, double duration) {
+        auto end = map.secondsToTicks(duration);
+        if (end < std::numeric_limits<std::int64_t>::max() &&
+            duration - map.ticksToSeconds(end) > map.ticksToSeconds(end + 1) - duration)
+            ++end;
+        return std::max<std::int64_t>(1, end);
+    };
+    const std::vector<rows::TempoEvent> straightRows = {
+        {0, 120.0, 2, 0.0, std::nullopt},
+        {kRampEnd, 180.0, 0, 0.0, std::nullopt},
+    };
+    const std::vector<rows::TempoEvent> bentRows = {
+        {0, 120.0, 2, 0.8, std::nullopt},
+        {kRampEnd, 180.0, 0, 0.0, std::nullopt},
+    };
+    const std::vector<rows::TempoEvent> leadInRows = {
+        {kRampEnd, 180.0, 0, 0.0, std::nullopt},
+    };
+    const double originalDuration = engine::TempoMap::fromRows(straightRows).ticksToSeconds(kInitialLength);
+    const auto expectedAfterLeadIn = roundLength(engine::TempoMap::fromRows(leadInRows), originalDuration);
+    const auto expectedAfterBend = roundLength(engine::TempoMap::fromRows(bentRows),
+        engine::TempoMap::fromRows(leadInRows).ticksToSeconds(expectedAfterLeadIn));
+
+    check(run(j, "project.removeTempoEvent", {{"pos", 0}}, err), "remove tick-0 tempo: " + err);
+    const auto lengthAfterRemove = scalarInt(s, "SELECT length_ticks FROM clips WHERE id=?", 10);
+    check(lengthAfterRemove == expectedAfterLeadIn,
+          "removing tick-0 tempo uses first event's 180 BPM lead-in, not hardcoded 120 BPM");
+
+    check(run(j, "project.insertTempoEvent",
+              {{"id", 1}, {"pos", 0}, {"bpm", 120.0}, {"curve", 2}, {"tension", 0.8}}, err),
+          "insert bent tempo ramp: " + err);
+    const auto lengthAfterBend = scalarInt(s, "SELECT length_ticks FROM clips WHERE id=?", 10);
+    check(lengthAfterBend == expectedAfterBend && lengthAfterBend != kInitialLength,
+          "bending a Bezier tempo ramp updates unwarped clip length using tension");
+
+    check(h.undo().ok && scalarInt(s, "SELECT length_ticks FROM clips WHERE id=?", 10) == lengthAfterRemove,
+          "undo bent tempo restores lead-in length");
+    check(h.undo().ok && scalarInt(s, "SELECT length_ticks FROM clips WHERE id=?", 10) == kInitialLength,
+          "undo tick-0 removal restores original length");
+    check(h.redo().ok && h.redo().ok &&
+          scalarInt(s, "SELECT length_ticks FROM clips WHERE id=?", 10) == lengthAfterBend,
+          "redo replays exact bent length");
+
+    // Start with the bent map this time. Losing its tension while reading
+    // the old clock changes the wall time even if the 180 BPM lead-in is right.
+    const auto bentDuration = engine::TempoMap::fromRows(bentRows).ticksToSeconds(lengthAfterBend);
+    check(run(j, "project.removeTempoEvent", {{"pos", 0}}, err), "remove the bent start: " + err);
+    const auto constantTicks = scalarInt(s, "SELECT length_ticks FROM clips WHERE id=?", 10);
+    const double ticksAt180 = bentDuration * 3.0 * static_cast<double>(kBeat);
+    check(std::abs(static_cast<double>(constantTicks) - ticksAt180) <= 0.501,
+          "removing a bent first tempo keeps the unwarped duration at the new lead-in rate");
+    check(h.undo().ok && scalarInt(s, "SELECT length_ticks FROM clips WHERE id=?", 10) == lengthAfterBend,
+          "undo restores the bent clip length exactly");
+}
+
 }  // namespace
 
 int main() {
@@ -592,6 +677,7 @@ int main() {
         testClips();
         testNotes();
         testTempoAndRouting();
+        testUnwarpedTempoRampTensionAndLeadIn();
         testEphemeralTransport();
     } catch (const std::exception& e) {
         std::printf("\nFAILED -- exception escaped: %s\n", e.what());

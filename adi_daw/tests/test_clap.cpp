@@ -58,9 +58,9 @@ int g_checks = 0;
 
 void check(bool cond, const std::string& what) {
     ++g_checks;
-    if (!cond) { ++g_failures; std::printf("  FAIL  %s\n", what.c_str()); }
+    if (!cond) { ++g_failures; std::printf("  FAIL  %s\n", what.c_str()); std::fflush(stdout); }
 }
-void section(const char* s) { std::printf("[%s]\n", s); }
+void section(const char* s) { std::printf("[%s]\n", s); std::fflush(stdout); }
 
 engine::Event noteOn(std::uint64_t id, int key, double vel, std::int32_t frame = 0) {
     engine::Event e;
@@ -2135,6 +2135,42 @@ void testBundleSearchIsRecursive() {
 
 }
 
+void testResolveClapBundleBinary() {
+    section("macOS CLAP bundle resolution honours Info.plist CFBundleExecutable");
+    test::TempDirectory tmp("clap_bundle", "macos");
+    const auto bundle = tmp.path() / "Renamed Plugin.CLAP";
+    std::filesystem::create_directories(bundle / "Contents" / "MacOS");
+    {
+        std::ofstream plist(bundle / "Contents" / "Info.plist", std::ios::binary);
+        plist << "<?xml version=\"1.0\"?><plist><dict>"
+                 "<!-- <key>CFBundleExecutable</key><string>Decoy</string> -->"
+                 "<key>CFBundleExecutable</key>\n  <string>Real &amp; &#x42;inary</string>"
+                 "</dict></plist>";
+        std::ofstream bin(bundle / "Contents" / "MacOS" / "Real & Binary", std::ios::binary);
+        bin << "macho";
+    }
+    const auto u8Bundle = bundle.u8string();
+    const std::string bundleStr(u8Bundle.begin(), u8Bundle.end());
+    check(resolveClapBundleBinary(bundleStr + "/") == bundleStr + "/Contents/MacOS/Real & Binary",
+          "resolveClapBundleBinary honours CFBundleExecutable, XML comments/entities, trailing slash, and .CLAP case");
+
+    const auto emptyTag = tmp.path() / "Fallback.clap";
+    std::filesystem::create_directories(emptyTag / "Contents" / "MacOS");
+    {
+        std::ofstream plist(emptyTag / "Contents" / "Info.plist", std::ios::binary);
+        plist << "<?xml version=\"1.0\"?><plist><dict>"
+                 "<key>CFBundleExecutable</key><string/>"
+                 "<key>CFBundleName</key><string>WrongNextTag</string>"
+                 "</dict></plist>";
+        std::ofstream bin(emptyTag / "Contents" / "MacOS" / "OnlyMachO", std::ios::binary);
+        bin << "macho";
+    }
+    const auto u8Fallback = emptyTag.u8string();
+    const std::string fallbackStr(u8Fallback.begin(), u8Fallback.end());
+    check(resolveClapBundleBinary(fallbackStr) == fallbackStr + "/Contents/MacOS/OnlyMachO",
+          "resolveClapBundleBinary ignores empty <string/> without skipping to later keys and falls back to single Mach-O");
+}
+
 void testClapHostWithoutAnyPlugin() {
     section("ClapHost -- the parts that need no plugin installed");
 
@@ -2912,6 +2948,93 @@ void testAnEchoDoesNotBecomeAnEdit() {
           "with the lane released, its broadcasts are no longer filtered");
 }
 
+void testWrongThreadCallbacksAndActiveClearAreSafe() {
+    section("CLAP wrong-thread callbacks and active-playback params.clear");
+    Fake f;
+    auto glue = std::make_unique<ClapHostGlue>();
+    const clap_host_t* host = glue->host();
+    const auto* hostParams = static_cast<const clap_host_params_t*>(
+        host->get_extension(host, CLAP_EXT_PARAMS));
+    const auto* hostState = static_cast<const clap_host_state_t*>(
+        host->get_extension(host, CLAP_EXT_STATE));
+    const auto* hostPreset = static_cast<const clap_host_preset_load_t*>(
+        host->get_extension(host, CLAP_EXT_PRESET_LOAD));
+    check(hostParams && hostState && hostPreset, "host exposes params, state, and preset-load extensions");
+    if (!hostParams || !hostState || !hostPreset) return;
+
+    DeviceIdentity id; id.format = "clap"; id.name = "ThreadCheck";
+    ClapDevice d(&f.plugin, id);
+    ClapHostGlue* rawGlue = glue.get();
+    d.adoptGlue(std::move(glue));
+    d.prepare(48000.0, 64);
+
+    // 1. Off-thread state.mark_dirty during main-thread muteStateSignals must NOT
+    //    be swallowed as muted (nor data-race on muteDepth_).
+    rawGlue->muteStateSignals();
+    const auto signalsBefore = rawGlue->stateSignals();
+    const auto mutedBefore = rawGlue->mutedStateSignals();
+    std::thread stateWorker([&] { hostState->mark_dirty(host); });
+    stateWorker.join();
+    rawGlue->unmuteStateSignals();
+    check(rawGlue->stateSignals() == signalsBefore + 1 &&
+          rawGlue->mutedStateSignals() == mutedBefore,
+          "off-thread mark_dirty is never muted by main-thread muteStateSignals");
+
+    // 2. Off-thread preset_load.on_error publishes safely without racing std::string.
+    std::thread presetWorker([&] {
+        hostPreset->on_error(host, CLAP_PRESET_DISCOVERY_LOCATION_FILE, "a", nullptr, 1, "boom");
+    });
+    presetWorker.join();
+    check(!rawGlue->takePresetError().empty(),
+          "off-thread preset_load.on_error is preserved safely for takePresetError()");
+
+    // 3. Off-thread params.clear while main thread pumps and audio thread processes.
+    constexpr clap_id kFakeParamId = 0x1234abcd;
+    std::atomic<bool> stop{false};
+    std::thread audio([&] {
+        std::array<float, 64> l{}, r{}, ol{}, orr{};
+        const float* inp[2] = {l.data(), r.data()};
+        float* outp[2] = {ol.data(), orr.data()};
+        engine::Event ev{};
+        ev.type = engine::EventType::ParamValue;
+        ev.paramId = kFakeParamId;
+        ev.value = 0.5;
+        ev.frame = 0;
+        engine::NodeIo io;
+        io.in = inp; io.out = outp; io.channels = 2; io.frames = 64; io.sampleRate = 48000.0;
+        io.events = {&ev, 1};
+        while (!stop.load(std::memory_order_acquire))
+            d.process(io);
+    });
+    std::thread worker([&] {
+        for (int k = 0; k < 64; ++k)
+            hostParams->clear(host, kFakeParamId, CLAP_PARAM_CLEAR_AUTOMATIONS);
+    });
+    for (int k = 0; k < 64; ++k) d.pumpMainThread();
+    worker.join();
+    d.pumpMainThread();
+    stop.store(true, std::memory_order_release);
+    audio.join();
+
+    check(d.paramAt(0) != nullptr && d.paramAt(0)->missing,
+          "off-thread params.clear reaches pumpMainThread and marks the parameter missing");
+    f.seenParams.clear();
+    std::array<float, 64> l{}, r{}, ol{}, orr{};
+    const float* inp[2] = {l.data(), r.data()};
+    float* outp[2] = {ol.data(), orr.data()};
+    engine::Event ev{};
+    ev.type = engine::EventType::ParamValue;
+    ev.paramId = kFakeParamId;
+    ev.value = 0.75;
+    ev.frame = 0;
+    engine::NodeIo io;
+    io.in = inp; io.out = outp; io.channels = 2; io.frames = 64; io.sampleRate = 48000.0;
+    io.events = {&ev, 1};
+    d.process(io);
+    check(f.seenParams.empty(),
+          "cleared parameter stays silent on the audio thread via atomic missing mirror");
+}
+
 void testPrepareReactivatesWhenTheLayoutMoves() {
     section("ADR-0090 -- prepare is idempotent, EXCEPT when the ports moved");
 
@@ -3150,6 +3273,72 @@ void testAParameterSetBeforeActivationIsFlushed() {
     check(f.seenParams.size() == 1 && f.seenParams[0].value == 200.0,
           "the next process block carried it: " + std::to_string(f.seenParams.size()));
     check(f.flushes == 1, "and still no flush");
+
+    // Flushing queued edits during release()/prepare() must mute host state signals
+    // (matching setParam while deactivated) and clear pendingRead_ when flush is absent.
+    struct FlushSignaler {
+        clap_plugin_t plugin{};
+        clap_plugin_params_t params{};
+        const clap_host_t* host = nullptr;
+        int flushes = 0;
+        static FlushSignaler& self(const clap_plugin_t* p) {
+            return *static_cast<FlushSignaler*>(p->plugin_data);
+        }
+        FlushSignaler() {
+            plugin.plugin_data = this;
+            plugin.activate = [](const clap_plugin_t*, double, std::uint32_t, std::uint32_t) { return true; };
+            plugin.deactivate = [](const clap_plugin_t*) {};
+            plugin.start_processing = [](const clap_plugin_t*) { return true; };
+            plugin.stop_processing = [](const clap_plugin_t*) {};
+            plugin.process = [](const clap_plugin_t*, const clap_process_t*) -> clap_process_status {
+                return CLAP_PROCESS_CONTINUE;
+            };
+            plugin.get_extension = [](const clap_plugin_t* p, const char* ext) -> const void* {
+                return std::strcmp(ext, CLAP_EXT_PARAMS) == 0 ? &self(p).params : nullptr;
+            };
+            params.count = [](const clap_plugin_t*) -> std::uint32_t { return 1u; };
+            params.get_info = [](const clap_plugin_t*, std::uint32_t idx, clap_param_info_t* info) -> bool {
+                if (idx != 0) return false;
+                *info = clap_param_info_t{};
+                info->id = 7; info->min_value = 0.0; info->max_value = 1.0; info->default_value = 0.0;
+                std::snprintf(info->name, sizeof info->name, "Gain");
+                return true;
+            };
+            params.get_value = [](const clap_plugin_t*, clap_id, double* out) -> bool { *out = 0.0; return true; };
+            params.flush = [](const clap_plugin_t* p, const clap_input_events_t*, const clap_output_events_t*) {
+                auto& s = self(p);
+                ++s.flushes;
+                if (s.host != nullptr) {
+                    const auto* hp = static_cast<const clap_host_params_t*>(
+                        s.host->get_extension(s.host, CLAP_EXT_PARAMS));
+                    if (hp && hp->rescan) hp->rescan(s.host, CLAP_PARAM_RESCAN_VALUES);
+                }
+            };
+        }
+    };
+    FlushSignaler fs;
+    auto fsGlue = std::make_unique<ClapHostGlue>();
+    fs.host = fsGlue->host();
+    ClapHostGlue* rawFsGlue = fsGlue.get();
+    ClapDevice fd(&fs.plugin, id);
+    fd.adoptGlue(std::move(fsGlue));
+    fd.prepare(48000.0, 64);
+    check(fd.setParam(fd.paramAt(0)->id, ParamValue::fromNormalized(0.5)) && fd.hasPendingParamChanges(),
+          "queued parameter edit is pending before release()");
+    const auto epochBefore = rawFsGlue->stateSignals();
+    const auto mutedBefore = rawFsGlue->mutedStateSignals();
+    fd.release();
+    check(fs.flushes == 1 && !fd.hasPendingParamChanges() &&
+          rawFsGlue->stateSignals() == epochBefore && rawFsGlue->mutedStateSignals() == mutedBefore + 1,
+          "flushPendingParams mutes state signals emitted during release() flush");
+
+    fs.params.flush = nullptr;
+    fd.prepare(48000.0, 64);
+    check(fd.setParam(fd.paramAt(0)->id, ParamValue::fromNormalized(0.8)) && fd.hasPendingParamChanges(),
+          "queued parameter edit is pending when params.flush is null");
+    fd.release();
+    check(!fd.hasPendingParamChanges(),
+          "release() clears pendingRead_ when plug-in provides no params.flush hook");
 }
 
 // --- ADR-0207 d2: a CLAP that takes 64 bits is handed 64 bits ---------------
@@ -3946,7 +4135,9 @@ void testTheAnswerIsReadAgainAtEachActivation() {
 
 void testBypassedParamCapture() {
     section("SC-719: save a parameter change while the active plug-in is bypassed");
-    for (const bool silent : {false, true}) {
+    enum class Path { Sounding, Silent, Rescanned };
+    for (const auto path : {Path::Sounding, Path::Silent, Path::Rescanned}) {
+        const bool silent = path == Path::Silent;
         Fake fake;
         fake.paramValue = 10010.0;
         fake.applyParamValues = true;
@@ -3956,7 +4147,23 @@ void testBypassedParamCapture() {
         };
         DeviceIdentity identity;
         identity.format = "clap";
+        const auto count = fake.params.count;
+        if (path == Path::Rescanned)
+            fake.params.count = [](const clap_plugin_t*) -> std::uint32_t { return 0; };
         ClapDevice device(&fake.plugin, identity);
+        if (path == Path::Rescanned) {
+            check(device.paramCount() == 0, "the bypass fixture starts without a parameter");
+            fake.params.count = count;
+            auto glue = std::make_unique<ClapHostGlue>();
+            glue->registerPlugin(&fake.plugin);
+            const auto* host = glue->host();
+            device.adoptGlue(std::move(glue));
+            const auto* params = static_cast<const clap_host_params_t*>(host->get_extension(host, CLAP_EXT_PARAMS));
+            params->rescan(host, CLAP_PARAM_RESCAN_ALL);
+            device.pumpMainThread();
+            check(device.paramCount() == 1 && device.paramAt(0) && !device.paramAt(0)->missing,
+                  "an inactive rescan makes the new control available for the bypass queue");
+        }
         DeviceNode node(device);
         WideConst source;
         engine::Graph graph;
@@ -4269,6 +4476,167 @@ void testAReleaseWaitsForTheCallInFlight() {
           "it deactivates once the call has left");
 }
 
+void testMalformedClapPortsStateAndOutputEventsAreRefused() {
+    section("CLAP malformed ports, deactivated-state invariant, stream bounds, and truncated outPush");
+    struct Malformed {
+        clap_plugin_t plugin{};
+        clap_plugin_audio_ports_t ports{};
+        clap_plugin_state_t state{};
+        std::uint32_t outCount = 1;
+        std::uint32_t outChans = 2;
+        int activations = 0, deactivations = 0;
+        bool badStreamWrite = false;
+        bool emptyReadOk = false;
+
+        static Malformed& self(const clap_plugin_t* p) {
+            return *static_cast<Malformed*>(p->plugin_data);
+        }
+        Malformed() {
+            plugin.plugin_data = this;
+            plugin.init = [](const clap_plugin_t*) { return true; };
+            plugin.destroy = [](const clap_plugin_t*) {};
+            plugin.activate = [](const clap_plugin_t* p, double, std::uint32_t, std::uint32_t) {
+                ++self(p).activations; return true;
+            };
+            plugin.deactivate = [](const clap_plugin_t* p) { ++self(p).deactivations; };
+            plugin.start_processing = [](const clap_plugin_t*) { return true; };
+            plugin.stop_processing = [](const clap_plugin_t*) {};
+            plugin.process = [](const clap_plugin_t*, const clap_process_t*) -> clap_process_status {
+                return CLAP_PROCESS_CONTINUE;
+            };
+            plugin.get_extension = [](const clap_plugin_t* p, const char* id) -> const void* {
+                if (std::strcmp(id, CLAP_EXT_AUDIO_PORTS) == 0) return &self(p).ports;
+                if (std::strcmp(id, CLAP_EXT_STATE) == 0) return &self(p).state;
+                return nullptr;
+            };
+            ports.count = [](const clap_plugin_t* p, bool isInput) -> std::uint32_t {
+                return isInput ? 1u : self(p).outCount;
+            };
+            ports.get = [](const clap_plugin_t* p, std::uint32_t idx, bool isInput,
+                           clap_audio_port_info_t* info) -> bool {
+                *info = clap_audio_port_info_t{};
+                info->channel_count = isInput ? 2u : self(p).outChans;
+                info->flags = idx == 0 ? CLAP_AUDIO_PORT_IS_MAIN : 0;
+                return true;
+            };
+            state.save = [](const clap_plugin_t* p, const clap_ostream_t* os) -> bool {
+                const std::int64_t nullRes = os->write(os, nullptr, 4);
+                const std::int64_t zeroRes = os->write(os, nullptr, 0);
+                self(p).badStreamWrite = (nullRes == -1 && zeroRes == 0);
+                return false;
+            };
+            state.load = [](const clap_plugin_t* p, const clap_istream_t* is) -> bool {
+                char buf[4]{};
+                const std::int64_t r0 = is->read(is, buf, 4);
+                const std::int64_t rNull = is->read(is, nullptr, 4);
+                self(p).emptyReadOk = (r0 == 0 && rNull == -1);
+                return true;
+            };
+        }
+    };
+
+    Malformed m;
+    DeviceIdentity id; id.format = "clap"; id.name = "Malformed";
+    {
+        ClapDevice d(&m.plugin, id);
+        d.prepare(48000.0, 128);
+        check(m.activations == 1 && m.deactivations == 0, "valid layout activates once");
+
+        // Trigger a reactivation whose declared channel count exceeds the host bound.
+        m.outChans = 100000u;
+        d.prepare(44100.0, 128);
+        check(m.activations == 1 && m.deactivations == 1,
+              "oversized audio port refuses reactivation after deactivating once");
+        check(!d.latencyReport().known,
+              "deactivated plug-in reports unknown latency instead of keeping activated_ true");
+        // Excessive port count (> 64) must also be refused without unbounded probing.
+        m.outChans = 2u;
+        m.outCount = 1000u;
+        d.prepare(48000.0, 128);
+        check(m.activations == 1 && m.deactivations == 1,
+              "excessive audio port count (> 64) refuses activation cleanly");
+
+        // Verify VecOut/VecIn null/empty stream guards.
+        (void)d.saveState("chunk");
+        check(m.badStreamWrite, "VecOut::write refuses null non-empty buffer and accepts 0-byte write");
+        check(d.loadState("chunk", {}) && m.emptyReadOk,
+              "VecIn::read handles empty buffer without memcpy(nullptr) and rejects null non-empty buffer");
+
+        // Verify outPush rejects header-only truncated parameter events without OOB reads.
+        engine::ParamEditCapture cap(8);
+        d.setParamSink(&cap, 9);
+        clap_event_header_t truncated{};
+        truncated.size = sizeof(clap_event_header_t);
+        truncated.space_id = CLAP_CORE_EVENT_SPACE_ID;
+        truncated.type = CLAP_EVENT_PARAM_VALUE;
+        const auto* sink = d.outEventsForTest();
+        check(sink->try_push(sink, &truncated) && !cap.hasPendingEvents(),
+              "outPush ignores truncated CLAP_EVENT_PARAM_VALUE smaller than clap_event_param_value_t");
+        truncated.type = CLAP_EVENT_PARAM_GESTURE_BEGIN;
+        check(sink->try_push(sink, &truncated) && !cap.hasPendingEvents(),
+              "outPush ignores truncated CLAP_EVENT_PARAM_GESTURE_BEGIN smaller than clap_event_param_gesture_t");
+        d.setParamSink(nullptr, 0);
+    }
+    check(m.deactivations == 1,
+          "destructor does not call deactivate() a second time after a refused reactivation");
+}
+
+void testClapHostNullPointerGuards() {
+    section("ClapHostGlue callbacks tolerate null clap_host_t and null host_data");
+    ClapHostGlue glue;
+    const clap_host_t* h = glue.host();
+    const auto* tc = static_cast<const clap_host_thread_check_t*>(h->get_extension(h, CLAP_EXT_THREAD_CHECK));
+    const auto* lat = static_cast<const clap_host_latency_t*>(h->get_extension(h, CLAP_EXT_LATENCY));
+    const auto* ap = static_cast<const clap_host_audio_ports_t*>(h->get_extension(h, CLAP_EXT_AUDIO_PORTS));
+    const auto* np = static_cast<const clap_host_note_ports_t*>(h->get_extension(h, CLAP_EXT_NOTE_PORTS));
+    const auto* gui = static_cast<const clap_host_gui_t*>(h->get_extension(h, CLAP_EXT_GUI));
+    const auto* hp = static_cast<const clap_host_params_t*>(h->get_extension(h, CLAP_EXT_PARAMS));
+    const auto* st = static_cast<const clap_host_state_t*>(h->get_extension(h, CLAP_EXT_STATE));
+    const auto* pl = static_cast<const clap_host_preset_load_t*>(h->get_extension(h, CLAP_EXT_PRESET_LOAD));
+    check(tc && lat && ap && np && gui && hp && st && pl, "host exposes all guarded extensions");
+    if (!tc || !lat || !ap || !np || !gui || !hp || !st || !pl) return;
+
+    clap_host_t empty{};
+    check(h->get_extension(nullptr, CLAP_EXT_GUI) == nullptr &&
+          h->get_extension(&empty, CLAP_EXT_GUI) == nullptr,
+          "get_extension refuses null host and null host_data");
+    check(!tc->is_main_thread(nullptr) && !tc->is_main_thread(&empty),
+          "thread_check.is_main_thread returns false for null host or null host_data");
+    lat->changed(nullptr);
+    lat->changed(&empty);
+    ap->rescan(nullptr, CLAP_AUDIO_PORTS_RESCAN_LIST);
+    ap->rescan(&empty, CLAP_AUDIO_PORTS_RESCAN_LIST);
+    np->rescan(nullptr, CLAP_NOTE_PORTS_RESCAN_ALL);
+    np->rescan(&empty, CLAP_NOTE_PORTS_RESCAN_ALL);
+    gui->resize_hints_changed(nullptr);
+    gui->resize_hints_changed(&empty);
+    check(!gui->request_resize(nullptr, 320, 240) && !gui->request_resize(&empty, 320, 240) &&
+          !gui->request_show(nullptr) && !gui->request_show(&empty) &&
+          !gui->request_hide(nullptr) && !gui->request_hide(&empty),
+          "gui host callbacks return false safely for null host or null host_data");
+    gui->closed(nullptr, false);
+    gui->closed(&empty, false);
+    hp->rescan(nullptr, CLAP_PARAM_RESCAN_ALL);
+    hp->rescan(&empty, CLAP_PARAM_RESCAN_ALL);
+    hp->clear(nullptr, 1, CLAP_PARAM_CLEAR_ALL);
+    hp->clear(&empty, 1, CLAP_PARAM_CLEAR_ALL);
+    hp->request_flush(nullptr);
+    hp->request_flush(&empty);
+    st->mark_dirty(nullptr);
+    st->mark_dirty(&empty);
+    pl->on_error(nullptr, 0, "a", nullptr, 1, "x");
+    pl->on_error(&empty, 0, "a", nullptr, 1, "x");
+    h->request_restart(nullptr);
+    h->request_restart(&empty);
+    h->request_process(nullptr);
+    h->request_process(&empty);
+    h->request_callback(nullptr);
+    h->request_callback(&empty);
+    check(glue.restartRequests() == 0 && glue.latencyChanges() == 0 && glue.portChanges() == 0 &&
+          glue.noteRescans() == 0 && glue.stateSignals() == 0,
+          "null-host callbacks never dereference or mutate ClapHostGlue counters");
+}
+
 }  // namespace
 
 // SC-333: the transport a CLAP plug-in is handed says it records while ADI records a take.
@@ -4332,6 +4700,7 @@ int main() {
     testOrdinaryControllerPorts();
     testTheHostSaysWhichDialectsItSpeaks();
     testBundleSearchIsRecursive();
+    testResolveClapBundleBinary();
     testClapHostWithoutAnyPlugin();
     testAnExtensionWithNullMembers();
     testTheBusLayoutIsAsked();
@@ -4344,6 +4713,7 @@ int main() {
     testDestroyingADeviceLeavesNoDanglingPlugin();
     testRequestFlushIsAnswered();
     testRescanAllPreservesIndicesAndClearKeepsTheLane();
+    testWrongThreadCallbacksAndActiveClearAreSafe();
     testAutomationReachesClapInPlainUnits();
     testAnEchoDoesNotBecomeAnEdit();
     testDeviceKeyInputBuses();
@@ -4361,6 +4731,8 @@ int main() {
     testADestroyedDeviceStopsOnlyWhatStarted();
     testBypassedParamCapture();
     testA64BitClapThroughTheGraph();
+    testMalformedClapPortsStateAndOutputEventsAreRefused();
+    testClapHostNullPointerGuards();
     std::printf("\n%s -- %d checks, %d failure(s)\n",
                 g_failures ? "FAILED" : "PASS", g_checks, g_failures);
     return g_failures ? 1 : 0;

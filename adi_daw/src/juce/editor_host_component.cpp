@@ -57,7 +57,7 @@ void PluginEditorComponent::frame() {
     if(!editor_->valid()){awake_.reset();nativeParent_.setVisible(false);setVisible(false);return;}
     auto size=editor_->size();
     if(!content_) {size.width=juce::roundToInt(size.width/nativeScale_);size.height=juce::roundToInt(size.height/nativeScale_);}
-    if(size.width!=getWidth() || size.height!=getHeight()) {
+    if(size.width>0 && size.height>0 && (size.width!=getWidth() || size.height!=getHeight())) {
         adjusting_=true;setSize(size.width,size.height);adjusting_=false;
     }
     attachNative();
@@ -67,10 +67,16 @@ void PluginEditorComponent::resized() {
     const auto scale=content_?1.0:nativeScale_;
     EditorSize requested{juce::roundToInt(getWidth()*scale),juce::roundToInt(getHeight()*scale)};
     if(editor_->resize(requested)) {
-        adjusting_=true;setSize(juce::roundToInt(requested.width/scale),juce::roundToInt(requested.height/scale));adjusting_=false;
+        const auto w=juce::roundToInt(requested.width/scale),h=juce::roundToInt(requested.height/scale);
+        if(w>0 && h>0) {
+            adjusting_=true;setSize(w,h);adjusting_=false;
+        }
     } else {
         const auto size=editor_->size();
-        adjusting_=true;setSize(juce::roundToInt(size.width/scale),juce::roundToInt(size.height/scale));adjusting_=false;
+        const auto w=juce::roundToInt(size.width/scale),h=juce::roundToInt(size.height/scale);
+        if(w>0 && h>0) {
+            adjusting_=true;setSize(w,h);adjusting_=false;
+        }
     }
     if(content_)content_->setTopLeftPosition(0,0);
     attachNative();
@@ -85,7 +91,7 @@ void PluginEditorComponent::visibilityChanged() {
     else attachNative();
 }
 void PluginEditorComponent::componentMovedOrResized(juce::Component& component,bool,bool resized) {
-    if(adjusting_ || !resized)return;
+    if(adjusting_ || !resized || component.getWidth()<=0 || component.getHeight()<=0)return;
     adjusting_=true;setSize(component.getWidth(),component.getHeight());adjusting_=false;
 }
 std::unique_ptr<PluginEditorComponent> createEditorComponent(DeviceInstance& device,std::string& error) {
@@ -93,6 +99,12 @@ std::unique_ptr<PluginEditorComponent> createEditorComponent(DeviceInstance& dev
     auto editor=device.createEditor(EditorMode::Hosted,error);
     if(!editor)return {};
     if(!editor->claimHostContent()){error="This editor already has floating host content";return {};}
+    const auto initial=editor->size();
+    if(initial.width<=0 || initial.height<=0) {
+        editor->close();
+        error="Plug-in editor did not supply a valid size";
+        return {};
+    }
     return std::unique_ptr<PluginEditorComponent>(new PluginEditorComponent(std::move(editor),std::move(awake)));
 }
 } // namespace adi::device

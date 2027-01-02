@@ -92,12 +92,16 @@ public:
             const auto def = definition(target_.kind); auto result = std::make_unique<Captured>();
             const bool routing = target_.kind == ScalarKind::RoutingGain || target_.kind == ScalarKind::RoutingPan;
             const bool chain = chainControl(target_.kind);
+            const bool summing = target_.kind == ScalarKind::GroupSummingDrive;
             result->rows["root"] = required(store, scalarOwner(target_.kind), "id", target_.id);
             if (chain && result->rows.at("root")->at("parent_device_id").is_null())
                 throw std::runtime_error("live chain gesture needs a rack branch");
+            if (summing && result->rows.at("root")->at("kind") != "group" &&
+                result->rows.at("root")->at("kind") != "master")
+                throw std::runtime_error("live summing gesture needs a group or master track");
             result->rows["value"] = row(store, def.table, def.key, target_.id);
             const bool split = target_.kind == ScalarKind::TrackPanLeft || target_.kind == ScalarKind::TrackPanRight;
-            if (!result->rows.at("value") && !split && !chain && target_.kind != ScalarKind::TrackDelay)
+            if (!result->rows.at("value") && !split && !chain && !summing && target_.kind != ScalarKind::TrackDelay)
                 throw std::runtime_error("scalar gesture needs an existing control row");
             if (routing && result->rows.at("root")->at("kind") != "send") throw std::runtime_error("live routing gesture needs a send");
             const auto domain = chain ? TargetDomain::Chain : routing ? TargetDomain::Routing : TargetDomain::Track;
@@ -123,7 +127,8 @@ public:
             if (current) existing = current->at(def.column).get<double>();
             else if (target_.kind == ScalarKind::TrackPanLeft) existing = -1;
             else if (target_.kind == ScalarKind::TrackPanRight) existing = 1;
-            else if (!chain && target_.kind != ScalarKind::TrackDelay) throw std::runtime_error("scalar control row was removed");
+            else if (!chain && target_.kind != ScalarKind::GroupSummingDrive && target_.kind != ScalarKind::TrackDelay)
+                throw std::runtime_error("scalar control row was removed");
             if (target_.kind == ScalarKind::TrackDelay) {
                 if (existing == value->value) return {{}, std::move(result)};
                 const auto project = row(store, "project", "id", 1);

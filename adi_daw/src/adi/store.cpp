@@ -377,7 +377,7 @@ bool upgradeLiveV1Tables(Store& store, bool readOnly) {
             freeze::FingerprintSpec spec;
             spec.root = entry.trackId;
             spec.subtree = entry.subtree;
-            entry.match = freeze::cacheMatch(row, freeze::fingerprint(store, spec));
+            entry.match = freeze::cacheMatch(store, spec, row);
             if (entry.match != freeze::CacheMatch::SourceChanged) {
                 entry.devices = freeze::cachedDeviceIdentities(row);
                 frozenBefore.push_back(std::move(entry));

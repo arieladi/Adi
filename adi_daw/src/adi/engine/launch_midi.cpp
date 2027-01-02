@@ -137,7 +137,7 @@ std::optional<LaunchMidiClip> LaunchMidiClip::prepare(
     }
     // The launch can start before or inside the loop. Prepare both sets of
     // tickets here so no group scan or allocation is needed in the callback.
-    const auto launchStart = region ? region->contentOffsetTicks : -tickLimit;
+    auto launchStart = -tickLimit;
     auto limit = lastTick;
     if (region) {
         clip.startTick_ = region->contentOffsetTicks;
@@ -151,8 +151,9 @@ std::optional<LaunchMidiClip> LaunchMidiClip::prepare(
             if (loopLength > 0 && clip.startTick_ >= limit)
                 clip.startTick_ = clip.loopStart_ + (clip.startTick_ - limit) % loopLength;
         } else {
-            limit = region->endMarkerTicks.value_or(endOf(launchStart, region->lengthTicks.value_or(0)));
+            limit = region->endMarkerTicks.value_or(endOf(clip.startTick_, region->lengthTicks.value_or(0)));
         }
+        launchStart = clip.startTick_;
     }
     std::map<std::int64_t,std::size_t> sizes, loopSizes;
     for (const auto& row : input) {
@@ -472,6 +473,14 @@ bool LaunchMidiTrack::retainedEventIsValid(const Event& event, std::uint64_t pro
 bool LaunchMidiTrack::holdingNotes() const noexcept {
     return std::any_of(active_.begin(), active_.end(),
         [](const Voice& item) { return item.runtimeId && !item.releasing; });
+}
+
+std::uint16_t LaunchMidiTrack::activeChannels() const noexcept {
+    std::uint16_t mask = 0;
+    for (const auto& item : active_)
+        if (item.runtimeId && item.note.on.channel < 16)
+            mask = static_cast<std::uint16_t>(mask | (1u << item.note.on.channel));
+    return mask;
 }
 
 void LaunchMidiTrack::noteOnDelivered(const Event& event) noexcept {

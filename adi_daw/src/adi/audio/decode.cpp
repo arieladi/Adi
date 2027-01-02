@@ -169,18 +169,112 @@ public:
         if (!ok) throw DecodeError(DecodeProblem::Corrupt, display(p) + ": not a readable WAV or AIFF file");
         open_ = true;
         channels = wav_.channels; rate = wav_.sampleRate; frames = wav_.totalPCMFrameCount;
-        // SC-391: a recorder that crashed leaves its size fields at zero (or at the streaming maximum): the
-        // data runs to the end of the file, whole frames of it, as a cut-short download's does.
-        if ((frames == 0 || wav_.dataChunkDataSize == 0xFFFFFFFFu) && wav_.fmt.blockAlign > 0) {
-            std::error_code ec;
-            const auto size = static_cast<std::uint64_t>(fs::file_size(p, ec));
-            if (!ec && size > wav_.dataChunkDataPos) {
-                auto bytes = size - wav_.dataChunkDataPos;
-                bytes -= bytes % wav_.fmt.blockAlign;
-                wav_.dataChunkDataSize = bytes;
-                wav_.bytesRemaining = bytes;
-                wav_.totalPCMFrameCount = bytes / wav_.fmt.blockAlign;
-                frames = wav_.totalPCMFrameCount;
+        // dr_wav leaves AIFF's 8-byte SSND (offset, blockSize) header inside dataChunkDataSize;
+        // clamp to the true SSND payload so trailing metadata chunks (ANNO, ID3) never decode as PCM.
+        if (wav_.container == drwav_container_aiff && wav_.fmt.blockAlign > 0) {
+            fileIoPoint();
+            stream_.in.clear();
+            stream_.in.seekg(12, std::ios::beg);
+            bool hasComm = false, hasSsnd = false;
+            std::uint32_t commFrames = 0;
+            std::uint64_t ssndBytes = 0;
+            const auto be32 = [](const unsigned char* p) -> std::uint32_t {
+                return (static_cast<std::uint32_t>(p[0]) << 24) | (static_cast<std::uint32_t>(p[1]) << 16) |
+                       (static_cast<std::uint32_t>(p[2]) << 8) | static_cast<std::uint32_t>(p[3]);
+            };
+            std::array<unsigned char, 8> ch{};
+            for (int count = 0; count < 65536 && (!hasComm || !hasSsnd); ++count) {
+                stream_.in.read(reinterpret_cast<char*>(ch.data()), 8);
+                if (stream_.in.gcount() != 8) break;
+                const std::uint64_t chunkSize = be32(ch.data() + 4);
+                const auto payloadPos = stream_.in.tellg();
+                if (payloadPos < 0) break;
+                if (!hasComm && ch[0] == 'C' && ch[1] == 'O' && ch[2] == 'M' && ch[3] == 'M' && chunkSize >= 6) {
+                    std::array<unsigned char, 6> comm{};
+                    stream_.in.read(reinterpret_cast<char*>(comm.data()), 6);
+                    if (stream_.in.gcount() == 6) {
+                        commFrames = be32(comm.data() + 2);
+                        hasComm = true;
+                    }
+                } else if (!hasSsnd && ch[0] == 'S' && ch[1] == 'S' && ch[2] == 'N' && ch[3] == 'D' && chunkSize >= 8) {
+                    std::array<unsigned char, 8> ssnd{};
+                    stream_.in.read(reinterpret_cast<char*>(ssnd.data()), 8);
+                    if (stream_.in.gcount() == 8) {
+                        const std::uint64_t off = be32(ssnd.data());
+                        ssndBytes = chunkSize > 8 + off ? chunkSize - 8 - off : 0;
+                        hasSsnd = true;
+                    }
+                }
+                const auto skip = chunkSize + (chunkSize & 1U);
+                if (skip > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()) -
+                               static_cast<std::uint64_t>(payloadPos))
+                    break;
+                stream_.in.clear();
+                stream_.in.seekg(payloadPos + static_cast<std::streamoff>(skip), std::ios::beg);
+                if (!stream_.in) break;
+            }
+            stream_.in.clear();
+            if (wav_.dataChunkDataPos <= static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
+                stream_.in.seekg(static_cast<std::streamoff>(wav_.dataChunkDataPos), std::ios::beg);
+            if (hasSsnd) {
+                std::uint64_t usable = static_cast<std::uint64_t>(wav_.dataChunkDataSize);
+                if (ssndBytes < usable) usable = ssndBytes;
+                usable -= usable % wav_.fmt.blockAlign;
+                wav_.dataChunkDataSize = usable;
+                wav_.bytesRemaining = usable;
+                if (!hasComm || commFrames == 0) {
+                    wav_.totalPCMFrameCount = usable / wav_.fmt.blockAlign;
+                    frames = wav_.totalPCMFrameCount;
+                }
+            }
+        }
+        // SC-391: a recorder that crashed leaves its container size at zero, at the streaming
+        // maximum, or ending right at an empty data chunk with PCM appended past it. Never
+        // reinterpret trailing metadata chunks inside a finalized container or ADPCM blocks.
+        const bool linearFrame =
+            wav_.translatedFormatTag == DR_WAVE_FORMAT_PCM ||
+            wav_.translatedFormatTag == DR_WAVE_FORMAT_IEEE_FLOAT ||
+            wav_.translatedFormatTag == DR_WAVE_FORMAT_ALAW ||
+            wav_.translatedFormatTag == DR_WAVE_FORMAT_MULAW;
+        if (linearFrame && wav_.fmt.blockAlign > 0 &&
+            (frames == 0 || (wav_.dataChunkDataSize == 0xFFFFFFFFu &&
+                             (wav_.container == drwav_container_riff || wav_.container == drwav_container_rifx)))) {
+            fileIoPoint();
+            stream_.in.clear();
+            stream_.in.seekg(0, std::ios::end);
+            const auto end = stream_.in.tellg();
+            std::array<unsigned char, 12> head{};
+            stream_.in.seekg(0, std::ios::beg);
+            stream_.in.read(reinterpret_cast<char*>(head.data()), static_cast<std::streamsize>(head.size()));
+            const bool haveHead = stream_.in.gcount() == static_cast<std::streamsize>(head.size());
+            stream_.in.clear();
+            if (wav_.dataChunkDataPos <= static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
+                stream_.in.seekg(static_cast<std::streamoff>(wav_.dataChunkDataPos), std::ios::beg);
+            if (end > 0 && haveHead) {
+                const auto size = static_cast<std::uint64_t>(end);
+                const auto readU32 = [&](bool bigEndian) -> std::uint32_t {
+                    if (bigEndian)
+                        return (static_cast<std::uint32_t>(head[4]) << 24) | (static_cast<std::uint32_t>(head[5]) << 16) |
+                               (static_cast<std::uint32_t>(head[6]) << 8) | static_cast<std::uint32_t>(head[7]);
+                    return static_cast<std::uint32_t>(head[4]) | (static_cast<std::uint32_t>(head[5]) << 8) |
+                           (static_cast<std::uint32_t>(head[6]) << 16) | (static_cast<std::uint32_t>(head[7]) << 24);
+                };
+                bool unfinalized = false;
+                if (wav_.container == drwav_container_riff || wav_.container == drwav_container_rifx ||
+                    wav_.container == drwav_container_aiff) {
+                    const auto boxSize = readU32(wav_.container != drwav_container_riff);
+                    unfinalized = boxSize == 0 || boxSize == 0xFFFFFFFFu ||
+                                  (size >= 8 && static_cast<std::uint64_t>(boxSize) + 8 == wav_.dataChunkDataPos &&
+                                   size > wav_.dataChunkDataPos);
+                }
+                if (unfinalized && size > wav_.dataChunkDataPos) {
+                    auto bytes = size - wav_.dataChunkDataPos;
+                    bytes -= bytes % wav_.fmt.blockAlign;
+                    wav_.dataChunkDataSize = bytes;
+                    wav_.bytesRemaining = bytes;
+                    wav_.totalPCMFrameCount = bytes / wav_.fmt.blockAlign;
+                    frames = wav_.totalPCMFrameCount;
+                }
             }
         }
     }
@@ -768,9 +862,15 @@ fs::path DecodeCache::playable(const fs::path& source,std::stop_token stop) {
     if (format == SourceFormat::Riff) {
         try {
             WavReader probe(source);
+            if (probe.channels() == 0 || probe.channels() > kMaxDecodeChannels)
+                throw DecodeError(DecodeProblem::Unsupported, display(source) + ": " + std::to_string(probe.channels()) + " channels");
+            if (probe.sampleRate() == 0 || probe.sampleRate() > kMaxDecodeRate)
+                throw DecodeError(DecodeProblem::Unsupported, display(source) + ": " + std::to_string(probe.sampleRate()) + " Hz, over 768 kHz");
             std::lock_guard lock(mutex_);
             ++stats_.passthrough;
             return source;
+        } catch (const DecodeError&) {
+            throw;
         } catch (const std::exception&) {
             // A WAV the reader refuses: decoded like any other format.
         }
@@ -912,7 +1012,13 @@ fs::path playableFile(const fs::path& source, std::stop_token stop) {
     if (!onAudioThread && sniff(source) == SourceFormat::Riff) {
         try {
             WavReader probe(source);
+            if (probe.channels() == 0 || probe.channels() > kMaxDecodeChannels)
+                throw DecodeError(DecodeProblem::Unsupported, display(source) + ": " + std::to_string(probe.channels()) + " channels");
+            if (probe.sampleRate() == 0 || probe.sampleRate() > kMaxDecodeRate)
+                throw DecodeError(DecodeProblem::Unsupported, display(source) + ": " + std::to_string(probe.sampleRate()) + " Hz, over 768 kHz");
             return source;
+        } catch (const DecodeError&) {
+            throw;
         } catch (const std::exception&) {
             // refused: the cache decodes it
         }

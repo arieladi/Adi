@@ -74,6 +74,15 @@ void destination(OpRequest &request, const fs::path &file, Store &store) {
     paths["abs_path_hint"] = media::pathUtf8(file);
     paths["missing"] = 0;
 }
+bool trackOrAncestorLocked(SQLite::Database &db, std::int64_t track) {
+    SQLite::Statement locked(db,
+        "WITH RECURSIVE enclosing(id,parent_id,locked) AS ("
+        " SELECT id,parent_id,locked FROM tracks WHERE id=?"
+        " UNION SELECT t.id,t.parent_id,t.locked FROM tracks t JOIN enclosing e ON t.id=e.parent_id)"
+        " SELECT 1 FROM enclosing WHERE locked<>0 LIMIT 1");
+    locked.bind(1, track);
+    return locked.executeStep();
+}
 } // namespace
 FreezeEdit prepareFreeze(Store &store, render::FreezeAudioCapture capture, std::uint64_t generation,
                          std::int64_t nextId, std::int64_t utc) {
@@ -110,7 +119,8 @@ FreezeEdit prepareFreeze(Store &store, render::FreezeAudioCapture capture, std::
                 (stream.wholeGroup
                      ? track->kind != "group"
                      : (track->kind != "audio" && track->kind != "midi" && track->kind != "instrument")) ||
-                track->locked || track->frozen || !before.at("render").is_null())
+                track->locked || trackOrAncestorLocked(store.db(), id) || track->frozen ||
+                !before.at("render").is_null())
                 throw std::runtime_error("freeze requires an unlocked, unfrozen track or group");
             for (const auto &edge : plan.edges)
                 if (!stream.wholeGroup && plan.nodes.at(edge.to).trackId == id)
@@ -126,8 +136,12 @@ FreezeEdit prepareFreeze(Store &store, render::FreezeAudioCapture capture, std::
             spec.root = id;
             spec.subtree = stream.wholeGroup;
             auto scoped = stream.wholeGroup ? groupMembers(model, id) : std::set<std::int64_t>{id};
-            if (stream.wholeGroup)
+            if (stream.wholeGroup) {
+                for (const auto &member : model.tracks)
+                    if (scoped.contains(member.id) && member.locked)
+                        throw std::runtime_error("unlock every track in the group before freezing");
                 checkGroup(model, id, scoped, false);
+            }
             const auto capturedSource = fingerprint(store, spec);
             if (capturedSource.hash != stream.fingerprint)
                 throw std::runtime_error("source changed after freeze render");
@@ -326,6 +340,12 @@ CommitResult unfreeze(Store &store, std::span<const std::int64_t> tracks, bool a
             if (!unique.insert(id).second)
                 throw std::runtime_error("duplicate unfreeze track");
             const auto before = state(store.db(), id);
+            if (trackOrAncestorLocked(store.db(), id))
+                throw std::runtime_error("unlock the track or its enclosing group before unfreezing");
+            if (const auto scope = scopes.find(id); scope != scopes.end())
+                for (const auto &member : scope->second)
+                    if (trackOrAncestorLocked(store.db(), member.id))
+                        throw std::runtime_error("unlock every track in the group before unfreezing");
             const auto &row = before.at("render");
             if (row.is_null() && before.at("frozen") == 0)
                 throw std::runtime_error("track is not frozen");
@@ -333,7 +353,7 @@ CommitResult unfreeze(Store &store, std::span<const std::int64_t> tracks, bool a
                 FingerprintSpec spec;
                 spec.root = id;
                 spec.subtree = scopes.contains(id);
-                if (cacheMatch(row, fingerprint(store, spec)) == CacheMatch::SourceChanged)
+                if (cacheMatch(store, spec, row) == CacheMatch::SourceChanged)
                     throw std::runtime_error(
                         "frozen source changed outside native edits; acknowledge before unfreezing");
                 const auto devices = cachedDeviceIdentities(row);
@@ -397,7 +417,7 @@ CommitResult flatten(Store &store, std::int64_t track, std::int64_t clip, Actor 
         const auto row = detail::captureRow(store.db(), "tracks", "id", track);
         if (!row || (row->at("kind") != "audio" && row->at("kind") != "midi" &&
                      row->at("kind") != "instrument") ||
-            row->at("locked") != 0 || row->at("frozen") != 1)
+            row->at("locked") != 0 || trackOrAncestorLocked(store.db(), track) || row->at("frozen") != 1)
             throw std::runtime_error("Flatten requires an unlocked, individually frozen audio or MIDI track");
         const auto before = state(store.db(), track);
         const auto &cache = before.at("render");
@@ -409,7 +429,7 @@ CommitResult flatten(Store &store, std::int64_t track, std::int64_t clip, Actor 
         }
         FingerprintSpec spec;
         spec.root = track;
-        if (fingerprint(store, spec).hash != cache.at("fingerprint").get<std::string>())
+        if (cacheMatch(store, spec, cache) != CacheMatch::Current)
             throw std::runtime_error("The frozen source changed. Unfreeze and freeze it again before flattening.");
         const auto mediaId = detail::signedInteger(cache.at("post_media_id"));
         const auto frames = detail::signedInteger(cache.at("frames"));
@@ -448,20 +468,22 @@ CommitResult flatten(Store &store, std::int64_t track, std::int64_t clip, Actor 
         std::string name = row->at("name").get<std::string>();
         edit::TimeMap clock(store.db());
         long double contentEnd = 0;
-        SQLite::Statement clips(store.db(), "SELECT id,name,time_base,pos_ticks,length_ticks,pos_ns,length_ns "
+        SQLite::Statement clips(store.db(), "SELECT id,name,time_base,pos_ticks,length_ticks,pos_ns,length_ns,muted "
                                             "FROM clips WHERE track_id=? AND lane_id IS NULL" +
                                             engine::excludeSlotClips(store.db(), "clips.id") + " ORDER BY id");
         clips.bind(1, track);
         bool first = true;
         while (clips.executeStep()) {
-            if (first && !clips.getColumn(1).getString().empty())
-                name = clips.getColumn(1).getString();
-            first = false;
-            const bool absolute = clips.getColumn(2).getInt() == 1;
-            const auto end = edit::addTime(clips.getColumn(absolute ? 5 : 3).getInt64(),
-                                           clips.getColumn(absolute ? 6 : 4).getInt64());
-            contentEnd = std::max(contentEnd, absolute ? static_cast<long double>(end) / 1'000'000'000.0L
-                                                       : static_cast<long double>(clock.seconds(end)));
+            if (clips.getColumn(7).getInt() == 0) {
+                if (first && !clips.getColumn(1).getString().empty())
+                    name = clips.getColumn(1).getString();
+                first = false;
+                const bool absolute = clips.getColumn(2).getInt() == 1;
+                const auto end = edit::addTime(clips.getColumn(absolute ? 5 : 3).getInt64(),
+                                               clips.getColumn(absolute ? 6 : 4).getInt64());
+                contentEnd = std::max(contentEnd, absolute ? static_cast<long double>(end) / 1'000'000'000.0L
+                                                           : static_cast<long double>(clock.seconds(end)));
+            }
             add("clip.delete", {{"id", clips.getColumn(0).getInt64()}});
         }
         SQLite::Statement devices(store.db(), "SELECT d.id FROM devices d JOIN device_chains c ON c.id=d.chain_id "

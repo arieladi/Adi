@@ -4116,6 +4116,50 @@ void storedSessionSlots() {
     heard = noteEvents();
     check(heard.size() == 8 && heard.back().clock == 24208 && heard.back().e.type == EventType::NoteOff &&
           f.instrument->balance() == 0, "stopping at sample 24208 clears all source ownership");
+
+    // Stopping while a Session slot voice is sounding sends NoteOff and CC 123 (All Notes Off) once.
+    {
+        Fixture s(48000, 64);
+        s.clip(11, 0, quarterTicks, quarterTicks, 64);
+        s.store->db().exec("INSERT INTO scenes(id,ord,name) VALUES(100,0,'One');"
+            "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(1,100,11);"
+            "INSERT INTO clip_launch(clip_id,launch_quant) VALUES(11,8);");
+        test::seedSessionMarker(s.store->db());
+        s.load();
+        s.clock = 23888;
+        s.session.transport().locate(s.clock);
+        s.render();
+        LaunchRequest press;
+        press.kind = LaunchRequestKind::SlotPress;
+        press.track = 1;
+        press.scene = 100;
+        press.clip = 11;
+        press.incarnation = s.session.launchIncarnation();
+        check(s.session.postLaunchGesture(std::array{press}), "launch Session MIDI slot before Stop");
+        s.render();
+        check(s.instrument->balance() == 1, "Session MIDI slot holds one sounding voice before Stop");
+        const auto stopAt = s.clock;
+        const auto before = s.instrument->count;
+        std::uint64_t slotVoice = 0;
+        std::uint8_t slotChannel = 0;
+        for (std::size_t i = 0; i < before; ++i) {
+            if (s.instrument->heard[i].e.type == EventType::NoteOn) {
+                slotVoice = s.instrument->heard[i].e.noteId;
+                slotChannel = s.instrument->heard[i].e.channel;
+            }
+        }
+        s.session.transport().play(false);
+        s.render();
+        s.render();
+        const auto& log = s.instrument->heard;
+        check(s.instrument->count == before + 2 && s.instrument->balance() == 0 &&
+              log[before].clock == stopAt && log[before].e.type == EventType::NoteOff &&
+              log[before].e.noteId == slotVoice &&
+              log[before + 1].clock == stopAt && log[before + 1].e.type == EventType::Controller &&
+              log[before + 1].e.paramId == 123 && log[before + 1].e.channel == slotChannel &&
+              log[before + 1].e.value == 0.,
+              "Stop releases a sounding Session voice and sends CC 123 All Notes Off once on its channel");
+    }
 }
 
 void storedSessionMidiCurves() {

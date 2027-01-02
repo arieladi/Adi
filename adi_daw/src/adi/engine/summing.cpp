@@ -169,9 +169,10 @@ void ConsoleNode::process(const NodeIo& io) noexcept {
         for (std::int32_t c = 0; c < io.channels; ++c) {
             double* out = io.out64[c] + off;
             const double* in = (io.in64 != nullptr && io.in64[c] != nullptr) ? io.in64[c] + off : nullptr;
+            const double gain = c < 2 ? wpre : 1.0;
             if (in == nullptr) std::fill_n(out, n, 0.0);
-            else if (wpre == 1.0) { if (in != out) std::copy_n(in, n, out); }
-            else for (std::int32_t i = 0; i < n; ++i) out[i] = in[i] * wpre;
+            else if (gain == 1.0) { if (in != out) std::copy_n(in, n, out); }
+            else for (std::int32_t i = 0; i < n; ++i) out[i] = in[i] * gain;
         }
         if (io.channels <= 0 || n <= 0) return;
         double* ch[2] = {io.out64[0] + off, io.out64[io.channels > 1 ? 1 : 0] + off};
@@ -184,9 +185,10 @@ void ConsoleNode::process(const NodeIo& io) noexcept {
     for (std::int32_t c = 0; c < io.channels; ++c) {
         float* out = io.out[c] + off;
         const float* in = (io.in != nullptr && io.in[c] != nullptr) ? io.in[c] + off : nullptr;
+        const float gain = c < 2 ? pre : 1.0f;
         if (in == nullptr) std::fill_n(out, n, 0.0f);
-        else if (pre == 1.0f) { if (in != out) std::copy_n(in, n, out); }
-        else for (std::int32_t i = 0; i < n; ++i) out[i] = in[i] * pre;
+        else if (gain == 1.0f) { if (in != out) std::copy_n(in, n, out); }
+        else for (std::int32_t i = 0; i < n; ++i) out[i] = in[i] * gain;
     }
     if (io.channels <= 0 || n <= 0) return;
     // In place: Airwindows reads each sample before it writes it. A mono

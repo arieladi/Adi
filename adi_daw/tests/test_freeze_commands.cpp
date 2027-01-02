@@ -16,6 +16,9 @@
 #include "freeze_fixture.hpp"
 #include "replace_operator_new.hpp"
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <new>
 namespace {
 std::atomic<std::uint32_t> callbackAllocations{0};
@@ -209,6 +212,38 @@ void mainLaneExtentMatrix() {
             }
 }
 
+void existingSplitPanFreeze() {
+    Project p;
+    Counts counts;
+    freeze::FingerprintSpec spec;
+    spec.root = 1;
+    // A freeze saved before SC-1913 included the root's split pan in the
+    // ordered rows, even though the mixer plays it after the cached signal.
+    auto source = freeze::fingerprint(*p.store, spec).source;
+    auto &rows = source.at("rows");
+    const auto at = std::find_if(rows.begin(), rows.end(), [](const Payload &entry) {
+        return entry.at("table").get<std::string>() > "mixer_pan_settings";
+    });
+    const Payload pan{{"table", "mixer_pan_settings"}, {"key", {{"track_id", 1}}},
+                      {"value", {{"track_id", 1}, {"mode", "split"}, {"pan_left", -0.5}, {"pan_right", 0.25}}}};
+    rows.insert(at, pan);
+    const auto oldHash = media::blake3Bytes(encodePayload(source));
+    auto &db = p.store->db();
+    db.exec("INSERT INTO mixer_pan_settings(track_id,mode,pan_left,pan_right) VALUES(1,'split',-0.5,0.25)");
+    auto prepared = freeze::prepareFreeze(*p.store, capture(p, counts), 0, 100);
+    if (!oldHash || !prepared.ready() || !freeze::commitFreeze(*p.store, prepared, 0).ok)
+        throw std::runtime_error("cannot create split pan freeze fixture");
+    SQLite::Statement old(db, "UPDATE frozen_renders SET fingerprint=? WHERE track_id=1");
+    old.bind(1, oldHash.hex);
+    old.exec();
+    check(OpJournal(*p.store).commit(op("mixer.setVolume", {{"id", 1}, {"db", -3.0}})).ok,
+          "SC-1913: existing split pan freeze still accepts live fader edits");
+    check(!OpJournal(*p.store).commit(op("clip.setGain", {{"id", 1}, {"gain", 6.0}})).ok,
+          "SC-1913: an existing split pan freeze still rejects changes to cached material");
+    const std::array<std::int64_t, 1> ids{1};
+    check(freeze::unfreeze(*p.store, ids).ok, "SC-1913: an unchanged older freeze unfreezes without an override");
+}
+
 void lifecycle() {
     for (const auto precision : {engine::Precision::Float32, engine::Precision::Float64}) {
         Project p;
@@ -256,6 +291,12 @@ void lifecycle() {
         check(OpJournal(*p.store).commit(op("mixer.setVolume", {{"id", 1}, {"db", -6.0}})).ok,
               "post-effect frozen fader stays live");
         check(history.undo().ok, "undo of a live fader preserves cache validity");
+        check(OpJournal(*p.store).commit(op("mixer.setPanMode", {{"id", 1}, {"mode", "split"}})).ok &&
+                  OpJournal(*p.store).commit(op("mixer.setPanLeft", {{"id", 1}, {"pan", -0.5}})).ok &&
+                  OpJournal(*p.store).commit(op("mixer.setPanRight", {{"id", 1}, {"pan", 0.75}})).ok,
+              "post-effect frozen split stereo pan mode and L/R controls stay live");
+        check(history.undo().ok && history.undo().ok && history.undo().ok,
+              "undoing live split stereo pan preserves cache validity");
         auto renamed = p.root.path() / "temporarily-unavailable.wav";
         fs::rename(p.root.path() / "source.wav", renamed);
         engine::Session session;
@@ -785,6 +826,53 @@ void refusals() {
     check(OpJournal(*p.store).commit(op("track.rename", {{"id", 1}, {"name", "New name"}})).ok &&
               !freeze::prepareFreeze(*p.store, captured, 0, 100).ready(),
           "changed history head refuses old document capture");
+    struct SidechainTarget final : device::DeviceInstance {
+        device::DeviceIdentity identity_;
+        SidechainTarget() {
+            identity_.format = "vst3";
+            identity_.uid = "test.audiofx";
+            identity_.version = "runtime-4";
+        }
+        const device::DeviceIdentity &identity() const noexcept override { return identity_; }
+        bool loaded() const noexcept override { return true; }
+        bool processesDouble() const noexcept override { return true; }
+        std::int32_t sidechainInputChannels() const noexcept override { return 2; }
+        void process(const engine::NodeIo &io) noexcept override {
+            for (int c = 0; c < io.channels; ++c)
+                for (int f = 0; f < io.frames; ++f) {
+                    const auto i = io.blockOffset + f;
+                    if (io.wide()) io.out64[c][i] = io.in64[c][i];
+                    else io.out[c][i] = io.in[c][i];
+                }
+        }
+    };
+    Project taps;
+    auto &tdb = taps.store->db();
+    tdb.exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(3,'return','Ret',3);"
+             "INSERT INTO mixer_strip(track_id) VALUES(3);"
+             "INSERT INTO device_chains(id,track_id) VALUES(2,2);"
+             "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(4,2,0,3,'OtherFX');"
+             "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind) VALUES"
+             "(31,'track',1,'track',3,'send'),(32,'track',1,'device',4,'sidechain');"
+             "INSERT INTO routing_key_taps(routing_id,tap) VALUES(32,'post_fx')");
+    auto tapSpec = taps.spec();
+    tapSpec.tracks = {1};
+    tapSpec.endSample = 3000;
+    Counts tapCounts;
+    const auto baseLoader = taps.loader(tapCounts);
+    const auto tapLoader = [&](const engine::DeviceRequest &req, std::string &err) -> std::unique_ptr<device::DeviceInstance> {
+        if (req.device && req.device->id == 4) return std::make_unique<SidechainTarget>();
+        return baseLoader(req, err);
+    };
+    auto tapPrepared = freeze::prepareFreeze(*taps.store, render::captureFreezeAudio(*taps.store, tapSpec, tapLoader), 0, 100);
+    check(tapPrepared.ready() && freeze::commitFreeze(*taps.store, tapPrepared, 0).ok,
+          "freeze fixture with outgoing send and sidechain commits");
+    check(OpJournal(*taps.store).commit(op("routing.setSendTap", {{"id", 31}, {"tap", "post_fx"}})).ok,
+          "outgoing send tap edits succeed while source track is frozen");
+    check(OpJournal(*taps.store).commit(op("routing.setKeyTap", {{"id", 32}, {"tap", "pre_fx"}})).ok,
+          "outgoing sidechain key tap edits succeed while source track is frozen");
+    check(OpJournal(*taps.store).commit(op("track.delete", {{"id", 2}})).ok,
+          "deleting a sidechain-listening track succeeds while the key source track is frozen");
 }
 
 void freezeAfterFolderMove() {
@@ -947,11 +1035,116 @@ void mutedMidiDoesNotForward() {
     check(audible.ready() && !refused.ready() &&
           refused.error().find("forwarded MIDI stream")!=std::string::npos,
           "a playable forwarded note still refuses single-track Freeze");
+    Project lockedGroup;
+    auto &ldb = lockedGroup.store->db();
+    ldb.exec("INSERT INTO tracks(id,kind,name,index_in_parent,locked) VALUES(10,'group','Locked Bus',3,1);"
+             "INSERT INTO mixer_strip(track_id) VALUES(10);"
+             "UPDATE tracks SET parent_id=10 WHERE id=1");
+    Counts lockCounts;
+    auto childSpec = lockedGroup.spec();
+    childSpec.tracks = {1};
+    childSpec.endSample = 3000;
+    const auto childCap = render::captureFreezeAudio(*lockedGroup.store, childSpec, lockedGroup.loader(lockCounts));
+    check(childCap.ready() && !freeze::prepareFreeze(*lockedGroup.store, childCap, 0, 100).ready(),
+          "a locked enclosing group refuses Freeze on its unlocked child");
+    ldb.exec("UPDATE tracks SET locked=0 WHERE id=10");
+    auto childPrepared = freeze::prepareFreeze(*lockedGroup.store, childCap, 0, 100);
+    check(childPrepared.ready() && freeze::commitFreeze(*lockedGroup.store, childPrepared, 0).ok,
+          "unlocked child freezes before locking group");
+    const std::array<std::int64_t, 1> childIds{1};
+    ldb.exec("UPDATE tracks SET locked=1 WHERE id=10");
+    check(!freeze::unfreeze(*lockedGroup.store, childIds).ok &&
+              !freeze::flatten(*lockedGroup.store, 1, 40).ok,
+          "a locked enclosing group refuses Unfreeze and Flatten on its frozen child");
+    ldb.exec("UPDATE tracks SET locked=0 WHERE id=10");
+    if (freeze::state(ldb, 1).at("frozen") == 0)
+        (void)History(*lockedGroup.store).undo();
+    ldb.exec("UPDATE tracks SET locked=1 WHERE id=1");
+    check(!freeze::unfreeze(*lockedGroup.store, childIds).ok,
+          "a directly locked frozen track refuses Unfreeze");
+    Project lockedMember;
+    auto &mdb = lockedMember.store->db();
+    mdb.exec("INSERT INTO tracks(id,kind,name,index_in_parent,locked) VALUES(10,'group','Open Bus',3,0);"
+             "INSERT INTO mixer_strip(track_id) VALUES(10);"
+             "UPDATE tracks SET parent_id=10,locked=1 WHERE id=1");
+    auto grpSpec = lockedMember.spec();
+    grpSpec.tracks = {10};
+    grpSpec.wholeGroups = true;
+    grpSpec.endSample = 3000;
+    Counts grpCounts;
+    check(!render::captureFreezeAudio(*lockedMember.store, grpSpec, lockedMember.loader(grpCounts)).ready(),
+          "Freeze Group capture refuses an unlocked group containing a locked child");
+    mdb.exec("UPDATE tracks SET locked=0 WHERE id=1");
+    const auto grpCap = render::captureFreezeAudio(*lockedMember.store, grpSpec, lockedMember.loader(grpCounts));
+    mdb.exec("UPDATE tracks SET locked=1 WHERE id=1");
+    check(grpCap.ready() && !freeze::prepareFreeze(*lockedMember.store, grpCap, 0, 100).ready(),
+          "Freeze Group preparation refuses when a group member is locked");
+    mdb.exec("UPDATE tracks SET locked=0 WHERE id=1");
+    auto grpPrepared = freeze::prepareFreeze(*lockedMember.store, grpCap, 0, 100);
+    check(grpPrepared.ready() && freeze::commitFreeze(*lockedMember.store, grpPrepared, 0).ok,
+          "unlocked group commits Freeze Group before locking child");
+    mdb.exec("UPDATE tracks SET locked=1 WHERE id=1");
+    const std::array<std::int64_t, 1> grpIds{10};
+    check(!freeze::unfreeze(*lockedMember.store, grpIds).ok,
+          "Unfreeze refuses a frozen group while a member track is locked");
+}
+void frozenAudioOutputModeStaysLive() {
+    Project p;
+    auto &db = p.store->db();
+    if (!db.tableExists("track_outputs")) {
+        std::ifstream schema(std::filesystem::path(__FILE__).parent_path().parent_path() /
+                             "docs/format/pending/track-routing-1.31.sql");
+        if (!schema)
+            throw std::runtime_error("missing staged track-routing-1.31.sql");
+        db.exec(std::string{std::istreambuf_iterator<char>(schema), std::istreambuf_iterator<char>()});
+    }
+    Counts counts;
+    auto spec = p.spec();
+    spec.tracks = {1};
+    spec.endSample = 3000;
+    auto prepared = freeze::prepareFreeze(*p.store, render::captureFreezeAudio(*p.store, spec, p.loader(counts)), 0, 100);
+    check(prepared.ready() && freeze::commitFreeze(*p.store, prepared, 0).ok,
+          "Audio To output mode fixture freezes");
+    check(OpJournal(*p.store).commit(op("routing.setTrackAudioOutputMode", {{"id", 1}, {"mode", "sends_only"}})).ok &&
+              OpJournal(*p.store).commit(op("routing.setTrackAudioOutputMode", {{"id", 1}, {"mode", "ext_out"}, {"ref", "ext:stereo:1"}})).ok,
+          "routing.setTrackAudioOutputMode stays live on a frozen track");
+    check(History(*p.store).undo().ok && History(*p.store).undo().ok && freeze::renders(db).size() == 1,
+          "undoing Audio To output mode on a frozen track preserves cache validity");
+}
+void flattenIgnoresMutedClips() {
+    Project p;
+    auto &db = p.store->db();
+    db.exec("UPDATE clips SET name='Muted Scratch',pos_ns=62500000,length_ns=15625000,muted=1 WHERE id=1;"
+            "UPDATE audio_clips SET src_len_frames=750 WHERE clip_id=1;"
+            "INSERT INTO clips(id,track_id,kind,name,time_base,pos_ns,length_ns,muted) "
+            "VALUES(15,1,'audio','Audible Clip',1,0,62500000,0);"
+            "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) VALUES(15,1,0,3000)");
+    Counts counts;
+    auto spec = p.spec();
+    spec.tracks = {1};
+    spec.endSample = 3750;
+    auto prepared = freeze::prepareFreeze(*p.store, render::captureFreezeAudio(*p.store, spec, p.loader(counts)), 0, 100);
+    check(prepared.ready() && freeze::commitFreeze(*p.store, prepared, 0).ok,
+          "muted-clip flatten fixture freezes with a 750-frame tail");
+    const auto beforeFlatten = digestProject(*p.store).text;
+    const auto flattened = freeze::flatten(*p.store, 1, 40);
+    check(flattened.ok, flattened.error.empty() ? "flatten commits with muted and audible clips"
+                                                : flattened.error.c_str());
+    check(db.execAndGet("SELECT count(*) FROM clips WHERE id IN (1,15)").getInt() == 0 &&
+              db.execAndGet("SELECT count(*) FROM clips WHERE track_id=1 AND lane_id IS NULL").getInt() == 2 &&
+              db.execAndGet("SELECT name FROM clips WHERE id=40").getString() == "Audible Clip (Bounce)" &&
+              db.execAndGet("SELECT name FROM clips WHERE track_id=1 AND id<>40").getString() == "Audible Clip (Bounce tail)" &&
+              db.execAndGet("SELECT src_len_frames FROM audio_clips WHERE clip_id=40").getInt64() == 3000 &&
+              db.execAndGet("SELECT src_len_frames FROM audio_clips WHERE clip_id IN (SELECT id FROM clips WHERE track_id=1 AND id<>40)").getInt64() == 750,
+          "Flatten deletes muted clips without letting them set the bounce name or swallow the tail clip");
+    check(History(*p.store).undo().ok && digestProject(*p.store).text == beforeFlatten,
+          "one Undo after flattening restores both original audible and muted clips");
 }
 } // namespace
 int main() {
     try {
         mainLaneExtentMatrix();
+        existingSplitPanFreeze();
         lifecycle();
         flattenFrozenTrack(0);
         flattenFrozenTrack(750);
@@ -967,6 +1160,8 @@ int main() {
         schemaInvalidation();
         clipVolumeFreezeStaleness();
         frozenPreFxSidechain();
+        frozenAudioOutputModeStaysLive();
+        flattenIgnoresMutedClips();
     } catch (const std::exception &e) {
         check(false, e.what());
     }

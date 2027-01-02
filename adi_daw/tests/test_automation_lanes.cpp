@@ -1,15 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "temp_directory.hpp"
+#include "adi/auto_filter_scale.hpp"
 #include "adi/automation_lanes.hpp"
 #include "adi/blob.hpp"
 #include "adi/digest.hpp"
+#include "adi/edit_rows.hpp"
 #include "adi/history.hpp"
+#include "adi/row_capture.hpp"
 #include "adi/store.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
+#include <array>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <span>
 #include <stdexcept>
+#include <vector>
 namespace {
 using namespace adi;
 int checks=0,failures=0;
@@ -160,6 +168,95 @@ void run() {
     check(history.redo().ok &&
               s->db().execAndGet("SELECT param_ref FROM automation_lanes WHERE id=31").getString() == "001",
           "redo replays legacy logged createLane with non-canonical '001'");
+
+    // Promoting an Auto Filter Type lane must also rescale streams and curve
+    // ranges staged in RowEdits before they exist in SQLite.
+    s->db().exec(
+        "INSERT INTO plugin_refs(id,format,uid,name,subtype) "
+        "VALUES(2,'internal','org.adidaw.builtin.auto-filter','Auto Filter','effect');"
+        "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(2,1,1,2,'Auto Filter')");
+    automation::LaneSpec filterType;
+    filterType.id = 40;
+    filterType.ownerKind = "device";
+    filterType.ownerId = 2;
+    filterType.paramRef = "1";
+    filterType.valueDomain = "normalized";
+    filterType.defaultValue = 5.0 / 9.0;
+    filterType.minValue = 0.0;
+    filterType.maxValue = 1.0;
+    check(journal.commit(automation::createLane(filterType)).ok,
+          "create unpromoted Auto Filter Type lane with no stored stream");
+    {
+        std::array<AutomationPoint, 2> pts{};
+        pts[0].time = 0;
+        pts[0].value = 1.0; // Vowel on the 10-step scale
+        pts[0].curve = 2;
+        pts[0].tension = 0.5f;
+        pts[0].point_id = 1;
+        pts[1].time = 960;
+        pts[1].value = 5.0 / 9.0; // Comb on the 10-step scale
+        pts[1].curve = 1;
+        pts[1].point_id = 2;
+        const auto encodedPts = writeStream<AutomationPoint>(
+            FourCC::Automation, std::span<const AutomationPoint>(pts.data(), pts.size()));
+        std::vector<std::uint8_t> raw(encodedPts.size());
+        std::memcpy(raw.data(), encodedPts.data(), raw.size());
+        edit::RowEdits rows(s->db());
+        rows.set("automation_data", 90,
+                 edit::defaultRow(s->db(), "automation_data",
+                                  {{"id", 90}, {"lane_id", 40}, {"clip_id", nullptr},
+                                   {"data", Payload::binary(std::move(raw))}}));
+        rows.set("automation_segment_ranges", 91,
+                 edit::defaultRow(s->db(), "automation_segment_ranges",
+                                  {{"id", 91}, {"data_id", 90}, {"clip_id", nullptr},
+                                   {"record_index", 0}, {"progress_begin", 0.2}, {"progress_end", 0.8},
+                                   {"source_first", 1.0}, {"source_last", 5.0 / 9.0}}));
+        filter_scale::promote(s->db(), rows, 40, 99);
+        OpRequest splice;
+        splice.opType = "arranger.splice";
+        splice.payload = {{"id", 0}, {"changes", rows.changes()}};
+        const auto promoted = journal.commit(splice);
+        const auto promotedBytes = bytesAt(*s, 90);
+        StreamReader<AutomationPoint> promotedReader(promotedBytes, FourCC::Automation);
+        const bool pointsRescaled = promoted.ok && promotedReader.ok() && promotedReader.count() == 2 &&
+            std::abs(promotedReader.at(0)->value - 0.9) < 1e-12 &&
+            std::abs(promotedReader.at(1)->value - 0.5) < 1e-12;
+        const bool rangeRescaled = promoted.ok &&
+            std::abs(s->db().execAndGet("SELECT source_first FROM automation_segment_ranges WHERE id=91").getDouble() - 0.9) < 1e-12 &&
+            std::abs(s->db().execAndGet("SELECT source_last FROM automation_segment_ranges WHERE id=91").getDouble() - 0.5) < 1e-12;
+        check(promoted.ok && filter_scale::expanded(s->db(), 40) && pointsRescaled && rangeRescaled,
+              "promoting an Auto Filter Type lane rescales newly staged streams and segment ranges");
+        check(history.undo().ok && !filter_scale::expanded(s->db(), 40) &&
+                  s->db().execAndGet("SELECT count(*) FROM automation_data WHERE id=90").getInt() == 0,
+              "undoing staged Auto Filter Type promotion restores prior state");
+    }
+    // Staged deletion of type_11 in RowEdits and restoring a 10-step lane over a promoted lane.
+    {
+        const auto capturedTenStep = detail::captureRow(s->db(), "automation_lanes", "id", 40);
+        check(capturedTenStep.has_value(), "capture 10-step Auto Filter Type lane row");
+        edit::RowEdits promoteRows(s->db());
+        filter_scale::promote(s->db(), promoteRows, 40, 100);
+        OpRequest promoteReq;
+        promoteReq.opType = "arranger.splice";
+        promoteReq.payload = {{"id", 0}, {"changes", promoteRows.changes()}};
+        check(journal.commit(promoteReq).ok && filter_scale::expanded(s->db(), 40),
+              "promote Auto Filter Type lane before checking staged deletion and restore");
+        edit::RowEdits removePlan(s->db());
+        removePlan.set("extensions", 100, std::nullopt);
+        check(!filter_scale::expanded(s->db(), 40, &removePlan),
+              "filter_scale::expanded honors a staged type_11 deletion in RowEdits");
+        if (capturedTenStep) {
+            OpRequest restoreTen;
+            restoreTen.opType = "automation.restoreLane";
+            restoreTen.payload = {{"id", 40}, {"state", {{"row", *capturedTenStep}, {"data", Payload::array()}}}};
+            const auto restored = journal.commit(restoreTen);
+            check(restored.ok && !filter_scale::expanded(s->db(), 40),
+                  "automation.restoreLane removes a stale type_11 marker when restoring a 10-step lane");
+            const bool undoneRestore = restored.ok && history.undo().ok;
+            check(undoneRestore && filter_scale::expanded(s->db(), 40),
+                  "undoing 10-step automation.restoreLane brings back the type_11 marker");
+        }
+    }
 }
 } // namespace
 int main() {

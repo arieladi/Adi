@@ -407,7 +407,7 @@ private:
     void control(std::uint8_t chan, std::uint16_t ctrl, double unit, std::int32_t frame,
                  std::uint64_t noteId, MpeOutList& out, bool fromControllerEvent = false,
                  double bendRange = kMpeOutBendSemitones, bool previousMpeWire = false) noexcept;
-    int allocate() noexcept;
+    int allocate(std::int16_t key) noexcept;
     Note* find(std::uint64_t id) noexcept;
     [[nodiscard]] const Note* find(std::uint64_t id) const noexcept;
 

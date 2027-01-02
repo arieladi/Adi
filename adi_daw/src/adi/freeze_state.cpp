@@ -101,7 +101,7 @@ void validate(Store &store, bool source) {
         FingerprintSpec spec;
         spec.root = id;
         spec.subtree = wholeGroup;
-        const auto status = cacheMatch(row, fingerprint(store, spec));
+        const auto status = cacheMatch(store, spec, row);
         if (status == CacheMatch::SourceChanged)
             throw std::runtime_error("frozen source changed; unfreeze before editing its material or devices");
         if (status == CacheMatch::VolumeStale)
@@ -114,11 +114,12 @@ std::vector<std::int64_t> staleVolumeTracks(Store &store) {
     return store.frozenVolumeStaleTracks_;
 }
 bool liveControlBatch(std::span<const OpRequest> requests) {
+    // Split pan needs full validation since older captures included it.
     // These controls are outside every ordinary track's Pre/PostFX caches.
     static const std::set<std::string_view> live{
-        "track.rename",   "track.setColor",       "track.setLocked", "track.setMute",
-        "track.setSolo",  "track.setSoloDefeat",  "mixer.setVolume", "mixer.setPan",
-        "mixer.setWidth", "mixer.setPhaseInvert", "mixer.setDelay",  "project.setName"};
+        "track.rename",   "track.setColor",       "track.setLocked",  "track.setMute",
+        "track.setSolo",  "track.setSoloDefeat",  "mixer.setVolume",  "mixer.setPan",
+        "mixer.setWidth", "mixer.setPhaseInvert", "mixer.setDelay",   "project.setName"};
     for (const auto &request : requests)
         if (!live.contains(request.opType))
             return false;

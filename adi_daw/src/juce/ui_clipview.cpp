@@ -3564,7 +3564,8 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
     if (!panel.finishTool()) return true;
     if (panel.root.playComputerMidiKey(key))
         return true;
-    const auto k = nonLatinShortcutFallback(panel.root.computerMidiShortcut(key));
+    const auto shortcut = panel.root.computerMidiShortcut(key);
+    const auto k = nonLatinShortcutFallback(shortcut);
     const auto *clip = panel.details();
     if (clip == nullptr)
         return false;
@@ -3627,10 +3628,7 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
             return true;
         }
     }
-    const auto *mappings = panel.root.commands().manager.getKeyMappings();
-    auto mappedCommand = mappings->findCommandForKeyPress(k);
-    if (mappedCommand == 0 && isShiftedDigitKey(k))
-        mappedCommand = mappings->findCommandForKeyPress(stripShiftForDigit(k));
+    const auto mappedCommand = mappedEditorCommand(*panel.root.commands().manager.getKeyMappings(), shortcut);
     if (insert_ && mappedCommand == AppCommands::PlayStop) {
         const auto range = timeSelection();
         panel.root.playOrStopFrom(range ? range->first : *insert_);
@@ -5247,7 +5245,7 @@ bool SampleEditor::keyPressed(const juce::KeyPress &key) {
     const auto shortcut = panel.root.computerMidiShortcut(key);
     const auto *mappings = panel.root.commands().manager.getKeyMappings();
     const auto k = mappings->findCommandForKeyPress(shortcut) ? shortcut : nonLatinShortcutFallback(shortcut);
-    const auto mapped = mappings->findCommandForKeyPress(k);
+    const auto mapped = mappedEditorCommand(*mappings, shortcut);
     // Delete belongs to the editor even with no marker selected. Honour a remapped command.
     if (mapped == AppCommands::DeleteTrack) {
         (void)deleteWarpMarker();

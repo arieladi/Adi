@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Owned SDK fixture only. No editor, desktop input or audio device.
 #include "adi/blob.hpp"
+#include "adi/audio/io_audit.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/freeze_commands.hpp"
 #include "adi/history.hpp"
@@ -594,6 +595,60 @@ class KeyHalfGain final : public device::DeviceInstance {
 using RefuseStateStreams = void (*)(unsigned);
 constexpr unsigned componentStream = 1, controllerStream = 2;
 
+void quietProgramContract(device::Vst3Host &host, const juce::PluginDescription &desc,
+                          int (*processorProgram)(), RefuseStateStreams refuseStreams) {
+    std::string error;
+    auto instance = host.instantiate(desc, 48000., 32, error);
+    if (!instance) throw std::runtime_error(error);
+    device::Vst3Device vst(std::move(instance), device::identityOf(desc));
+    vst.prepare(48000., 32);
+    check(vst.programNames().size() == 128 && vst.selectProgram(7) && vst.currentProgram() == 7,
+          "SC-1692: fixture publishes its program selector");
+    const auto seven = vst.saveState("chunk");
+    check(!seven.empty() && vst.selectProgram(3) && vst.currentProgram() == 3 && vst.loadState("chunk", seven),
+          "SC-1692: silently restore program seven after selecting three");
+    check(vst.currentProgram() == 7, "SC-1692: program display follows a silent state load");
+    const std::string programId = "4004";
+    double cached = 0.0;
+    {
+        audio::CallbackScope callback;
+        cached = vst.getParam(programId).normalized;
+    }
+    check(std::abs(cached * 127.0 - 3.0) < 1e-5 &&
+              std::abs(vst.getParam(programId).normalized * 127.0 - 7.0) < 1e-5,
+          "SC-1692: a callback can read only the cached value, while the host sees the silent change");
+    check(vst.selectProgram(3), "SC-1692: select the previous program again");
+    std::array<float, 32> inL{}, inR{}, outL{}, outR{};
+    const float *input[]{inL.data(), inR.data()};
+    float *output[]{outL.data(), outR.data()};
+    engine::NodeIo io;
+    io.channels = 2;
+    io.frames = 32;
+    io.sampleRate = 48000.;
+    io.in = input;
+    io.out = output;
+    vst.process(io);
+    check(processorProgram() == 3, "SC-1692: returning to the cached program reaches the raw processor");
+
+    const auto before = vst.saveState("chunk");
+    refuseStreams(4u);
+    const bool loaded = vst.loadState("chunk", seven);
+    refuseStreams(0);
+    check(!loaded && vst.saveState("chunk") == before,
+          "SC-1692: an oversized rollback seek stops the load without changing the plug-in");
+    juce::XmlElement corrupt("VST3PluginState");
+    const char badMagic[16] = "BAD!corruptdata";
+    corrupt.createNewChildElement("IEditController")->addTextElement(
+        juce::MemoryBlock(badMagic, sizeof badMagic).toBase64Encoding());
+    juce::MemoryBlock encoded;
+    juce::AudioProcessor::copyXmlToBinary(corrupt, encoded);
+    const auto *raw = static_cast<const std::uint8_t *>(encoded.getData());
+    const std::vector<std::uint8_t> badController(raw, raw + encoded.getSize());
+    check(!before.empty() && !vst.loadState("chunk", badController) && vst.saveState("chunk") == before,
+          "SC-1692: a controller-only refusal restores the state changed before refusal");
+    vst.release();
+}
+
 void stateCaptureContract(device::Vst3Host &host, const juce::PluginDescription &description,
                           RefuseStateStreams refuseStreams) {
     const auto make = [&] {
@@ -630,6 +685,39 @@ void stateCaptureContract(device::Vst3Host &host, const juce::PluginDescription 
           "SC-430: losing a previously captured controller stream fails capture");
     check(!baseline.empty() && capture(*adapter, 0) == baseline,
           "SC-430: a healthy retry returns both intact VST3 streams");
+    check(!adapter->loadState("chunk", {}) && !adapter->loadState("chunk", {1, 2, 3}),
+          "VST3 loadState refuses empty and malformed non-VST3PluginState chunks");
+    {
+        const auto corruptChild = [&](const char *tag) {
+            auto badXml = juce::AudioProcessor::getXmlFromBinary(baseline.data(), static_cast<int>(baseline.size()));
+            if (!badXml) return std::vector<std::uint8_t>{};
+            if (auto *node = badXml->getChildByName(tag)) {
+                node->deleteAllTextElements();
+                const char badMagic[16] = "BAD!corruptdata";
+                node->addTextElement(juce::MemoryBlock(badMagic, sizeof badMagic).toBase64Encoding());
+            }
+            juce::MemoryBlock encoded;
+            juce::AudioProcessor::copyXmlToBinary(*badXml, encoded);
+            const auto *rawBytes = static_cast<const std::uint8_t *>(encoded.getData());
+            return std::vector<std::uint8_t>(rawBytes, rawBytes + encoded.getSize());
+        };
+        std::string driveId;
+        for (std::int32_t i = 0; i < adapter->paramCount(); ++i)
+            if (const auto *d = adapter->paramAt(i); d && d->name == "Drive") { driveId = d->id; break; }
+        check(!driveId.empty() && adapter->setParam(driveId, device::ParamValue::fromNormalized(0.85)),
+              "fixture Drive parameter moves off baseline before refusal checks");
+        const auto modified = capture(*adapter, 0);
+        check(!modified.empty() && modified != baseline,
+              "modified VST3 state differs from baseline before refusal checks");
+        const auto refusedComp = corruptChild("IComponent");
+        check(!refusedComp.empty() && !adapter->loadState("chunk", refusedComp) && capture(*adapter, 0) == modified,
+              "VST3 loadState reports false and preserves existing state when IComponent::setState refuses");
+        const auto refusedCtrl = corruptChild("IEditController");
+        check(!refusedCtrl.empty() && !adapter->loadState("chunk", refusedCtrl) && capture(*adapter, 0) == modified,
+              "VST3 loadState reports false and keeps component intact when IEditController::setState refuses");
+        check(adapter->loadState("chunk", baseline) && capture(*adapter, 0) == baseline,
+              "VST3 loadState still restores a valid chunk cleanly after refusals");
+    }
 
     auto stateless = make();
     check(hasStreams(capture(*stateless, componentStream | controllerStream), 0),
@@ -991,6 +1079,12 @@ void contract() {
     },true);
 #endif
     stateCaptureContract(host, *expression, refuseStreams);
+    const auto quietPrograms = reinterpret_cast<void (*)(int)>(module.getFunction("adiFixtureQuietPrograms"));
+    const auto processorProgram = reinterpret_cast<int (*)()>(module.getFunction("adiFixtureProcessorProgram"));
+    if (!quietPrograms || !processorProgram) throw std::runtime_error("missing program fixture");
+    quietPrograms(1);
+    quietProgramContract(host, *expression, processorProgram, refuseStreams);
+    quietPrograms(0);
     mpeWire(host, *expression, *mapped, readLegacyMidi, mappedMemberBend);
     mpeSwitchReleases(host, *mapped, readNoteWire);
     expressionBlock(host, *expression, completedProcessCalls);
@@ -1148,9 +1242,11 @@ void contract() {
     documentContract(host, *stereo, {first, last, channels, inPlace}, refuseStreams);
 }
 } // namespace
+bool runPluginEditorJuceTests();
 int main() {
     juce::ScopedJuceInitialiser_GUI init;
     try {
+        check(runPluginEditorJuceTests(), "plug-in editor ownership, bus shape, tail refresh, and zero-size guards");
         contract();
     } catch (const std::exception &e) {
         ++failures;

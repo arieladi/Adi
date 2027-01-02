@@ -1094,6 +1094,77 @@ void testASourceEdgeKeepsItsHistory() {
     eqi(carried, 1, "and the source's line is the one carried");
 }
 
+void testHistoryIsNotCarriedAcrossSampleRateOrRelease() {
+    section("handover drops delay-line history across a sample-rate change or graph release");
+
+    const rows::Model m = twoTracks();
+
+    // 1. Sample-rate change: raw 48 kHz delay-line samples must not play back at 96 kHz.
+    {
+        ToneNode wet(0.0f), dry(0.75f);
+        LatentNode late(5120);
+        RealizeOptions opts;
+        opts.devicesFor = [&](std::int64_t id) -> std::vector<Node*> {
+            if (id == 1) return {&wet, &late};
+            if (id == 2) return {&dry};
+            return {};
+        };
+
+        GraphHost host;
+        check(host.rebuild(m, opts, 48000.0, 512), "built at 48 kHz");
+        Out o(512);
+        AudioIo io = makeIo(o, 512);
+        for (int b = 0; b < 20; ++b) host.process(io);
+        check(std::fabs(o.l.back() - 0.75f) < 1e-4f, "48 kHz delay line is filled with 0.75");
+
+        dry.set(0.0f);
+        check(host.rebuild(m, opts, 96000.0, 512), "rebuilt at 96 kHz");
+        float peak = 0.0f;
+        for (int b = 0; b < 2; ++b) {
+            host.process(io);
+            for (float v : o.l) {
+                const float a = std::fabs(v);
+                if (a > peak) peak = a;
+            }
+        }
+        eqi(host.stats().historyCarried, 0, "no delay history carried across sample-rate change");
+        check(peak < 1e-6f, "no old-rate delay-line audio leaks at 96 kHz");
+    }
+
+    // 2. Device stop / release: stale pre-stop delay-line audio must not burst after restart.
+    {
+        ToneNode wet(0.0f), dry(0.75f);
+        LatentNode late(5120);
+        RealizeOptions opts;
+        opts.devicesFor = [&](std::int64_t id) -> std::vector<Node*> {
+            if (id == 1) return {&wet, &late};
+            if (id == 2) return {&dry};
+            return {};
+        };
+
+        GraphHost host;
+        check(host.rebuild(m, opts, 48000.0, 512), "built before release");
+        Out o(512);
+        AudioIo io = makeIo(o, 512);
+        for (int b = 0; b < 20; ++b) host.process(io);
+        check(std::fabs(o.l.back() - 0.75f) < 1e-4f, "delay line filled before device stop");
+
+        dry.set(0.0f);
+        host.currentGraph()->release();
+        check(host.rebuild(m, opts, 48000.0, 512), "rebuilt after release at same rate");
+        float peak = 0.0f;
+        for (int b = 0; b < 2; ++b) {
+            host.process(io);
+            for (float v : o.l) {
+                const float a = std::fabs(v);
+                if (a > peak) peak = a;
+            }
+        }
+        eqi(host.stats().historyCarried, 0, "no delay history carried from a released graph");
+        check(peak < 1e-6f, "no stale pre-stop audio leaks after device restart");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1123,6 +1194,7 @@ int main() {
     testARebuildInADrainPlaysWhatWasStillDue();
     testAnEdgeInsideAChainKeepsItsHistory();
     testASourceEdgeKeepsItsHistory();
+    testHistoryIsNotCarriedAcrossSampleRateOrRelease();
     testASourceBuiltAfreshKeepsItsHistoryByName();
     testTheCountIsOfWhatWasCarried();
     std::printf("\n%s -- %d checks, %d failure(s)\n",

@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/audio/io_audit.hpp"
+#include "adi/auto_filter_scale.hpp"
 #include "adi/automation_clipboard.hpp"
 #include "adi/automation_lanes.hpp"
 #include "adi/automation_splice_store.hpp"
 #include "adi/clip_image.hpp"
 #include "adi/digest.hpp"
+#include "adi/edit_rows.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/engine/automation.hpp"
 #include "adi/engine/warp_arrangement_clock.hpp"
@@ -1355,6 +1357,134 @@ void cutKnots(const std::filesystem::path &directory) {
     check(History(*store).undo().ok && detail::sameSqlValue(rows(*store), before),
           "one Undo restores the segment, its range row and every ID");
 }
+void filterSlicePromotion(const std::filesystem::path &directory) {
+    auto store = project(directory / "filter-slice-promote.adi", 1);
+    auto &db = store->db();
+    db.exec("INSERT INTO plugin_refs(id,format,uid,name,subtype) "
+            "VALUES(1,'internal','org.adidaw.builtin.auto-filter','Auto Filter','effect');"
+            "INSERT INTO device_chains(id,track_id) VALUES(1,1);"
+            "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(1,1,0,1,'Auto Filter');"
+            "UPDATE automation_lanes SET owner_kind='device',owner_id=1,param_ref='1',"
+            "value_domain='normalized',default_value=0.0,min_value=0.0,max_value=1.0 WHERE id=2");
+    stream(*store, std::vector{point(0, 1.0, 1, 1), point(300000000, 1.0, 1, 2)}, 1);
+    const auto before = rows(*store);
+    std::vector<NativeSpliceKnot> incoming{point(75000000, 0.0, 2, 0), point(225000000, 0.4, 1, 0)};
+    incoming.at(0).slice = engine::CurveSlice{0.0, 0.5, 0.0, 1.0};
+    const auto prepared = prepareEnvelopeSplice(*store, 2, 75000000, 225000000, incoming, 48000,
+                                                kSplicePointBudget, "Paste Automation", std::nullopt,
+                                                std::nullopt, true);
+    const auto committed = prepared.ok ? OpJournal(*store).commit(prepared.requests) : CommitResult{};
+    check(prepared.ok && committed.ok, "splice trimmed Auto Filter slice referencing Low + High");
+    if (committed.ok) {
+        const auto output = decoded(*store, 1);
+        const double sourceLast =
+            db.execAndGet("SELECT source_last FROM automation_segment_ranges WHERE data_id=4").getDouble();
+        check(filter_scale::expanded(db, 2) && std::abs(sourceLast - 1.0) < 1e-12 &&
+                  !output.empty() && std::abs(output.front().point.value - 0.9) < 1e-12,
+              "a slice referencing Low + High promotes the lane instead of writing source_last > 1");
+        const bool undone = History(*store).undo().ok;
+        check(undone && !filter_scale::expanded(db, 2) && detail::sameSqlValue(rows(*store), before),
+              "undoing slice-triggered Auto Filter promotion restores the 10-step lane");
+    }
+
+    // Twin sites in automation_clipboard.cpp: pasteAutomationTime and stageFilterClip
+    // must likewise promote on a trimmed curve slice whose range references Low + High,
+    // without letting filter_scale::promote double-rescale the pasted 11-step clip bytes.
+    auto srcStore = project(directory / "filter-slice-source.adi", 1);
+    auto &srcDb = srcStore->db();
+    srcDb.exec("INSERT INTO plugin_refs(id,format,uid,name,subtype) "
+               "VALUES(1,'internal','org.adidaw.builtin.auto-filter','Auto Filter','effect');"
+               "INSERT INTO device_chains(id,track_id) VALUES(1,1);"
+               "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(1,1,0,1,'Auto Filter');"
+               "UPDATE automation_lanes SET owner_kind='device',owner_id=1,param_ref='1',"
+               "value_domain='normalized',default_value=0.0,min_value=0.0,max_value=1.0 WHERE id=2;"
+               "INSERT INTO extensions(id,ns,key,scope_kind,scope_id,criticality,min_reader) "
+               "VALUES(50,'org.adidaw.builtin.auto-filter','type_11','automation_lane',2,'essential',0)");
+    stream(*srcStore, std::vector{point(0, 0.0, 2, 1), point(300000000, 0.4, 1, 2)}, 1, 4, false);
+    srcDb.exec("INSERT INTO automation_segment_ranges(id,data_id,clip_id,record_index,progress_begin,progress_end,source_first,source_last) "
+               "VALUES(5,4,NULL,0,0.0,0.5,0.0,1.0)");
+    const auto copiedTime = edit::copyAutomationTime(*srcStore, edit::TimeMap(srcDb), 0, 5765760, 0, 300000000, 48000);
+    {
+        edit::RowEdits pasteRows(db);
+        clip_edit::CopyIds pasteIds(db);
+        edit::pasteAutomationTime(*store, pasteRows, pasteIds, copiedTime, 0, 5765760, 0, 300000000, 48000);
+        OpRequest pasteReq;
+        pasteReq.opType = "arranger.splice";
+        pasteReq.payload = {{"id", 0}, {"changes", pasteRows.changes()}};
+        const auto pasteCommitted = OpJournal(*store).commit(pasteReq);
+        const double pasteSourceLast = pasteCommitted.ok
+            ? db.execAndGet("SELECT source_last FROM automation_segment_ranges WHERE data_id=4").getDouble()
+            : -1.0;
+        check(pasteCommitted.ok && filter_scale::expanded(db, 2) && std::abs(pasteSourceLast - 1.0) < 1e-12,
+              "pasteAutomationTime promotes on a slice referencing Low + High instead of writing source_last > 1");
+        if (pasteCommitted.ok) {
+            const bool undonePaste = History(*store).undo().ok;
+            check(undonePaste && !filter_scale::expanded(db, 2) && detail::sameSqlValue(rows(*store), before),
+                  "undoing pasteAutomationTime promotion restores the 10-step lane");
+        }
+    }
+    {
+        // Copy on the eleven-step scale, then paste after the same lane
+        // has returned to ten steps and its default has changed.
+        db.exec("UPDATE automation_lanes SET default_value=1.0 WHERE id=2");
+        edit::RowEdits pasteRows(db);
+        clip_edit::CopyIds pasteIds(db);
+        edit::pasteAutomationTime(*store, pasteRows, pasteIds, copiedTime, 0, 5765760, 0, 300000000, 48000);
+        OpRequest req;
+        req.opType = "arranger.splice";
+        req.payload = {{"id", 0}, {"changes", pasteRows.changes()}};
+        const auto result = OpJournal(*store).commit(req);
+        check(result.ok && filter_scale::expanded(db, 2) &&
+              std::abs(db.execAndGet("SELECT default_value FROM automation_lanes WHERE id=2").getDouble() - 0.9) < 1e-12 &&
+              db.execAndGet("SELECT source_last FROM automation_segment_ranges WHERE data_id=4").getDouble() == 1.0,
+              "Paste Time promotes the changed default once and preserves the eleven-step segment endpoint");
+        check(result.ok && History(*store).undo().ok && !filter_scale::expanded(db, 2) &&
+              db.execAndGet("SELECT default_value FROM automation_lanes WHERE id=2").getDouble() == 1.0,
+              "undo preserves the default chosen after Copy Time");
+        db.exec("UPDATE automation_lanes SET default_value=0.0 WHERE id=2");
+    }
+    stream(*srcStore, std::vector{point(0, 0.0, 2, 10), point(300000000, 0.4, 1, 11)}, 1, 6, true);
+    srcDb.exec("INSERT INTO automation_segment_ranges(id,data_id,clip_id,record_index,progress_begin,progress_end,source_first,source_last) "
+               "VALUES(7,6,1,0,0.0,0.5,0.0,1.0)");
+    {
+        OpContext srcCtx{*srcStore, srcDb};
+        auto clipImg = clip_edit::captureImage(srcCtx, 1);
+        edit::captureClipTargets(*srcStore, clipImg);
+        clip_edit::CopyIds clipIds(db);
+        auto cloned = clip_edit::cloneImage(clipImg, 10, clipIds);
+        cloned["row"]["pos_ticks"] = 960;
+        edit::RowEdits clipRows(db);
+        clip_edit::createImage(clipRows, cloned);
+        edit::stageFilterClip(*store, clipRows, clipIds, cloned, false);
+        edit::stageFilterClip(*store, clipRows, clipIds, cloned, true);
+        OpRequest clipReq;
+        clipReq.opType = "arranger.splice";
+        clipReq.payload = {{"id", 0}, {"changes", clipRows.changes()}};
+        const auto clipCommitted = OpJournal(*store).commit(clipReq);
+        double clipSourceLast = -1.0;
+        double clipSecondValue = -1.0;
+        if (clipCommitted.ok) {
+            clipSourceLast = db.execAndGet("SELECT source_last FROM automation_segment_ranges WHERE clip_id=10").getDouble();
+            const auto clipBytes = store->getAutomationData(2, 10);
+            if (clipBytes) {
+                StreamReader<AutomationPoint> clipReader(*clipBytes, FourCC::Automation);
+                if (clipReader.ok() && clipReader.count() == 2)
+                    clipSecondValue = clipReader.at(1)->value;
+            }
+        }
+        const auto globalAfter = clipCommitted.ok ? decoded(*store, 1) : std::vector<SpliceKnot>{};
+        check(clipCommitted.ok && filter_scale::expanded(db, 2) &&
+                  std::abs(clipSourceLast - 1.0) < 1e-12 &&
+                  std::abs(clipSecondValue - 0.4) < 1e-12 &&
+                  !globalAfter.empty() && std::abs(globalAfter.front().point.value - 0.9) < 1e-12,
+              "stageFilterClip promotes on a slice referencing Low + High and preserves untouched 11-step clip values");
+        if (clipCommitted.ok) {
+            const bool undoneClip = History(*store).undo().ok;
+            check(undoneClip && !filter_scale::expanded(db, 2) && detail::sameSqlValue(rows(*store), before),
+                  "undoing stageFilterClip promotion restores the 10-step lane");
+        }
+    }
+}
 } // namespace
 int main() {
     try {
@@ -1377,6 +1507,7 @@ int main() {
         simplifiedEnvelopes(temp.path());
         simplifiedMixedHeldRuns(temp.path());
         cutKnots(temp.path());
+        filterSlicePromotion(temp.path());
     } catch (const std::exception &error) {
         ++failures;
         std::printf("EXCEPTION %s\n", error.what());

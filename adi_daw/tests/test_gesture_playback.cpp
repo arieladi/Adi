@@ -886,8 +886,33 @@ void relativeScalarOrigins() {
         "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,gain_db,pan) "
         "VALUES(4,'track',2,'track',9,'send',-20,-0.3);"
         "UPDATE routing SET gain_db=-10,pan=0.2 WHERE id=3;"
+        "UPDATE tracks SET kind='group' WHERE id=2");
+    {
+        auto masterDrive = g::scalarProducer({g::ScalarKind::GroupSummingDrive, 9});
+        const auto masterOrigin = masterDrive->captureOrigin(*f.store, base);
+        check(masterOrigin.status.ok() && masterOrigin.value,
+              "single summing drive gesture captures when group_summing row is absent");
+        if (masterOrigin.status.ok() && masterOrigin.value) {
+            const auto moved = masterDrive->prepare(*f.store, base, *masterOrigin.value, g::ScalarInput(6));
+            const auto zero = masterDrive->prepare(*f.store, base, *masterOrigin.value, g::ScalarInput(0));
+            check(moved.status.ok() && moved.value.requests.size() == 1 &&
+                      moved.value.requests.front().opType == "group.setSummingDrive" &&
+                      moved.value.requests.front().payload.at("id").get<std::int64_t>() == 9 &&
+                      moved.value.requests.front().payload.at("db").get<double>() == 6.0 &&
+                      zero.status.ok() && zero.value.requests.empty(),
+                  "absent group_summing row defaults to 0 dB for live scalar gestures");
+        }
+        auto [absentDrive, absentOrigin] =
+            capture({g::ScalarKind::GroupSummingDrive, 2, {9, 2}, {-12, 24, {}}});
+        values(*absentDrive, *absentOrigin, 6, {{2, 6}, {9, 6}},
+               "absent group_summing rows default to 0 dB in relative summing drive gestures");
+        values(*absentDrive, *absentOrigin, 0, {},
+               "returning absent group_summing rows to 0 dB emits no operations");
+        check(!g::scalarProducer({g::ScalarKind::GroupSummingDrive, 1})->captureOrigin(*f.store, base).status.ok(),
+              "summing drive gesture refuses non-group audio tracks");
+    }
+    f.store->db().exec(
         "INSERT INTO group_summing(track_id,drive_db) VALUES(9,20);"
-        "UPDATE tracks SET kind='group' WHERE id=2;"
         "INSERT INTO group_summing(track_id,drive_db) VALUES(2,0)");
     for (const auto kind : {g::ScalarKind::TrackPan, g::ScalarKind::RoutingPan}) {
         const auto a = kind == g::ScalarKind::TrackPan ? 1 : 3;
@@ -1723,6 +1748,60 @@ void frozenForeignAdoption(Precision precision) {
         check(f.coordinator->drain(801).status.ok(), "adopt first non-zero input gain during drag");
         f.cancel(*pan, "cancel pan drag after first input gain");
         f.sound(0.025, 0.05, "first non-zero input gain is heard after cancel");
+    }
+    // 3. With a frozen track present, adopting a non-topology edit while a strip automation lane
+    // is actively recording must keep that lane excluded from baseControls instead of re-enabling it.
+    {
+        Fixture f(precision, false, false);
+        const auto wavPath = f.directory.path() / "frozen-writing.wav";
+        std::vector<float> samples(512, 0.0f);
+        {
+            audio::WavWriter wav(wavPath, 48000, 2, audio::WavFormat::Float32);
+            wav.write(samples.data(), 256);
+            wav.close();
+        }
+        OpRequest importReq;
+        require(media::prepareImport(*f.store, wavPath, 1, 0, importReq).ok &&
+                    OpJournal(*f.store).commit(importReq).ok,
+                "import audio for frozen-writing track");
+        f.store->db().exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(4,'audio','Frozen',3);"
+                           "INSERT INTO mixer_strip(track_id) VALUES(4);"
+                           "INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns) "
+                           "VALUES(10,4,'audio',1,0,5333333);"
+                           "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) "
+                           "VALUES(10,1,0,256);"
+                           "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,time_base,value_domain) "
+                           "VALUES(6,'track',1,'volume',0,'real');");
+        const auto silentLane = automation::writePoints(8, 6, nullptr,
+            Payload::array({Payload{{"id", UINT64_MAX - 6}, {"time", 0}, {"value", -150.0}, {"curve", 0}, {"tension", 0.0}}}));
+        require(OpJournal(*f.store).commit(silentLane).ok && f.session.refresh(*f.store),
+                "seed silent volume automation on track 1");
+        render::FreezeCaptureSpec freezeSpec;
+        freezeSpec.tracks = {4};
+        freezeSpec.endSample = 256;
+        freezeSpec.session.sampleRate = 48000;
+        freezeSpec.session.maxFrames = 64;
+        freezeSpec.session.channels = 2;
+        auto captured = render::captureFreezeAudio(*f.store, freezeSpec, [&](const DeviceRequest&, std::string&) {
+            return std::make_unique<Device>(std::make_shared<Probe>(), f.store->db().getHandle(), false);
+        });
+        require(captured.ready(), "capture frozen track for writing adopt: " + captured.error());
+        auto prepared = freeze::prepareFreeze(*f.store, std::move(captured), 0, 10);
+        require(prepared.ready(), "prepare frozen track for writing adopt: " + prepared.error());
+        require(freeze::commitFreeze(*f.store, prepared, 0).ok && f.session.refresh(*f.store),
+                "commit frozen track for writing adopt");
+        f.view.refresh(*f.store);
+        require(f.coordinator->drain(801).status.ok(), "drain coordinator before recording write");
+        f.sound(0.0, 0.0, "volume automation silences track 1 before recording");
+        f.session.setAutomationWriteState(true, true);
+        require(f.session.beginAutomationWrite(6), "suspend lane 6 for active automation recording");
+        f.sound(0.25, 0.5, "track 1 plays its live manual volume while recording lane 6");
+        OpRequest panEdit;
+        panEdit.opType = "mixer.setPan";
+        panEdit.payload = {{"id", 2}, {"pan", 0.5}};
+        require(OpJournal(*f.store).commit(panEdit).ok, "commit non-topology mixer edit on peer track");
+        check(f.coordinator->drain(802).status.ok(), "adopt peer mixer edit while recording lane 6 with frozen track");
+        f.sound(0.25, 0.5, "adopting into frozen baseControls keeps recording lane 6 suspended");
     }
 }
 

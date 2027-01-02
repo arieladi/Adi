@@ -628,6 +628,7 @@ void ExportAdvanced::edit(int card) {
         cardLoudness.setSelectedId(level, juce::dontSendNotification);
         cardPeak.setText(juce::String(f.normalization.truePeakCeilingDb, 1) + " dBTP", false);
         cardShownPeak_ = cardPeak.getText();
+        cardExactPeak_ = f.normalization.truePeakCeilingDb;
         cardPeak.applyFontToAllText(look::font(look::fontLabel));
         setExportEncodingChoices(cardDepth, cardRate, cardDither, cardLoudness, f.container == "MP3",
                                  f.container == "FLAC", f.bitDepth, batch_->projectRate, true);
@@ -672,10 +673,11 @@ void ExportAdvanced::readCard() {
             raw = raw.dropLastCharacters(static_cast<int>(std::string_view(unit).size())).trimEnd();
             break;
         }
-    if (cardPeak.getText() != cardShownPeak_) {
+    if (cardPeak.getText() == cardShownPeak_)
+        f.normalization.truePeakCeilingDb = cardExactPeak_;
+    else {
         const auto ceiling = valueNumber(raw);
         f.normalization.truePeakCeilingDb = ceiling ? *ceiling : kNoCeiling;
-        cardShownPeak_ = cardPeak.getText();
     }
     setExportEncodingChoices(cardDepth, cardRate, cardDither, cardLoudness, f.container == "MP3",
                                  f.container == "FLAC", f.bitDepth, batch_->projectRate, true);

@@ -10,14 +10,17 @@
 #include "adi/engine/graph.hpp"
 #include "adi/scan_batch.hpp"
 
+#include <pluginterfaces/base/ibstream.h>
 #include <pluginterfaces/vst/ivsteditcontroller.h>
 #include <pluginterfaces/vst/ivstphysicalui.h>
 #include <pluginterfaces/vst/ivstprocesscontext.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <iterator>
 #include <limits>
+#include <new>
 #include <optional>
 #include <stdexcept>
 
@@ -529,6 +532,12 @@ std::shared_ptr<DeviceEditor> Vst3Device::createEditor(EditorMode mode,std::stri
     if(!inst_ || !inst_->hasEditor()){error="This VST3 has no editor";return {};}
     auto* component=inst_->createEditorAndMakeActive();
     if(!component){error="VST3 refused to create its editor";return {};}
+    if(component->getWidth()<=0 || component->getHeight()<=0) {
+        inst_->editorBeingDeleted(component);
+        delete component;
+        error="VST3 editor did not supply a valid size";
+        return {};
+    }
     auto editor=std::make_shared<Vst3Editor>(*inst_,component);editor_=editor;return editor;
 }
 
@@ -614,12 +623,42 @@ void Vst3Device::readTitles() {
     }
 }
 
+std::uint64_t Vst3Device::busLayoutStamp() const noexcept {
+    if (!inst_) return 0;
+    std::uint64_t hash = 14695981039346656037ULL;
+    const auto mix = [&](std::uint64_t value) noexcept {
+        hash ^= value;
+        hash *= 1099511628211ULL;
+    };
+    for (bool isInput : {true, false}) {
+        const int count = inst_->getBusCount(isInput);
+        mix(static_cast<std::uint64_t>(count));
+        for (int b = 0; b < count; ++b) {
+            const auto* bus = inst_->getBus(isInput, b);
+            const int width = (bus != nullptr && bus->isEnabled()) ? bus->getNumberOfChannels() : 0;
+            mix(static_cast<std::uint64_t>(width + 1));
+        }
+    }
+    return hash;
+}
+
 void Vst3Device::pumpMainThread() {
     // SC-332: a plug-in that renamed its parameters (macros) shows the new names. JUCE has already
     // re-read its own titles; the panel's feed compares names, so the rows follow.
     if (const auto titles = titlesEpoch_.load(std::memory_order_acquire); titles != titlesRead_) {
         titlesRead_ = titles;
         readTitles();
+    }
+    if (const auto layoutCheck = layoutCheckEpoch_.load(std::memory_order_acquire); layoutCheck != layoutChecked_) {
+        layoutChecked_ = layoutCheck;
+        tail_.store(readTail(), std::memory_order_release);
+    }
+    if (prepared_ && inst_ != nullptr) {
+        const auto currentBusStamp = busLayoutStamp();
+        if (currentBusStamp != preparedBusStamp_) {
+            preparedBusStamp_ = currentBusStamp;
+            shapeEpoch_.fetch_add(1, std::memory_order_release);
+        }
     }
     const auto epoch = followedEpoch_.load(std::memory_order_acquire);
     if (epoch == followedHanded_ || followed_ == nullptr) return;
@@ -681,9 +720,41 @@ const ParamDescriptor* Vst3Device::paramAt(std::int32_t i) const noexcept {
     return &params_[static_cast<std::size_t>(i)];
 }
 
+namespace {
+// Single-component plug-ins can load state without notifying JUCE. Read
+// the controller on the host side only. Split controllers stay with JUCE.
+struct ScopedVst3Controller {
+    explicit ScopedVst3Controller(juce::AudioPluginInstance* instance) noexcept {
+        if (instance == nullptr || audio::onAudioThread) return;
+        if (const auto* client = instance->getVST3Client())
+            component = client->getIComponentPtr();
+        void* raw = nullptr;
+        if (component && component->queryInterface(Steinberg::Vst::IEditController::iid, &raw) == Steinberg::kResultOk)
+            ptr = static_cast<Steinberg::Vst::IEditController*>(raw);
+    }
+    ~ScopedVst3Controller() { if (ptr) ptr->release(); }
+    ScopedVst3Controller(const ScopedVst3Controller&) = delete;
+    ScopedVst3Controller& operator=(const ScopedVst3Controller&) = delete;
+
+    std::optional<double> read(std::uint32_t id) const noexcept {
+        if (!ptr) return std::nullopt;
+        const auto value = ptr->getParamNormalized(id);
+        if (!std::isfinite(value)) return std::nullopt;
+        return std::clamp(value, 0.0, 1.0);
+    }
+
+    Steinberg::Vst::IComponent* component = nullptr; // borrowed from the instance
+    Steinberg::Vst::IEditController* ptr = nullptr;
+};
+}
+
 ParamValue Vst3Device::getParam(const std::string& paramId) const noexcept {
     for (std::size_t i = 0; i < params_.size(); ++i) {
         if (params_[i].id != paramId) continue;
+        if (i < wireIds_.size() && i < wireValid_.size() && wireValid_[i] != 0) {
+            const ScopedVst3Controller ec(inst_.get());
+            if (const auto live = ec.read(wireIds_[i])) return ParamValue::fromNormalized(*live);
+        }
         auto* h = handles_[i];
         if (h == nullptr) return {};
         return ParamValue::fromNormalized(static_cast<double>(h->getValue()));
@@ -958,6 +1029,7 @@ void Vst3Device::prepare(double sampleRate, std::int32_t maxFrames) {
     injectedUsed_ = 0;
     readInputBusRoles();
     prepareAudioBuses();
+    preparedBusStamp_ = busLayoutStamp();
     preparedShape_=preparationShapeEpoch();
     midi_.ensureSize(4096);
 
@@ -1341,6 +1413,145 @@ std::vector<std::string> Vst3Device::stateRoles() const {
 }
 
 namespace {
+class Vst3MemoryReadStream final : public Steinberg::IBStream {
+public:
+    Vst3MemoryReadStream(const void* data, std::size_t size) noexcept
+        : data_(static_cast<const std::uint8_t*>(data)), size_(size) {}
+
+    Steinberg::tresult PLUGIN_API read(void* buffer, Steinberg::int32 numBytes,
+                                       Steinberg::int32* numBytesRead) override {
+        if (numBytesRead != nullptr) *numBytesRead = 0;
+        if (numBytes < 0 || (numBytes > 0 && buffer == nullptr)) return Steinberg::kInvalidArgument;
+        const std::size_t avail = size_ - pos_;
+        const std::size_t take = std::min<std::size_t>(static_cast<std::size_t>(numBytes), avail);
+        if (take > 0) {
+            std::memcpy(buffer, data_ + pos_, take);
+            pos_ += take;
+        }
+        if (numBytesRead != nullptr) *numBytesRead = static_cast<Steinberg::int32>(take);
+        return Steinberg::kResultOk;
+    }
+    Steinberg::tresult PLUGIN_API write(void*, Steinberg::int32,
+                                        Steinberg::int32* numBytesWritten) override {
+        if (numBytesWritten != nullptr) *numBytesWritten = 0;
+        return Steinberg::kNotImplemented;
+    }
+    Steinberg::tresult PLUGIN_API seek(Steinberg::int64 pos, Steinberg::int32 mode,
+                                       Steinberg::int64* result) override {
+        Steinberg::int64 base = 0;
+        if (mode == kIBSeekSet) base = 0;
+        else if (mode == kIBSeekCur) base = static_cast<Steinberg::int64>(pos_);
+        else if (mode == kIBSeekEnd) base = static_cast<Steinberg::int64>(size_);
+        else return Steinberg::kInvalidArgument;
+        if ((pos > 0 && base > std::numeric_limits<Steinberg::int64>::max() - pos) ||
+            (pos < 0 && base < std::numeric_limits<Steinberg::int64>::min() - pos))
+            return Steinberg::kInvalidArgument;
+        const Steinberg::int64 next = base + pos;
+        if (next < 0 || next > static_cast<Steinberg::int64>(size_))
+            return Steinberg::kInvalidArgument;
+        pos_ = static_cast<std::size_t>(next);
+        if (result != nullptr) *result = next;
+        return Steinberg::kResultOk;
+    }
+    Steinberg::tresult PLUGIN_API tell(Steinberg::int64* pos) override {
+        if (pos == nullptr) return Steinberg::kInvalidArgument;
+        *pos = static_cast<Steinberg::int64>(pos_);
+        return Steinberg::kResultOk;
+    }
+    Steinberg::tresult PLUGIN_API queryInterface(const Steinberg::TUID id, void** obj) override {
+        if (obj == nullptr) return Steinberg::kInvalidArgument;
+        if (std::memcmp(id, Steinberg::IBStream::iid, sizeof(Steinberg::TUID)) == 0 ||
+            std::memcmp(id, Steinberg::FUnknown::iid, sizeof(Steinberg::TUID)) == 0) {
+            *obj = static_cast<Steinberg::IBStream*>(this);
+            return Steinberg::kResultOk;
+        }
+        *obj = nullptr;
+        return Steinberg::kNoInterface;
+    }
+    Steinberg::uint32 PLUGIN_API addRef() override { return 1000; }
+    Steinberg::uint32 PLUGIN_API release() override { return 1000; }
+
+private:
+    const std::uint8_t* data_ = nullptr;
+    std::size_t size_ = 0;
+    std::size_t pos_ = 0;
+};
+
+class Vst3MemoryWriteStream final : public Steinberg::IBStream {
+public:
+    Steinberg::tresult PLUGIN_API read(void*, Steinberg::int32,
+                                       Steinberg::int32* numBytesRead) override {
+        if (numBytesRead != nullptr) *numBytesRead = 0;
+        return Steinberg::kNotImplemented;
+    }
+    Steinberg::tresult PLUGIN_API write(void* buffer, Steinberg::int32 numBytes,
+                                        Steinberg::int32* numBytesWritten) override {
+        if (numBytesWritten != nullptr) *numBytesWritten = 0;
+        if (numBytes < 0 || (numBytes > 0 && buffer == nullptr)) return Steinberg::kInvalidArgument;
+        const auto count = static_cast<std::size_t>(numBytes);
+        if (count > 0) {
+            if (count > maxBytes - pos_) return fail();
+            try {
+                if (pos_ + count > bytes_.size()) bytes_.resize(pos_ + count);
+            } catch (const std::bad_alloc&) {
+                return fail();
+            }
+            std::memcpy(bytes_.data() + pos_, buffer, count);
+            pos_ += count;
+        }
+        if (numBytesWritten != nullptr) *numBytesWritten = numBytes;
+        return Steinberg::kResultOk;
+    }
+    Steinberg::tresult PLUGIN_API seek(Steinberg::int64 pos, Steinberg::int32 mode,
+                                       Steinberg::int64* result) override {
+        Steinberg::int64 base = 0;
+        if (mode == kIBSeekSet) base = 0;
+        else if (mode == kIBSeekCur) base = static_cast<Steinberg::int64>(pos_);
+        else if (mode == kIBSeekEnd) base = static_cast<Steinberg::int64>(bytes_.size());
+        else return Steinberg::kInvalidArgument;
+        if ((pos > 0 && base > std::numeric_limits<Steinberg::int64>::max() - pos) ||
+            (pos < 0 && base < std::numeric_limits<Steinberg::int64>::min() - pos))
+            return Steinberg::kInvalidArgument;
+        const Steinberg::int64 next = base + pos;
+        if (next < 0) return Steinberg::kInvalidArgument;
+        if (next > static_cast<Steinberg::int64>(maxBytes)) return fail();
+        pos_ = static_cast<std::size_t>(next);
+        if (result != nullptr) *result = next;
+        return Steinberg::kResultOk;
+    }
+    Steinberg::tresult PLUGIN_API tell(Steinberg::int64* pos) override {
+        if (pos == nullptr) return Steinberg::kInvalidArgument;
+        *pos = static_cast<Steinberg::int64>(pos_);
+        return Steinberg::kResultOk;
+    }
+    Steinberg::tresult PLUGIN_API queryInterface(const Steinberg::TUID id, void** obj) override {
+        if (obj == nullptr) return Steinberg::kInvalidArgument;
+        if (std::memcmp(id, Steinberg::IBStream::iid, sizeof(Steinberg::TUID)) == 0 ||
+            std::memcmp(id, Steinberg::FUnknown::iid, sizeof(Steinberg::TUID)) == 0) {
+            *obj = static_cast<Steinberg::IBStream*>(this);
+            return Steinberg::kResultOk;
+        }
+        *obj = nullptr;
+        return Steinberg::kNoInterface;
+    }
+    Steinberg::uint32 PLUGIN_API addRef() override { return 1000; }
+    Steinberg::uint32 PLUGIN_API release() override { return 1000; }
+
+    const std::vector<std::uint8_t>& bytes() const noexcept { return bytes_; }
+    bool failed() const noexcept { return failed_; }
+
+private:
+    // Bound each private rollback copy. A failed snapshot must not be replayed.
+    static constexpr std::size_t maxBytes = 64u * 1024u * 1024u;
+    Steinberg::tresult fail() noexcept {
+        failed_ = true;
+        return Steinberg::kResultFalse;
+    }
+    bool failed_ = false;
+    std::vector<std::uint8_t> bytes_;
+    std::size_t pos_ = 0;
+};
+
 std::optional<unsigned> vst3StateStreams(const void* bytes, std::size_t size) {
     if (size == 0 || size > static_cast<std::size_t>(std::numeric_limits<int>::max()))
         return std::nullopt;
@@ -1372,7 +1583,19 @@ std::vector<std::uint8_t> Vst3Device::saveState(const std::string& role) const {
 }
 
 bool Vst3Device::loadState(const std::string& role, const std::vector<std::uint8_t>& b) {
-    if (inst_ == nullptr || role != "chunk") return false;
+    if (audio::onAudioThread || inst_ == nullptr || role != "chunk") return false;
+    if (b.empty() || b.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+        return false;
+    const auto stateXml = juce::AudioProcessor::getXmlFromBinary(b.data(), static_cast<int>(b.size()));
+    if (!stateXml || !stateXml->hasTagName("VST3PluginState")) return false;
+    const auto* compEl = stateXml->getChildByName("IComponent");
+    const auto* ctrlEl = stateXml->getChildByName("IEditController");
+    juce::MemoryBlock compBytes;
+    if (compEl != nullptr && !compBytes.fromBase64Encoding(compEl->getAllSubText())) return false;
+    juce::MemoryBlock ctrlBytes;
+    if (ctrlEl != nullptr && !ctrlBytes.fromBase64Encoding(ctrlEl->getAllSubText())) return false;
+    const unsigned streams = (compEl != nullptr ? 1U : 0U) | (ctrlEl != nullptr ? 2U : 0U);
+
     // ADR-0142: muted, as our own setParam is (ADR-0124). A plugin handed
     // its state commonly answers with restartComponent(kParamValuesChanged),
     // and JUCE turns that -- synchronously, on this thread -- into a value
@@ -1382,12 +1605,57 @@ bool Vst3Device::loadState(const std::string& role, const std::vector<std::uint8
     if(!mute.admitted)return false;
     {
         const ReactivationGate::Hold hold(gate_);
-        inst_->setStateInformation(b.data(), static_cast<int>(b.size()));
+        // When both IComponent and IEditController are reachable directly (single-component
+        // VST3), flush JUCE's parameterDispatcher via an empty container first, snapshot
+        // both available streams for rollback, then drive component + controller
+        // streams once and check every tresult without calling handles_[i]->setValue().
+        // When IEditController is private to JUCE (split-component VST3) or the processor is
+        // a non-VST3 mock, hand the validated container to JUCE once.
+        const ScopedVst3Controller ec(inst_.get());
+        auto* comp = ec.component;
+        if (comp != nullptr && ec.ptr != nullptr) {
+            const juce::XmlElement emptyState("VST3PluginState");
+            juce::MemoryBlock emptyEncoded;
+            juce::AudioProcessor::copyXmlToBinary(emptyState, emptyEncoded);
+            inst_->setStateInformation(emptyEncoded.getData(), static_cast<int>(emptyEncoded.getSize()));
+
+            const auto accepted = [](Steinberg::tresult res) noexcept {
+                return res == Steinberg::kResultOk || res == Steinberg::kNotImplemented;
+            };
+            Vst3MemoryWriteStream prevComp, prevCtrl;
+            const bool havePrevComp = compEl && comp->getState(&prevComp) == Steinberg::kResultOk;
+            const bool havePrevCtrl = (compEl || ctrlEl) && ec.ptr->getState(&prevCtrl) == Steinberg::kResultOk;
+            if (prevComp.failed() || prevCtrl.failed()) return false;
+            const auto rollback = [&] {
+                if (havePrevComp) {
+                    Vst3MemoryReadStream restoreComp(prevComp.bytes().data(), prevComp.bytes().size());
+                    (void)comp->setState(&restoreComp);
+                    Vst3MemoryReadStream restoreSync(prevComp.bytes().data(), prevComp.bytes().size());
+                    (void)ec.ptr->setComponentState(&restoreSync);
+                }
+                if (havePrevCtrl) {
+                    Vst3MemoryReadStream restoreCtrl(prevCtrl.bytes().data(), prevCtrl.bytes().size());
+                    (void)ec.ptr->setState(&restoreCtrl);
+                }
+                return false;
+            };
+            if (compEl != nullptr) {
+                Vst3MemoryReadStream compStream(compBytes.getData(), compBytes.getSize());
+                if (!accepted(comp->setState(&compStream))) return rollback();
+                Vst3MemoryReadStream syncStream(compBytes.getData(), compBytes.getSize());
+                if (!accepted(ec.ptr->setComponentState(&syncStream))) return rollback();
+            }
+            if (ctrlEl != nullptr) {
+                Vst3MemoryReadStream ctrlStream(ctrlBytes.getData(), ctrlBytes.getSize());
+                if (!accepted(ec.ptr->setState(&ctrlStream))) return rollback();
+            }
+        } else {
+            inst_->setStateInformation(b.data(), static_cast<int>(b.size()));
+        }
         discardPendingPosted();
         invalidateMeasuredSilence();
     }
-    if (const auto streams = vst3StateStreams(b.data(), b.size()))
-        stateStreams_ = *streams;
+    stateStreams_ = streams;
     return true;
 }
 
@@ -1405,25 +1673,38 @@ std::vector<std::string> Vst3Device::programNames() const {
 }
 
 std::int32_t Vst3Device::currentProgram() const {
-    return inst_ != nullptr && inst_->getNumPrograms() > 1 ? inst_->getCurrentProgram() : -1;
+    if (!inst_ || inst_->getNumPrograms() <= 1) return -1;
+    if (programSteps_ > 0) {
+        const ScopedVst3Controller ec(inst_.get());
+        if (const auto live = ec.read(caps_.programParam[0]))
+            return static_cast<std::int32_t>(std::lround(*live * (inst_->getNumPrograms() - 1)));
+    }
+    return inst_->getCurrentProgram();
 }
 
 bool Vst3Device::selectProgram(std::int32_t index) {
-    if (inst_ == nullptr || index < 0 || index >= inst_->getNumPrograms()) return false;
+    if (audio::onAudioThread || inst_ == nullptr || index < 0 || index >= inst_->getNumPrograms()) return false;
     // JUCE hands a program change to the controller and to its own process queue, which ADI's raw
     // process call never reads (ADR-0073, SC-310): every value the change moved is posted to the
     // processor here, the program parameter's among them.
-    std::vector<float> before(handles_.size());
-    for (std::size_t i = 0; i < handles_.size(); ++i) before[i] = handles_[i] != nullptr ? handles_[i]->getValue() : 0.0f;
+    std::vector<double> before(handles_.size());
     {
         const ReactivationGate::Hold hold(gate_);
+        const ScopedVst3Controller ec(inst_.get());
+        const auto valueAt = [&](std::size_t i) {
+            if (wireValid_[i] != 0)
+                if (const auto live = ec.read(wireIds_[i])) return *live;
+            return handles_[i] ? static_cast<double>(handles_[i]->getValue()) : 0.0;
+        };
+        for (std::size_t i = 0; i < handles_.size(); ++i) before[i] = valueAt(i);
         inst_->setCurrentProgram(index);
         discardPendingPosted();
         invalidateMeasuredSilence();
+        for (std::size_t i = 0; i < handles_.size(); ++i) {
+            const auto after = valueAt(i);
+            if (after != before[i]) postToProcessor(i, after);
+        }
     }
-    for (std::size_t i = 0; i < handles_.size(); ++i)
-        if (handles_[i] != nullptr && handles_[i]->getValue() != before[i])
-            postToProcessor(i, static_cast<double>(handles_[i]->getValue()));
     auto signal = beginStateSignal();
     stateEpoch_.fetch_add(1, std::memory_order_release);
     return true;
@@ -1473,6 +1754,8 @@ void Vst3Device::audioProcessorChanged(juce::AudioProcessor*, const ChangeDetail
     // so the message thread coalesces these and republishes once.
     if (d.latencyChanged)
         latencyEpoch_.fetch_add(1, std::memory_order_release);
+    if (d.latencyChanged || d.parameterInfoChanged || d.programChanged || d.nonParameterStateChanged)
+        layoutCheckEpoch_.fetch_add(1, std::memory_order_release);
     if (d.parameterInfoChanged)
         titlesEpoch_.fetch_add(1, std::memory_order_release); // SC-332: read on the message thread
     if (d.parameterInfoChanged || d.programChanged || d.nonParameterStateChanged) {

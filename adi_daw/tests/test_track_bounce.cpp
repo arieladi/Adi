@@ -11,6 +11,7 @@
 #include "adi/history.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/store.hpp"
+#include "adi/textproj.hpp"
 #include "adi/ui/export_choices.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -235,6 +236,36 @@ void selectionBounce() {
     auto rejected = prepare({{21,51},{1,0},{1,85333333}});
     check(!rejected.ready() && rejected.error()=="Track \"1-MIDI\" cannot be bounced because it has no audio output." &&
           digestProject(store).text==initial, "SC-532: a MIDI track with no instrument blocks the whole bounce");
+    // Inferred Instrument Rack (rack_kind IS NULL) holding an instrument must bounce cleanly.
+    db.exec("INSERT OR IGNORE INTO mixer_strip(track_id) VALUES(51);"
+            "INSERT INTO device_chains(id,track_id) VALUES(50,51);"
+            "INSERT INTO devices(id,chain_id,ord,is_rack,rack_kind,name) VALUES(50,50,0,1,NULL,'Inferred');"
+            "INSERT INTO device_chains(id,parent_device_id,ord) VALUES(51,50,0);"
+            "INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(50,'vst3','test.tone','Tone','instrument');"
+            "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(51,51,0,50,'Tone')");
+    NoteRecord rackNote{};
+    rackNote.note_id = 1;
+    rackNote.start_ticks = 0;
+    rackNote.dur_ticks = 80000;
+    rackNote.key = 60;
+    rackNote.vel_on = 100;
+    rackNote.probability = 10000;
+    const std::array<NoteRecord, 1> rackNotes{rackNote};
+    if (!store.putEventStream(52, "notes", writeStream<NoteRecord>(FourCC::Notes, rackNotes)))
+        throw std::runtime_error("cannot write inferred rack note");
+    auto inferredRack = prepare({{51}, {1, 0}, {1, 21333333}});
+    check(inferredRack.ready() && clip_edit::commitTrackBounce(store, inferredRack, 7).ok,
+          inferredRack.ready() ? "SC-532: Bounce Selection accepts a MIDI track with an inferred Instrument Rack"
+                               : inferredRack.error().c_str());
+    if (History(store).canUndo()) check(History(store).undo().ok, "undo inferred rack selection bounce");
+    // ADR-0045: an audio clip placed on a MIDI track without instruments still produces audio output.
+    db.exec("DELETE FROM devices WHERE id IN (50,51); DELETE FROM device_chains WHERE id IN (50,51);"
+            "DELETE FROM clips WHERE id=52;");
+    insert(51, 53, 0);
+    auto audioOnMidi = prepare({{51}, {1, 0}, {1, 21333333}});
+    check(audioOnMidi.ready() && clip_edit::commitTrackBounce(store, audioOnMidi, 7).ok,
+          audioOnMidi.ready() ? "SC-532: Bounce Selection accepts an audio clip on a MIDI track"
+                              : audioOnMidi.error().c_str());
 }
 void command() {
     for (const auto precision :
@@ -1085,11 +1116,13 @@ void outsideSolo() {
     options.job.endSample = 1024;
     options.muteOriginal = false;
     options.copyMixerSettings = true;
-    const auto direct = [&] {
-        auto bounce = clip_edit::prepareBounceToNewTrack(store, options, loader());
+    const auto direct = [&](bool withPin = false) {
+        render::Control control;
+        if (withPin) control.pinnedProject = render::PinnedProject::capture(store);
+        auto bounce = clip_edit::prepareBounceToNewTrack(store, options, loader(), std::move(control));
         return bouncePcm(p, bounce, options.newTrack);
     };
-    const auto inPlace = [&] {
+    const auto inPlace = [&](bool withPin = false) {
         clip_edit::InPlaceBounceOptions replace;
         replace.sourceTrack = 21;
         replace.clipId = 31;
@@ -1097,14 +1130,18 @@ void outsideSolo() {
         replace.documentGeneration = 7;
         replace.job = options.job;
         replace.replaceDevices = true;
-        auto bounce = clip_edit::prepareBounceInPlace(store, replace, loader());
+        render::Control control;
+        if (withPin) control.pinnedProject = render::PinnedProject::capture(store);
+        auto bounce = clip_edit::prepareBounceInPlace(store, replace, loader(), std::move(control));
         return bouncePcm(p, bounce, 21);
     };
     const auto clean = direct();
     check(clean[512] > 0 && inPlace() == clean, "both track commands print notes forwarded over MIDI To");
     db.exec("UPDATE tracks SET soloed=1 WHERE id=82");
     check(direct() == clean, "outside Solo leaves the MIDI To sender audible on a new track");
+    check(direct(true) == clean, "pre-pinned Bounce to New Track ignores outside Solo on MIDI To");
     check(inPlace() == clean, "outside Solo leaves the MIDI To sender audible in place");
+    check(inPlace(true) == clean, "pre-pinned Bounce Track in Place ignores outside Solo on MIDI To");
     db.exec("INSERT INTO clips(id,track_id,kind,time_base,pos_ticks,length_ticks) VALUES(10,21,'midi',0,0,200000)");
     auto selection = clip_edit::prepareBounceSelection(store, options, {{21}, {1, 0}, {1, 21333333}}, {}, loader());
     check(bouncePcm(p, selection) == clean, "the selected receiver also keeps its forwarded notes");
@@ -1119,8 +1156,10 @@ void outsideSolo() {
     check(bus[512] > 0, "the direct group command prints the receiving instrument");
     db.exec("UPDATE tracks SET soloed=1 WHERE id=82");
     check(direct() == bus, "direct group bounce ignores outside Solo");
+    check(direct(true) == bus, "pre-pinned direct group bounce ignores outside Solo");
     db.exec("UPDATE tracks SET soloed=0 WHERE id=82; UPDATE tracks SET muted=1 WHERE id=10");
     check(direct() == bus, "direct group bounce ignores its static mute");
+    check(direct(true) == bus, "pre-pinned direct group bounce ignores its static mute");
 }
 void failureRecovery() {
     Project p;
@@ -1161,6 +1200,97 @@ void failureRecovery() {
     options = stale.options();
     check(!clip_edit::prepareBounceToNewTrack(*stale.store, options, loader(), control).ready(),
           "cancelled track bounce never creates a track");
+    Project lockedParent;
+    lockedParent.store->db().exec("UPDATE tracks SET locked=1 WHERE id=10");
+    const auto lockedBefore = digestProject(*lockedParent.store).text;
+    auto lockedNew = clip_edit::prepareBounceToNewTrack(*lockedParent.store, lockedParent.options(), loader());
+    auto lockedSel = clip_edit::prepareBounceSelection(*lockedParent.store, lockedParent.options(),
+                                                       {{21}, {1, 0}, {1, 21333333}}, {}, loader());
+    clip_edit::InPlaceBounceOptions lockedInPlaceOpts;
+    lockedInPlaceOpts.sourceTrack = 21;
+    lockedInPlaceOpts.clipId = 31;
+    lockedInPlaceOpts.mediaId = 32;
+    lockedInPlaceOpts.documentGeneration = 7;
+    lockedInPlaceOpts.job = lockedParent.options().job;
+    lockedInPlaceOpts.job.beginSample = 0;
+    lockedInPlaceOpts.job.endSample = 1024;
+    auto lockedInPlace = clip_edit::prepareBounceInPlace(*lockedParent.store, lockedInPlaceOpts, loader());
+    check(!lockedNew.ready() && !lockedSel.ready() && !lockedInPlace.ready() &&
+              digestProject(*lockedParent.store).text == lockedBefore,
+          "a locked enclosing group refuses Bounce to New Track, Bounce Selection and Bounce in Place on its child");
+    Project lockedChild;
+    lockedChild.store->db().exec("UPDATE tracks SET locked=1 WHERE id=21");
+    const auto lockedChildBefore = digestProject(*lockedChild.store).text;
+    auto lockedGroupSel = clip_edit::prepareBounceSelection(*lockedChild.store, lockedChild.options(),
+                                                            {{10}, {1, 0}, {1, 21333333}}, {}, loader());
+    auto lockedGroupOpts = lockedChild.options();
+    lockedGroupOpts.sourceTrack = 10;
+    auto lockedGroupNew = clip_edit::prepareBounceToNewTrack(*lockedChild.store, lockedGroupOpts, loader());
+    check(!lockedGroupSel.ready() && !lockedGroupNew.ready() &&
+              digestProject(*lockedChild.store).text == lockedChildBefore,
+          "an unlocked group with a locked child refuses Group Bounce Selection and Group Bounce to New Track");
+}
+void bounceCopiesTrackOutputs() {
+    Project p;
+    auto &db = p.store->db();
+    if (!db.tableExists("track_outputs")) {
+        std::ifstream schema(fs::path(__FILE__).parent_path().parent_path() /
+                             "docs/format/pending/track-routing-1.31.sql");
+        if (!schema)
+            throw std::runtime_error("missing staged track-routing-1.31.sql");
+        db.exec(std::string{std::istreambuf_iterator<char>(schema), std::istreambuf_iterator<char>()});
+    }
+    db.exec("INSERT INTO track_outputs(track_id,mode,output_ref) VALUES(21,'sends_only',NULL)");
+    const auto beforeSendsOnly = digestProject(*p.store).text;
+    auto opts = p.options();
+    opts.copyMixerSettings = true;
+    opts.job.beginSample = 0;
+    opts.job.endSample = 1200;
+    auto bouncedSends = clip_edit::prepareBounceToNewTrack(*p.store, opts, loader());
+    check(bouncedSends.ready() && clip_edit::commitTrackBounce(*p.store, bouncedSends, 7).ok,
+          "Bounce to New Track commits for a Sends Only track");
+    SQLite::Statement q1(db, "SELECT mode,COALESCE(output_ref,'') FROM track_outputs WHERE track_id=30");
+    check(q1.executeStep() && q1.getColumn(0).getString() == "sends_only" && q1.getColumn(1).getString().empty(),
+          "Bounce to New Track preserves Sends Only track_outputs when copying mixer settings");
+    check(History(*p.store).undo().ok && digestProject(*p.store).text == beforeSendsOnly,
+          "one Undo removes the bounced track and its copied Sends Only output mode");
+    db.exec("UPDATE track_outputs SET mode='ext_out',output_ref='ext:stereo:3' WHERE track_id=21");
+    const auto beforeExtOut = digestProject(*p.store).text;
+    auto bouncedExt = clip_edit::prepareBounceToNewTrack(*p.store, opts, loader());
+    check(bouncedExt.ready() && clip_edit::commitTrackBounce(*p.store, bouncedExt, 7).ok,
+          "Bounce to New Track commits for an Ext. Out track");
+    SQLite::Statement q2(db, "SELECT mode,COALESCE(output_ref,'') FROM track_outputs WHERE track_id=30");
+    check(q2.executeStep() && q2.getColumn(0).getString() == "ext_out" && q2.getColumn(1).getString() == "ext:stereo:3",
+          "Bounce to New Track preserves Ext. Out track_outputs channel pair when copying mixer settings");
+    check(History(*p.store).undo().ok && digestProject(*p.store).text == beforeExtOut,
+          "one Undo removes the bounced track and its copied Ext. Out output mode");
+}
+void exportBatchFilenameLengthPreflight() {
+    ui::ExportChoices longName;
+    longName.batch.advanced = true;
+    longName.batch.projectRate = 48000;
+    longName.batch.folder = fs::path("out");
+    longName.batch.sources = {7};
+    longName.batch.names = {{7, "Drums"}};
+    longName.batch.parts = {{"Whole song", 0, textproj::kWhole, true}};
+    ui::ExportFormat fmt;
+    fmt.name = "WAV 24 bit";
+    fmt.container = "WAV";
+    fmt.on = true;
+    longName.batch.formats = {fmt};
+    longName.batch.pattern = {{ui::ExportNamePart::Kind::Song, {}}};
+    std::string cjk;
+    for (int i = 0; i < 66; ++i)
+        cjk += "\xe3\x81\x82"; // 66 * 3 = 198 UTF-8 bytes; + ".wav" = 202 bytes > 200
+    longName.batch.song = cjk;
+    const auto refusedOver = ui::exportBatchRefusals(longName);
+    check(!refusedOver.empty() && refusedOver.front().find("200 UTF-8 bytes") != std::string::npos,
+          "a 198-byte multi-byte stem plus .wav is refused before export starts");
+    longName.batch.song = std::string(196, 'a'); // 196 + 4 (".wav") = 200 bytes exact
+    check(ui::exportBatchRefusals(longName).empty(), "a 200-byte final .wav filename is admitted");
+    longName.batch.formats[0].container = "AIFF"; // 196 + 5 (".aiff") = 201 bytes > 200
+    check(!ui::exportBatchRefusals(longName).empty(),
+          "a 196-byte stem plus 5-byte .aiff suffix is refused before export starts");
 }
 } // namespace
 int main() {
@@ -1181,6 +1311,8 @@ int main() {
         nestedDrumReturn();
         outsideSolo();
         failureRecovery();
+        bounceCopiesTrackOutputs();
+        exportBatchFilenameLengthPreflight();
     } catch (const std::exception &error) {
         check(false, error.what());
     }

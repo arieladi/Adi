@@ -74,6 +74,8 @@ class MidiPortHost final : private juce::ump::EndpointsListener {
     std::string backend() const;
     // Open or close ports after hot-plug or a change in MIDI Settings.
     void refresh();
+    // For tests over a fixed port list: replace the simulated listed ports and refresh.
+    void setFixedPorts(std::vector<Port> fixed);
     // Called on the message thread after `refresh` changed what is listed or open.
     std::function<void()> onChange;
     // Called at once when the inputs the feed reads, or their switches, changed: the application

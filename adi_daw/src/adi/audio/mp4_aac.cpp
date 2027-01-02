@@ -342,8 +342,12 @@ static AacMovie readMovie(const std::filesystem::path &path,bool stereoAligned) 
                 if (child.type == "ctts")
                     unsupported("AAC composition offsets are unsupported");
             const auto info=aacConfig(config);const auto rate=info.sampleRate;
-            if(be(entry,16,2)!=info.channels)bad("sample entry channel mismatch");
             if(stereoAligned && info.channels!=2)unsupported("NI AAC requires stereo");
+            const auto entryChannels=be(entry,16,2);
+            // ISO/IEC 14496-14 section 5.6.1 sets MP4AudioSampleEntry.channelcount to the
+            // template value 2; AudioSpecificConfig in esds carries the actual mono layout.
+            if(entryChannels!=info.channels && !(entryChannels==2 && !stereoAligned && info.channels==1))
+                bad("sample entry channel mismatch");
             if (be(entry, 24, 4) != (std::uint64_t{rate} << 16))
                 bad("sample entry rate mismatch");
             auto stsz = one(stbl, "stsz");
@@ -659,6 +663,19 @@ void writeAacMovie(const std::filesystem::path& path,std::span<const AacTrack> t
     writeMovie(path,tracks,manifest,checkpoint,true);
 }
 void writeAacAudioMovie(const std::filesystem::path& path,const AacTrack& track,const std::function<void()>& checkpoint) {
+    if (track.frames && !track.packets.empty() && track.packets.size() <= maxPackets) {
+        const auto total = add(track.priming, track.frames);
+        const auto needed = total / 1024 + (total % 1024 != 0 ? 1U : 0U);
+        if (needed < track.packets.size()) {
+            for (const auto &p : track.packets)
+                if (!p.size || p.size > 1024 * 1024)
+                    bad("invalid output packet size");
+            AacTrack trimmed = track;
+            trimmed.packets.resize(static_cast<std::size_t>(needed));
+            writeMovie(path,std::span<const AacTrack>(&trimmed,1),{},checkpoint,false);
+            return;
+        }
+    }
     writeMovie(path,std::span<const AacTrack>(&track,1),{},checkpoint,false);
 }
 } // namespace adi::audio

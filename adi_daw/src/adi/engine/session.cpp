@@ -5095,6 +5095,9 @@ bool Session::prepareFormat(double sampleRate, std::int32_t maxFrames, bool work
     }
     const auto previousSpec = spec_;
     const auto previousTransport = transport_;
+    const bool previousLoopRateChanged = loopRateChanged_;
+    const auto previousLoopBegin = loopBegin_;
+    const auto previousLoopEnd = loopEnd_;
     if (changed) {
         ++runtimeEpoch_;
         ++stats_.formatChanges;
@@ -5104,11 +5107,25 @@ bool Session::prepareFormat(double sampleRate, std::int32_t maxFrames, bool work
         if (sampleRate != spec_.sampleRate && spec_.sampleRate > 0 && sampleRate > 0) {
             const auto oldPosition = transport_.position();
             const auto remaining = transport_.playbackRemaining();
+            const bool wasLooping = transport_.looping();
             const auto scaleSample = [&](std::int64_t sample) {
                 const auto seconds = static_cast<long double>(sample) / spec_.sampleRate;
                 return static_cast<std::int64_t>(std::llround(seconds * sampleRate));
             };
-            transport_.locate(scaleSample(oldPosition)); // playing or not, as it was
+            auto newPosition = scaleSample(oldPosition);
+            if (loopApplied_) {
+                const auto newBegin = std::max<std::int64_t>(0, scaleSample(loopBegin_));
+                const auto newEnd = loopEnd_ > loopBegin_
+                    ? std::max<std::int64_t>(newBegin + 1, scaleSample(loopEnd_))
+                    : newBegin;
+                if (wasLooping && loopOn_ && newEnd > newBegin && newPosition >= newEnd)
+                    newPosition = newEnd - 1;
+                transport_.loop(newBegin, newEnd, loopOn_);
+                loopBegin_ = newBegin;
+                loopEnd_ = newEnd;
+                loopRateChanged_ = true;
+            }
+            transport_.locate(newPosition); // playing or not, as it was
             if (remaining > 0) {
                 const auto end = scaleSample(oldPosition + remaining);
                 if (end > transport_.position())
@@ -5126,6 +5143,9 @@ bool Session::prepareFormat(double sampleRate, std::int32_t maxFrames, bool work
     if (!formatPlayable_) {
         spec_ = previousSpec;
         transport_ = previousTransport;
+        loopRateChanged_ = previousLoopRateChanged;
+        loopBegin_ = previousLoopBegin;
+        loopEnd_ = previousLoopEnd;
         live_ = false;
     }
     return formatPlayable_;
@@ -5342,7 +5362,8 @@ DeviceTransport Session::TimingView::deviceAt(std::int64_t sample) const noexcep
 }
 
 bool Session::TimingView::projectLoop(Transport& transport) const noexcept {
-    const bool sameLoop = session->loopApplied_ && session->loopOn_ == settings.loopEnabled &&
+    const bool sameLoop = session->loopApplied_ && !session->loopRateChanged_ &&
+                          session->loopOn_ == settings.loopEnabled &&
                           session->loopStartTick_ == settings.loopStartTicks && session->loopEndTick_ == settings.loopEndTicks;
     if (!settings.hasLoop || (sameLoop && session->loopBegin_==loopBegin && session->loopEnd_==loopEnd)) return false;
     if (sameLoop) transport.retimeLoop(loopBegin,loopEnd,settings.loopEnabled);
@@ -5352,7 +5373,7 @@ bool Session::TimingView::projectLoop(Transport& transport) const noexcept {
 
 void Session::TimingView::applyLoop() const noexcept {
     if (!projectLoop(session->transport_)) return;
-    session->loopApplied_=true;session->loopOn_=settings.loopEnabled;session->loopBegin_=loopBegin;session->loopEnd_=loopEnd;
+    session->loopApplied_=true;session->loopRateChanged_=false;session->loopOn_=settings.loopEnabled;session->loopBegin_=loopBegin;session->loopEnd_=loopEnd;
     session->loopStartTick_ = settings.loopStartTicks; session->loopEndTick_ = settings.loopEndTicks;
 }
 

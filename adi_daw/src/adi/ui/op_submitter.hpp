@@ -184,11 +184,16 @@ public:
     ///
     /// `selBefore` comes back untouched: restoring the selection is the view's
     /// business and ignoring it is always correct.
-    History::Result undo() {
+    /// A provisional edit can name its transaction to keep a newer editor change intact.
+    History::Result undo(std::optional<std::int64_t> expectedTxn = std::nullopt) {
         if (store_.exportInProgress()) return exportRefusal<History::Result>();
         History::Result refused;
         if (prepareUndo_ && !prepareUndo_(refused.error)) return refused;
         const auto step = nextUndo();
+        if (expectedTxn && (!step || step->txnId != *expectedTxn)) {
+            refused.error = "That step is no longer the latest edit.";
+            return refused;
+        }
         if (!step) {
             History::Result none;
             none.error = "Nothing to undo";

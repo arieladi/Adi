@@ -706,6 +706,10 @@ void ExportPage::showSide() {
     }
     fillPresets();
     read();
+    if (on) {
+        advanced_->tail.setToggleState(choices_.includeTail, juce::dontSendNotification);
+        advanced_->renderAsLoop.setToggleState(choices_.renderAsLoop, juce::dontSendNotification);
+    }
     judge();
     // The window follows the page's size (its content is resized to fit).
     if (on)

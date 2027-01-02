@@ -363,6 +363,7 @@ AnalysisTrimResult AnalysisCache::trimLocked(AnalysisCacheLimits limits, bool au
         if (decoder && !decoder->folder_.empty() && !realOrMissingDirectory(decoder->folder_))
             throw std::runtime_error("decoded cache folder is not a real directory");
         std::vector<Candidate> candidates;
+        std::vector<std::string> missingDecoded;
         std::unordered_set<std::string_view> protectedHashes;
         if (current) {
             protectedHashes.insert(current->begin(), current->end());
@@ -422,7 +423,10 @@ AnalysisTrimResult AnalysisCache::trimLocked(AnalysisCacheLimits limits, bool au
             if (stop.stop_requested()) { result.problem = AnalysisCacheProblem::Cancelled; return result; }
             const auto path = decoder->fileFor(hash);
             const auto status = fs::symlink_status(path, ec);
-            if (ec == std::errc::no_such_file_or_directory || status.type() == fs::file_type::not_found) continue;
+            if (ec == std::errc::no_such_file_or_directory || status.type() == fs::file_type::not_found) {
+                if (item.pins == 0 && hash != incomingHash) missingDecoded.push_back(hash);
+                continue;
+            }
             if (ec) { skip(path, ec.message(), true); continue; }
             if (!fs::is_regular_file(status)) { ++result.ignoredEntries; continue; }
             const auto size = fs::file_size(path, ec);
@@ -453,6 +457,10 @@ AnalysisTrimResult AnalysisCache::trimLocked(AnalysisCacheLimits limits, bool au
         auto available = limits.minimumFreeBytes ? space() : std::nullopt;
         if (checkReachable && available && *available < limits.minimumFreeBytes &&
             result.bytesBefore - retainedBytes < limits.minimumFreeBytes - *available) return result;
+        for (const auto& gone : missingDecoded) {
+            decoder->items_.erase(gone);
+            decodedChanged = true;
+        }
         std::sort(candidates.begin(),candidates.end(),[decoder](const Candidate& a,const Candidate& b){
             if (!decoder && a.stamp != b.stamp) return a.stamp < b.stamp;
             return a.lastUse!=b.lastUse?a.lastUse<b.lastUse:a.path<b.path;

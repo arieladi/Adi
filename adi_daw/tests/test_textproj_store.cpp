@@ -36,6 +36,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -227,6 +228,35 @@ void testDefaultsOmitted() {
         m.strips.push_back(s);
         eq(body(m), "trk Bass\n  vol -0.0\n",
            "-0.0 is not the default 0.0 and must survive the omission rule");
+    }
+    {
+        // ANOT.tuning_cents is stored as f32 and widened to double in rows::Note.
+        // Formatting it with renderF32 avoids leaking binary-widening noise.
+        rows::Model m = oneTrack("Keys");
+        m.tracks[0].kind = "midi";
+        rows::Clip c;
+        c.id = 5; c.trackId = 1; c.kind = "midi"; c.name = "Riff";
+        c.posTicks = 0; c.lengthTicks = 4 * 5765760;
+        m.clips.push_back(c);
+        rows::Note n;
+        n.clipId = 5; n.startTicks = 0; n.durTicks = 5765760;
+        n.key = 60; n.velOn = 96; n.velOff = 64; n.probability = 10000;
+        n.tuningCents = static_cast<double>(0.1f);
+        m.notes.push_back(n);
+        const std::string out = body(m);
+        check(contains(out, "      cents 0.1\n") && !contains(out, "0.10000000149011612"),
+              "ANOT tuning_cents formats as f32, not widened f64:\n" + out);
+        m.notes[0].tuningCents = static_cast<double>(-0.0f);
+        check(contains(body(m), "      cents -0.0\n"),
+              "-0.0f tuning_cents survives default omission:\n" + body(m));
+    }
+    {
+        // map tempo tension must also use bit-exact default comparison so -0.0 is preserved.
+        rows::Model m = oneTrack("Bass");
+        m.tempo.push_back({0, 120.0, 2, -0.0, std::nullopt});
+        const std::string out = body(m);
+        check(contains(out, "tension -0.0\n"),
+              "-0.0 tempo ramp tension survives default omission:\n" + out);
     }
 }
 

@@ -91,14 +91,13 @@ void trackClipWrites(SQLite::Database& db) {
     db.exec("CREATE TEMP TABLE adi_agent_touched_clips(id INTEGER PRIMARY KEY)");
     for (const std::string_view table : {"clips", "clip_properties", "clip_playback_details", "clip_ram",
                                          "clip_warp_fade_domains", "clip_warp_settings", "clip_beat_origins",
+                                         "clip_volume_envelopes", "clip_fade_shapes", "clip_pitch_edits",
+                                         "clip_pitch_extractions", "clip_launch", "clip_slots", "note_variations",
+                                         "midi_clip_programs", "object_info", "extensions",
                                          "event_streams", "note_expression",
                                          "audio_clips", "automation_lanes", "automation_data",
                                          "automation_segment_ranges", "clip_modulation", "clip_grooves"}) {
-        if ((table == "clip_modulation" || table == "clip_grooves") && !db.tableExists(std::string(table))) continue;
-        if (table == "clip_warp_settings" && !db.tableExists("clip_warp_settings")) continue;
-        if (table == "clip_ram" && !db.tableExists("clip_ram")) continue;
-        if (table == "clip_beat_origins" && !db.tableExists("clip_beat_origins"))
-            continue;
+        if (!db.tableExists(std::string(table))) continue;
         const auto record = [table](std::string_view row) {
             const std::string column = std::string(row) + ".";
             std::string id = column + "clip_id";
@@ -106,6 +105,8 @@ void trackClipWrites(SQLite::Database& db) {
                 id = column + "id";
             } else if (table == "automation_lanes") {
                 id = "CASE WHEN " + column + "owner_kind = 'clip' THEN " + column + "owner_id END";
+            } else if (table == "extensions") {
+                id = "CASE WHEN " + column + "scope_kind = 'clip' THEN " + column + "scope_id END";
             } else if (table == "automation_data") {
                 id = "COALESCE(" + id + ", (SELECT owner_id FROM automation_lanes WHERE id = " +
                      column + "lane_id AND owner_kind = 'clip'))";

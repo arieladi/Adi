@@ -149,7 +149,7 @@ std::string renderPosition(std::int64_t ticks, const std::vector<Meter>& meters)
     for (std::size_t i = 0; i < meters.size(); ++i) {
         const Meter& m = meters[i];
         if (m.start_ticks > ticks) break;
-        if (i > 0) {
+        if (m.start_ticks > seg_start) {
             const std::int64_t bt = cur->barTicks();
             if (bt > 0) {
                 // A signature change part-way through a bar STARTS A NEW BAR,

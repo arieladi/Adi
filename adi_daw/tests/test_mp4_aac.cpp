@@ -323,11 +323,68 @@ void manyMdatsFastValidation() {
     save(gap, padded);
     refuses([&] { (void)readAacAudioMovie(gap); }, "packet landing in empty mdat header is refused");
 }
+void trailingPaddingRewrap() {
+    adi::test::TempDirectory dir{"mp4_aac", "trailing_padding"};
+    const auto raw = dir.path() / "packets";
+    save(raw, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11});
+    for (const bool mono : {false, true}) {
+        AacTrack t;
+        t.file = raw;
+        t.sampleRate = 48000;
+        t.frames = 1800;
+        t.priming = 1024;
+        t.config = mono ? std::vector<std::uint8_t>{0x11, 0x88} : std::vector<std::uint8_t>{0x11, 0x90};
+        // Four packets (4096 decoded frames) leave 1272 trailing padding samples (>= 1024).
+        t.packets = {{0, 3}, {3, 2}, {5, 4}, {9, 2}};
+        const auto rewrapped = dir.path() / (mono ? "mono-padded.m4a" : "stereo-padded.m4a");
+        writeAacAudioMovie(rewrapped, t);
+        const auto back = readAacAudioMovie(rewrapped);
+        check(back.tracks.size() == 1 && back.tracks[0].frames == 1800 && back.tracks[0].priming == 1024 &&
+                  back.tracks[0].config == t.config && back.tracks[0].packets.size() == 3,
+              "writeAacAudioMovie trims unreachable trailing packets past priming+frames");
+        if (!mono) {
+            refuses([&] { writeAacMovie(dir.path() / "ni-padded.stem.mp4", std::span<const AacTrack>(&t, 1)); },
+                    "NI Stems writer retains strict <1024 trailing padding check");
+            AacTrack badTail = t;
+            badTail.packets[3].size = 0;
+            refuses([&] { writeAacAudioMovie(dir.path() / "bad-tail.m4a", badTail); },
+                    "writeAacAudioMovie still refuses invalid packet sizes in trimmed tail");
+        }
+    }
+    // End-to-end M4A container with elst trimming >= 1024 trailing samples:
+    // accepted by readAacAudioMovie and rewrapped cleanly by writeAacAudioMovie.
+    AacTrack full;
+    full.file = raw;
+    full.sampleRate = 48000;
+    full.frames = 4096;
+    full.priming = 0;
+    full.config = {0x11, 0x90};
+    full.packets = {{0, 3}, {3, 2}, {5, 4}, {9, 2}};
+    const auto fullPath = dir.path() / "full4.m4a";
+    writeAacAudioMovie(fullPath, full);
+    auto editedBytes = bytes(fullPath);
+    const auto elst = tag(editedBytes, "elst");
+    put(editedBytes, elst + 12, 1800, 8);
+    put(editedBytes, elst + 20, 1024, 8);
+    const auto trimmedInput = dir.path() / "elst-trimmed.m4a";
+    save(trimmedInput, editedBytes);
+    const auto parsed = readAacAudioMovie(trimmedInput);
+    check(parsed.tracks.size() == 1 && parsed.tracks[0].packets.size() == 4 &&
+              parsed.tracks[0].frames == 1800 && parsed.tracks[0].priming == 1024,
+          "readAacAudioMovie reads an M4A whose edit list trims >= 1024 tail samples");
+    const auto rewrappedEdit = dir.path() / "elst-rewrapped.m4a";
+    writeAacAudioMovie(rewrappedEdit, parsed.tracks[0]);
+    const auto reparsed = readAacAudioMovie(rewrappedEdit);
+    check(reparsed.tracks.size() == 1 && reparsed.tracks[0].frames == 1800 &&
+              reparsed.tracks[0].priming == 1024 && reparsed.tracks[0].packets.size() == 3,
+          "parsed elst-trimmed M4A rewraps cleanly for native decoding");
+}
 } // namespace
 int main() {
     try {
         structure();
         manyMdatsFastValidation();
+        trailingPaddingRewrap();
         codecs();
     } catch (const std::exception &e) {
         check(false, e.what());

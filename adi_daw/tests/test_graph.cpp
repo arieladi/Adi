@@ -1143,6 +1143,371 @@ void testDelayedNoteEffect() {
     check(compensated.delivered == 1, "the instrument acknowledges the delayed pedal change");
 }
 
+void testMidiEffectInsertAndRemoveReleasesStuckNotes() {
+    section("inserting or removing a MIDI effect releases notes whose note-offs it can no longer carry");
+
+    struct StatefulMidiFx final : public Node {
+        StatefulMidiFx(int semitones, bool isBypassed = false, std::int32_t latencySamplesIn = 0)
+            : shift(semitones), bypass(isBypassed), latency(latencySamplesIn) {
+            enableNoteOutput(true);
+        }
+        [[nodiscard]] bool hasBypass() const noexcept override { return true; }
+        [[nodiscard]] bool bypassed() const noexcept override { return bypass; }
+        [[nodiscard]] std::int32_t latencySamples() const noexcept override { return latency; }
+        void process(const NodeIo& io) noexcept override {
+            if (!io.noteOutput) return;
+            for (const Event& e : io.events) {
+                const int frame = static_cast<int>(e.frame - io.blockOffset);
+                const int key = std::clamp(static_cast<int>(e.dim) + shift, 0, 127);
+                if (e.type == EventType::NoteOn) {
+                    if (seenCount < seenIds.size()) seenIds[seenCount++] = e.noteId;
+                    io.noteOutput->note(frame, true, e.channel, key, static_cast<int>(e.noteId & 0x7fffffffu), e.value);
+                } else if (e.type == EventType::NoteOff) {
+                    for (std::size_t idx = 0; idx < seenCount; ++idx) {
+                        if (seenIds[idx] == e.noteId) {
+                            seenIds[idx] = seenIds[--seenCount];
+                            io.noteOutput->note(frame, false, e.channel, key,
+                                                static_cast<int>(e.noteId & 0x7fffffffu), 0.0);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        int shift = 0;
+        bool bypass = false;
+        std::int32_t latency = 0;
+        std::array<std::uint64_t, 16> seenIds{};
+        std::size_t seenCount = 0;
+    };
+
+    Out out(128);
+    AudioIo io = makeIo(out, 128);
+
+    // 1. Inserting an active MIDI effect ahead of an instrument holding a raw note.
+    {
+        SumNode source;
+        StatefulMidiFx fx(12, false);
+        NoteProbe inst(EventFlow::Consume);
+
+        Graph before;
+        const auto s0 = before.addNode(source, std::nullopt, 1);
+        const auto i0 = before.addNode(inst, std::nullopt, 1);
+        before.connect(s0, i0);
+        before.setOutput(i0);
+        before.prepare(48000.0, 128);
+        before.pushInputEvent(s0, heldNote(EventType::NoteOn, 1, 60));
+        before.process(io);
+        check(inst.heldNotes().any(), "raw note is held before inserting MIDI effect");
+
+        Graph after;
+        const auto s1 = after.addNode(source, std::nullopt, 1);
+        const auto m1 = after.addNode(fx, std::nullopt, 1);
+        const auto i1 = after.addNode(inst, std::nullopt, 1);
+        after.connect(s1, m1);
+        after.connect(m1, i1);
+        after.setOutput(i1);
+        after.prepare(48000.0, 128);
+        (void)after.releaseArrivedNotes(before);
+        after.process(io);
+        check(!inst.heldNotes().any(),
+              "inserting an active MIDI effect ahead of a sounding instrument releases its raw held note");
+
+        // Direct note injection onto the instrument while the effect is already active
+        // must survive an unrelated same-track rebuild.
+        after.pushInputEvent(i1, heldNote(EventType::NoteOn, 99, 64));
+        after.process(io);
+        check(inst.heldNotes().any(), "direct instrument preview note is held while effect is active");
+
+        Graph rebuilt;
+        const auto s2 = rebuilt.addNode(source, std::nullopt, 1);
+        const auto m2 = rebuilt.addNode(fx, std::nullopt, 1);
+        const auto i2 = rebuilt.addNode(inst, std::nullopt, 1);
+        rebuilt.connect(s2, m2);
+        rebuilt.connect(m2, i2);
+        rebuilt.setOutput(i2);
+        rebuilt.prepare(48000.0, 128);
+        (void)rebuilt.releaseArrivedNotes(after);
+        rebuilt.process(io);
+        check(inst.heldNotes().any(),
+              "an unrelated rebuild with the same active MIDI effect preserves direct instrument preview notes");
+        rebuilt.pushInputEvent(i2, heldNote(EventType::NoteOff, 99, 64));
+        rebuilt.process(io);
+        check(!inst.heldNotes().any(), "direct preview note releases cleanly");
+    }
+
+    // A newly inserted effect masks the raw path in the same block as
+    // a Locate. The old raw voice must get exactly one release.
+    {
+        SumNode source;
+        StatefulMidiFx inserted(12);
+        NoteProbe inst(EventFlow::Consume);
+        TransportInfo clock;
+        clock.playing = true;
+        clock.transportRevision = 1;
+        auto block = makeIo(out, 128);
+        block.transport = &clock;
+        Graph before;
+        const auto input = before.addNode(source, std::nullopt, 1);
+        const auto voice = before.addNode(inst, std::nullopt, 1);
+        before.connect(input, voice);
+        before.setOutput(voice);
+        before.prepare(48000.0, 128);
+        before.pushInputEvent(input, heldNote(EventType::NoteOn, 17, 60));
+        before.process(block);
+        check(inst.heard == 1 && inst.heldNotes().any(), "raw voice sounds before insertion and seek");
+
+        Graph after;
+        const auto src = after.addNode(source, std::nullopt, 1);
+        const auto fx = after.addNode(inserted, std::nullopt, 1);
+        const auto dst = after.addNode(inst, std::nullopt, 1);
+        after.connect(src, fx);
+        after.connect(fx, dst);
+        after.setOutput(dst);
+        after.prepare(48000.0, 128);
+        (void)after.adoptNodeHistory(before);
+        (void)after.releaseArrivedNotes(before);
+        clock.timelineSample = 5000;
+        ++clock.transportRevision;
+        after.process(block);
+        check(inst.heard == 2 && !inst.heldNotes().any(), "inserting a MIDI effect and seeking releases the held note");
+        clock.timelineSample += 128;
+        after.process(block);
+        eqi(inst.heard, 2, "no second release or stale onset after insertion and seek");
+    }
+
+    // 2. Inserting a second active MIDI effect between an existing MIDI effect and the instrument.
+    {
+        StatefulMidiFx fx1(7, false), fx2(5, false);
+        NoteProbe inst(EventFlow::Consume);
+
+        Graph before;
+        const auto m1 = before.addNode(fx1, std::nullopt, 1);
+        const auto i0 = before.addNode(inst, std::nullopt, 1);
+        before.connect(m1, i0);
+        before.setOutput(i0);
+        before.prepare(48000.0, 128);
+        before.pushInputEvent(m1, heldNote(EventType::NoteOn, 2, 60));
+        before.process(io);
+        check(inst.heldNotes().any(), "first MIDI effect's note is held");
+
+        Graph after;
+        const auto a1 = after.addNode(fx1, std::nullopt, 1);
+        const auto a2 = after.addNode(fx2, std::nullopt, 1);
+        const auto i1 = after.addNode(inst, std::nullopt, 1);
+        after.connect(a1, a2);
+        after.connect(a2, i1);
+        after.setOutput(i1);
+        after.prepare(48000.0, 128);
+        (void)after.releaseArrivedNotes(before);
+        after.process(io);
+        check(!inst.heldNotes().any(),
+              "inserting a second active MIDI effect between producer and instrument releases the masked note");
+    }
+
+    // 3. Deleting an upstream MIDI effect ahead of a bypassed downstream MIDI effect.
+    {
+        StatefulMidiFx fx1(7, false), fx2(5, true);
+        NoteProbe inst(EventFlow::Consume);
+
+        Graph before;
+        const auto m1 = before.addNode(fx1, std::nullopt, 1);
+        const auto m2 = before.addNode(fx2, std::nullopt, 1);
+        const auto i0 = before.addNode(inst, std::nullopt, 1);
+        before.connect(m1, m2);
+        before.connect(m2, i0);
+        before.setOutput(i0);
+        before.prepare(48000.0, 128);
+        before.pushInputEvent(m1, heldNote(EventType::NoteOn, 3, 60));
+        before.process(io);
+        check(inst.heldNotes().any(), "upstream MIDI effect's note passes through bypassed downstream effect");
+
+        Graph after;
+        const auto a2 = after.addNode(fx2, std::nullopt, 1);
+        const auto i1 = after.addNode(inst, std::nullopt, 1);
+        after.connect(a2, i1);
+        after.setOutput(i1);
+        after.prepare(48000.0, 128);
+        (void)after.releaseArrivedNotes(before);
+        after.process(io);
+        check(!inst.heldNotes().any(),
+              "deleting an upstream MIDI effect ahead of a bypassed downstream effect releases its held note");
+    }
+
+    // 3b. Bypassing an upstream MIDI effect ahead of a bypassed latent downstream effect
+    // cancels its deferred onset instead of letting the bypassed downstream owner mask it.
+    {
+        StatefulMidiFx fx1(7, false, 0), fx2(5, true, 256);
+        NoteProbe inst(EventFlow::Consume);
+
+        Graph graph;
+        const auto m1 = graph.addNode(fx1, std::nullopt, 1);
+        const auto m2 = graph.addNode(fx2, std::nullopt, 1);
+        const auto i0 = graph.addNode(inst, std::nullopt, 1);
+        graph.connect(m1, m2);
+        graph.connect(m2, i0);
+        graph.setOutput(i0);
+        graph.prepare(48000.0, 128);
+        graph.pushInputEvent(m1, heldNote(EventType::NoteOn, 31, 60));
+        graph.process(io); // deferred into inst.pending at due = 256
+        check(!inst.heldNotes().any(), "deferred note has not reached the instrument yet");
+        fx1.bypass = true;
+        graph.process(io); // now = 128..256: retired fx1 onset must be cancelled
+        graph.process(io); // now = 256..384: no ghost onset may land on the instrument
+        check(!inst.heldNotes().any(),
+              "bypassing an upstream MIDI effect ahead of a latent bypassed effect cancels its deferred onset");
+    }
+
+    // 4. EventList overflow on the transition block retries raw note release on the next block.
+    {
+        SumNode source;
+        StatefulMidiFx fx(12, false);
+        NoteProbe inst(EventFlow::Consume);
+
+        Graph before;
+        const auto s0 = before.addNode(source, std::nullopt, 1);
+        const auto i0 = before.addNode(inst, std::nullopt, 1);
+        before.connect(s0, i0);
+        before.setOutput(i0);
+        before.prepare(48000.0, 128);
+        before.pushInputEvent(s0, heldNote(EventType::NoteOn, 4, 60));
+        before.process(io);
+        check(inst.heldNotes().any(), "raw note is held before overflowed MIDI effect insertion");
+
+        Graph after;
+        const auto s1 = after.addNode(source, std::nullopt, 1);
+        const auto m1 = after.addNode(fx, std::nullopt, 1);
+        const auto i1 = after.addNode(inst, std::nullopt, 1);
+        after.connect(s1, m1);
+        after.connect(m1, i1);
+        after.setOutput(i1);
+        after.setEventCapacity(1);
+        after.prepare(48000.0, 128);
+        (void)after.releaseArrivedNotes(before);
+        // Fill the 1-slot event list so raw NoteOff cannot fit on the transition block.
+        after.pushInputEvent(i1, Event{0, EventType::ParamValue, 0, 0, 0, 1, 0.5});
+        after.process(io);
+        check(inst.heldNotes().any(), "full event list defers raw note release to the next block");
+        after.process(io);
+        check(!inst.heldNotes().any(),
+              "raw note release retries on the next block after an event-list overflow");
+    }
+}
+
+void testAdoptHistorySkipsReleasedGraph() {
+    section("adoptBypassHistory and adoptNodeHistory skip a released graph");
+
+    // 1. adoptBypassHistory must not carry dry-delay history from a released graph.
+    {
+        struct BypassLatent final : public Node {
+            [[nodiscard]] bool hasBypass() const noexcept override { return true; }
+            [[nodiscard]] bool bypassed() const noexcept override { return true; }
+            [[nodiscard]] std::int32_t latencySamples() const noexcept override { return 128; }
+            void process(const NodeIo&) noexcept override {}
+        };
+        ConstNode src(0.5f);
+        BypassLatent fx;
+        Out out(128);
+        AudioIo io = makeIo(out, 128);
+
+        Graph before;
+        const auto s0 = before.addNode(src);
+        const auto f0 = before.addNode(fx);
+        before.connect(s0, f0);
+        before.setOutput(f0);
+        before.prepare(48000.0, 128);
+        before.process(io);
+        before.release();
+
+        Graph after;
+        const auto s1 = after.addNode(src);
+        const auto f1 = after.addNode(fx);
+        after.connect(s1, f1);
+        after.setOutput(f1);
+        after.prepare(48000.0, 128);
+        eqi(after.adoptBypassHistory(before), 0,
+            "adoptBypassHistory drops dry-delay history from a released graph");
+    }
+
+    // 2. adoptNodeHistory must not carry pending events from a released graph.
+    {
+        struct Latent final : public Node {
+            [[nodiscard]] std::int32_t latencySamples() const noexcept override { return 256; }
+            void process(const NodeIo&) noexcept override {}
+        };
+        struct QueuedSource final : public Node {
+            [[nodiscard]] bool retainsQueuedSourceEvents() const noexcept override { return true; }
+            [[nodiscard]] bool canRetainPendingEvent(const Event&) const noexcept override { return true; }
+            void process(const NodeIo&) noexcept override {}
+        };
+        Latent slow;
+        QueuedSource src;
+        NoteProbe sink(EventFlow::Consume);
+        Out out(128);
+        AudioIo io = makeIo(out, 128);
+
+        Graph before;
+        const auto l0 = before.addNode(slow);
+        const auto s0 = before.addNode(src);
+        const auto o0 = before.addNode(sink);
+        before.connect(l0, o0);
+        before.connect(s0, o0);
+        before.setOutput(o0);
+        before.prepare(48000.0, 128);
+        before.pushInputEvent(s0, Event{0, EventType::Controller, 0, 0, 0, 64, 0.0});
+        before.process(io);
+        before.release();
+
+        Graph after;
+        const auto l1 = after.addNode(slow);
+        const auto s1 = after.addNode(src);
+        const auto o1 = after.addNode(sink);
+        after.connect(l1, o1);
+        after.connect(s1, o1);
+        after.setOutput(o1);
+        after.prepare(48000.0, 128);
+        eqi(after.adoptNodeHistory(before), 0,
+            "adoptNodeHistory drops pending events from a released graph");
+    }
+
+    // A delayed live release has no clip owner. It survives a live rebuild,
+    // but cannot cut off a new voice after the old graph has been released.
+    for (const bool release : {false, true}) {
+        struct Delayed final : Node {
+            [[nodiscard]] std::int32_t latencySamples() const noexcept override { return 200; }
+            void process(const NodeIo&) noexcept override {}
+        } delay;
+        SumNode source;
+        NoteProbe sink(EventFlow::Consume);
+        Out out(128);
+        auto io = makeIo(out, 128);
+        constexpr auto liveId = kLiveNoteIdPrefix | 37u;
+        Graph old;
+        const auto input = old.addNode(source);
+        const auto slow = old.addNode(delay);
+        const auto dst = old.addNode(sink);
+        old.connect(input, dst);
+        old.connect(slow, dst);
+        old.setOutput(dst);
+        old.prepare(48000.0, 128);
+        old.pushInputEvent(input, heldNote(EventType::NoteOff, liveId, 64));
+        old.process(io);
+        eqi(sink.heard, 0, "live release is still in the compensation delay");
+        if (release) old.release();
+
+        Graph next;
+        const auto voice = next.addNode(sink);
+        next.setOutput(voice);
+        next.prepare(48000.0, 128);
+        next.pushInputEvent(voice, heldNote(EventType::NoteOn, liveId, 64));
+        next.process(io);
+        check(sink.heldNotes().any(), "new graph holds the matching live voice");
+        eqi(next.adoptNodeHistory(old), release ? 0 : 1, "only a live graph can transfer a pending note-off");
+        next.process(io);
+        check(sink.heldNotes().any() == release, "a released graph cannot end the new live voice");
+    }
+}
+
 void testAStopNodePassesNoNote() {
     section("ADR-0203 d3 -- EventFlow::Stop: a send carries audio and no note, and plays none");
 
@@ -3175,6 +3540,8 @@ int main(int argc, char** argv) {
         testMeasuredTailAfterStop();
         testMeasuredSleepAcrossRebuild();
         testDelayedNoteEffect();
+        testMidiEffectInsertAndRemoveReleasesStuckNotes();
+        testAdoptHistorySkipsReleasedGraph();
         testAStopNodePassesNoNote();
         testHeldNotesTable();
         testTailKeepsRunning();

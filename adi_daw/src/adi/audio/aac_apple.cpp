@@ -164,10 +164,12 @@ void decodeAacPcm(const AacTrack &track, const std::filesystem::path &wav, const
     // without iTunSMPB it assumes its own encoder's 2112-frame priming and no
     // remainder), so apply the track's priming and duration explicitly.
     // writeAacMovie bounded both by the packets and left a remainder below one packet.
+    const auto total = track.priming + track.frames;
+    const auto needed = total / 1024 + (total % 1024 != 0 ? 1U : 0U);
     AudioFilePacketTableInfo table{};
     table.mNumberValidFrames = static_cast<SInt64>(track.frames);
     table.mPrimingFrames = static_cast<SInt32>(track.priming);
-    table.mRemainderFrames = static_cast<SInt32>(track.packets.size() * 1024 - track.priming - track.frames);
+    table.mRemainderFrames = static_cast<SInt32>(needed * 1024 - total);
     check(ExtAudioFileSetProperty(file.value, kExtAudioFileProperty_PacketTable, sizeof(table), &table),
           "packet table");
     auto client = pcm(track.sampleRate,channels);
@@ -202,7 +204,7 @@ void decodeAacPcm(const AacTrack &track, const std::filesystem::path &wav, const
     UInt32 extra = 4096;
     AudioBufferList buffers{};
     buffers.mNumberBuffers = 1;
-    buffers.mBuffers[0] = {2, extra * 8, samples.data()};
+    buffers.mBuffers[0] = {channels, extra * channels * 4, samples.data()};
     check(ExtAudioFileRead(file.value, &extra, &buffers), "decode");
     if (extra)
         throw std::runtime_error("CoreAudio did not honor AAC edit-list duration");

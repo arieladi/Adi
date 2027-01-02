@@ -102,6 +102,22 @@ void backup(Store &source, const fs::path &path, const std::set<std::int64_t> &s
     if (copy.tableExists("midi_track_outputs"))
         feeds += "UNION SELECT m.track_id FROM midi_track_outputs m JOIN feeds f ON m.destination_track_id=f.id ";
     copy.exec(feeds + ") INSERT OR IGNORE INTO freeze_tracks SELECT id FROM feeds");
+    const bool hasMidi = copy.tableExists("midi_track_outputs");
+    const bool hasInputs = copy.tableExists("track_inputs");
+    if (!wholeGroups && (hasMidi || hasInputs)) {
+        copy.exec("CREATE TEMP TABLE freeze_deps(id INTEGER PRIMARY KEY)");
+        if (hasMidi)
+            copy.exec("INSERT OR IGNORE INTO freeze_deps SELECT m.track_id FROM midi_track_outputs m "
+                      "JOIN freeze_tracks f ON m.destination_track_id=f.id");
+        if (hasInputs)
+            copy.exec("INSERT OR IGNORE INTO freeze_deps SELECT t.source_track_id FROM track_inputs t "
+                      "JOIN freeze_tracks f ON t.track_id=f.id WHERE t.tap='plugin_output'");
+        // Outside solos silence MIDI To / Plugin Output senders before the frozen receiver's tap.
+        // Clearing solo on non-dependency tracks keeps every captured fingerprint unchanged.
+        if (copy.execAndGet("SELECT EXISTS(SELECT 1 FROM freeze_deps)").getInt() != 0)
+            copy.exec("UPDATE tracks SET soloed=0 WHERE soloed<>0 AND kind NOT IN ('vca','master') "
+                      "AND id NOT IN (SELECT id FROM freeze_deps)");
+    }
     std::set<std::int64_t> inactive;
     for (const auto &[root, members] : freeze::groups(copy)) {
         (void)root;

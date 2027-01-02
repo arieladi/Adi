@@ -11,7 +11,10 @@
 #include "midi_destinations_fixture.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <stdexcept>
 namespace {
 using namespace adi;
@@ -124,6 +127,22 @@ void fields() {
                "UPDATE mixer_strip SET volume_db=-12,pan=-0.5,width=0.5,phase_invert=1,delay_samples=19 "
                "WHERE track_id=1",
                false, "root post-effect fader/pan/width/phase/delay remain live");
+    p.mutation(spec,
+               "INSERT INTO mixer_pan_settings(track_id,mode,pan_left,pan_right) VALUES(1,'split',-0.5,0.25)",
+               false, "root split stereo pan settings remain live while frozen");
+    p.mutation(spec,
+               "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,value_domain) VALUES"
+               "(60,'track',1,'panLeft','real'),(61,'track',1,'panRight','real')",
+               false, "root split stereo pan automation lanes remain live while frozen");
+    if (!p.store->db().tableExists("track_outputs")) {
+        std::ifstream schema(std::filesystem::path(__FILE__).parent_path().parent_path() /
+                             "docs/format/pending/track-routing-1.31.sql");
+        if (!schema) throw std::runtime_error("missing staged track-routing-1.31.sql");
+        p.store->db().exec(std::string{std::istreambuf_iterator<char>(schema), std::istreambuf_iterator<char>()});
+    }
+    p.mutation(spec,
+               "INSERT INTO track_outputs(track_id,mode,output_ref) VALUES(1,'sends_only',NULL)",
+               false, "root Audio To output mode remains live while frozen");
     p.mutation(spec, "UPDATE mixer_strip SET input_gain_db=0 WHERE track_id=1", true,
                "baked input gain changes the source fingerprint");
     p.mutation(spec, "UPDATE clips SET gain_db=3 WHERE id=1", true, "clip gain is causal source state");
@@ -221,6 +240,36 @@ void dependencies() {
         refused = true;
     }
     check(refused, "unsupported endpoint routing cannot silently lose a fingerprint dependency");
+    p.store->db().exec("DELETE FROM routing WHERE id=20;"
+                       "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(11,'return','Ret',2);"
+                       "INSERT INTO mixer_strip(track_id) VALUES(11);"
+                       "INSERT INTO device_chains(id,track_id) VALUES(2,2);"
+                       "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(4,2,0,3,'OtherFX');"
+                       "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind) VALUES"
+                       "(21,'track',1,'track',11,'send'),(22,'track',1,'device',4,'sidechain');"
+                       "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,value_domain) VALUES"
+                       "(30,'track',1,'volume','real'),(31,'device',3,'gain','normalized')");
+    const std::vector<AutomationPoint> segPoints{{0, 0.0, 0, 1, 0, 0, 1}, {1000, 1.0, 0, 1, 0, 0, 2}};
+    const auto segBlob = writeStream<AutomationPoint>(FourCC::Automation, segPoints, 1, StreamFlags::SortedByTime);
+    if (!p.store->putAutomationData(30, std::nullopt, segBlob) ||
+        !p.store->putAutomationData(31, std::nullopt, segBlob))
+        throw std::runtime_error("cannot write segment range automation data");
+    const auto liveDataId = p.store->db().execAndGet("SELECT id FROM automation_data WHERE lane_id=30").getInt64();
+    const auto bakedDataId = p.store->db().execAndGet("SELECT id FROM automation_data WHERE lane_id=31").getInt64();
+    p.mutation(wet, "INSERT INTO routing_send_taps(routing_id,tap) VALUES(21,'post_fx')", false,
+               "outgoing send tap edits stay live on a frozen track");
+    p.mutation(wet, "INSERT INTO routing_key_taps(routing_id,tap) VALUES(22,'pre_fx')", false,
+               "outgoing sidechain key tap edits stay live on a frozen track");
+    p.mutation(wet,
+               "INSERT INTO automation_segment_ranges(id,data_id,clip_id,record_index,progress_begin,"
+               "progress_end,source_first,source_last) VALUES(50," +
+                   std::to_string(liveDataId) + ",NULL,0,0.0,0.5,0.0,-6.0)",
+               false, "segment ranges on a live strip lane do not invalidate a frozen track");
+    p.mutation(wet,
+               "INSERT INTO automation_segment_ranges(id,data_id,clip_id,record_index,progress_begin,"
+               "progress_end,source_first,source_last) VALUES(51," +
+                   std::to_string(bakedDataId) + ",NULL,0,0.0,0.5,0.0,1.0)",
+               true, "segment ranges on a baked device lane still invalidate a frozen track");
 }
 void groups() {
     Project p;
@@ -232,8 +281,14 @@ void groups() {
           "whole-group scope includes every descendant");
     p.mutation(spec, "UPDATE mixer_strip SET volume_db=-12,pan=0.75 WHERE track_id=10", false,
                "whole group fader and pan stay live");
+    p.mutation(spec,
+               "INSERT INTO mixer_pan_settings(track_id,mode,pan_left,pan_right) VALUES(10,'split',-0.5,0.5)",
+               false, "whole group root split stereo pan stays live");
     p.mutation(spec, "UPDATE mixer_strip SET volume_db=-12 WHERE track_id=1", true,
                "a child's baked balance participates in whole-group cache");
+    p.mutation(spec,
+               "INSERT INTO mixer_pan_settings(track_id,mode,pan_left,pan_right) VALUES(1,'split',-0.5,0.5)",
+               true, "a child's baked split stereo pan participates in whole-group cache");
     p.mutation(spec, "UPDATE tracks SET record_armed=1,frozen=1,freeze_media_id=8 WHERE id IN(1,2,10)", false,
                "parking/disarming group members does not alter their musical fingerprint");
     p.mutation(

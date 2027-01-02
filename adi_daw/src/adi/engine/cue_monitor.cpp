@@ -30,6 +30,7 @@ public:
     void configure(const StripConfig& config) {
         published_.store(nullptr,std::memory_order_release);
         gain_.setStatic(config.volumeDb,config.pan,config.law,config.unmuted);
+        gain_.setPanMode(config.panMode,config.panLeft,config.panRight);
         gain_.setDelay(config.delaySamples,config.delayRate);
         auto parameters=std::make_shared<Parameters>();
         if(config.lanes){parameters->lanes=*config.lanes;parameters->lanes.mute=nullptr;parameters->bound=true;parameters->owner=config.keepAlive;}
@@ -85,6 +86,14 @@ struct Feed {
 };
 bool audioTrack(const rows::Track& t) {
     return t.kind=="audio" || t.kind=="midi" || t.kind=="instrument" || t.kind=="group" || t.kind=="return";
+}
+void applyReferenceStrip(StripConfig& config,const rows::MixerStrip& strip) noexcept {
+    config.volumeDb=strip.volumeDb;
+    config.pan=strip.pan;
+    config.law=static_cast<PanLaw>(std::clamp<std::int64_t>(strip.panLaw,0,3));
+    config.panMode=strip.panMode=="split"?PanMode::Split:PanMode::Stereo;
+    config.panLeft=std::isfinite(strip.panLeft)?std::clamp(strip.panLeft,-1.0,1.0):-1.0;
+    config.panRight=std::isfinite(strip.panRight)?std::clamp(strip.panRight,-1.0,1.0):1.0;
 }
 using ListenFilter = dsp::StereoMeterWeighting;
 using ListenHistory = std::array<ListenFilter::History, 2>;
@@ -147,7 +156,7 @@ void CueMonitor::configure(const rows::Model& model,const CueSettings& settings,
         StripConfig config;config.delayRate=model.project.sampleRate;
         if(const auto it=strips.find(track.id);it!=strips.end()) {
             config.delaySamples=it->second->delaySamples;
-            if(reference){config.volumeDb=it->second->volumeDb;config.pan=it->second->pan;config.law=static_cast<PanLaw>(std::clamp<std::int64_t>(it->second->panLaw,0,3));}
+            if(reference)applyReferenceStrip(config,*it->second);
         }
         if(reference) {
             config.unmuted=true; // PFL audition ignores the track's Main mute
@@ -215,10 +224,7 @@ std::shared_ptr<const CueControlBatch> CueMonitor::prepareControls(const rows::M
         const bool reference=id==settings.referenceTrack;
         for(const auto& strip:model.strips)if(strip.trackId==id) {
             value.config.delaySamples=strip.delaySamples;
-            if(reference) {
-                value.config.volumeDb=strip.volumeDb;value.config.pan=strip.pan;
-                value.config.law=static_cast<PanLaw>(std::clamp<std::int64_t>(strip.panLaw,0,3));
-            }
+            if(reference)applyReferenceStrip(value.config,strip);
         }
         if(reference && automation)if(const auto lane=automation->byTrack.find(id);lane!=automation->byTrack.end()) {
             struct Held {StripLanes lanes;std::shared_ptr<StripAutomation> owner;};
@@ -471,7 +477,7 @@ void CueMonitor::process(const GraphHost& graph,const AudioIo& io,Click click) n
         const auto warmup=static_cast<std::uint64_t>(std::max(0,scene->referenceWarmup));
         if(before<warmup)readyAt=static_cast<int>(std::min<std::uint64_t>(warmup-before,frames));
     }
-    if(!wantReference || readyAt==0)impl_->referenceMix.set(wantReference?1.0:0.0,scene->ramp);
+    impl_->referenceMix.set(wantReference && readyAt==0 ? 1.0 : 0.0,scene->ramp);
     impl_->volume.set(scene->gain,scene->ramp);
     auto add=[&](int channel,int i,double value){
         if(channel>=io.numOut || value==0)return;

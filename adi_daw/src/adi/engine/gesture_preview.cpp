@@ -918,7 +918,7 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
                 next->clips=reprojectClipGrooves(next->clips,nextPlayback,owner->spec_.sampleRate,excludedOverrides);
                 if(!onlyChainSwitches && !frozen)baseGeneration=generation(next,&nextOverrides,preserveReaders);
                 baseControls=std::make_unique<PublishedControls>();
-                if(!baseGeneration) {baseControls->value=controls(next->model,nextOverrides);baseControls->generation=owner->gestureAudio_->currentGeneration();}
+                if(!baseGeneration) {baseControls->value=controls(next->model,excludedOverrides);baseControls->generation=owner->gestureAudio_->currentGeneration();}
             } catch(...) {committed=old;throw;}
             // Structural generations carry their own controls and a new tag;
             // old overlays cannot cross that boundary. All throwing work

@@ -172,9 +172,11 @@ void parents(Rows &rows, SQLite::Database &db, const std::set<std::int64_t> &roo
         }
     }
 }
-bool liveStrip(const std::string &parameter) {
-    static const std::set<std::string> names{"volume",      "pan",          "width",       "mute", "delay",
-                                             "track_delay", "phase_invert", "phaseInvert", "solo"};
+bool liveStrip(const std::string &parameter, bool legacyMix) {
+    if (legacyMix && (parameter == "panLeft" || parameter == "panRight")) return false;
+    static const std::set<std::string> names{"volume",      "pan",          "panLeft",     "panRight",
+                                             "width",       "mute",         "delay",       "track_delay",
+                                             "phase_invert", "phaseInvert", "solo"};
     return names.contains(parameter);
 }
 
@@ -205,7 +207,7 @@ Payload decodeIdentities(const Payload &render) {
     return std::move(*decoded);
 }
 } // namespace
-Fingerprint fingerprint(Store &store, const FingerprintSpec &spec) {
+static Fingerprint sourceFingerprint(Store &store, const FingerprintSpec &spec, bool legacyMix) {
     if (spec.root <= 0 || spec.prefixDevices.size() > 4096)
         throw std::runtime_error("invalid freeze source fingerprint scope");
     const auto model = rows::readModel(store);
@@ -338,10 +340,22 @@ Fingerprint fingerprint(Store &store, const FingerprintSpec &spec) {
                        : owner == "device" ? devices.contains(target)
                        : owner == "clip"   ? clips.contains(target)
                                            : owner == "routing" && routes.contains(target);
-        if (owner == "track" && target == spec.root && liveStrip(value.at("param_ref").get<std::string>()))
+        if (owner == "track" && target == spec.root && liveStrip(value.at("param_ref").get<std::string>(), legacyMix))
             include = false;
         if (include)
             automation.insert(id(value, "id"));
+    }
+    std::set<std::int64_t> automationData;
+    for (const auto &[identity, row] : raw) {
+        (void)identity;
+        if (row.table != "automation_data")
+            continue;
+        const auto &value = row.value;
+        if (!automation.contains(id(value, "lane_id")))
+            continue;
+        if (!value.at("clip_id").is_null() && !clips.contains(id(value, "clip_id")))
+            continue;
+        automationData.insert(id(value, "id"));
     }
     Rows source;
     for (const auto &[identity, row] : raw) {
@@ -372,6 +386,12 @@ Fingerprint fingerprint(Store &store, const FingerprintSpec &spec) {
             continue;
         if (value.contains("lane_id") && !value.at("lane_id").is_null() &&
             !lanes.contains(id(value, "lane_id")) && !automation.contains(id(value, "lane_id")))
+            continue;
+        if (!legacyMix && (row.table == "routing_send_taps" || row.table == "routing_key_taps") &&
+            !routes.contains(id(value, "routing_id")))
+            continue;
+        if (!legacyMix && row.table == "automation_segment_ranges" &&
+            !automationData.contains(id(value, "data_id")))
             continue;
         add(source, store.db(), row.table, value);
     }
@@ -446,6 +466,9 @@ Fingerprint fingerprint(Store &store, const FingerprintSpec &spec) {
                      {"rows", Payload::array()}};
     for (const auto &[identity, entry] : source) {
         (void)identity;
+        if (!legacyMix && (entry.table == "mixer_pan_settings" || entry.table == "track_outputs") &&
+            id(entry.value, "track_id") == spec.root)
+            continue;
         auto value = entry.value;
         erase(value, {"name", "color", "param_name", "visible", "height"});
         if (entry.table == "tracks" && roots.contains(id(value, "id"))) {
@@ -483,6 +506,10 @@ Fingerprint fingerprint(Store &store, const FingerprintSpec &spec) {
     return result;
 }
 
+Fingerprint fingerprint(Store &store, const FingerprintSpec &spec) {
+    return sourceFingerprint(store, spec, false);
+}
+
 Payload cacheIdentities(Payload devices, const Fingerprint &source) {
     if (source.withoutVolumeHash == source.hash)
         return devices;
@@ -505,5 +532,13 @@ CacheMatch cacheMatch(const Payload &render, const Fingerprint &source) {
     const auto &baseline = provenance.is_array()
         ? captured : provenance.at("without_clip_volume").get_ref<const std::string &>();
     return source.withoutVolumeHash == baseline ? CacheMatch::VolumeStale : CacheMatch::SourceChanged;
+}
+
+CacheMatch cacheMatch(Store &store, const FingerprintSpec &spec, const Payload &render) {
+    const auto match = cacheMatch(render, fingerprint(store, spec));
+    if (match != CacheMatch::SourceChanged) return match;
+    // Older captures also hashed live pan, outputs and outgoing taps. Require
+    // an exact match under those rules before accepting such a saved render.
+    return cacheMatch(render, sourceFingerprint(store, spec, true));
 }
 } // namespace adi::freeze

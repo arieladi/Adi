@@ -39,6 +39,9 @@ inline OpRequest setFades(std::int64_t clip, std::optional<std::int64_t> in, std
             // A bent fade is the engine's Bezier curve (`curves.hpp`): the linear curve ignores tension.
             side["tension"] = *inTension;
             side["curve"] = kBentFadeCurve;
+        } else if (in && *in == 0 && !inStart) {
+            side["curve"] = 1;
+            side["tension"] = nullptr;
         }
         payload["in"] = side;
     }
@@ -51,6 +54,9 @@ inline OpRequest setFades(std::int64_t clip, std::optional<std::int64_t> in, std
         if (outTension) {
             side["tension"] = *outTension;
             side["curve"] = kBentFadeCurve;
+        } else if (out && *out == 0 && !outStart) {
+            side["curve"] = 1;
+            side["tension"] = nullptr;
         }
         payload["out"] = side;
     }

@@ -782,6 +782,30 @@ void noOpLifecycleAndDurableFailure() {
     static_cast<void>(token);
 }
 
+void noOpPendingClearRetriesUntilRestored() {
+    Project project("noop_pending_clear"); Owner owner(*project.store);
+    require(owner.update(0).status.ok(), "semantic no-op preview for pending clear");
+    owner.presentation->restoration->value = g::PresentationState::Pending;
+    owner.presentation->restoration->text = "concurrent callback pending";
+    const auto result = owner.session->commit();
+    check(result.status.ok() && result.semanticNoOp && result.durable && result.durable->ok &&
+        result.presentation.state == g::PresentationState::Pending,
+        "semantic no-op commit reports durable no-op alongside Pending presentation clear");
+    check(owner.coordinator->pendingRestorations() == 1 &&
+        !g::detail::beginNavigation(*project.store).status.ok() &&
+        !owner.presentation->published.empty(),
+        "Pending clear on semantic no-op retains restoration and lease until retried");
+    const auto stillPending = owner.coordinator->drain(101);
+    check(stillPending.pendingRestorations == 1 && !owner.presentation->published.empty(),
+        "drain retries Pending semantic no-op clear without discarding entry");
+    owner.presentation->restoration->value = g::PresentationState::Current;
+    owner.presentation->restoration->text.clear();
+    const auto cleared = owner.coordinator->drain(102);
+    check(cleared.pendingRestorations == 0 && owner.coordinator->pendingRestorations() == 0 &&
+        owner.presentation->published.empty() && g::detail::beginNavigation(*project.store).status.ok(),
+        "drain completes Pending semantic no-op clear and releases lease");
+}
+
 void sourceDestructionAndSqlOwnership() {
     Project project("source_death"); Owner owner(*project.store);
     require(owner.update(6).status.ok(), "source lifetime preview");
@@ -1143,6 +1167,48 @@ void stateWatermarkPrefixOwnership() {
         "state fence retained after Store destruction is closed without a dangling SQL reference");
 }
 
+void concurrentStateSignalsDoNotLatchOverflow() {
+    Project project("state_fence_concurrent"); auto& store = *project.store;
+    constexpr std::size_t kThreads = 4, kPerThread = 512, kTotal = kThreads * kPerThread;
+    auto registered = g::detail::registerStateProducer(store, kTotal);
+    require(registered.status.ok() && registered.fence, "register concurrent state fence");
+    std::atomic<std::size_t> ready{0}, admitted{0};
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+    for (std::size_t t = 0; t < kThreads; ++t) {
+        workers.emplace_back([&] {
+            ready.fetch_add(1, std::memory_order_acq_rel);
+            while (ready.load(std::memory_order_acquire) < kThreads) std::this_thread::yield();
+            for (std::size_t i = 0; i < kPerThread; ++i) {
+                if (registered.fence->beginSignal()) {
+                    registered.fence->finishSignal();
+                    admitted.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (auto& worker : workers) worker.join();
+    const auto marks = registered.fence->watermarks();
+    check(admitted.load(std::memory_order_acquire) == kTotal && !marks.fault &&
+        marks.reserved == static_cast<std::uint64_t>(kTotal) &&
+        marks.published == static_cast<std::uint64_t>(kTotal),
+        "concurrent state signals within capacity never latch CaptureOverflow");
+    check(registered.fence->discardStalePrefix(static_cast<std::uint64_t>(kTotal)).ok() &&
+        g::detail::beginNavigation(store).status.ok(),
+        "concurrent state signals leave Undo/Redo and Save As navigation unblocked");
+
+    Project overflow("state_fence_overflow");
+    auto bounded = g::detail::registerStateProducer(*overflow.store, 2);
+    require(bounded.status.ok() && bounded.fence, "register small state fence");
+    const bool first = bounded.fence->beginSignal();
+    const bool second = bounded.fence->beginSignal();
+    const bool third = bounded.fence->beginSignal();
+    const auto overflowMarks = bounded.fence->watermarks();
+    check(first && second && !third && overflowMarks.fault &&
+        g::detail::beginNavigation(*overflow.store).status.error == g::Error::CaptureOverflow,
+        "genuine state signal overflow still latches CaptureOverflow");
+}
+
 void scalarClaimsAndWrongThread() {
     Project project("claims"); auto& store = *project.store; Owner owner(store, false);
     g::Spec spec; spec.strategy = g::Strategy::LiveValues; spec.label = "Volume endpoint";
@@ -1231,6 +1297,7 @@ int main() {
         {"sealed captured offer lifecycle", capturedOfferProtocol},
         {"navigation and retained cancellation", navigationAndRetainedCancellation},
         {"no-op lifecycle and durable presentation failure", noOpLifecycleAndDurableFailure},
+        {"semantic no-op pending clear retries until restored", noOpPendingClearRetriesUntilRestored},
         {"source destruction and SQL ownership", sourceDestructionAndSqlOwnership},
         {"canonical tempo replacement and legacy packets", tempoCanonicalAndLegacyPackets},
         {"maintenance preserves owned input/resources", maintenanceRetainsOwnedInput},
@@ -1240,6 +1307,7 @@ int main() {
         {"concurrent producer fault versus recovery", concurrentFaultRemainsLatched},
         {"atomic source finalization and late capture", sourceChangeFinalizationPreservesLateCapture},
         {"state signal prefix ownership", stateWatermarkPrefixOwnership},
+        {"concurrent state signals never latch overflow", concurrentStateSignalsDoNotLatchOverflow},
         {"concrete scalar claims and momentary latch", scalarClaimsAndWrongThread},
         {"pending claim reservation order", pendingClaimsRespectReservationOrder}};
     for (const auto& [name, run] : suites) {

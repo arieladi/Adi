@@ -428,6 +428,19 @@ void testMemberChannelAllocation() {
     check(countKind(v, MpeOut::Kind::NoteOff) == 0,
           "and no note is cut off to make room -- the player is still holding it");
     check(r.liveNotes() == 4, "four notes sounding on three channels");
+
+    // Sharing when channels run out avoids a channel already sounding the same MIDI key.
+    MpeRouter split;
+    split.configure(ExpressionRoute::MpeMidi, ExpressionCaps{}, 2);
+    Out s1;
+    route(split, {on(0, 1, 60), on(1, 2, 64), on(2, 3, 60)}, s1);
+    check(split.channelOf(1) == 1 && split.channelOf(2) == 2 && split.channelOf(3) == 2 &&
+          split.sharedChannels() == 1,
+          "a repeated key shares a channel not already holding that key instead of colliding on the oldest");
+    Out s2;
+    route(split, {on(3, 4, 60)}, s2);
+    check(split.channelOf(4) == 1,
+          "when every member channel already holds the key, sharing falls back to the oldest channel");
 }
 
 void testParameterPath() {
@@ -644,6 +657,27 @@ void testSwitchingRoutesEndsNotesWhereTheyStarted() {
     Out o6;
     route(r, {}, o6);
     check(o6.list.size() == 3, "and so does a reset: a re-activated plugin has forgotten it");
+
+    // Leaving the default Lower-15 MPE zone while Sustain/Sostenuto/Hold 2 are pressed releases them.
+    for (const auto target : {ExpressionRoute::Plain, ExpressionRoute::NoteExpression}) {
+        MpeRouter def;
+        def.configure(ExpressionRoute::MpeMidi, ExpressionCaps{});
+        Out play;
+        route(def, {on(0, 1, 60), {1, EventType::Controller, 0, 0, 0, 64, 1.0},
+                    {2, EventType::Controller, 0, 0, 0, 66, 1.0},
+                    {3, EventType::Controller, 0, 0, 0, 69, 1.0}}, play);
+        Out sw;
+        def.switchTo(target, MpeOutputZone{}, 17, sw.list);
+        const auto sv = sw.all();
+        check(sv.size() == 4 && sv[0].kind == MpeOut::Kind::NoteOff && sv[0].channel == 1 &&
+              sv[1].kind == MpeOut::Kind::Control && sv[1].channel == 0 && sv[1].ctrl == 64 &&
+              sv[1].word == 0 && sv[1].previousMpeWire && sv[1].frame == 17 &&
+              sv[2].kind == MpeOut::Kind::Control && sv[2].channel == 0 && sv[2].ctrl == 66 &&
+              sv[2].word == 0 && sv[2].previousMpeWire && sv[2].frame == 17 &&
+              sv[3].kind == MpeOut::Kind::Control && sv[3].channel == 0 && sv[3].ctrl == 69 &&
+              sv[3].word == 0 && sv[3].previousMpeWire && sv[3].frame == 17,
+              "leaving default Lower-15 MPE releases held sustain, sostenuto and hold-2 pedals without RPN");
+    }
 }
 
 void testConfiguredZonesAndMidiWire() {
