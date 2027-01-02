@@ -157,7 +157,7 @@ struct Pitch {
         const auto size=line.size();
         const double searchLen=std::min(windowSamples*0.45,sampleRate*0.022);
         const double sweep=std::max(32.0,windowSamples-searchLen);
-        const double dMin=ratio>1.0?sweep+3.0:3.0;
+        const double dMin=ratio>1.0?sweep+3.0:35.0;
         const double dMax=dMin+searchLen;
         const double dMid=0.5*(dMin+dMax);
         const auto tmpl=std::clamp(static_cast<std::size_t>(windowSamples*0.25),std::size_t{48},std::size_t{256});
@@ -286,9 +286,16 @@ struct Pitch {
             }
             const double searchLen=std::min(windowSamples*0.45,sampleRate*0.022);
             const double sweep=std::max(32.0,windowSamples-searchLen);
-            const double step=std::abs(1.0-ratio)/sweep;
             const double prev0=phase;
             const double prev1=wrap(phase+0.5);
+            double effectiveSweep=sweep;
+            if(ratio>1.0){
+                const double rem0=1.0-prev0;
+                const double rem1=1.0-prev1;
+                if(rem0>1e-6)effectiveSweep=std::min(effectiveSweep,std::max(32.0,(delay[0]-3.0)/rem0));
+                if(rem1>1e-6)effectiveSweep=std::min(effectiveSweep,std::max(32.0,(delay[1]-3.0)/rem1));
+            }
+            const double step=std::abs(1.0-ratio)/effectiveSweep;
             const double maxD=static_cast<double>(line.size()-4);
             delay[0]=std::clamp(delay[0]+(1.0-ratio),2.0,maxD);
             delay[1]=std::clamp(delay[1]+(1.0-ratio),2.0,maxD);
@@ -314,8 +321,9 @@ struct Lane {
     shifter_detail::HilbertTransformMonoFloat hilbert;
     Pitch pitch;
     CrossfadeDelay delay,dry;
-    double oscillator=0,lfo=0,envelope=0,tone=0,randomFrom=0,randomTo=0,widthRandomFrom=0,widthRandomTo=0,lastWet=0,modeFromWet=0;
+    double oscillator=0,lfo=0,randPhase=0,envelope=0,tone=0,randomFrom=0,randomTo=0,widthRandomFrom=0,widthRandomTo=0,lastWet=0,modeFromWet=0;
     std::uint32_t random=0x12345678u,widthRandom=0x9E3779B9u;
+    bool randInit=false;
 };
 }
 struct Shifter::State {
@@ -343,8 +351,8 @@ void Shifter::prepare(double rate){
         l.pitch.prepare(ranges[Window].high*s.rate/1000.0);
         l.delay.prepare(delayCap);
         l.dry.prepare(dryCap);
-        l.oscillator=l.lfo=l.envelope=l.tone=l.randomFrom=l.randomTo=l.widthRandomFrom=l.widthRandomTo=l.lastWet=l.modeFromWet=0;
-        l.random=0x12345678u;l.widthRandom=0x9E3779B9u;
+        l.oscillator=l.lfo=l.randPhase=l.envelope=l.tone=l.randomFrom=l.randomTo=l.widthRandomFrom=l.widthRandomTo=l.lastWet=l.modeFromWet=0;
+        l.random=0x12345678u;l.widthRandom=0x9E3779B9u;l.randInit=false;
     }
     s.noteCurrent=s.noteTarget;s.clock=0;s.modeFade=1.0;
     s.activeMode=static_cast<int>(std::round(s.p[Mode]));
@@ -451,20 +459,26 @@ void Shifter::process(const float* inL,const float* inR,float* outL,float* outR,
             const double dry=l.dry.readSmoothed(targetDryDelay,restStep);
             l.dry.advance();
 
-            const double speed=lfoHz*(channel==1 && p[StereoMode]>=0.5 && p[StereoMode]<1.5?1.0+p[Spin]/100.0:1.0);
-            l.lfo+=speed/s.rate;
-            if(l.lfo>=1.0){
-                l.lfo=wrap(l.lfo);l.randomFrom=l.randomTo;
+            const int shape=static_cast<int>(std::round(p[LfoShape]));
+            const double speed=lfoHz*(shape<8 && channel==1 && p[StereoMode]>=0.5 && p[StereoMode]<1.5?1.0+p[Spin]/100.0:1.0);
+            l.lfo=wrap(l.lfo+speed/s.rate);
+            const double rawPhase=wrap(l.lfo+(p[LfoSync]>=0.5?p[Offset]/360.0:0.0)+(channel==1 && p[StereoMode]<0.5?p[Phase]/360.0:0.0));
+            const bool randomStepped=l.randInit && (l.randPhase-rawPhase>0.5);
+            l.randPhase=rawPhase;
+            l.randInit=true;
+            if(randomStepped){
+                l.randomFrom=l.randomTo;
                 l.random^=l.random<<13;l.random^=l.random>>17;l.random^=l.random<<5;
                 l.randomTo=2.0*static_cast<double>(l.random)/4294967295.0-1.0;
                 l.widthRandomFrom=l.widthRandomTo;
                 l.widthRandom^=l.widthRandom<<13;l.widthRandom^=l.widthRandom>>17;l.widthRandom^=l.widthRandom<<5;
                 l.widthRandomTo=2.0*static_cast<double>(l.widthRandom)/4294967295.0-1.0;
             }
-            double phase=wrap(l.lfo+(p[LfoSync]>=0.5?p[Offset]/360.0:0.0)+(channel==1 && p[StereoMode]<0.5?p[Phase]/360.0:0.0));
-            const double duty=p[Duty]/100.0;
-            phase=phase<duty?phase/(2.0*duty):0.5+(phase-duty)/(2.0*(1.0-duty));
-            const int shape=static_cast<int>(std::round(p[LfoShape]));
+            double phase=rawPhase;
+            if(shape<8){
+                const double duty=p[Duty]/100.0;
+                phase=phase<duty?phase/(2.0*duty):0.5+(phase-duty)/(2.0*(1.0-duty));
+            }
             double modulation=std::sin(2.0*pi*phase);
             const double triangle=1.0-4.0*std::abs(phase-0.5);
             if(shape==1)modulation=triangle;
