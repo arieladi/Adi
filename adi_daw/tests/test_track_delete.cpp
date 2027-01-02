@@ -32,6 +32,7 @@
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
+#include <tuple>
 
 namespace {
 using namespace adi;
@@ -1255,6 +1256,44 @@ void libraryClipTransfer() {
           "SC-143: a linear clip lands in nanoseconds at the destination song's drop tick: " + timed.error);
 }
 
+// SC-56, SC-143: a Browser clip dropped onto an existing MIDI track keeps its
+// Bank, Sub-Bank and Program, as it does on a new track. Undo takes them away
+// with the clip.
+void libraryClipKeepsProgram() {
+    test::TempDirectory directory{"track_delete", "library-program"};
+    StoreError error{};
+    auto from = Store::create(directory.path() / "from.adi", error);
+    auto into = from ? Store::create(directory.path() / "into.adi", error) : nullptr;
+    if (!into) throw std::runtime_error(toString(error));
+    from->db().exec("INSERT INTO tracks(id,kind,name) VALUES(12,'midi','Keys');INSERT INTO mixer_strip(track_id) VALUES(12);"
+                    "INSERT INTO clips(id,track_id,kind,name,pos_ticks,length_ticks) VALUES(31,12,'midi','Verse',0,960)");
+    check(OpJournal(*from).commit(op("clip.setProgram", {{"id", 31}, {"bank", 2}, {"subBank", 5}, {"program", 42}})).ok,
+          "SC-56: set the source clip's Bank, Sub-Bank and Program");
+    const auto item = library::capture(*from, 12, 31);
+    auto &db = into->db();
+    db.exec("INSERT INTO tracks(id,kind,name) VALUES(80,'midi','Empty'),(81,'midi','Busy');"
+            "INSERT INTO mixer_strip(track_id) VALUES(80),(81);"
+            "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(90,81,'midi',0,100)");
+    const auto kept = [&](std::int64_t track) {
+        return db.execAndGet("SELECT count(*) FROM midi_clip_programs p JOIN clips c ON c.id=p.clip_id WHERE c.track_id=" +
+                             std::to_string(track) + " AND p.bank=2 AND p.sub_bank=5 AND p.program=42").getInt();
+    };
+    const auto initial = digestProject(*into).text;
+    for (const auto &[target, tick, clips, name] : {std::tuple<std::int64_t, std::int64_t, int, const char *>{80, 720, 1, "an empty"},
+                                                    std::tuple<std::int64_t, std::int64_t, int, const char *>{81, 960, 2, "a busy"}}) {
+        const auto placed = library::commit(*into, library::prepare(*into, item, target, tick), Actor::User);
+        check(placed.ok && db.execAndGet("SELECT count(*) FROM clips WHERE track_id=" + std::to_string(target)).getInt() == clips &&
+                  kept(target) == 1,
+              std::string("SC-56, SC-143: a Browser clip dropped on ") + name + " MIDI track keeps its program: " + placed.error);
+        check(placed.ok && History(*into).undo().ok && digestProject(*into).text == initial &&
+                  db.execAndGet("SELECT count(*) FROM midi_clip_programs").getInt() == 0,
+              std::string("SC-56, SC-143: Undo of the drop on ") + name + " MIDI track removes the program with the clip");
+    }
+    const auto fresh = library::prepare(*into, item);
+    const auto added = library::commit(*into, fresh, Actor::User);
+    check(added.ok && kept(fresh.track) == 1, "SC-56, SC-143: a Browser clip on a new track keeps its program: " + added.error);
+}
+
 // A track with one Arrangement clip and one clip in a Session slot. Slot rows keep their scene ids,
 // so they only mean something in their own song.
 void slotSource(Store &store, const std::filesystem::path &wav, bool launch) {
@@ -1582,4 +1621,4 @@ void copyTrackAfterDeletingExternalTargets() {
 }
 
 }
-int main(){try{fullInverse();libraryClipTransfer();mainCannotBeDeleted();copyAGroup();pasteDropsCrossGroupReturnSend();batchAndConflicts();ungroupAndGuards();legacyAndReplay();transferPanelAxes();transferRackAutoSelect();outputModeFollowsTrackLifecycle();instrumentClearsMidiTo();instrumentMoveClearsMidiTo();midiOutputFollowsTrackLifecycle();audioInputFollowsReceiverLifecycle();audioInputFollowsDeviceMove();libraryImportKeepsRoutesBetweenTracks();slotsStayInTheirSong();copyTrackAfterDeletingExternalTargets();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{fullInverse();libraryClipTransfer();libraryClipKeepsProgram();mainCannotBeDeleted();copyAGroup();pasteDropsCrossGroupReturnSend();batchAndConflicts();ungroupAndGuards();legacyAndReplay();transferPanelAxes();transferRackAutoSelect();outputModeFollowsTrackLifecycle();instrumentClearsMidiTo();instrumentMoveClearsMidiTo();midiOutputFollowsTrackLifecycle();audioInputFollowsReceiverLifecycle();audioInputFollowsDeviceMove();libraryImportKeepsRoutesBetweenTracks();slotsStayInTheirSong();copyTrackAfterDeletingExternalTargets();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

@@ -223,7 +223,7 @@ void placeClip(Store &store, const Item &item, Payload &rows, Transfer &transfer
             if (const auto it = reuse.find(row.at("lane_id").get<Id>()); it != reuse.end())
                 row["lane_id"] = it->second;
         } else if (table != "event_streams" && table != "note_expression" && table != "audio_clips" &&
-                   table != "note_variations" &&
+                   table != "note_variations" && table != "midi_clip_programs" &&
                    table != "automation_segment_ranges" && table != "extensions" &&
                    !table.starts_with("clip_")) {
             continue;
