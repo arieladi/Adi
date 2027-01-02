@@ -2337,16 +2337,29 @@ void SharedSpectrumView::paint(juce::Graphics &g) {
         if (size > 1) for (int channel = 0; channel < 2; ++channel) {
             const auto &samples = channel ? shown_->scopeRight : shown_->scopeLeft;
             juce::Path wave;
-            // Min/max per raster column keeps narrow peaks instead of skipping samples.
+            const auto y = [&](float v) { return plot.getCentreY() - std::clamp(v, -1.f, 1.f) * plot.getHeight() * .47f; };
             const auto columns = std::max(1, juce::roundToInt(plot.getWidth()));
-            for (int x = 0; x < columns; ++x) {
-                const auto first = static_cast<std::size_t>(x) * size / static_cast<std::size_t>(columns);
-                const auto end = std::max(first + 1, static_cast<std::size_t>(x + 1) * size / static_cast<std::size_t>(columns));
-                float lo = 1, hi = -1;
-                for (auto i = first; i < std::min(size, end); ++i) { lo = std::min(lo, samples[i]); hi = std::max(hi, samples[i]); }
-                const auto px = plot.getX() + static_cast<float>(x);
-                const auto y = [&](float v) { return plot.getCentreY() - std::clamp(v, -1.f, 1.f) * plot.getHeight() * .47f; };
-                wave.startNewSubPath(px, y(lo)); wave.lineTo(px, y(hi));
+            if (static_cast<std::size_t>(columns) >= size) {
+                const auto span = static_cast<float>(size - 1);
+                for (std::size_t i = 0; i < size; ++i) {
+                    const auto px = plot.getX() + (plot.getWidth() - 1.f) * (static_cast<float>(i) / span);
+                    const auto py = y(samples[i]);
+                    if (i == 0) wave.startNewSubPath(px, py);
+                    else wave.lineTo(px, py);
+                }
+            } else {
+                // Min/max per raster column keeps narrow peaks and stays connected across flat or 1-sample columns.
+                for (int x = 0; x < columns; ++x) {
+                    const auto first = static_cast<std::size_t>(x) * size / static_cast<std::size_t>(columns);
+                    const auto end = std::min(size, std::max(first + 1, static_cast<std::size_t>(x + 1) * size / static_cast<std::size_t>(columns)));
+                    float lo = samples[first], hi = lo;
+                    for (auto i = first + 1; i < end; ++i) { lo = std::min(lo, samples[i]); hi = std::max(hi, samples[i]); }
+                    const auto px = plot.getX() + static_cast<float>(x);
+                    const auto yLo = y(lo), yHi = y(hi);
+                    if (x == 0) wave.startNewSubPath(px, yLo);
+                    else wave.lineTo(px, yLo);
+                    if (yHi != yLo) wave.lineTo(px, yHi);
+                }
             }
             g.setColour((channel ? look::accent : look::value).withAlpha(.8f));
             g.strokePath(wave, juce::PathStrokeType(1.f));

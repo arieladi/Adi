@@ -404,6 +404,7 @@ void MixAnalysers::setPage(Page page) {
     const auto index = static_cast<std::size_t>(page);
     if (index > static_cast<std::size_t>(Page::ColourWaveform)) return;
     page_ = page;
+    if (page != Page::Spectrum) lineSpectrum_ = false;
     pageBox.setSelectedId(static_cast<int>(page) + 1, juce::dontSendNotification);
     const bool all = page == Page::All;
     const bool showTable = all || page == Page::Analysis;
@@ -432,7 +433,11 @@ void MixAnalysers::setMode(Mode mode) {
     else if (mode == Mode::ThirdOctaveBands) setPage(Page::ThirdOctaveBands);
     else if (mode == Mode::ColourWaveform) setPage(Page::ColourWaveform);
     else if (mode == Mode::Spectrum) setPage(Page::Spectrum);
-    else if (mode == Mode::SpectrumMaximum || mode == Mode::SpectrumCumulativeMaximum) {
+    else if (mode == Mode::FilledSpectrum) {
+        lineSpectrum_ = false;
+        setPage(Page::Spectrum);
+    } else if (mode == Mode::SpectrumMaximum || mode == Mode::SpectrumCumulativeMaximum) {
+        lineSpectrum_ = false;
         const auto curve = mode == Mode::SpectrumMaximum ? FilledCurve::RealtimeMaximum : FilledCurve::HeldMaximum;
         spectrumTraceBox.setSelectedId(traceId(curve), juce::dontSendNotification);
         setPage(Page::Spectrum);
@@ -546,6 +551,7 @@ void MixAnalysers::frame(const std::shared_ptr<SharedAnalysis> &broker, const Sn
             tile.setChannel(detail.view.channel());
             tile.setPalette(detail.view.palette(), detail.view.paletteReversed());
             tile.setSpectrumSlope(detail.view.spectrumSlope());
+            if (tile.mode() == Mode::FilledSpectrum) tile.setFilledSpectrumCurve(detail.view.filledSpectrumCurve());
             if (tile.mode() == Mode::Spectrogram) tile.setSpectrogramScale(detail.view.spectrogramScale());
             tile.present(broker, track);
             tile.frame();
