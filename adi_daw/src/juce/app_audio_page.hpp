@@ -120,6 +120,7 @@ class AudioDevicePage final : public juce::Component, public SettingsPageHead, p
     void paint(juce::Graphics &) override;
     void resized() override;
     bool hold(const std::string &key, SettingRow &row) override;
+    void clearHeld() override;
     void refreshFromSettings() override { refresh(); }
     static constexpr std::array<const char *, 3> kSections{"Audio Device", "Sample Rate", "Latency"};
     // A line's top within the page, by its name (Live's for the page's own lines, the setting's

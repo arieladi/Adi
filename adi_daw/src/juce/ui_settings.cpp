@@ -41,6 +41,11 @@ juce::String text(const Value &v) {
     }
     return {};
 }
+bool editorKey(const std::string &key) {
+    return key == "audio.driverType" || key == "audio.linuxBackend" || key == "audio.inputDevice" ||
+           key == "audio.outputDevice" || key == "audio.sampleRate" || key == "audio.bufferSize" ||
+           key == "audio.channelConfig" || key.rfind("midi.port", 0) == 0 || key == "shortcuts.overrides";
+}
 bool legacyThemeChoice(const settings::Setting &setting, const Value &choice) {
     return setting.key == "lookfeel.theme" && choice == "os";
 }
@@ -561,6 +566,10 @@ void SettingsPanel::restoreDefaults() {
         testTone_ = false;
     if (onChange)
         onChange();
+    if (page_ == "Theme & Colors") {
+        search.setTextToShowWhenEmpty("Find a setting", look::textFaint);
+        repaint();
+    }
     std::string why;
     if (!store.save(why))
         setHelp("Not saved: " + juce::String::fromUTF8(why.c_str()));
@@ -573,13 +582,18 @@ void SettingsPanel::restoreDefaults() {
     for (auto &row : rows_)
         row->refresh();
 }
-void SettingsPanel::showPage(const std::string &name) {
-    if (search.getText().isNotEmpty())
-        search.clear();
-    page_ = name;
-    rows_.clear();
-    headings_.clear();
+void SettingsPanel::clearRows() {
+    // Resizing the Audio page can synchronously lay out the list again.
     order_.clear();
+    headings_.clear();
+    for (auto *editor : {audio_.get(), midi_.get(), shortcuts_.get()})
+        if (editor)
+            editor->setVisible(false);
+    rows_.clear();
+    if (auto *head = dynamic_cast<SettingsPageHead *>(audio_.get()))
+        head->clearHeld();
+}
+juce::Component *SettingsPanel::showEditor(const std::string &name) {
     // The Audio page opens with Live's device choosers: driver, devices, rate, buffer.
     if (name == "Audio" && makeAudio_ && !audio_) {
         audio_ = makeAudio_();
@@ -593,26 +607,37 @@ void SettingsPanel::showPage(const std::string &name) {
         if (midi_)
             content_.addChildComponent(*midi_);
     }
-    if (midi_) {
-        midi_->setVisible(name == "Tempo & MIDI");
-        if (name == "Tempo & MIDI")
-            order_.push_back(midi_.get());
-    }
     if (name == "Shortcuts" && shortcutKeys && !shortcuts_) {
         shortcuts_ = shortcutKeys();
         if (shortcuts_)
             content_.addChildComponent(*shortcuts_);
     }
-    if (shortcuts_) {
-        shortcuts_->setVisible(name == "Shortcuts");
-        if (name == "Shortcuts")
-            order_.push_back(shortcuts_.get());
+    auto *editor = name == "Audio"          ? audio_.get()
+                   : name == "Tempo & MIDI" ? midi_.get()
+                   : name == "Shortcuts"    ? shortcuts_.get()
+                                            : nullptr;
+    if (editor) {
+        editor->setVisible(true);
+        order_.push_back(editor);
     }
-    if (audio_) {
-        audio_->setVisible(name == "Audio");
-        if (name == "Audio")
-            order_.push_back(audio_.get());
-    }
+    return editor;
+}
+void SettingsPanel::addSetting(const settings::Setting &setting, juce::Component *editor) {
+    if (editor && editorKey(setting.key))
+        return;
+    rows_.push_back(std::make_unique<SettingRow>(*this, setting));
+    auto &row = *rows_.back();
+    if (auto *head = dynamic_cast<SettingsPageHead *>(editor); head && head->hold(setting.key, row))
+        return;
+    content_.addAndMakeVisible(row);
+    order_.push_back(&row);
+}
+void SettingsPanel::showPage(const std::string &name) {
+    if (search.getText().isNotEmpty())
+        search.clear();
+    page_ = name;
+    clearRows();
+    auto *editor = showEditor(name);
     // The tab's groups, each under its heading: Live's settings first, in Live's order, then ADI's
     // on the same tab (settings_tabs.hpp).
     if (const auto *tab = settingsTab(name))
@@ -620,26 +645,8 @@ void SettingsPanel::showPage(const std::string &name) {
             headings_.push_back(std::make_unique<SettingsHeading>(juce::String::fromUTF8(group.heading.c_str())));
             content_.addAndMakeVisible(*headings_.back());
             order_.push_back(headings_.back().get());
-            for (const auto *s : group.settings) {
-                // What the device chooser shows is not listed twice under it.
-                // The MIDI Ports table stands for the record's own row.
-                if (midi_ && name == "Tempo & MIDI" && s->key.rfind("midi.port", 0) == 0) // the record and its rows
-                    continue;
-                if (shortcuts_ && name == "Shortcuts" && s->key == "shortcuts.overrides")
-                    continue;
-                if (audio_ && name == "Audio" &&
-                    (s->key == "audio.driverType" || s->key == "audio.linuxBackend" ||
-                     s->key == "audio.inputDevice" || s->key == "audio.outputDevice" ||
-                     s->key == "audio.sampleRate" || s->key == "audio.bufferSize"))
-                    continue;
-                rows_.push_back(std::make_unique<SettingRow>(*this, *s));
-                // A row the page's head holds stands among the head's own controls, not in the list.
-                if (auto *head = dynamic_cast<SettingsPageHead *>(audio_.get());
-                    head != nullptr && name == "Audio" && head->hold(s->key, *rows_.back()))
-                    continue;
-                content_.addAndMakeVisible(*rows_.back());
-                order_.push_back(rows_.back().get());
-            }
+            for (const auto *s : group.settings)
+                addSetting(*s, editor);
             // A heading whose settings all stand elsewhere on the page heads nothing.
             if (order_.back() == headings_.back().get()) {
                 order_.pop_back();
@@ -658,40 +665,32 @@ void SettingsPanel::find(const juce::String &query) {
         showPage(page_);
         return;
     }
-    rows_.clear();
-    headings_.clear();
-    order_.clear();
-    // The matches under their tabs' names, in the tabs' order and each tab's.
+    clearRows();
+    // Keep the tabs' order. A single live editor can stand for several matching settings.
     const auto hits = settings::search(query.toStdString());
+    int matched = 0;
     for (const auto &tab : settingsTabs()) {
-        bool headed = false;
+        std::vector<const settings::Setting *> matches;
         for (const auto &group : tab.groups)
-            for (const auto *s : group.settings) {
-                if (std::find(hits.begin(), hits.end(), s) == hits.end())
-                    continue;
-                if (!headed) {
-                    headed = true;
-                    headings_.push_back(std::make_unique<SettingsHeading>(juce::String::fromUTF8(tab.name.c_str())));
-                    content_.addAndMakeVisible(*headings_.back());
-                    order_.push_back(headings_.back().get());
-                }
-                rows_.push_back(std::make_unique<SettingRow>(*this, *s));
-                content_.addAndMakeVisible(*rows_.back());
-                order_.push_back(rows_.back().get());
-            }
+            for (const auto *s : group.settings)
+                if (std::find(hits.begin(), hits.end(), s) != hits.end())
+                    matches.push_back(s);
+        if (matches.empty())
+            continue;
+        matched += static_cast<int>(matches.size());
+        headings_.push_back(std::make_unique<SettingsHeading>(juce::String::fromUTF8(tab.name.c_str())));
+        content_.addAndMakeVisible(*headings_.back());
+        order_.push_back(headings_.back().get());
+        const bool live = std::any_of(matches.begin(), matches.end(), [](const auto *s) { return editorKey(s->key); });
+        auto *editor = live ? showEditor(tab.name) : nullptr;
+        for (const auto *s : matches)
+            addSetting(*s, editor);
     }
-    if (audio_)
-        audio_->setVisible(false);
-    if (midi_)
-        midi_->setVisible(false);
-    if (shortcuts_)
-        shortcuts_->setVisible(false);
     // Restoring defaults is a page's; the results are no page.
     showPluginScan(false);
     restoreWarnings.setVisible(false);
-    setHelp(rows_.empty() ? juce::String("Nothing matches.")
-                          : juce::String(static_cast<int>(rows_.size())) +
-                                (rows_.size() == 1 ? " setting matches." : " settings match."));
+    setHelp(matched == 0 ? juce::String("Nothing matches.")
+                         : juce::String(matched) + (matched == 1 ? " setting matches." : " settings match."));
     scroll_.setViewPosition(0, 0);
     layoutRows();
     pageList.repaint();

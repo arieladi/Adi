@@ -45,6 +45,8 @@ class SettingsPageHead {
     virtual ~SettingsPageHead() = default;
     // True when the head holds `key`'s row: it has taken `row` as its child at its place.
     virtual bool hold(const std::string &key, SettingRow &row) = 0;
+    // The panel has released the previous page's rows.
+    virtual void clearHeld() {}
     // Re-read the head's own controls after settings were updated or restored.
     virtual void refreshFromSettings() {}
 };
@@ -187,6 +189,9 @@ class SettingsPanel final : public juce::Component, private juce::ComponentListe
   private:
     friend class SettingRow;
     void choosePath(const settings::Setting &);
+    void clearRows();
+    juce::Component *showEditor(const std::string &name);
+    void addSetting(const settings::Setting &, juce::Component *editor);
     void layoutRows();
     // Rescan or Cancel with the spinner, Restore Defaults, and the Plug-Ins rows, for the scan and `onPage`.
     void showPluginScan(bool onPage);

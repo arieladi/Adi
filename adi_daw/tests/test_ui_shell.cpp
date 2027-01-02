@@ -65813,6 +65813,7 @@ void audioRestoreDefaults(const std::filesystem::path &dir) {
     check(!listedAudio.help().contains("Stop recording or export"),
           "SC-1025: a successful retry clears the previous refusal");
     check(restoredAudio == 1 && listedManager.getCurrentAudioDeviceType() == "Listed Audio" &&
+              listedManager.getAudioDeviceSetup().bufferSize == 512 &&
               restoreStore.get("audio.driverType").get<std::string>().empty() &&
               restoreStore.get("audio.bufferSize") == 512 &&
               restoreStore.get("audio.inputDevice").get<std::string>().empty() &&
@@ -65957,36 +65958,6 @@ void linuxBackendChooser(const std::filesystem::path &dir) {
               panel.help() != "Nothing matches.",
           "Settings Find shows the live MidiPortsTable instead of a raw midi.ports text box");
     panel.find({});
-    // SC-1858: Restore Defaults on Settings > Audio must also reconfigure the live audio device and page.
-    {
-        settings::AppSettings restorePrefs(appdata::App::Daw, dir / "audio-restore-defaults.json");
-        juce::AudioDeviceManager liveManager;
-        liveManager.addAudioDeviceType(std::make_unique<ListedAudioType>(juce::StringArray{"Mic"}, 0));
-        check(openAudioDevice(liveManager, audioStartupSetup(restorePrefs), restorePrefs, false).isEmpty(),
-              "SC-1858: open initial audio output before changing buffer size");
-        SettingsPanel audioPanel(restorePrefs,
-                                 [&] { return std::make_unique<AudioDevicePage>(liveManager, restorePrefs); });
-        audioPanel.showPage("Audio");
-        juce::ComboBox *liveBuffer = nullptr;
-        if (audioPanel.audioDevices())
-            for (auto *child : audioPanel.audioDevices()->getChildren())
-                if (auto *box = dynamic_cast<juce::ComboBox *>(child); box && box->getTitle() == "Buffer Size")
-                    liveBuffer = box;
-        check(liveBuffer != nullptr && liveBuffer->getNumItems() >= 2,
-              "SC-1858: locate live Buffer Size chooser on Settings > Audio");
-        if (liveBuffer && liveBuffer->getNumItems() >= 2) {
-            std::string saveWhy;
-            (void)restorePrefs.set("audio.bufferSize", 256, {}, saveWhy);
-            liveBuffer->setSelectedItemIndex(0, juce::sendNotificationSync);
-            check(liveManager.getAudioDeviceSetup().bufferSize == 256 && liveBuffer->getText() == "256 Samples",
-                  "SC-1858: Buffer Size switches live hardware to 256 Samples before Restore Defaults");
-            audioPanel.restoreDefaults();
-            check(restorePrefs.get("audio.bufferSize") == 512 &&
-                      liveManager.getAudioDeviceSetup().bufferSize == 512 &&
-                      liveBuffer->getText() == "512 Samples",
-                  "SC-1858: Restore Defaults on Audio resets live hardware and AudioDevicePage back to 512 Samples");
-        }
-    }
     manager.closeAudioDevice();
     const int beforeRestore = jack->deviceCreations;
     check(selectDefaultAudioDriver(manager, "ALSA") && manager.getCurrentAudioDeviceType() == "ALSA" &&

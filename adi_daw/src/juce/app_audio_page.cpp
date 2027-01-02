@@ -762,6 +762,12 @@ AudioDevicePage::~AudioDevicePage() {
     closeConfig();
     manager_.removeChangeListener(this);
 }
+void AudioDevicePage::clearHeld() {
+    for (auto &rows : held_)
+        rows.clear();
+    setSize(getWidth(), contentHeight());
+    resized();
+}
 bool AudioDevicePage::hold(const std::string &key, SettingRow &row) {
     // Live shows the channel configuration as its two buttons and their dialogs, not as a field.
     if (key == "audio.channelConfig")
@@ -770,8 +776,6 @@ bool AudioDevicePage::hold(const std::string &key, SettingRow &row) {
     if (at == kSections.end())
         return false;
     auto &rows = held_[static_cast<std::size_t>(at - kSections.begin())];
-    // The panel's rows of a page shown before are gone.
-    rows.erase(std::remove_if(rows.begin(), rows.end(), [](const auto &r) { return r == nullptr; }), rows.end());
     rows.emplace_back(&row);
     addAndMakeVisible(row);
     setSize(getWidth(), contentHeight());
