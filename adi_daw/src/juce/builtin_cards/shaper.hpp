@@ -231,8 +231,8 @@ inline void paintBandStrip(juce::Graphics &graphics, juce::Rectangle<float> boun
     constexpr double minimumRatio = 1.4142135623730951;
     const auto lowEdge = std::clamp(parameterValue(data, mapping.split[0], 1. / 3.),
                                     logPosition(lowest), logPosition(lowest * minimumRatio * 512.));
-    const auto upperFloor = mode == 3 ? lowEdge + std::log(minimumRatio) / std::log(1000.)
-                                     : logPosition(lowest * minimumRatio);
+    const auto upperFloor = std::min(1., mode == 3 ? lowEdge + std::log(minimumRatio) / std::log(1000.)
+                                                   : logPosition(lowest * minimumRatio));
     const auto highEdge = std::clamp(parameterValue(data, mapping.split[1], 2. / 3.), upperFloor, 1.);
     const float lowX = (mode & 1) != 0 ? bounds.getX() + bounds.getWidth() * static_cast<float>(lowEdge) : bounds.getX();
     const float highX = (mode & 2) != 0 ? bounds.getX() + bounds.getWidth() * static_cast<float>(highEdge) : bounds.getRight();

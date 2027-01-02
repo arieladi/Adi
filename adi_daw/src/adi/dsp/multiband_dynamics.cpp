@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/dsp/multiband_dynamics.hpp"
+#include "adi/audio/floating_point_control.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
-#if defined(__SSE__) || defined(_M_X64)
-#include <xmmintrin.h>
-#endif
 // Bit-exactness against Live's float pipeline needs every rounding where Live
 // has one: no fused multiply-adds (cmake/devices/multiband_dynamics.cmake also
 // passes -ffp-contract=off, because GCC ignores this pragma).
@@ -236,27 +234,6 @@ float sidechainGain(double db) noexcept {
     const float stored = dbToGain(db);
     return stored <= kSidechainOff ? 0.0f : sidechainFader(sidechainPosition(stored));
 }
-// Live renders with denormals flushed to zero: only then do the impulse probes
-// null with a maximum error of exactly 0 (x30_300_soloLow, x30_soloLow_imp1e-6,
-// n_small ...); without it their decaying tails part from Live's near 1e-38.
-class FlushDenormals {
-#if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
-    std::uint64_t saved_;
-
-  public:
-    FlushDenormals() noexcept {
-        asm volatile("mrs %0, fpcr" : "=r"(saved_));
-        asm volatile("msr fpcr, %0" ::"r"(saved_ | (std::uint64_t{1} << 24))); // FZ
-    }
-    ~FlushDenormals() { asm volatile("msr fpcr, %0" ::"r"(saved_)); }
-#elif defined(__SSE__) || defined(_M_X64)
-    unsigned saved_;
-
-  public:
-    FlushDenormals() noexcept : saved_(_mm_getcsr()) { _mm_setcsr(saved_ | 0x8040u); } // FTZ | DAZ
-    ~FlushDenormals() { _mm_setcsr(saved_); }
-#endif
-};
 } // namespace
 
 // Live's gain knobs (band input and output gains, master) are powf(10, dB*0.05f):
@@ -545,6 +522,8 @@ float MultibandDynamics::fastExp2(float x) noexcept {
 float MultibandDynamics::rmsAmplitude(float meanSquare) noexcept {
     if (!(meanSquare > 0.0f))
         return 0.0f; // rcp(rsqrt(0)) = rcp(inf) = 0
+    if (!std::isfinite(meanSquare))
+        return std::numeric_limits<float>::max();
     const float e0 = frsqrte(meanSquare);
     const float square = e0 * e0;
     // Below 2^-128 the square overflows and the hardware chain ends in -0 (-inf
@@ -667,7 +646,7 @@ bool MultibandDynamics::smoothed(Param p) const noexcept {
 }
 
 void MultibandDynamics::prepare(double sampleRate) {
-    rate_ = sampleRate > 0 ? sampleRate : 48000.0;
+    rate_ = std::isfinite(sampleRate) && sampleRate > 0.0 ? std::clamp(sampleRate, 1000.0, 768000.0) : 48000.0;
     smoothing_ = std::max<std::size_t>(1, static_cast<std::size_t>(std::lround(rate_ * 94.0 / 48000.0)));
     // The S/C On ramp lasts 1.5 ms in whole samples (66, 72, 144 at 44.1, 48, 96 kHz:
     // sr44_scsw_dc_listen, scsw_dc_listen and sr96_scsw_dc_listen are bit-exact with
@@ -797,7 +776,7 @@ void MultibandDynamics::designFilters() noexcept {
 
 void MultibandDynamics::process(const float *inL, const float *inR, float *outL, float *outR,
                                 std::size_t n, const float *scL, const float *scR) noexcept {
-    [[maybe_unused]] const FlushDenormals flush;
+    [[maybe_unused]] const audio::ScopedFlushDenormals flush;
     const bool lowOn = value_[LowBandOn] >= 0.5, highOn = value_[HighBandOn] >= 0.5;
     const std::array<bool, 3> exists{lowOn, true, highOn};
     const std::array<bool, 3> active{value_[ActiveLow] >= 0.5, value_[ActiveMid] >= 0.5,
@@ -808,6 +787,10 @@ void MultibandDynamics::process(const float *inL, const float *inR, float *outL,
     const bool peak = value_[PeakMode] >= 0.5, knee = value_[SoftKnee] >= 0.5;
     const bool sidechainWanted = value_[SidechainOn] >= 0.5;
     const bool listenOn = value_[SidechainListen] >= 0.5;
+    // Keep invalid samples out of the recursive filters and the squared detector.
+    const auto sanitize = [](float v) noexcept {
+        return std::isfinite(v) ? std::clamp(v, -1e6f, 1e6f) : 0.0f;
+    };
     std::array<float, 3> levels{}, gainChange{};
     for (std::size_t i = 0; i < n; ++i) {
         if (activeSmoothers_ > 0) {
@@ -824,7 +807,7 @@ void MultibandDynamics::process(const float *inL, const float *inR, float *outL,
                 redesignCountdown_ = 4;
             }
         }
-        const float x[2] = {inL[i], inR[i]};
+        const float x[2] = {sanitize(inL[i]), sanitize(inR[i])};
         float os[2][2];
         for (int c = 0; c < 2; ++c)
             up_[static_cast<std::size_t>(c)].step(x[c], os[c][0], os[c][1]);
@@ -856,7 +839,7 @@ void MultibandDynamics::process(const float *inL, const float *inR, float *outL,
         // -0.6 and -24 dB). lis_scoff could not tell: nothing compressed it.
         const bool listen = listenOn;
         if (sidechain) {
-            const float s[2] = {scL ? scL[i] : 0.0f, scR ? scR[i] : 0.0f};
+            const float s[2] = {scL ? sanitize(scL[i]) : 0.0f, scR ? sanitize(scR[i]) : 0.0f};
             float toward = 1.0f;
             if (ramping) {
                 // The trigger's share of the sidechain mix is a smoothstep of a float

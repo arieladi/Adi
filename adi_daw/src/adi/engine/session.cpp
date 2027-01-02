@@ -6482,6 +6482,8 @@ bool Session::deviceSidechainListen(std::int64_t deviceId) const noexcept {
 }
 
 void Session::release() {
+    for (const std::int64_t id : sidechainListen_)
+        if (auto* node = nodeFor(id)) node->setSidechainListen(false);
     sidechainListen_.clear();
     ++runtimeEpoch_;
     if (launchAudioDriver_) {

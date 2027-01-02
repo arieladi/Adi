@@ -320,11 +320,16 @@ void AdiShaper::layout(StageData& stage, int value) noexcept {
     updateActivity(stage);
 }
 
-void AdiShaper::slope(Split& split, float value) noexcept {
+void AdiShaper::slope(StageData& stage, Split& split, float value) noexcept {
     const auto selected = static_cast<int>(std::round(std::clamp(value, 0.0f, 2.0f)));
     if (selected != split.slope) {
+        const bool wasFirstOrder = split.slope == 0;
         split.slope = selected;
         split.reset();
+        if (stage.layout == 3 && (wasFirstOrder || selected == 0)) {
+            auto& sibling = (&split == &stage.low) ? stage.high : stage.low;
+            if (sibling.slope == 0) sibling.poles[1] = {};
+        }
     }
 }
 
@@ -387,8 +392,8 @@ void AdiShaper::setMod(Param id, float value) noexcept {
         }
         case 2: stage.lowHz = std::clamp(value, 20.0f, 20000.0f); updateSplits(stage); break;
         case 3: stage.highHz = std::clamp(value, 20.0f, 20000.0f); updateSplits(stage); break;
-        case 4: slope(stage.low, value); break;
-        case 5: slope(stage.high, value); break;
+        case 4: slope(stage, stage.low, value); break;
+        case 5: slope(stage, stage.high, value); break;
         }
         return;
     }
@@ -455,7 +460,7 @@ void AdiShaper::set(Param id, float value) noexcept {
     if (id >= VolumeLowSlope) {
         const auto index = static_cast<std::size_t>(id - VolumeLowSlope);
         auto& stage = stages_[index % 3];
-        slope(index < 3 ? stage.low : stage.high, value);
+        slope(stage, index < 3 ? stage.low : stage.high, value);
         return;
     }
     const auto index = static_cast<std::size_t>(static_cast<int>(id) - 1);

@@ -1515,3 +1515,12 @@ Faults and small gaps found by checking ADI against the Live 12 public manual (c
 |---|---|---|---|---|---|---|---|
 | SC-2048 | I can adjust a loop already present on unwarped audio. Once disabled, turning Loop back on requires Warp. | B | Done | `clip_property_ops.cpp` | clips | 2 | `legacyAudioLoop` covers editing, Undo, Redo and the switch back on. |
 | SC-2049 | I can delete, create, reorder or enable scenes even if a Follow Action would then reach a scene with its own clock. Only setting the Follow Action checks that target. | B | Done | `session_ops.cpp` | edit | 2 | `clockSceneFollows` checks deletion, Undo, Redo, reorder, enabling, creation and direct refusal. |
+
+### Devices, MIDI editing and mix displays
+
+| SC | Basic, and what happens today | Grade | State | Where | Queue | Wave | Row |
+|---|---|---|---|---|---|---|---|
+| SC-1925 | Multiband Dynamics recovers after invalid audio on either input and handles an invalid sample rate without losing the meters. | A | Done | `src/adi/dsp/multiband_dynamics.cpp` | device | 1 | `nonFiniteAndInvalidRate` checks invalid audio, Listen, meter recovery, RMS and invalid sample rates. |
+| SC-1926 | Restarting audio clears sidechain Listen on the track and in the device controls. | A | Done | `src/adi/engine/session.cpp` | device | 1 | `sidechainListenClearedAcrossReleasePrepare` in `adi_device_key_routes_tests` verifies the button and audio return to programme mix after `release` and `prepare`. |
+| SC-1927 | Changing a three-band Shaper crossover slope and switching it back during silence leaves the output silent. | A | Done | `src/adi/dsp/adi_shaper.hpp`, `src/adi/dsp/adi_shaper.cpp` | device | 1 | `threeBandSlopeToggleSilence` in `adi_shaper_tests` checks Volume Low Slope, Volume High Slope and Filter Low Slope toggles on silence. |
+| SC-1941 | Both split handles stay inside the three-band Shaper strip when I drag the lower split to the far right. | A | Done | `src/juce/builtin_cards/shaper.hpp` | device | 1 | `builtinPanelWithoutConfigure` in `adi_ui_shell_tests` paints the 3-band strip at `Low Split = 1.0, High Split = 0.5` and checks the right-edge pixel. |

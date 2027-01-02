@@ -138,7 +138,7 @@ class AdiShaper {
     void updateStep(CurveBand& band) const noexcept;
     void updateSplits(StageData& stage) const noexcept;
     void layout(StageData& stage, int value) noexcept;
-    void slope(Split& split, float value) noexcept;
+    void slope(StageData& stage, Split& split, float value) noexcept;
     void clock(CurveBand& band, BandControl control, float value) const noexcept;
     void setMod(Param id, float value) noexcept;
     void restart(Stage kind) noexcept;
