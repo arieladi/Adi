@@ -721,9 +721,20 @@ AudioDevicePage::AudioDevicePage(juce::AudioDeviceManager &manager, settings::Ap
             refresh();
             return;
         }
+        const auto previousInput = settings_.get("audio.inputDevice");
+        const bool hadStoredInput = settings_.stored().contains("audio.inputDevice");
         if (none)
             (void)settings_.set("audio.inputDevice", std::string(kNoInputDevice), {settings::Actor::User, {}, 0}, why);
         apply([none, this](auto &setup) { setup.inputDeviceName = none ? juce::String() : input_.getText(); });
+        if (none && error_.isNotEmpty()) {
+            // A refused output-only setup must keep the previous input preference.
+            if (hadStoredInput)
+                (void)settings_.set("audio.inputDevice", previousInput, {settings::Actor::User, {}, 0}, why);
+            else
+                (void)settings_.reset("audio.inputDevice", {settings::Actor::User, {}, 0}, why);
+            refresh();
+            return;
+        }
         // Recording can start before the app's asynchronous device-change notification.
         const auto bound = manager_.getAudioDeviceSetup().inputDeviceName;
         if (!none && error_.isEmpty() && bound.isNotEmpty() && settings_.get("audio.inputDevice") == kNoInputDevice)
@@ -951,7 +962,8 @@ void AudioDevicePage::finishSetupChange(bool deviceChanged) {
 void AudioDevicePage::changeListenerCallback(juce::ChangeBroadcaster *) { refresh(); }
 void AudioDevicePage::refresh() {
     // Never a silent dead end: while the input cannot open, the page says why and offers the way on.
-    notice_ = microphoneNotice(microphoneHooks_.permission());
+    const auto permission = microphoneHooks_.permission();
+    notice_ = microphoneNotice(permission);
     microphone.text.setText(notice_.text, juce::dontSendNotification);
     microphone.text.setTooltip(notice_.text);
     microphone.button.setButtonText(notice_.button);
@@ -975,7 +987,9 @@ void AudioDevicePage::refresh() {
     if (const auto *device = manager_.getCurrentAudioDevice();
         device && keptInput != kNoInputDevice && setup.inputDeviceName.isEmpty() && !device->getActiveInputChannels().isZero())
         setup.inputDeviceName = inputConfigName();
-    auto devices = [&setup, &keptInput](juce::ComboBox &box, juce::AudioIODeviceType *type, bool inputs) {
+    const bool deferredInput = permission != AudioInputPermission::granted;
+    auto devices = [&setup, &keptInput, deferredInput](juce::ComboBox &box, juce::AudioIODeviceType *type,
+                                                       bool inputs) {
         box.clear(juce::dontSendNotification);
         box.addItem("No Device", 1);
         if (type == nullptr)
@@ -983,8 +997,9 @@ void AudioDevicePage::refresh() {
         int item = 2;
         for (const auto &name : type->getDeviceNames(inputs))
             box.addItem(name, item++);
-        const auto &chosen = inputs ? (setup.inputDeviceName.isEmpty() ? keptInput : setup.inputDeviceName)
-                                    : setup.outputDeviceName;
+        const auto &chosen = inputs
+                                 ? (setup.inputDeviceName.isEmpty() && deferredInput ? keptInput : setup.inputDeviceName)
+                                 : setup.outputDeviceName;
         if (chosen.isEmpty() || (inputs && chosen == kNoInputDevice))
             box.setSelectedId(1, juce::dontSendNotification);
         else
