@@ -161,9 +161,10 @@ bool sameNativeOneShotWindow(const LaunchAudioProject& before, const LaunchSlot&
         oldPcm->frameForTick(oldSlot.endTick,before.bpm()) == newPcm->frameForTick(newSlot->endTick,after.bpm());
 }
 
-std::string deviceRef(const rows::Device& row) {
+std::string deviceRef(const rows::Device& row, const rows::PluginRef* ref = nullptr) {
     std::string s = "devices#" + std::to_string(row.id);
     if (!row.name.empty()) s += " (" + row.name + ")";
+    else if (ref && ref->format != "internal" && !ref->name.empty()) s += " (" + ref->name + ")";
     return s;
 }
 
@@ -2917,7 +2918,8 @@ std::vector<std::string> Session::collectProblems(bool includeUnavailable) {
         for (const auto& row : model_.devices) {
             const auto* entry = entryFor(row.id);
             if (entry && entry->placeholder && !entry->retired)
-                problems.push_back(deviceRef(row) + ": kept as a placeholder (ADR-0011): " + entry->error);
+                problems.push_back(deviceRef(row, row.name.empty() ? refFor(row) : nullptr) +
+                                   ": kept as a placeholder (ADR-0011): " + entry->error);
         }
     }
     append(strips_.problems());

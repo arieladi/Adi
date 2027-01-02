@@ -191,9 +191,11 @@ void ParameterFeed::publish(engine::Session &session, std::uint64_t modelRevisio
                     }
             data.name = row.name; data.enabled = row.enabled;
             if (row.isRack && row.rackKind == "drum" && model.drumRackStorage) data.uid = kDrumRackUid;
+            const rows::PluginRef *pluginRef = nullptr;
             if (row.pluginRefId)
                 for (const auto &ref : model.pluginRefs)
                     if (ref.id == *row.pluginRefId) {
+                        pluginRef = &ref;
                         data.instrument = ref.subtype == "instrument";
                         data.uid = ref.uid; data.format = ref.format; data.plugin = ref.format != "internal";
                         break;
@@ -231,8 +233,11 @@ void ParameterFeed::publish(engine::Session &session, std::uint64_t modelRevisio
             data.sidechainChannels = data.available ? instance->sidechainInputChannels() : 0;
             if (data.available)
                 data.processingIssue = instance->processingIssue();
-            if (data.plugin && resolved && entry->placeholder)
+            if (data.plugin && resolved && entry->placeholder) {
                 data.loadIssue = entry->error;
+                if (data.name.empty() && pluginRef)
+                    data.name = pluginRef->name;
+            }
             auto &identity = identities_[row.id];
             const bool runtimeSame = instance != nullptr && session.resolveDevice(identity.runtime) == instance;
             const bool unpublished = !entry && identity.runtime.claimIdentity().expired();
