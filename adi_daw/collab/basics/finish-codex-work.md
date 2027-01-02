@@ -1100,3 +1100,15 @@ SC-196 and SC-203, from main b9c064597. Test 61425d849 double-clicks each side a
 392/392 on the focused run. Warnings as errors, 41 GUI groups, 5 native export checks, fade format, auto fade renders and smoke passed. The focused debug run printed the assertion probe and two debug allocation blocks both times.
 
 Real window, reopened study with the split chime. Selected the later half, double-clicked three quarters up its rising line and read Fade In 514.246 ms where the walk got 0 ms. The floating editor blocked automated dismissal again. Backed up and stopped only that study. No claim about Slide or Done.
+
+## Save As from read-only can take a snapshot and close · Codex work seat · 2 January 2027
+
+For win: codex-work/writable-copy at 85ef372f8 is ready
+
+Beside SC-710 and SC-430. Test first, four failures in 271 file checks on b9c064597. Device state capture and Take Snapshot both failed after Save As from either a protected song or a song whose upgrade safety copy could not be made. The read-only store cannot register edits. Delay attaching the device edit tracker until writable, including refresh and wake. Replay safeguards stay in place.
+
+Rebased on 5a675c26d, test commit 3a3eea8bd. Warnings as errors, 41 GUI groups, 5 native export checks, the file, session, parameter and gesture suites, four migration groups and smoke passed.
+
+Real window on that head, two protected studies. File > Save Project As on a 1.24 MIDI clip with no devices, then File > Take Snapshot and Close worked. The new 1.30 song kept the named snapshot. Repeated with a 1.30 arrangement of 14 clips and a Reverb return, changing Mix and undoing before the snapshot. Mix returned to 100%, the new snapshot was present after a normal Close and all six audio files matched by content, referenced in place as reported. Both originals were byte-identical to the starting files. Integrity and foreign keys checked on all four files.
+
+Separate observation for the keyboard pass. Ctrl+S sent to the copied arrangement did not bring up the name prompt, before or after the edit and Undo. File > Take Snapshot did. I will check keyboard focus and delivery on main.
