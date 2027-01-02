@@ -761,16 +761,25 @@ void MidiNotes::mpe(Voice& v, Event e, bool update) noexcept {
     const auto i = e.dim;
     const auto at = origin_ + e.frame;
     if (update) {
+        if (v.hasExpression[i] && at > v.changed[i]) {
+            const auto prev = v.expression[i].value;
+            const double prevMs = i == 2 && value(5) == 2 ? 0 : value(prev > v.smoothed[i] ? 3 : 4);
+            if (prevMs > 0)
+                v.smoothed[i] = prev + (v.smoothed[i] - prev) *
+                                std::exp(-static_cast<double>(at - v.changed[i]) / (prevMs * .001 * rate_));
+            else
+                v.smoothed[i] = prev;
+        }
+        if (i == 0) e.value *= value(0);
+        else e.value = std::pow(std::clamp(e.value, 0., 1.), value(i));
         if (i == 2 && !v.captured) {
             v.onset = e.value;
             v.captured = true;
         }
-        if (i == 0) e.value *= value(0);
-        else e.value = std::pow(std::clamp(e.value, 0., 1.), value(i));
         if (i == 2 && value(5) == 1) e.value = std::clamp(e.value - v.onset + .5, 0., 1.);
         if (i == 2 && value(5) == 2) e.value = v.onset;
         v.expression[i] = e;
-        v.changed[i] = at - 1;
+        v.changed[i] = v.hasExpression[i] ? at : at - 1;
     }
     const auto target = e.value;
     const double ms = i == 2 && value(5) == 2 ? 0 : value(target > v.smoothed[i] ? 3 : 4);
@@ -884,6 +893,7 @@ void MidiNotes::handle(const Event& e) noexcept {
             (!e.noteId && voice.input.dim != e.dim)) continue;
         if (kind_ == Kind::Arpeggiator) {
             if (e.type == EventType::NoteOff) {
+                if (voice.released) continue;
                 voice.released = true;
                 if (value(5) == 0.0) voice.active = false;
                 return;
