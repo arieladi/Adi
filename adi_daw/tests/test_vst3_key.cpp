@@ -594,6 +594,45 @@ class KeyHalfGain final : public device::DeviceInstance {
 using RefuseStateStreams = void (*)(unsigned);
 constexpr unsigned componentStream = 1, controllerStream = 2;
 
+void quietProgramContract(device::Vst3Host &host, const juce::PluginDescription &desc, int (*processorProgram)()) {
+    std::string error;
+    auto instance = host.instantiate(desc, 48000., 32, error);
+    if (!instance) throw std::runtime_error(error);
+    device::Vst3Device vst(std::move(instance), device::identityOf(desc));
+    vst.prepare(48000., 32);
+    check(vst.programNames().size() == 128 && vst.selectProgram(7) && vst.currentProgram() == 7,
+          "SC-1692: fixture publishes its program selector");
+    const auto seven = vst.saveState("chunk");
+    check(!seven.empty() && vst.selectProgram(3) && vst.currentProgram() == 3 && vst.loadState("chunk", seven),
+          "SC-1692: silently restore program seven after selecting three");
+    check(vst.currentProgram() == 7, "SC-1692: program display follows a silent state load");
+    check(vst.selectProgram(3), "SC-1692: select the previous program again");
+    std::array<float, 32> inL{}, inR{}, outL{}, outR{};
+    const float *input[]{inL.data(), inR.data()};
+    float *output[]{outL.data(), outR.data()};
+    engine::NodeIo io;
+    io.channels = 2;
+    io.frames = 32;
+    io.sampleRate = 48000.;
+    io.in = input;
+    io.out = output;
+    vst.process(io);
+    check(processorProgram() == 3, "SC-1692: returning to the cached program reaches the raw processor");
+
+    const auto before = vst.saveState("chunk");
+    juce::XmlElement corrupt("VST3PluginState");
+    const char badMagic[16] = "BAD!corruptdata";
+    corrupt.createNewChildElement("IEditController")->addTextElement(
+        juce::MemoryBlock(badMagic, sizeof badMagic).toBase64Encoding());
+    juce::MemoryBlock encoded;
+    juce::AudioProcessor::copyXmlToBinary(corrupt, encoded);
+    const auto *raw = static_cast<const std::uint8_t *>(encoded.getData());
+    const std::vector<std::uint8_t> badController(raw, raw + encoded.getSize());
+    check(!before.empty() && !vst.loadState("chunk", badController) && vst.saveState("chunk") == before,
+          "SC-1692: a controller-only refusal restores the state changed before refusal");
+    vst.release();
+}
+
 void stateCaptureContract(device::Vst3Host &host, const juce::PluginDescription &description,
                           RefuseStateStreams refuseStreams) {
     const auto make = [&] {
@@ -1024,6 +1063,12 @@ void contract() {
     },true);
 #endif
     stateCaptureContract(host, *expression, refuseStreams);
+    const auto quietPrograms = reinterpret_cast<void (*)(int)>(module.getFunction("adiFixtureQuietPrograms"));
+    const auto processorProgram = reinterpret_cast<int (*)()>(module.getFunction("adiFixtureProcessorProgram"));
+    if (!quietPrograms || !processorProgram) throw std::runtime_error("missing program fixture");
+    quietPrograms(1);
+    quietProgramContract(host, *expression, processorProgram);
+    quietPrograms(0);
     mpeWire(host, *expression, *mapped, readLegacyMidi, mappedMemberBend);
     mpeSwitchReleases(host, *mapped, readNoteWire);
     expressionBlock(host, *expression, completedProcessCalls);

@@ -151,6 +151,9 @@ std::atomic<double> g_mappedMemberBend{-1.0};
 std::atomic<double> g_processorDrive{-1.0};
 std::atomic<double> g_processorMix{-1.0};
 std::atomic<bool> g_xyFixture{false};
+// SC-1692: a program selector which loads quietly, without restarting the component.
+std::atomic<bool> g_quietPrograms{false};
+std::atomic<int> g_processorProgram{-1};
 constexpr ParamID kMix = 4010;
 // SC-332: "Drive" is renamed on demand, as a plug-in renames a macro, and the host told so.
 std::atomic<bool> g_driveRenamed{false};
@@ -292,15 +295,18 @@ public:
         unsigned char b[kStateBytes] = {};
         int32 got = 0;
         if (stream->read(b, kStateBytes, &got) != kResultOk || got != kStateBytes) return kResultFalse;
-        if (std::memcmp(b, kStateMagic, sizeof kStateMagic) != 0) return kResultFalse;
+        if (std::memcmp(b, kStateMagic, sizeof kStateMagic) != 0) {
+            if (g_quietPrograms.load()) patch_ = 99; // Partial update before refusing controller state.
+            return kResultFalse;
+        }
         int32 patch = 0;
         double drive = 0.0;
         std::memcpy(&patch, b + 4, sizeof patch);
         std::memcpy(&drive, b + 8, sizeof drive);
         patch_ = patch;
         drive_ = drive;
-        // What a real plugin does after a load: every value may have moved.
-        if (handler_ != nullptr) handler_->restartComponent(kParamValuesChanged);
+        // A plug-in may announce that every value moved, or load quietly.
+        if (!g_quietPrograms.load() && handler_ != nullptr) handler_->restartComponent(kParamValuesChanged);
         return kResultOk;
     }
     tresult PLUGIN_API getState(IBStream* stream) override {
@@ -466,6 +472,10 @@ public:
             info.flags = drive ? ParameterInfo::kCanAutomate
                                : (ids[k] == kPatch ? ParameterInfo::kIsHidden | ParameterInfo::kIsReadOnly
                                                    : ParameterInfo::kIsHidden);
+            if (info.id == kPatch && g_quietPrograms.load()) {
+                info.flags = ParameterInfo::kIsProgramChange;
+                info.stepCount = 127;
+            }
             return kResultOk;
         }
         if (index < 48) {
@@ -513,7 +523,7 @@ public:
             }
             return kResultOk;
         }
-        if (id == kSilentPatch) {
+        if (id == kSilentPatch || (id == kPatch && g_quietPrograms.load())) {
             patch_ = static_cast<int32>(std::lround(std::clamp(v, 0.0, 1.0) * 127.0));
             return kResultOk;
         }
@@ -648,6 +658,7 @@ private:
         else if (id == kDataEntry && rpnMsb_ == 0 && rpnLsb_ == 6)
             memberBend_ = std::lround(v * 127.0) > 0 ? 48.0 : 2.0;   // the MCM: MPE's +/-48
         else if (id == kDrive) g_processorDrive.store(v, std::memory_order_relaxed);
+        else if (id == kPatch) g_processorProgram.store(static_cast<int>(std::lround(127.0 * v)));
         else if (id == kMix) g_processorMix.store(v, std::memory_order_relaxed);
         else if (id == kSlowBlock && v > 0.5) slow_ = true;
         else if (id == kRefuseBlock && v > 0.5) refuse_ = true;
@@ -958,6 +969,11 @@ extern "C" SMTG_EXPORT_SYMBOL int adiFixtureWorkerProcessCalls() { return g_work
 extern "C" SMTG_EXPORT_SYMBOL std::uint64_t adiFixtureCompletedProcessCalls() {
     return g_completedProcessCalls.load(std::memory_order_relaxed);
 }
+extern "C" SMTG_EXPORT_SYMBOL void adiFixtureQuietPrograms(int enabled) {
+    g_processorProgram.store(-1);
+    g_quietPrograms.store(enabled != 0);
+}
+extern "C" SMTG_EXPORT_SYMBOL int adiFixtureProcessorProgram() { return g_processorProgram.load(); }
 extern "C" SMTG_EXPORT_SYMBOL void adiFixtureRefuseStateStreams(unsigned streams) {
     g_stateCalls.store(0, std::memory_order_relaxed);
     g_refusedStateStreams.store(streams, std::memory_order_relaxed);
