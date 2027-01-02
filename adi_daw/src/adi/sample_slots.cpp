@@ -27,10 +27,14 @@ constexpr std::string_view oneShotUid = "org.adidaw.builtin.oneshot";
 constexpr std::int32_t sampleInstrumentSlot = 1;
 constexpr std::string_view colorCabUid = "org.adidaw.builtin.color-cab";
 constexpr std::string_view sampleStateHint = "adi.builtin.sample.cbor.v1";
-std::string sampleDeviceUid(Store& store,std::int64_t device) {
-    SQLite::Statement selected(store.db(),"SELECT p.format,p.uid FROM devices d JOIN plugin_refs p ON p.id=d.plugin_ref_id WHERE d.id=?");selected.bind(1,device);
+struct SampleDeviceTarget {
+    std::string uid;
+    std::int64_t chainId = 0;
+};
+SampleDeviceTarget sampleDeviceTarget(Store& store,std::int64_t device) {
+    SQLite::Statement selected(store.db(),"SELECT p.format,p.uid,d.chain_id FROM devices d JOIN plugin_refs p ON p.id=d.plugin_ref_id WHERE d.id=?");selected.bind(1,device);
     if(!selected.executeStep() || selected.getColumn(0).getString()!="internal")throw std::runtime_error("sample assignment needs a supported built-in device");
-    return selected.getColumn(1).getString();
+    return {selected.getColumn(1).getString(), selected.getColumn(2).getInt64()};
 }
 void checkSlot(std::string_view uid, std::int32_t slot) {
     const auto* info = findBuiltin(uid);
@@ -40,14 +44,15 @@ void checkSlot(std::string_view uid, std::int32_t slot) {
         throw std::runtime_error("device did not declare this sample slot");
     (void)device::inspectBuiltinSample(device::emptyBuiltinSample(uid,slot));
 }
-void requireEditableInstrumentTrack(SQLite::Database& db, std::int64_t track) {
+void requireEditableInstrumentTrack(SQLite::Database& db, std::int64_t track,
+                                    const char* message = "A sample cannot replace an instrument on a frozen or locked track.") {
     SQLite::Statement row(db,
         "WITH RECURSIVE enclosing(id,parent_id,frozen,locked) AS ("
         " SELECT id,parent_id,frozen,locked FROM tracks WHERE id=?"
         " UNION SELECT t.id,t.parent_id,t.frozen,t.locked FROM tracks t JOIN enclosing e ON t.id=e.parent_id)"
         " SELECT 1 FROM enclosing WHERE frozen<>0 OR locked<>0 LIMIT 1");
     row.bind(1, track);
-    if (row.executeStep()) throw std::runtime_error("A sample cannot replace an instrument on a frozen or locked track.");
+    if (row.executeStep()) throw std::runtime_error(message);
 }
 struct SavedSampleState {
     Payload value;
@@ -145,7 +150,15 @@ PreparedSampleAssignment prepare(Store& store,std::int64_t deviceId,std::int32_t
         if(stop.stop_requested())throw std::runtime_error("sample assignment cancelled");
         auto& db=store.db();std::optional<SQLite::Transaction> read;
         if(sqlite3_get_autocommit(db.getHandle())!=0)read.emplace(db,SQLite::TransactionBehavior::DEFERRED);
-        const auto uid=stagedUid.empty()?sampleDeviceUid(store,deviceId):std::string(stagedUid);
+        std::string uid;
+        if (stagedUid.empty()) {
+            const auto target = sampleDeviceTarget(store, deviceId);
+            requireEditableInstrumentTrack(db, detail::deviceChainOwner(db, target.chainId),
+                                           "A sample cannot be edited on a frozen or locked track.");
+            uid = target.uid;
+        } else {
+            uid = std::string(stagedUid);
+        }
         checkSlot(uid,slot);result.sourceFile=media::pathUtf8(store.path());
         result.options.expectHead.emplace(OpJournal(store).headSeq());
         const auto options = uid == colorCabUid ? colorCabOptionsForReplacement(store, deviceId) : dsp::ColorCabOptions{};
@@ -212,7 +225,10 @@ PreparedSampleAssignment prepareColorCabDesign(Store& store,std::int64_t deviceI
         if(audio::onAudioThread)throw std::runtime_error("sample assignment belongs off the audio thread");
         auto& db=store.db();std::optional<SQLite::Transaction> read;
         if(sqlite3_get_autocommit(db.getHandle())!=0)read.emplace(db,SQLite::TransactionBehavior::DEFERRED);
-        const auto uid=sampleDeviceUid(store,deviceId);
+        const auto target=sampleDeviceTarget(store,deviceId);
+        requireEditableInstrumentTrack(db, detail::deviceChainOwner(db, target.chainId),
+                                       "A sample cannot be edited on a frozen or locked track.");
+        const auto& uid=target.uid;
         if(uid!=colorCabUid)throw std::runtime_error("These design settings apply to Color Cab.");
         checkSlot(uid,1);
         result.sourceFile=media::pathUtf8(store.path());
@@ -236,7 +252,7 @@ PreparedSampleAssignment prepareColorCabDesign(Store& store,std::int64_t deviceI
 PreparedSampleAssignment prepareDrumSamples(Store& store, std::int64_t track, std::int64_t rack,
     int firstKey, std::span<const std::filesystem::path> files, double rate, std::int64_t utc,
     audio::DecodeCache* cache, std::int64_t retainedDeviceId, bool layer, bool copyIn,
-    std::stop_token stop) {
+    std::stop_token stop, std::string_view sampleInstrumentUid) {
     try {
         if (audio::onAudioThread) throw std::runtime_error("Drum samples must be prepared off the audio thread.");
         if (stop.stop_requested()) throw std::runtime_error("Drum sample loading cancelled.");
@@ -301,10 +317,10 @@ PreparedSampleAssignment prepareDrumSamples(Store& store, std::int64_t track, st
                 create.targetId = chain;
                 create.payload = {{"id",chain},{"device",nested},{"ord",static_cast<std::int64_t>(i)},{"name",name}};
             }
-            auto insertion = detail::preparePadBuiltin(store, oneShotUid, track, chain, retainedDeviceId);
+            auto insertion = detail::preparePadBuiltin(store, sampleInstrumentUid, track, chain, retainedDeviceId);
             if (!insertion.ok) throw std::runtime_error(insertion.error);
             retainedDeviceId = insertion.deviceId;
-            auto sample = prepare(store, insertion.deviceId, sampleInstrumentSlot, &files[i], rate, utc, cache, {}, oneShotUid, &ids,
+            auto sample = prepare(store, insertion.deviceId, sampleInstrumentSlot, &files[i], rate, utc, cache, {}, sampleInstrumentUid, &ids,
                                   copyIn, &mediaHashes, stop);
             if (!sample.ok) return sample;
             if (i==0) {
@@ -313,8 +329,8 @@ PreparedSampleAssignment prepareDrumSamples(Store& store, std::int64_t track, st
                 batch.deviceId = insertion.deviceId;
                 batch.mediaId = sample.mediaId;
             }
-            // Each preparation sees the same read snapshot. All OneShots in
-            // this batch share its single reference and one import per hash.
+            // Every pad uses the same instrument default and shares its
+            // reference. Import each media hash once across all pads.
             for (auto& request : insertion.requests) {
                 if (request.opType=="pluginRef.register") {
                     if (newReference) continue;

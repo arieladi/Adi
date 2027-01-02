@@ -294,6 +294,7 @@ static PreparedBuiltinInsert prepareInsert(Store& store,const rows::PluginRef& r
         const std::string label = replace ? "Hot-Swap Device" : "Insert " + ref.name;
         if (newTrack.empty()) {
             detail::requireDeviceInsertTrack(db, track, insertionRole, ref.name);
+            if (!replace) (void)editableTrackKind(db, track, "loaded");
         } else {
             const auto& create = newTrack.front();
             if (before || create.opType != "track.create" || create.payload.at("id") != track ||

@@ -5202,11 +5202,42 @@ bool ProjectDocument::insertDrumDevice(const DrumTarget& target, const rows::Plu
     return finishInsert(prepareDrumDevice(*store_, target, ref, retainedDeviceId(), options),
                         {ref.format, ref.uid, ref.shellId});
 }
+namespace {
+void appendSampleDropParameters(PreparedSampleAssignment &batch, const preset::Preset &drop, std::int64_t deviceId) {
+    for (const auto &[id, value] : drop.parameters) {
+        OpRequest op;
+        op.opType = "device.setParam";
+        op.targetKind = "device";
+        op.targetId = deviceId;
+        op.label = batch.requests.front().label;
+        op.payload = {{"dev", deviceId}, {"param", id}, {"norm", value}};
+        batch.requests.push_back(std::move(op));
+    }
+}
+} // namespace
 bool ProjectDocument::loadDrumSamples(std::int64_t track, std::int64_t rack, int key,
                                       std::span<const std::filesystem::path> files, std::int64_t nowUtc, bool layer) {
     if (refuseDuringExport()) return false;
-    return finishSampleInstrument(prepareDrumSamples(*store_, track, rack, key, files, engineRate_, nowUtc,
-                                                     &audio::defaultDecodeCache(), retainedDeviceId(), layer, copyImportedMedia()));
+    std::optional<preset::Preset> drop;
+    try {
+        for (const auto &root : defaultRoots())
+            if ((drop = preset::readSampleDrop(root, true))) break;
+    } catch (const std::exception &e) {
+        error_ = std::string("The sample drop default could not be read. ") + e.what();
+        return false;
+    }
+    auto prepared = prepareDrumSamples(*store_, track, rack, key, files, engineRate_, nowUtc,
+                                       &audio::defaultDecodeCache(), retainedDeviceId(), layer, copyImportedMedia(),
+                                       {}, drop ? drop->device.uid : "org.adidaw.builtin.oneshot");
+    if (prepared.ok && drop && !drop->parameters.empty()) {
+        // Each dropped sample has one state. A layer rack created in the same
+        // transaction has none and must never receive the instrument parameters.
+        const auto count = prepared.requests.size();
+        for (std::size_t i = 0; i < count; ++i)
+            if (prepared.requests[i].opType == "device.loadState" && prepared.requests[i].targetId)
+                appendSampleDropParameters(prepared, *drop, *prepared.requests[i].targetId);
+    }
+    return finishSampleInstrument(std::move(prepared));
 }
 bool ProjectDocument::loadSampleInstrument(std::int64_t track, const std::filesystem::path &file,
                                            std::int64_t nowUtc) {
@@ -5221,21 +5252,8 @@ bool ProjectDocument::loadSampleInstrument(std::int64_t track, const std::filesy
     auto prepared = prepareSampleInstrument(*store_, track, file, engineRate_, nowUtc, &audio::defaultDecodeCache(),
                                             retainedDeviceId(), drop ? drop->device.uid : "org.adidaw.builtin.oneshot",
                                             copyImportedMedia());
-    if (!prepared.ok) {
-        error_ = prepared.error.empty() ? "The sample instrument could not be loaded." : prepared.error;
-        return false;
-    }
-    if (drop) {
-        for (const auto &[id, value] : drop->parameters) {
-            OpRequest op;
-            op.opType = "device.setParam";
-            op.targetKind = "device";
-            op.targetId = prepared.deviceId;
-            op.label = prepared.requests.front().label;
-            op.payload = {{"dev", prepared.deviceId}, {"param", id}, {"norm", value}};
-            prepared.requests.push_back(std::move(op));
-        }
-    }
+    if (prepared.ok && drop)
+        appendSampleDropParameters(prepared, *drop, prepared.deviceId);
     return finishSampleInstrument(std::move(prepared));
 }
 bool ProjectDocument::finishSampleInstrument(PreparedSampleAssignment prepared) {
