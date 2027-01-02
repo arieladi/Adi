@@ -1236,6 +1236,46 @@ void testMidiEffectInsertAndRemoveReleasesStuckNotes() {
         check(!inst.heldNotes().any(), "direct preview note releases cleanly");
     }
 
+    // A newly inserted effect masks the raw path in the same block as
+    // a Locate. The old raw voice must get exactly one release.
+    {
+        SumNode source;
+        StatefulMidiFx inserted(12);
+        NoteProbe inst(EventFlow::Consume);
+        TransportInfo clock;
+        clock.playing = true;
+        clock.transportRevision = 1;
+        auto block = makeIo(out, 128);
+        block.transport = &clock;
+        Graph before;
+        const auto input = before.addNode(source, std::nullopt, 1);
+        const auto voice = before.addNode(inst, std::nullopt, 1);
+        before.connect(input, voice);
+        before.setOutput(voice);
+        before.prepare(48000.0, 128);
+        before.pushInputEvent(input, heldNote(EventType::NoteOn, 17, 60));
+        before.process(block);
+        check(inst.heard == 1 && inst.heldNotes().any(), "raw voice sounds before insertion and seek");
+
+        Graph after;
+        const auto src = after.addNode(source, std::nullopt, 1);
+        const auto fx = after.addNode(inserted, std::nullopt, 1);
+        const auto dst = after.addNode(inst, std::nullopt, 1);
+        after.connect(src, fx);
+        after.connect(fx, dst);
+        after.setOutput(dst);
+        after.prepare(48000.0, 128);
+        (void)after.adoptNodeHistory(before);
+        (void)after.releaseArrivedNotes(before);
+        clock.timelineSample = 5000;
+        ++clock.transportRevision;
+        after.process(block);
+        check(inst.heard == 2 && !inst.heldNotes().any(), "inserting a MIDI effect and seeking releases the held note");
+        clock.timelineSample += 128;
+        after.process(block);
+        eqi(inst.heard, 2, "no second release or stale onset after insertion and seek");
+    }
+
     // 2. Inserting a second active MIDI effect between an existing MIDI effect and the instrument.
     {
         StatefulMidiFx fx1(7, false), fx2(5, false);
@@ -1428,6 +1468,43 @@ void testAdoptHistorySkipsReleasedGraph() {
         after.prepare(48000.0, 128);
         eqi(after.adoptNodeHistory(before), 0,
             "adoptNodeHistory drops pending events from a released graph");
+    }
+
+    // A delayed live release has no clip owner. It survives a live rebuild,
+    // but cannot cut off a new voice after the old graph has been released.
+    for (const bool release : {false, true}) {
+        struct Delayed final : Node {
+            [[nodiscard]] std::int32_t latencySamples() const noexcept override { return 200; }
+            void process(const NodeIo&) noexcept override {}
+        } delay;
+        SumNode source;
+        NoteProbe sink(EventFlow::Consume);
+        Out out(128);
+        auto io = makeIo(out, 128);
+        constexpr auto liveId = kLiveNoteIdPrefix | 37u;
+        Graph old;
+        const auto input = old.addNode(source);
+        const auto slow = old.addNode(delay);
+        const auto dst = old.addNode(sink);
+        old.connect(input, dst);
+        old.connect(slow, dst);
+        old.setOutput(dst);
+        old.prepare(48000.0, 128);
+        old.pushInputEvent(input, heldNote(EventType::NoteOff, liveId, 64));
+        old.process(io);
+        eqi(sink.heard, 0, "live release is still in the compensation delay");
+        if (release) old.release();
+
+        Graph next;
+        const auto voice = next.addNode(sink);
+        next.setOutput(voice);
+        next.prepare(48000.0, 128);
+        next.pushInputEvent(voice, heldNote(EventType::NoteOn, liveId, 64));
+        next.process(io);
+        check(sink.heldNotes().any(), "new graph holds the matching live voice");
+        eqi(next.adoptNodeHistory(old), release ? 0 : 1, "only a live graph can transfer a pending note-off");
+        next.process(io);
+        check(sink.heldNotes().any() == release, "a released graph cannot end the new live voice");
     }
 }
 
