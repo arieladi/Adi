@@ -134,10 +134,10 @@ struct MidiPortHost::Output {
         });
     }
 
-    bool sharedNote(std::int64_t track, std::uint32_t wireChannel, std::uint32_t key) const {
+    bool sharedNote(std::int64_t track, std::uint32_t wireChannel, std::uint32_t noteNumber) const {
         return std::any_of(channels.begin(), channels.end(), [&](const auto& entry) {
             return entry.first.first != track && entry.first.second == wireChannel &&
-                   entry.second.notes.test(key);
+                   entry.second.notes.test(noteNumber);
         });
     }
 
