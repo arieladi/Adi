@@ -235,7 +235,8 @@ void ParameterFeed::publish(engine::Session &session, std::uint64_t modelRevisio
                 data.loadIssue = entry->error;
             auto &identity = identities_[row.id];
             const bool runtimeSame = instance != nullptr && session.resolveDevice(identity.runtime) == instance;
-            const bool unpublished = !entry && identity.runtime.claimIdentity().expired();
+            const bool unpublished = (!entry || entry->retired || entry->parked) &&
+                                     identity.runtime.claimIdentity().expired();
             if (identity.stamp == 0 || identity.pluginRef != row.pluginRefId || identity.uid != data.uid ||
                 (!runtimeSame && !unpublished)) {
                 identity.stamp = ++nextIdentity_;

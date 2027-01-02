@@ -4042,7 +4042,7 @@ CaptureResult StackModel::beginCapturePresented(CaptureKind kind, const ItemRef 
         found = found || item.ref == target;
         valid = valid && item.ref.row == row.ref && std::isfinite(item.x) && std::isfinite(item.width) &&
                 std::isfinite(item.top) && std::isfinite(item.height) && item.width > 0 && item.height > 0 &&
-                item.top == row.top && item.height <= row.height + kEps;
+                std::abs(item.top - row.top) <= kEps && item.height <= row.height + kEps;
     }
     if (!valid || !found) {
         CaptureResult rejected;
