@@ -4646,3 +4646,26 @@ For win: codex/follow-scene-clock at e61869818dcec09f0cd308ff7573dfdadb850674 is
 - At 5c1817f51 on main 7b85aa81b, validate_ci passed 11 sections, test_land_checks 305 and test_already_proven 129. Windows slot 4 all passed with six validators, 444 core, 18 window, four export and four plug-in tests listed. The other 24 GUI targets passed. Linux debug-all listed 447 with zero failures. Both systems skipped adi_loudness_ffmpeg_tests.
 
 For win: codex/window-memory-check at 5c1817f516f8b75eacb5c7ecd592b17111948fe6 is ready
+
+## Devices, pitch editing and displays · Codex Pro inspector · 2 January 2027
+
+CLAIMED SC-1925, inspector, 2027-01-02
+CLAIMED SC-1926, inspector, 2027-01-02
+CLAIMED SC-1927, inspector, 2027-01-02
+CLAIMED SC-1928, inspector, 2027-01-02
+CLAIMED SC-1929, inspector, 2027-01-02
+CLAIMED SC-1930, inspector, 2027-01-02
+CLAIMED SC-1931, inspector, 2027-01-02
+CLAIMED SC-1932, inspector, 2027-01-02
+CLAIMED SC-1933, inspector, 2027-01-02
+CLAIMED SC-1934, inspector, 2027-01-02
+CLAIMED SC-1935, inspector, 2027-01-02
+CLAIMED SC-1936, inspector, 2027-01-02
+CLAIMED SC-1937, inspector, 2027-01-02
+CLAIMED SC-1938, inspector, 2027-01-02
+CLAIMED SC-1939, inspector, 2027-01-02
+CLAIMED SC-1940, inspector, 2027-01-02
+CLAIMED SC-1941, inspector, 2027-01-02
+CLAIMED SC-1942, inspector, 2027-01-02
+CLAIMED SC-1943, inspector, 2027-01-02
+CLAIMED SC-1944, inspector, 2027-01-02
