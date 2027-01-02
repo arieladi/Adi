@@ -4385,6 +4385,41 @@ CLAIMED SC-1786, core-2, 1 January 2027. codex/arrangement-and-window ui_shell, 
 CLAIMED SC-1787, core-2, 1 January 2027. codex/arrangement-and-window ui_shell, planned +30/-10 plus register and shared tests.
 CLAIMED SC-1788, core-2, 1 January 2027. codex/arrangement-and-window ui_shell, planned +57/-3 plus register and shared tests.
 CLAIMED SC-1789, core-2, 1 January 2027. codex/arrangement-and-window ui_shell, planned +34/-0 plus register and shared tests.
+SC-1760 7a2d0f06c adi_ui_note_edits_tests, adi_ui_seams_tests, planned +11/-0 plus register, final +17/-0 including register. Refuse drops and clip insertion on frozen tracks.
+SC-1761 f47f32d98 adi_ui_shell_tests, planned +8/-3 plus register, final +9/-3 including register. Pause Follow and bound volume curve drags.
+SC-1762 c2467bd52 adi_ui_shell_tests, planned +5/-3 plus register, final +6/-3 including register. Defer project changes while an editor opens.
+SC-1763 421e7ba3d adi_ui_shell_tests, planned +105/-44 plus register, final +106/-44 including register. Clip automation paths to the visible time span.
+SC-1764 aad7c1e5d adi_ui_shell_tests, planned +9/-0 plus register, final +10/-0 including register. Protect the main lane during take selections.
+SC-1765 1b40f3aba adi_ui_shell_tests, planned +6/-4 plus register, final +8/-4 including register. Keep edge navigation in the automation lane.
+SC-1766 5a519411f adi_ui_shell_tests, planned +6/-5 plus register, final +12/-6 including register. Delete selected fades on secondary and scrolled clips.
+SC-1767 858cd9c6f adi_ui_shell_tests, planned +32/-17 plus register, final +48/-21 including register. Include covered lanes in automation selections.
+SC-1768 10ff7166b adi_ui_shell_tests, planned +28/-8 plus register, final +43/-10 including register. Clear old breakpoints and drafts when extending a selection.
+SC-1769 115344f64 adi_ui_shell_tests, planned +12/-0 plus register, final +13/-0 including register. Release ruler selections during keyboard navigation.
+SC-1770 e610a3d20 adi_ui_shell_tests, planned +91/-14 plus register, final +92/-14 including register. Keep only visible selections when folding tracks.
+SC-1771 42287c157 adi_ui_shell_tests, planned +7/-3 plus register, final +8/-3 including register. Respect Mix View Focus page controls during edits.
+SC-1772 64bf9e3b1 adi_ui_shell_tests, planned +30/-8 plus register, final +31/-8 including register. Keep song shortcuts out of active text fields.
+SC-1773 e148656c0 adi_ui_shell_tests, planned +50/-26 plus register, final +60/-28 including register. Follow device focus and ignore hidden Arrangement targets.
+SC-1774 1a3d45489 adi_ui_shell_tests, adi_time_edit_tests, planned +7/-6 plus register, final +8/-6 including register. Respect Lock Envelopes when pasting time.
+SC-1775 c392a8c04 adi_ui_shell_tests, planned +9/-1 plus register, final +12/-2 including register. Replace crossed freehand volume samples.
+SC-1776 8e7fd8caf adi_ui_shell_tests, planned +43/-18 plus register, final +44/-18 including register. Keep the outgoing Song Tempo ramp when stretching time.
+SC-1777 f80c3abb4 adi_ui_shell_tests, planned +19/-1 plus register, final +20/-1 including register. Keep the end value of a pasted Song Tempo ramp.
+SC-1778 be964b4b4 adi_ui_shell_tests, planned +25/-5 plus register, final +26/-5 including register. Check frozen destinations before import and clip edits.
+SC-1779 c51c978b5 adi_ui_shell_tests, planned +27/-2 plus register, final +8/-1 including register. Hide the Groove Pool behind Mix View and restore panel navigation.
+SC-1780 e821bc7d1 adi_ui_shell_tests, planned +7/-7 plus register, final +8/-7 including register. Disable commands for the hidden Clip View.
+SC-1781 264f82ec8 adi_ui_shell_tests, planned +7/-0 plus register, final +8/-0 including register. Leave docked Mix View when navigating to other views.
+SC-1782 e9decf2b2 adi_ui_shell_tests, planned +9/-1 plus register, final +12/-1 including register. Close and reopen the detached Mix View window.
+SC-1783 ccecdaa73 adi_ui_shell_tests, planned +18/-0 plus register, final +20/-0 including register. Show the selected plug-in under Auto-Hide.
+SC-1784 9a819f01d adi_ui_shell_tests, planned +31/-7 plus register, final +32/-7 including register. Keep typed fade lengths through switches and tab changes.
+SC-1785 15fc86a4b adi_ui_shell_tests, planned +2/-0 plus register, final +4/-0 including register. Drag the active value of a held segment.
+SC-1786 cbb69fbe6 adi_ui_shell_tests, planned +13/-7 plus register, final +14/-7 including register. Allow loop edges to move freely with snapping off.
+SC-1787 8ff69083a adi_ui_shell_tests, planned +30/-10 plus register, final +31/-10 including register. Toggle individual tracks in a range selection.
+SC-1788 12eb2fc33 adi_ui_shell_tests, planned +57/-3 plus register, final +58/-3 including register. Restore track heights when cancelling a resize.
+SC-1789 c6a0fc981 adi_ui_shell_tests, planned +34/-0 plus register, final +35/-0 including register. Dismiss inline ruler editors on focus changes.
+Shared tests 4d433901d +1148/-3. SC-1767 cf6f3a346 adi_ui_shell_tests renamed two local indexes for MSVC, +3/-3.
+Mac whole 473 passed, Linux whole 446 passed, one optional skip each. After landing 42, Mac 18/18 and Linux 9/9. GCC 13 and 15 compiled all three changed Linux units.
+Windows 53a1a66cf had 443 core passes and one optional skip, 4/4 plug-in and 6/6 validators. Both UI and export builds stopped at a shadowed member.
+Windows cf6f3a346 built both parts, 6/6 validators, 4/4 export, 17/18 UI. adi_ui_document_tests_render stalled in Freeze finalization then passed 3/3 alone on this revision. Mac automation and arrangement 2/2.
+For win: codex/arrangement-and-window at cf6f3a346 is ready.
 
 ## Clip properties and automation lanes · Codex Pro inspector · 2027-01-01
 
