@@ -3329,6 +3329,87 @@ void dropSampleInstrument(const std::filesystem::path &dir) {
     };
     check(navigateSample(true) && playsOnce() && navigateSample(false) && loops(),
           "SC-609: Undo and Redo restore both live playback modes");
+    // SC-1852: sample-only commitSampleEdit must deliver once via ParamOps without replaying empty+sample on tick().
+    {
+        std::string singleError;
+        auto singleDoc = ui::ProjectDocument::open(dir / "sample-single-delivery.adi", true,
+                                                   device::withBuiltinDevices(), singleError);
+        const bool singleReady = singleDoc != nullptr &&
+                                 singleDoc->insertBuiltin("org.adidaw.builtin.sampler", midiTrack, std::nullopt);
+        check(singleReady, "SC-1852: open project with a live Sampler for single-delivery sample assignment");
+        if (singleReady) {
+            singleDoc->tick(0);
+            const auto samplerId = singleDoc->store().db().execAndGet(
+                "SELECT d.id FROM devices d JOIN device_chains c ON c.id=d.chain_id "
+                "WHERE c.track_id=2 ORDER BY d.id DESC LIMIT 1").getInt64();
+            const auto beforeStates = singleDoc->parameterStats().statesApplied;
+            const bool assigned = singleDoc->assignSample(samplerId, 1, file, 10);
+            const auto afterAssign = singleDoc->parameterStats().statesApplied;
+            singleDoc->tick(100);
+            const auto afterTick = singleDoc->parameterStats().statesApplied;
+            check(assigned && afterAssign == beforeStates + 1 && afterTick == afterAssign,
+                  "SC-1852: sample-only assignment delivers once without flashing empty or reloading on tick");
+        }
+        if (singleDoc) singleDoc->release();
+    }
+    if (test::installDrumChains(document->store())) {
+        // SC-1850: Hot-Swap targets and swaps a Drum Pad device whose chain has NULL track_id.
+        const bool insertedHotSwapRack = document->insertBuiltin(kDrumRackUid, midiTrack, std::nullopt);
+        const auto hotSwapRackId = insertedHotSwapRack
+            ? db.execAndGet("SELECT id FROM devices WHERE is_rack=1 AND rack_kind='drum' ORDER BY id DESC LIMIT 1").getInt64()
+            : std::int64_t{0};
+        const bool loadedPad = insertedHotSwapRack &&
+                               document->loadDrumSamples(midiTrack, hotSwapRackId, 36, std::span(&file, 1), 9, false);
+        document->tick(10);
+        const auto padDeviceId = loadedPad
+            ? db.execAndGet("SELECT d.id FROM devices d JOIN device_chains c ON c.id=d.chain_id "
+                            "WHERE c.parent_device_id=" + std::to_string(hotSwapRackId) + " ORDER BY d.id DESC LIMIT 1").getInt64()
+            : std::int64_t{0};
+        const auto feed = document->parameterFeed().current();
+        const auto *padPanel = loadedPad && feed ? ui::publishedDevice(*feed, padDeviceId) : nullptr;
+        const bool padFound = loadedPad && padPanel != nullptr && padPanel->track == midiTrack && padPanel->chain != 0;
+        const auto padTarget = padFound ? *padPanel : ui::DevicePanelData{};
+        check(padFound && document->hotSwapTarget(padTarget).has_value() &&
+                  document->hotSwapSample(padTarget, 1, longer, 10),
+              "SC-1850: Hot-Swap targets and swaps a Drum Pad device inside a Drum Rack");
+        if (padFound) {
+            db.exec("UPDATE tracks SET locked=1 WHERE id=2");
+            check(!document->hotSwapTarget(padTarget).has_value(),
+                  "SC-1850: Hot-Swap still refuses a Drum Pad on a locked track");
+            db.exec("UPDATE tracks SET locked=0 WHERE id=2");
+        }
+        // SC-1853: Dropping Samples / On Drum Rack default applies to every pad instrument created by loadDrumSamples.
+        preset::Preset padDrop;
+        padDrop.name = padDrop.deviceName = "Sampler";
+        padDrop.device = {"internal", "org.adidaw.builtin.sampler", {}};
+        padDrop.parameters["1"] = .75;
+        preset::writeSampleDrop(library, true, padDrop);
+        // Keep this fixture independent of the rack used for Hot-Swap.
+        const auto defaultsTrack = db.execAndGet("SELECT id FROM tracks WHERE kind='midi' AND id<>2 ORDER BY id LIMIT 1").getInt64();
+        const bool insertedRack = document->insertBuiltin(kDrumRackUid, defaultsTrack, std::nullopt);
+        const auto drumRackId = insertedRack ? db.execAndGet(
+            "SELECT d.id FROM devices d JOIN device_chains c ON c.id=d.chain_id WHERE d.is_rack=1 "
+            "AND d.rack_kind='drum' AND c.track_id=" + std::to_string(defaultsTrack)).getInt64() : std::int64_t{0};
+        check(insertedRack && drumRackId != 0, "SC-1853: prepare a separate rack for pad defaults");
+        const std::array padFiles{file, longer};
+        const bool droppedPads = insertedRack && document->loadDrumSamples(defaultsTrack, drumRackId, 36, padFiles, 11, false);
+        check(droppedPads, "SC-1853: drop both files on the empty rack");
+        std::vector<std::int64_t> padDevices;
+        {
+            SQLite::Statement q(db, "SELECT d.id FROM devices d JOIN device_chains c ON c.id=d.chain_id "
+                                    "JOIN plugin_refs p ON p.id=d.plugin_ref_id "
+                                    "WHERE c.parent_device_id=? AND p.uid='org.adidaw.builtin.sampler' ORDER BY d.id");
+            q.bind(1, drumRackId);
+            while (q.executeStep()) padDevices.push_back(q.getColumn(0).getInt64());
+        }
+        bool padsConfigured = padDevices.size() == 2;
+        for (const auto padDevice : padDevices) {
+            auto *inst = document->session().instanceFor(padDevice);
+            padsConfigured &= inst != nullptr && std::abs(inst->getParam("1").normalized - .75) < 1e-6;
+        }
+        check(droppedPads && padsConfigured,
+              "On Drum Rack sample-drop default chooses Sampler and applies its saved parameters to every dropped pad");
+    }
     document->release();
 }
 

@@ -356,6 +356,67 @@ int main(int argc, char **argv) {
     slotMode();
     midiControllers();
     declarations();
+    {
+        // Dense bursts (>512 notes at 48 kHz / 512 frames) and ignored/out-of-segment note-ons must keep
+        // per-note zone gains in lockstep without audio-thread allocations, and resetVoices() must silence bank layers.
+        device::Sampler dense;
+        set(dense, "volume", 0);
+        set(dense, "attack", .1);
+        set(dense, "release", 1);
+        set(dense, "filter_on", 0);
+        set(dense, "vel_to_vol", 100);
+        set(dense, "voices", 1);
+        device::Sampler::Zone fz;
+        fz.samples.assign(1024, .5f);
+        fz.loop = true;
+        fz.constantPower = false;
+        fz.key = {0, 127, 0, 0};
+        fz.velocity = {0, 127, 0, 0};
+        fz.select = {0, 127, 127, 0};
+        check(dense.publishZones(std::span(&fz, 1)), "publish dense fade zone");
+        set(dense, "sample_select", 31.75); // weight = 0.25
+        dense.prepare(48000, 512);
+        std::vector<engine::Event> burst;
+        burst.reserve(600);
+        for (int i = 0; i < 600; ++i)
+            burst.push_back({0, engine::EventType::NoteOn, 0, 60, static_cast<std::uint64_t>(i + 1), 0, 1.0});
+        std::array<float, 512> bl{}, br{};
+        float *bch[]{bl.data(), br.data()};
+        engine::NodeIo bio{};
+        bio.out = bch;
+        bio.channels = 2;
+        bio.frames = 512;
+        bio.events = {burst.data(), static_cast<int>(burst.size())};
+        const unsigned allocBefore = allocations;
+        audit = true;
+        dense.process(bio);
+        audit = false;
+        check(allocations == allocBefore && std::abs(bl[400] - .125f) < 1e-4f,
+              "dense burst past 512 notes keeps every zone crossfade gain without callback allocations");
+
+        // An ignored channel >= 16 or out-of-segment NoteOn must not leave stale gains in OneShot's FIFO.
+        std::array<engine::Event, 2> ignored{
+            engine::Event{0, engine::EventType::NoteOn, 16, 60, 1001, 0, 1.0},
+            engine::Event{512, engine::EventType::NoteOn, 0, 60, 1002, 0, 1.0},
+        };
+        bio.events = {ignored.data(), static_cast<int>(ignored.size())};
+        dense.process(bio);
+        set(dense, "sample_select", 127.0); // weight = 1.0
+        engine::Event full = on(0, 60, 1.0);
+        bio.events = {&full, 1};
+        dense.process(bio);
+        check(std::abs(bl[400] - .5f) < 1e-4f,
+              "ignored invalid-channel and out-of-segment NoteOns do not poison the next note's zone gain");
+
+        // resetVoices() must silence sounding bank-mode layers too.
+        dense.resetVoices();
+        bl.fill(1.f);
+        br.fill(1.f);
+        bio.events = {};
+        dense.process(bio);
+        check(std::all_of(bl.begin(), bl.end(), [](float v) { return v == 0.f; }),
+              "resetVoices silences sounding bank-mode Sampler layers");
+    }
 
     device::Sampler d;
     set(d, "volume", 0);

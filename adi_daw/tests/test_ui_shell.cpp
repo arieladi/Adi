@@ -7756,6 +7756,21 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
     dropEffect(section->getComponentForRowNumber(0),{10,10});
     check(destination.track==2 && destination.rack==71 && destination.returnChain==75 &&
               dropped=="org.adidaw.builtin.utility", "SC-309: the return strip accepts an effect on its own chain");
+    const auto dropRack = [](juce::Component *area, juce::Point<int> point) {
+        auto *drop = dynamic_cast<juce::DragAndDropTarget *>(area);
+        const juce::DragAndDropTarget::SourceDetails details("adi-device:org.adidaw.rack.audio-effect", nullptr, point);
+        if (drop && drop->isInterestedInDragSource(details)) drop->itemDropped(details);
+    };
+    dropped.clear();
+    dropRack(pads, kick->getBounds().getCentre());
+    check(destination.track==2 && destination.rack==71 && destination.key==36 &&
+              !destination.returnChain && dropped=="org.adidaw.rack.audio-effect",
+          "SC-1861: BrowserPanel::dropOnDrum forwards a Browser Rack onto a drum pad");
+    dropped.clear();
+    dropRack(section->getComponentForRowNumber(0), {10, 10});
+    check(destination.track==2 && destination.rack==71 && destination.returnChain==75 &&
+              dropped=="org.adidaw.rack.audio-effect",
+          "SC-1861: BrowserPanel::dropOnDrum forwards Audio Effect Rack onto a drum return");
     root.loadDrumDevice = {};
     root.swapDrumPads = [&](std::int64_t track, std::int64_t rack, int a, int b, bool layerPads) {
         combine = layerPads && track==2 && rack==71 && a==36 && b==42;
@@ -12931,6 +12946,50 @@ void oneShotTile(AppCommands &commands, const std::filesystem::path &dir) {
                 check((!restored || restored->empty) && samplerTile.state() == SampleTile::State::Empty && undoHead() == before,
                       "SC-297: one Undo empties the second slot and restores the previous Undo head");
             }
+        }
+    }
+    if (sampler) {
+        auto &samplerPanel = *panels[0];
+        const auto samplerId = samplerPanel.id;
+        auto *transpose = [&]() -> ParameterControl * {
+            for (auto &control : samplerPanel.controls)
+                if (control->parameter == "2") return control.get();
+            return nullptr;
+        }();
+        check(transpose && transpose->slider.isVisible() && transpose->menu.getNumItems() == 97 &&
+                  transpose->menu.getItemText(0) == "-48 st" && transpose->menu.getItemText(48) == "0 st" &&
+                  transpose->menu.getItemText(60) == "12 st",
+              "Sampler integer Transpose exposes real semitone labels and a visible card slider");
+        if (transpose) {
+            root.devices.gesture = [&](std::int64_t id, const std::string &param, engine::ParamEventKind kind, double v) {
+                return document->parameterGesture(id, param, kind, v);
+            };
+            root.devices.parseParameterText = [&](const DevicePanelData &target, const std::string &param,
+                                                  const std::string &text) -> device::ParameterTextValue {
+                if (const auto *inst = document->session().instanceFor(target.id))
+                    return inst->paramValueFromText(param, text);
+                return {};
+            };
+            auto *inst = document->session().instanceFor(samplerId);
+            transpose->grabKeyboardFocus();
+            const bool stepped = transpose->keyPressed(juce::KeyPress(juce::KeyPress::upKey));
+            refresh();
+            check(stepped && inst && std::abs(inst->getParam("2").real - 1.0) < 1e-6,
+                  "Up arrow steps Sampler Transpose by one semitone on the built-in card");
+            const bool opened = transpose->keyPressed(juce::KeyPress(juce::KeyPress::returnKey));
+            auto *entry = dynamic_cast<juce::TextEditor *>(juce::Component::getCurrentlyFocusedComponent());
+            check(opened && entry && transpose->isParentOf(entry),
+                  "Return opens keyboard value entry for Sampler Transpose on the built-in card");
+            if (opened && entry && transpose->isParentOf(entry)) {
+                entry->setText("-12 st");
+                auto *peer = surfacePeer.getPeer();
+                const bool committed = peer && peer->handleKeyPress(juce::KeyPress(juce::KeyPress::returnKey));
+                refresh();
+                check(committed && inst && std::abs(inst->getParam("2").real - (-12.0)) < 1e-6,
+                      "typing -12 st commits Sampler Transpose on the built-in card");
+            }
+            root.devices.gesture = {};
+            root.devices.parseParameterText = {};
         }
     }
     document->release();
@@ -46511,6 +46570,21 @@ void builtinPanelWithoutConfigure(AppCommands &commands, const std::filesystem::
         view.mouseUp(dragAt(view, start, release));
         check(singleLog.size() == 3 && singleValues() == 1 && singleLog.back().kind == engine::ParamEventKind::Cancel,
               "a cancelled graph handle stops sending values and never commits on release");
+        // SC-1862: single-axis built-in card graph handles must also resolve devices nested inside a Rack or Drum Pad.
+        DevicePanelData rack;
+        rack.id = 20;
+        rack.rack = true;
+        rack.available = true;
+        rack.rackChains.push_back({.id = 21, .name = "Chain 1", .devices = {filter}});
+        published->assign(1, rack);
+        singleLog.clear();
+        view.mouseDown(pressAt(view, start, juce::ModifierKeys::leftButtonModifier));
+        view.mouseDrag(dragAt(view, start, mid, juce::ModifierKeys::leftButtonModifier));
+        view.mouseUp(dragAt(view, start, release));
+        check(singleLog.size() == 4 && singleLog.front().kind == engine::ParamEventKind::Begin &&
+                  singleLog.back().kind == engine::ParamEventKind::End &&
+                  std::abs(singleLog.back().value - .8) < .02,
+              "SC-1862: dragging a single-axis built-in card graph handle works inside a Rack chain");
     }
     DevicePanelData hosted;
     hosted.id = 17;
@@ -63215,7 +63289,29 @@ void highContrastAppearance(settings::AppSettings &settings, AppCommands &comman
     theme->setSelectedItemIndex(2, juce::sendNotificationSync);
     check(look::themeId() == ThemeId::Light && ratio(look::textDim, look::panel) >= 7,
           "SC-370: changing theme retains high contrast");
+    const auto originalDensity = settings.get("lookfeel.density");
+    panel.restoreDefaults();
+    {
+        SettingsPanel reference(settings);
+        reference.setSize(panel.getWidth(), panel.getHeight());
+        const auto renderSearch = [](juce::TextEditor &box) {
+            juce::Image image(juce::Image::ARGB, std::max(1, box.getWidth()), std::max(1, box.getHeight()),
+                              true, juce::SoftwareImageType{});
+            juce::Graphics g(image);
+            box.paintEntireComponent(g, true);
+            return image;
+        };
+        const auto actual = renderSearch(panel.search);
+        const auto expected = renderSearch(reference.search);
+        bool identical = actual.getBounds() == expected.getBounds();
+        for (int py = 0; identical && py < actual.getHeight(); ++py)
+            for (int px = 0; identical && px < actual.getWidth(); ++px)
+                identical = actual.getPixelAt(px, py) == expected.getPixelAt(px, py);
+        check(look::themeId() == ThemeId::Dark && identical,
+              "Restore Defaults on Theme & Colors updates the Find box placeholder colour to the default theme");
+    }
     std::string why;
+    settings.set("lookfeel.density", originalDensity, {}, why);
     settings.set("lookfeel.theme", originalTheme, {}, why);
     settings.set(key, originalContrast, {}, why);
     settings.save(why);
@@ -64519,6 +64615,12 @@ void userShortcuts(AppCommands &commands, settings::AppSettings &settings) {
         }
         panel.showPage("Audio");
         check(page != nullptr && !page->isVisible(), "the editor shows on its own page only");
+        panel.find("Shortcut");
+        check(panel.shortcutsEditor() == page && page && page->isVisible() &&
+                  std::none_of(panel.rows().begin(), panel.rows().end(),
+                               [](const auto &row) { return row->setting.key == "shortcuts.overrides"; }),
+              "SC-1857: Settings Find exposes the live Shortcuts editor");
+        panel.find({});
         // A user's key that equals another preset's own: a switch to that preset, with the page open and
         // its change messages coming in, keeps the key in the record, so switching back still has it.
         if (page != nullptr) {
@@ -65491,6 +65593,35 @@ void combinedAudioInputName(const std::filesystem::path &dir) {
                   active->getActiveInputChannels().toInteger() == 2,
               "DF-W51: Input Config saves under the displayed name and activates only channel two");
     }
+    // An unplugged or failed saved input must show No Device when microphone access is granted,
+    // and keep showing the deferred saved name only while microphone access is not granted.
+    {
+        settings::AppSettings unpluggedPrefs(appdata::App::Daw, dir / "unplugged-input-display.json");
+        std::string saveWhy;
+        check(unpluggedPrefs.set("audio.inputDevice", "USB Mic", {}, saveWhy),
+              "unplugged input: save remembered microphone");
+        juce::AudioDeviceManager outputOnly;
+        outputOnly.addAudioDeviceType(std::make_unique<ListedAudioType>(juce::StringArray{"USB Mic"}, 0, true));
+        check(openAudioDevice(outputOnly, audioStartupSetup(unpluggedPrefs), unpluggedPrefs, true).isNotEmpty() &&
+                  outputOnly.getAudioDeviceSetup().inputDeviceName.isEmpty() &&
+                  outputOnly.getAudioDeviceSetup().outputDeviceName == "Speakers",
+              "unplugged input: fallback keeps Speakers open with no active input");
+        AudioDevicePage display(outputOnly, unpluggedPrefs);
+        AudioDevicePage::MicrophoneHooks grantedHooks;
+        grantedHooks.permission = [] { return AudioInputPermission::granted; };
+        display.setMicrophoneHooks(grantedHooks);
+        juce::ComboBox *displayInput = nullptr;
+        for (auto *child : display.getChildren())
+            if (auto *box = dynamic_cast<juce::ComboBox *>(child); box && box->getTitle() == "Audio Input Device")
+                displayInput = box;
+        check(displayInput && displayInput->getSelectedId() == 1 && displayInput->getText() == "No Device",
+              "unplugged input: Settings > Audio shows No Device when no input is actually open");
+        AudioDevicePage::MicrophoneHooks deniedHooks;
+        deniedHooks.permission = [] { return AudioInputPermission::denied; };
+        display.setMicrophoneHooks(deniedHooks);
+        check(displayInput && displayInput->getText() == "USB Mic",
+              "unplugged input: deferred choice still shows while microphone access is not granted");
+    }
 }
 void combinedDriverPreservesInputsAndConfig(const std::filesystem::path &dir) {
     settings::AppSettings prefs(appdata::App::Daw, dir / "combined-use-config.json");
@@ -65768,6 +65899,11 @@ void linuxBackendChooser(const std::filesystem::path &dir) {
               manager.getCurrentAudioDeviceType() == "ALSA",
           "SC-393: a stopped server reports an unavailable backend and leaves ALSA alone");
     jack->nextOutput = "system"; // server started after the initial scan
+    MidiPortHost::Port synthPort;
+    synthPort.id = "in:find-synth";
+    synthPort.name = "Find Synth";
+    synthPort.input = true;
+    MidiPortHost findPorts([&saved] { return saved.get("midi.ports"); }, {synthPort});
     SettingsPanel panel(saved, [&] { return std::make_unique<AudioDevicePage>(manager, saved); });
     panel.showPage("Audio");
     check(std::none_of(panel.rows().begin(), panel.rows().end(),
@@ -65790,6 +65926,67 @@ void linuxBackendChooser(const std::filesystem::path &dir) {
     panel.restoreDefaults();
     check(audioStartupDriver(saved).empty(), "SC-393: Restore Defaults clears the backend and driver together");
 #endif
+    // Searching for device-managed Audio or MIDI Port settings shows the live control rather than a disconnected row.
+    panel.midiPorts = [&]() -> std::unique_ptr<juce::Component> {
+        return std::make_unique<MidiPortsTable>(findPorts, saved);
+    };
+    panel.find("Buffer Size");
+    check(panel.audioDevices() && panel.audioDevices()->isVisible() &&
+              std::none_of(panel.rows().begin(), panel.rows().end(),
+                           [](const auto &row) { return row->setting.key == "audio.bufferSize"; }) &&
+              panel.help() != "Nothing matches.",
+          "Settings Find shows the live AudioDevicePage for Buffer Size instead of a disconnected row");
+    juce::ComboBox *bufferChooser = nullptr;
+    if (panel.audioDevices())
+        for (auto *child : panel.audioDevices()->getChildren())
+            if (auto *box = dynamic_cast<juce::ComboBox *>(child); box && box->getTitle() == "Buffer Size")
+                bufferChooser = box;
+    check(bufferChooser != nullptr && bufferChooser->getNumItems() >= 2,
+          "Settings Find exposes the live Buffer Size chooser inside AudioDevicePage");
+    if (bufferChooser && bufferChooser->getNumItems() >= 2) {
+        const int nextIndex = bufferChooser->getSelectedItemIndex() == 0 ? 1 : 0;
+        const int wantedSize = bufferChooser->getItemText(nextIndex).getIntValue();
+        bufferChooser->setSelectedItemIndex(nextIndex, juce::sendNotificationSync);
+        check(manager.getAudioDeviceSetup().bufferSize == wantedSize,
+              "changing Buffer Size from Settings Find updates the live audio device immediately");
+    }
+    panel.find("MIDI Ports");
+    check(panel.midiPortsTable() && panel.midiPortsTable()->isVisible() &&
+              std::none_of(panel.rows().begin(), panel.rows().end(),
+                           [](const auto &row) { return row->setting.key == "midi.ports"; }) &&
+              panel.help() != "Nothing matches.",
+          "Settings Find shows the live MidiPortsTable instead of a raw midi.ports text box");
+    panel.find({});
+    // SC-1858: Restore Defaults on Settings > Audio must also reconfigure the live audio device and page.
+    {
+        settings::AppSettings restorePrefs(appdata::App::Daw, dir / "audio-restore-defaults.json");
+        juce::AudioDeviceManager liveManager;
+        liveManager.addAudioDeviceType(std::make_unique<ListedAudioType>(juce::StringArray{"Mic"}, 0));
+        check(openAudioDevice(liveManager, audioStartupSetup(restorePrefs), restorePrefs, false).isEmpty(),
+              "SC-1858: open initial audio output before changing buffer size");
+        SettingsPanel audioPanel(restorePrefs,
+                                 [&] { return std::make_unique<AudioDevicePage>(liveManager, restorePrefs); });
+        audioPanel.showPage("Audio");
+        juce::ComboBox *liveBuffer = nullptr;
+        if (audioPanel.audioDevices())
+            for (auto *child : audioPanel.audioDevices()->getChildren())
+                if (auto *box = dynamic_cast<juce::ComboBox *>(child); box && box->getTitle() == "Buffer Size")
+                    liveBuffer = box;
+        check(liveBuffer != nullptr && liveBuffer->getNumItems() >= 2,
+              "SC-1858: locate live Buffer Size chooser on Settings > Audio");
+        if (liveBuffer && liveBuffer->getNumItems() >= 2) {
+            std::string saveWhy;
+            (void)restorePrefs.set("audio.bufferSize", 256, {}, saveWhy);
+            liveBuffer->setSelectedItemIndex(0, juce::sendNotificationSync);
+            check(liveManager.getAudioDeviceSetup().bufferSize == 256 && liveBuffer->getText() == "256 Samples",
+                  "SC-1858: Buffer Size switches live hardware to 256 Samples before Restore Defaults");
+            audioPanel.restoreDefaults();
+            check(restorePrefs.get("audio.bufferSize") == 512 &&
+                      liveManager.getAudioDeviceSetup().bufferSize == 512 &&
+                      liveBuffer->getText() == "512 Samples",
+                  "SC-1858: Restore Defaults on Audio resets live hardware and AudioDevicePage back to 512 Samples");
+        }
+    }
     manager.closeAudioDevice();
     const int beforeRestore = jack->deviceCreations;
     check(selectDefaultAudioDriver(manager, "ALSA") && manager.getCurrentAudioDeviceType() == "ALSA" &&
@@ -65909,6 +66106,35 @@ void noAudioDeviceGuardsAndOutputNoDevice(AppCommands &commands, const std::file
         check(outputs && chooser.error().isNotEmpty() && prior.get("audio.outputDevice") == "Speakers" &&
                   kept.get("audio.outputDevice") == "Speakers",
               "SC-871: if input-only open fails, the output setting survives in memory and on disk");
+    }
+    // A failed attempt to close only the input must leave the working input preference intact.
+    {
+        settings::AppSettings prior(appdata::App::Daw, dir / "refused-no-input.json");
+        std::string reason;
+        check(prior.set("audio.outputDevice", "Speakers", {}, reason) &&
+                  prior.set("audio.inputDevice", "Mic", {}, reason) && prior.save(reason),
+              "refused no-input: save both devices before trying to close just the input");
+        juce::AudioDeviceManager duplex;
+        auto fake = std::make_unique<ListedAudioType>(juce::StringArray{"Mic"}, 0);
+        auto *const backend = fake.get();
+        duplex.addAudioDeviceType(std::move(fake));
+        check(openAudioDevice(duplex, audioStartupSetup(prior), prior, true).isEmpty() &&
+                  duplex.getAudioDeviceSetup().inputDeviceName == "Mic",
+              "refused no-input: open both sides before the refused change");
+        AudioDevicePage chooser(duplex, prior);
+        AudioDevicePage::MicrophoneHooks hooks;
+        hooks.permission = [] { return AudioInputPermission::granted; };
+        chooser.setMicrophoneHooks(hooks);
+        backend->held = true;
+        juce::ComboBox *inputs = nullptr;
+        for (auto *child : chooser.getChildren())
+            if (auto *box = dynamic_cast<juce::ComboBox *>(child); box && box->getTitle() == "Audio Input Device")
+                inputs = box;
+        if (inputs) inputs->setSelectedId(1, juce::sendNotificationSync);
+        backend->held = false;
+        check(inputs && chooser.error().isNotEmpty() && prior.get("audio.inputDevice") == "Mic" &&
+                  openRecordingInput(duplex, prior).isEmpty(),
+              "refused no-input: if output-only open fails, the input preference survives and recording stays allowed");
     }
     const auto openMicAlone = [&](bool missingOutput, bool rejectRetry, bool handsFree) {
         settings::AppSettings micPrefs(appdata::App::Daw, dir / "mic-only.json");

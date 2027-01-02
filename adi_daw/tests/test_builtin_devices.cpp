@@ -2873,6 +2873,27 @@ void builtinInstrumentPlacement() {
           "SC-282: a built-in effect loaded at the selected instrument is placed after it");
     check(History(store).undo().ok && at(oneShot.deviceId) == 0 && at(reverb.deviceId) == 1 && at(utility.deviceId) == -1,
           "SC-282: one Undo restores the original effect order");
+    rows::PluginRef pluginFx;
+    pluginFx.format = "clap";
+    pluginFx.uid = "test.locked.fx";
+    pluginFx.name = "Locked FX";
+    pluginFx.subtype = "effect";
+    db.exec("UPDATE tracks SET locked=1 WHERE id=2");
+    check(!prepareBuiltinInsert(store, "org.adidaw.builtin.sampler", 2).ok &&
+              !prepareBuiltinInsert(store, "org.adidaw.builtin.utility", 2).ok &&
+              !preparePluginInsert(store, pluginFx, 2).ok && at(oneShot.deviceId) == 0,
+          "a locked track rejects built-in and plug-in device insertions");
+    db.exec("UPDATE tracks SET locked=0 WHERE id=2;"
+            "INSERT INTO tracks(id,kind,name,locked) VALUES(10,'group','Group',1);"
+            "UPDATE tracks SET parent_id=10 WHERE id=2;");
+    check(!prepareBuiltinInsert(store, "org.adidaw.builtin.utility", 2).ok &&
+              !preparePluginInsert(store, pluginFx, 2).ok,
+          "a locked enclosing group rejects built-in and plug-in device insertions");
+    db.exec("UPDATE tracks SET parent_id=NULL,frozen=1 WHERE id=2; DELETE FROM tracks WHERE id=10;");
+    check(!prepareBuiltinInsert(store, "org.adidaw.builtin.utility", 2).ok &&
+              !preparePluginInsert(store, pluginFx, 2).ok,
+          "a frozen track rejects device insertions during preparation");
+    db.exec("UPDATE tracks SET frozen=0 WHERE id=2;");
 #endif
 }
 #if ADI_WITH_PD

@@ -158,6 +158,29 @@ void drumPadSample() {
               db.execAndGet("SELECT count(*) FROM rack_drum_chains WHERE receive_note=37").getInt()==1 &&
               history.undo().ok && db.execAndGet("SELECT count(*) FROM rack_drum_chains WHERE receive_note=37").getInt()==0,
           "SC-309: an effect on an empty pad creates one mapped chain in the same Undo step");
+    const auto audioRack = builtin("org.adidaw.rack.audio-effect");
+    const auto instRack = builtin("org.adidaw.rack.instrument");
+    const auto midiRack = builtin("org.adidaw.rack.midi-effect");
+    const auto drumRack = builtin("org.adidaw.rack.drum");
+    const auto padAudioRack = prepareDrumDevice(*store, pad, audioRack);
+    const auto returnAudioRack = prepareDrumDevice(*store, room, audioRack);
+    const auto padMidiRack = prepareDrumDevice(*store, pad, midiRack);
+    const auto padDrumRack = prepareDrumDevice(*store, {1, 6, 39}, drumRack);
+    check(padAudioRack.ok && returnAudioRack.ok && padMidiRack.ok && padDrumRack.ok &&
+              !prepareDrumDevice(*store, room, instRack).ok && !prepareDrumDevice(*store, room, midiRack).ok &&
+              !prepareDrumDevice(*store, room, drumRack).ok,
+          "drum pads accept all Browser racks while drum returns accept Audio Effect Rack only");
+    check(commitBuiltinInsert(*store, returnAudioRack).ok &&
+              db.execAndGet("SELECT count(*) FROM devices WHERE id=" + std::to_string(returnAudioRack.deviceId) +
+                            " AND chain_id=90 AND is_rack=1 AND rack_kind='audio_effect'").getInt() == 1 &&
+              history.undo().ok,
+          "Audio Effect Rack commits cleanly onto a drum return and undoes in one step");
+    const auto padInstRack = prepareDrumDevice(*store, {1, 6, 38}, instRack);
+    check(padInstRack.ok && commitBuiltinInsert(*store, padInstRack).ok &&
+              db.execAndGet("SELECT count(*) FROM devices WHERE id=" + std::to_string(padInstRack.deviceId) +
+                            " AND is_rack=1 AND rack_kind='instrument'").getInt() == 1 &&
+              history.undo().ok,
+          "Instrument Rack commits cleanly onto an empty drum pad and undoes in one step");
     db.exec("UPDATE tracks SET locked=1 WHERE id=1");
     check(!prepareDrumDevice(*store,pad,audioFx).ok && !prepareDrumDevice(*store,room,hosted).ok,
           "SC-309: a locked track rejects pad and return effects");
@@ -398,6 +421,31 @@ void assignmentAndPlayback() {
     db.exec("UPDATE plugin_refs SET uid='org.adidaw.builtin.utility'");auto wrongUid=SnapshotBuilder::fromStore(*store,*poolChanged);
     check(!wrongUid->sampleSlots[0]->problem.empty() && wrongUid->sampleSlots[0]!=poolChanged->sampleSlots[0],"cached state metadata still validates changed device UID");
     db.exec("UPDATE plugin_refs SET uid='org.adidaw.builtin.color-cab'");
+    {
+        const auto blobsBefore = db.execAndGet("SELECT count(*) FROM state_blobs").getInt();
+        dsp::ColorCabOptions changed{};
+        changed.gamma = 0.75;
+        db.exec("UPDATE tracks SET locked=1 WHERE id=1");
+        check(!prepareSampleAssignment(*store, insert.deviceId, 1, file, 48000, 10, nullptr, {}, false).ok &&
+                  !prepareSampleClear(*store, insert.deviceId, 1).ok &&
+                  !prepareColorCabDesign(*store, insert.deviceId, changed, 48000).ok &&
+                  db.execAndGet("SELECT count(*) FROM state_blobs").getInt() == blobsBefore,
+              "a locked track rejects sample assignment, clear and Color Cab design edits without writing blobs");
+        db.exec("UPDATE tracks SET locked=0 WHERE id=1;"
+                "INSERT INTO tracks(id,kind,name,locked) VALUES(10,'group','Group',1);"
+                "UPDATE tracks SET parent_id=10 WHERE id=1;");
+        check(!prepareSampleAssignment(*store, insert.deviceId, 1, file, 48000, 10, nullptr, {}, false).ok &&
+                  !prepareSampleClear(*store, insert.deviceId, 1).ok &&
+                  !prepareColorCabDesign(*store, insert.deviceId, changed, 48000).ok,
+              "a locked enclosing group rejects sample assignment, clear and Color Cab design edits");
+        db.exec("UPDATE tracks SET parent_id=NULL,frozen=1 WHERE id=1; DELETE FROM tracks WHERE id=10;");
+        check(!prepareSampleAssignment(*store, insert.deviceId, 1, file, 48000, 10, nullptr, {}, false).ok &&
+                  !prepareSampleClear(*store, insert.deviceId, 1).ok &&
+                  !prepareColorCabDesign(*store, insert.deviceId, changed, 48000).ok &&
+                  db.execAndGet("SELECT count(*) FROM state_blobs").getInt() == blobsBefore,
+              "a frozen track rejects sample edits before staging or writing state blobs");
+        db.exec("UPDATE tracks SET frozen=0 WHERE id=1;");
+    }
     const auto clear=prepareSampleClear(*store,insert.deviceId,1);check(clear.ok && commitSampleAssignment(*store,clear).ok,"clear slot is an ordinary undoable state op");
     for(const auto& request:clear.requests)glue.appliedState(*store,request.payload,3);
     check(std::abs(render(*instance)-0.25f)<1e-6f && SnapshotBuilder::fromStore(*store)->sampleSlots[0]->empty,"clear restores identity and snapshot empty state");

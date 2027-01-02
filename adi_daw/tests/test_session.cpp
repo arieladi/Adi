@@ -17,7 +17,9 @@
 #include "chain_mix_fixture.hpp"
 
 #include "adi/engine/audio_recording.hpp"
+#include "adi/blob.hpp"
 #include "adi/engine/midi_hardware.hpp"
+#include "adi/engine/rack_gate.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/history.hpp"
@@ -1682,10 +1684,60 @@ void testFailedRebuildRestoresOwnerBindings() {
           "subsequent DeviceHost rebuild preserves 120 BPM instead of publishing refused 140 BPM");
 }
 
+void testRackGateLiveExpression() {
+    section("rack gate live pitch bend and channel aftertouch");
+    RackActivity activity;
+    RackGate gate(activity);
+    RackGateSettings settings{};
+    settings.kind = rack::RackKind::Instrument;
+    settings.enabled = true;
+    settings.audible = true;
+    gate.apply(settings);
+
+    std::array<Event, 4> input{};
+    input[0] = {0, EventType::NoteOn, 0, 60, 42, 0, 0.8};
+    input[1] = {4, EventType::NoteExpression, 0, static_cast<std::uint16_t>(ExpressionDim::Pitch), 0, 0, 2.0};
+    input[2] = {8, EventType::NoteExpression, 0, static_cast<std::uint16_t>(ExpressionDim::Pressure), 0, 0, 0.65};
+    input[3] = {12, EventType::NoteExpression, 0, static_cast<std::uint16_t>(ExpressionDim::Pitch), 99, 0, 1.0};
+
+    std::array<Event, 16> outBuf{};
+    NoteOutput noteOut{EventList(outBuf.data(), static_cast<int>(outBuf.size())), 7, 0, 64};
+    NodeIo io{};
+    io.frames = 64;
+    io.events = {input.data(), static_cast<int>(input.size())};
+    io.noteOutput = &noteOut;
+    gate.process(io);
+
+    bool sawPitch = false, sawPressure = false, sawUnadmitted = false;
+    for (int i = 0; i < noteOut.events.size(); ++i) {
+        const auto& e = outBuf[static_cast<std::size_t>(i)];
+        if (e.type == EventType::NoteExpression && e.noteId == 0 &&
+            e.dim == static_cast<std::uint16_t>(ExpressionDim::Pitch) && std::abs(e.value - 2.0) < 1e-9)
+            sawPitch = true;
+        if (e.type == EventType::NoteExpression && e.noteId == 0 &&
+            e.dim == static_cast<std::uint16_t>(ExpressionDim::Pressure) && std::abs(e.value - 0.65) < 1e-9)
+            sawPressure = true;
+        if (e.type == EventType::NoteExpression && e.noteId == 99)
+            sawUnadmitted = true;
+    }
+    check(sawPitch && sawPressure && !sawUnadmitted,
+          "SC-1851: RackGate forwards channel Pitch Bend and Channel Aftertouch while filtering unadmitted per-note expression");
+
+    settings.enabled = false;
+    gate.apply(settings);
+    NoteOutput disabledOut{EventList(outBuf.data(), static_cast<int>(outBuf.size())), 7, 0, 64};
+    io.noteOutput = &disabledOut;
+    io.events = {input.data() + 1, 2};
+    gate.process(io);
+    check(disabledOut.events.size() == 0,
+          "SC-1851: a disabled RackGate blocks channel-level live expression");
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("adi_session_tests -- a project, live (ADR-0122)\n\n");
     testAProjectLoadsAndPlays();
+    testRackGateLiveExpression();
     rack_fixture::testRackPlayback();
     rack_fixture::testRackBoundaries();
     rack_fixture::testRackChainControls();
