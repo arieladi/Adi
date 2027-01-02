@@ -11,6 +11,7 @@ public:
     explicit GroovePoolView(AdiRootComponent&);
     void enable();
     void frame();
+    void cancelDrags();
     bool available = false, open = false;
     void resized() override;
     void paint(juce::Graphics&) override;
@@ -44,6 +45,7 @@ private:
         void mouseDrag(const juce::MouseEvent&) override;
         void mouseUp(const juce::MouseEvent&) override;
         bool keyPressed(const juce::KeyPress&) override;
+        void cancelDrag();
     };
     AdiRootComponent& root_;
     juce::Viewport viewport_;

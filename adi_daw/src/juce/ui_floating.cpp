@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ui_floating.hpp"
+#include "ui_computer_midi_keys.hpp"
 #if JUCE_WINDOWS
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -199,7 +200,13 @@ struct FloatingHost::Entry final : juce::AsyncUpdater {
             if (e.key.starts_with(kPluginWindowPrefix) &&
                 (k.isKeyCode(juce::KeyPress::deleteKey) || k.isKeyCode(juce::KeyPress::backspaceKey)))
                 return true;
-            const auto id = h.commands_.manager.getKeyMappings()->findCommandForKeyPress(k);
+            const auto *mappings = h.commands_.manager.getKeyMappings();
+            const auto resolved = nonLatinShortcutFallback(k);
+            auto id = mappings->findCommandForKeyPress(k);
+            if (id == 0 && resolved != k)
+                id = mappings->findCommandForKeyPress(resolved);
+            if (id == 0 && isShiftedDigitKey(k))
+                id = mappings->findCommandForKeyPress(stripShiftForDigit(k));
             // SC-681: only the detached Mix View routes these edits to the song.
             if ((e.ownedKind || e.key == kAnalysersKey) &&
                 (id == AppCommands::DeleteTrack || AppCommands::clipboardOrTimeCommand(id)))
@@ -214,9 +221,9 @@ struct FloatingHost::Entry final : juce::AsyncUpdater {
                     return true;
                 // The editor's focused content sees this key first. When it reaches the host
                 // frame, keep both native Undo and the project's remapped Undo/Redo local.
-                const auto modifiers = k.getModifiers();
+                const auto modifiers = resolved.getModifiers();
                 const bool nativeUndo = (modifiers.isCommandDown() || modifiers.isCtrlDown()) &&
-                    !modifiers.isAltDown() && (k.isKeyCode('z') || k.isKeyCode('Z'));
+                    !modifiers.isAltDown() && (resolved.isKeyCode('z') || resolved.isKeyCode('Z'));
                 if (nativeUndo || id == AppCommands::Undo || id == AppCommands::Redo)
                     return true;
             }
@@ -232,10 +239,24 @@ struct FloatingHost::Entry final : juce::AsyncUpdater {
         // A key held from here comes up here: the main window lets it go.
         bool keyStateChanged(bool isKeyDown, juce::Component *) override { return h.root_.keyStateChanged(isKeyDown); }
         void closeButtonPressed() override { h.requestClose(e.key); }
+        void syncDisplayZoom() {
+            if (!e.zoomed)
+                return;
+            const auto display = displayAt(getScreenBounds().getCentre());
+            if (zoomDisplay == display)
+                return;
+            zoomDisplay = display;
+            if (const auto kept = h.commands_.keptZoom(zoomKey(e.key), display);
+                kept && !juce::approximatelyEqual(*kept, e.zoomed->zoom)) {
+                e.zoomed->zoom = *kept;
+                e.zoomed->resized();
+            }
+        }
         // WIN-02: saved once it stands still after a move, so it keeps its place after a kill; kept on a
         // screen when the displays change.
         void moved() override {
             DocumentWindow::moved();
+            syncDisplayZoom();
             place.moved();
         }
         void resized() override {
@@ -255,6 +276,7 @@ struct FloatingHost::Entry final : juce::AsyncUpdater {
             DocumentWindow::parentSizeChanged();
             if (keepReachable(*this, isResizable()))
                 place.moved();
+            syncDisplayZoom();
         }
         void minimisationStateChanged(bool minimised) override {
             if (e.component.getComponent() == &h.root_.mixViewPanel) {
@@ -294,6 +316,7 @@ struct FloatingHost::Entry final : juce::AsyncUpdater {
         Entry &e;
         std::unique_ptr<juce::TooltipWindow> tips;
         int tipDelayMs = 0;
+        std::string zoomDisplay;
         PlaceWatch place;
         juce::VBlankAttachment clock;
         bool restoringEditorVisibility = false;
@@ -388,8 +411,20 @@ bool FloatingHost::install(std::unique_ptr<Entry> e) {
                                                 : raw->component.getComponent(),
                                     false);
     if (const auto kept = states_.loadFloating(key); kept.monitor.empty() && !raw->first.isEmpty()) {
-        // Never placed: the content where `first` says, the title bar above it.
-        raw->window->setBounds(raw->window->getContentComponentBorder().addedTo(raw->first));
+        // Never placed: the content where `first` says, the title bar above it, clamped onto its monitor.
+        const auto wanted = raw->window->getContentComponentBorder().addedTo(raw->first);
+        const auto screens = currentMonitors();
+        if (screens.empty()) {
+            raw->window->setBounds(wanted);
+        } else {
+            const auto places = asPlaces(screens);
+            const auto original = toPlace(wanted);
+            const auto &monitor = places[static_cast<std::size_t>(window_place::monitorOf(original, places))];
+            // Keep the exact docked size and placement if the title is already reachable.
+            raw->window->setBounds(window_place::reachable(original, places)
+                                       ? wanted
+                                       : fromPlace(window_place::keptReachable(original, monitor.usable)));
+        }
     } else if (kept.monitor.empty()) {
         // Never placed and nowhere asked: cascaded off the windows already open (WIN-02).
         const auto screens = currentMonitors();
@@ -398,16 +433,20 @@ bool FloatingHost::install(std::unique_ptr<Entry> e) {
         for (const auto &[k, other] : entries_)
             if (other.get() != raw && other->window)
                 others.push_back(toPlace(other->window->getBounds()));
-        const auto usable = screens.empty() ? start : screens.front().usable;
-        raw->window->setBounds(fromPlace(window_place::cascade(toPlace(start), others, toPlace(usable))));
+        const auto places = asPlaces(screens);
+        const int primaryIndex = window_place::mainOf(places);
+        const auto usable = primaryIndex >= 0 ? places[static_cast<std::size_t>(primaryIndex)].usable : toPlace(start);
+        raw->window->setBounds(fromPlace(window_place::cascade(toPlace(start), others, usable)));
     } else
         raw->window->setBounds(restoreFloating(kept, currentMonitors()));
     // An ADI view's window opens at the zoom kept for it on its display (N4).
-    if (raw->zoomed)
-        if (const auto kept = commands_.keptZoom(zoomKey(key), displayAt(raw->window->getBounds().getCentre()))) {
+    if (raw->zoomed) {
+        raw->window->zoomDisplay = displayAt(raw->window->getBounds().getCentre());
+        if (const auto kept = commands_.keptZoom(zoomKey(key), raw->window->zoomDisplay)) {
             raw->zoomed->zoom = *kept;
             raw->zoomed->resized();
         }
+    }
     updateVisibility(*raw);
     save(*raw, true);
     raw->window->place.save = [this, raw] { save(*raw, true); };

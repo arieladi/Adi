@@ -231,6 +231,7 @@ class MixerStrip final : public juce::Component,
     // `mixer.setSoloInPlace` outside undo. What a right-click on Solo shows.
     juce::PopupMenu soloMenu();
     bool dropPreviewShown() const noexcept { return dropPreview_; }
+    bool cancelDrags();
 
   private:
     friend class MixerPanel;
@@ -433,6 +434,7 @@ class RackMixerStrip final : public juce::Component, public juce::DragAndDropTar
     void mouseDrag(const juce::MouseEvent &) override;
     juce::var dragDescription() const;
     bool keyPressed(const juce::KeyPress &) override;
+    bool cancelDrags();
     void bind(std::int64_t track, const engine::RackChainNode &, int number, bool foldable, bool showDrumIO = false,
               const DevicePanelData *routing = nullptr);
     void frame(MixerPeakFrame * = nullptr);
@@ -487,6 +489,7 @@ class MixerPanel final : public juce::Component, public juce::DragAndDropTarget 
     void paintOverChildren(juce::Graphics &) override;
     void mouseDown(const juce::MouseEvent &) override;
     bool keyPressed(const juce::KeyPress &) override;
+    void cancelDrags();
     void mouseWheelMove(const juce::MouseEvent &, const juce::MouseWheelDetails &) override;
     void contextMenu(juce::Point<int>);
     void showContextMenu(juce::PopupMenu, juce::Point<int>);

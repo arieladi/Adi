@@ -367,6 +367,12 @@ bool loop(OpContext& context, const Payload& payload, std::string& error) {
     try {
         if (restore(context,payload)) return true;
         const auto row = core(context,id(payload)); const auto on = payload.at("on").get<bool>();
+        if (on && row.at("kind") == "audio" && signedInteger(row.at("loop_enabled")) == 0) {
+            SQLite::Statement warped(context.db,"SELECT warp_enabled FROM audio_clips WHERE clip_id=?");
+            warped.bind(1,id(payload));
+            if (!warped.executeStep() || !warped.getColumn(0).getInt())
+                throw std::runtime_error("Enable Warp before looping an audio clip.");
+        }
         const auto begin = payload.contains("start") ? signedInteger(payload.at("start")) : signedInteger(row.at("loop_start_ticks"));
         std::optional<std::int64_t> length;
         if (payload.contains("length")) length = signedInteger(payload.at("length"));
