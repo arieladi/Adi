@@ -17335,6 +17335,14 @@ void audioDrop(AppCommands &commands, const std::filesystem::path &dir) {
         check(root.error().find("still being indexed") != std::string::npos,
               "while the first scan runs, the Status Bar says so");
         browser.setListing(listing, true);
+        check(root.error().empty() && !browser.shown().empty(),
+              "SC-142: the first scan notice clears when the samples appear");
+        browser.setListing(listing, false);
+        browser.choose(samples);
+        root.say("A newer message");
+        browser.setListing(listing, true);
+        check(root.error() == "A newer message", "SC-142: finishing the scan preserves a newer message");
+        root.say({});
         browser.choose(user);
         check(browser.keyPressed(juce::KeyPress(juce::KeyPress::rightKey)) && browser.list.getSelectedRow() == 0,
               "right goes into the list, its first row selected");
