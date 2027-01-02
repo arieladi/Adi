@@ -53100,6 +53100,16 @@ void exportAdvanced(const std::filesystem::path &dir) {
         const_cast<ExportFormat &>(first).normalization.truePeakCeilingDb = -1.25;
         side.edit(0);
         const auto initialPeakText = side.cardPeak.getText();
+        side.cardPeak.setText("-0,5 dBTP", false);
+        side.cardPeak.onTextChange();
+        check(std::abs(first.normalization.truePeakCeilingDb + 0.5) < 1e-9, "the edited ceiling accepts decimal commas");
+        side.cardPeak.setText("-0,5oops dBTP", false);
+        side.cardPeak.onTextChange();
+        check(!page.exportButton.isEnabled(), "text after the ceiling number still blocks Export");
+        side.cardPeak.setText(initialPeakText, false);
+        side.cardPeak.onTextChange();
+        check(page.exportButton.isEnabled() && std::abs(first.normalization.truePeakCeilingDb + 1.25) < 1e-9,
+              "reverting malformed ceiling text restores the original unrounded value");
         side.cardPeak.setText("2", false);
         side.cardPeak.onTextChange();
         check(!page.exportButton.isEnabled(), "an out-of-range ceiling blocks Export while editing a card");

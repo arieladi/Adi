@@ -212,6 +212,38 @@ void mainLaneExtentMatrix() {
             }
 }
 
+void existingSplitPanFreeze() {
+    Project p;
+    Counts counts;
+    freeze::FingerprintSpec spec;
+    spec.root = 1;
+    // A freeze saved before SC-1913 included the root's split pan in the
+    // ordered rows, even though the mixer plays it after the cached signal.
+    auto source = freeze::fingerprint(*p.store, spec).source;
+    auto &rows = source.at("rows");
+    const auto at = std::find_if(rows.begin(), rows.end(), [](const Payload &entry) {
+        return entry.at("table").get<std::string>() > "mixer_pan_settings";
+    });
+    const Payload pan{{"table", "mixer_pan_settings"}, {"key", {{"track_id", 1}}},
+                      {"value", {{"track_id", 1}, {"mode", "split"}, {"pan_left", -0.5}, {"pan_right", 0.25}}}};
+    rows.insert(at, pan);
+    const auto oldHash = media::blake3Bytes(encodePayload(source));
+    auto &db = p.store->db();
+    db.exec("INSERT INTO mixer_pan_settings(track_id,mode,pan_left,pan_right) VALUES(1,'split',-0.5,0.25)");
+    auto prepared = freeze::prepareFreeze(*p.store, capture(p, counts), 0, 100);
+    if (!oldHash || !prepared.ready() || !freeze::commitFreeze(*p.store, prepared, 0).ok)
+        throw std::runtime_error("cannot create split pan freeze fixture");
+    SQLite::Statement old(db, "UPDATE frozen_renders SET fingerprint=? WHERE track_id=1");
+    old.bind(1, oldHash.hex);
+    old.exec();
+    check(OpJournal(*p.store).commit(op("mixer.setVolume", {{"id", 1}, {"db", -3.0}})).ok,
+          "SC-1913: existing split pan freeze still accepts live fader edits");
+    check(!OpJournal(*p.store).commit(op("clip.setGain", {{"id", 1}, {"gain", 6.0}})).ok,
+          "SC-1913: an existing split pan freeze still rejects changes to cached material");
+    const std::array<std::int64_t, 1> ids{1};
+    check(freeze::unfreeze(*p.store, ids).ok, "SC-1913: an unchanged older freeze unfreezes without an override");
+}
+
 void lifecycle() {
     for (const auto precision : {engine::Precision::Float32, engine::Precision::Float64}) {
         Project p;
@@ -1112,6 +1144,7 @@ void flattenIgnoresMutedClips() {
 int main() {
     try {
         mainLaneExtentMatrix();
+        existingSplitPanFreeze();
         lifecycle();
         flattenFrozenTrack(0);
         flattenFrozenTrack(750);
