@@ -365,7 +365,7 @@ inline NoteEdit pasteNotes(const engine::ClipDetails &clip, const std::vector<en
                               {{"clip", clip.id},
                                {"note", id},
                                {"start", at + n.startTicks},
-                               {"dur", std::max(kShortestNote, n.durationTicks)},
+                               {"dur", std::max<std::int64_t>(1, n.durationTicks)},
                                {"key", n.key},
                                {"vel", std::clamp<int>(n.velocity, 1, 127)},
                                {"velOff", n.releaseVelocity},
@@ -1257,56 +1257,10 @@ inline NoteEdit cropNotes(const engine::ClipDetails &clip, std::int64_t from, st
         if (!cut && n.startTicks >= from)
             continue;
         const auto start = std::max(n.startTicks, from);
-        const auto duration = cut ? std::max(kShortestNote, std::min(end, to) - start) : end - start;
+        const auto duration = cut ? std::max<std::int64_t>(1, std::min(end, to) - start) : end - start;
         place(edit, clip.id, n, start, n.key, duration, "Crop Clip");
     }
     return edit;
-}
-// SC-598: reuse the adjacent point IDs at the cuts. The controller ops
-// preserve unknown record bytes and capture the original streams for Undo.
-inline void cropEnvelopes(NoteEdit &edit, controllers::ReadResult lanes, std::int64_t from, std::int64_t to) {
-    if (!lanes.ok) {
-        edit.refusal = lanes.error;
-        return;
-    }
-    for (auto &lane : lanes.lanes) {
-        if (!lane.error.empty() || !lane.channel || !lane.controller) {
-            edit.refusal = "Cannot crop this MIDI envelope. " + lane.error;
-            return;
-        }
-        auto &points = lane.points;
-        std::stable_sort(points.begin(), points.end(), [](const auto &a, const auto &b) {
-            return a.timeTicks < b.timeTicks;
-        });
-        std::vector<std::uint64_t> removed;
-        std::vector<controllers::Point> edges;
-        const auto atCut = [](const auto &left, const auto &right, std::int64_t tick) {
-            const auto x = (static_cast<double>(tick) - static_cast<double>(left.timeTicks)) /
-                           (static_cast<double>(right.timeTicks) - static_cast<double>(left.timeTicks));
-            return engine::curveValue(left.value, right.value, x, left.curve, left.tension);
-        };
-        for (std::size_t i = 0; i < points.size(); ++i) {
-            auto point = points[i];
-            if (point.timeTicks >= from && point.timeTicks < to) continue;
-            if (point.timeTicks < from && (i + 1 == points.size() || points[i + 1].timeTicks > from)) {
-                if (i + 1 < points.size()) point.value = atCut(point, points[i + 1], from);
-                point.timeTicks = from;
-            } else if (point.timeTicks >= to && i && points[i - 1].timeTicks < to && points[i - 1].curve != 0) {
-                // A ramp needs its endpoint. A held value needs no later change.
-                if (point.timeTicks == to) continue;
-                point.value = atCut(points[i - 1], point, to);
-                point.timeTicks = to;
-            } else {
-                removed.push_back(point.id);
-                continue;
-            }
-            edges.push_back(point);
-        }
-        const controllers::Address address{lane.id, lane.clipId, static_cast<int>(*lane.channel),
-                                           static_cast<int>(*lane.controller)};
-        if (!edges.empty()) edit.ops.push_back(controllers::writeRequest(address, edges));
-        if (!removed.empty()) edit.ops.push_back(controllers::deleteRequest(address, removed));
-    }
 }
 namespace midi_envelope_edit {
 inline float fitBezierTension(double targetMid) noexcept {
@@ -1591,6 +1545,17 @@ void applyTimeEdit(NoteEdit &edit, controllers::ReadResult lanes, const char *la
     }
 }
 } // namespace midi_envelope_edit
+// SC-598: crop MIDI controller lanes to [from, to), preserving held leading values,
+// re-fitting curved ramps at cut edges, and reusing point IDs in place when the count matches.
+inline void cropEnvelopes(NoteEdit &edit, controllers::ReadResult lanes, std::int64_t from, std::int64_t to) {
+    if (to <= from)
+        return;
+    midi_envelope_edit::applyTimeEdit(edit, std::move(lanes), "Crop Clip", "Cannot crop this MIDI envelope. ",
+                                      to, 0,
+                                      [from, to](const auto &src, auto &dst) {
+                                          midi_envelope_edit::appendSlice(src, from, to, 0, dst);
+                                      });
+}
 // Duplicate Time / Duplicate Loop on MIDI controller lanes: copies [from, to) after `to`
 // and shifts [to, +inf) by `to - from`, subdividing curved ramps across cut boundaries.
 inline void duplicateTimeEnvelopes(NoteEdit &edit, controllers::ReadResult lanes, std::int64_t from, std::int64_t to,
@@ -1679,7 +1644,7 @@ inline NoteEdit deleteTime(const engine::ClipDetails &clip, std::int64_t from, s
         else if (n.startTicks >= from)
             edit.ops.push_back(op("note.delete", {{"clip", clip.id}, {"note", n.id}}, "Delete Time"));
         else if (end > from)
-            place(edit, clip.id, n, n.startTicks, n.key, std::max(kShortestNote, (end <= to ? from : end - length) - n.startTicks), "Delete Time");
+            place(edit, clip.id, n, n.startTicks, n.key, std::max<std::int64_t>(1, (end <= to ? from : end - length) - n.startTicks), "Delete Time");
     }
     return edit;
 }
