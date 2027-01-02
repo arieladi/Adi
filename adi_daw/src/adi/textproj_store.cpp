@@ -19,6 +19,10 @@ bool sameBits(double left, double right) {
     return std::memcmp(&left, &right, sizeof left) == 0;
 }
 
+bool sameBits(float left, float right) {
+    return std::memcmp(&left, &right, sizeof left) == 0;
+}
+
 // ---------------------------------------------------------------------------
 // Attributes, with defaults omitted (TEXT-PROJECTION 3)
 // ---------------------------------------------------------------------------
@@ -43,6 +47,10 @@ public:
     /// a distinction `renderF64` is careful to preserve.
     void real(std::string_view key, double v, double dflt) {
         if (!sameBits(v, dflt)) out_.emplace_back(std::string(key) + " " + renderF64(v));
+    }
+
+    void real32(std::string_view key, float v, float dflt) {
+        if (!sameBits(v, dflt)) out_.emplace_back(std::string(key) + " " + renderF32(v));
     }
 
     /// A true flag renders as its bare name: `muted`, not `muted 1`. Flags are
@@ -315,7 +323,7 @@ static Tree buildTree(const rows::Model& m, const clip_edit::ProjectPitchEditsRe
             std::string line = renderPosition(e.posTicks, meters) + " bpm " +
                                renderF64(e.bpm);
             if (e.curve != 0) line += " curve " + std::to_string(e.curve);
-            if (e.tension != 0.0) line += " tension " + renderF64(e.tension);
+            if (!sameBits(e.tension, 0.0)) line += " tension " + renderF64(e.tension);
             t.nodes[n].attrs.push_back(std::move(line));
         }
         t.roots.push_back(n);
@@ -635,7 +643,7 @@ static Tree buildTree(const rows::Model& m, const clip_edit::ProjectPitchEditsRe
             a.num("velOff", note.velOff, 64);   // ops_catalog.cpp: the op default
             a.num("chan", note.channel, 0);
             a.num("prob", note.probability, 10000);
-            a.real("cents", note.tuningCents, 0.0);
+            a.real32("cents", static_cast<float>(note.tuningCents), 0.0f);
             // HasExpression is derived from whether an expression block is
             // present, and TEXT-PROJECTION 3 forbids emitting a derived field.
             a.num("flags", note.flags & ~NoteFlags::HasExpression, 0);

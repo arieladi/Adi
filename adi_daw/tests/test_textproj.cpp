@@ -300,6 +300,21 @@ void testPositions() {
            "49 positions at sixteenth resolution, no two sharing a token");
     }
 
+    section("renderPosition accumulates implicit 4/4 bars before a late first meter");
+    {
+        const std::vector<Meter> late = {Meter{2 * kWhole, 3, 4}};
+        eq(renderPosition(0, late), "1|1|0", "origin before a late first meter");
+        eq(renderPosition(kWhole, late), "2|1|0", "bar 2 before a late first meter");
+        eq(renderPosition(2 * kWhole, late), "3|1|0", "the late first meter starts on bar 3, not bar 1");
+        eq(renderPosition(2 * kWhole + 3 * kPPQ, late), "4|1|0", "subsequent 3/4 bar accumulates after bar 3");
+
+        const std::vector<Meter> lateMidbar = {Meter{6 * kPPQ, 3, 4}};
+        eq(renderPosition(4 * kPPQ, lateMidbar), "2|1|0", "short bar before a mid-bar first meter");
+        eq(renderPosition(6 * kPPQ, lateMidbar), "3|1|0", "a mid-bar first meter starts a new bar after the short bar");
+        check(renderPosition(0, lateMidbar) != renderPosition(6 * kPPQ, lateMidbar),
+              "a late first meter never collides with the origin token");
+    }
+
     section("renderPosition is total");
     eq(renderPosition(-kPPQ, none), "0|4|0", "a negative position floors rather than refusing");
     const std::vector<Meter> bad = {Meter{0, 4, 0}};

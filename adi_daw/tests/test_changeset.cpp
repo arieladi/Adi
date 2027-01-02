@@ -15,6 +15,7 @@
 #include "adi/automation_lanes.hpp"
 #include "adi/changeset.hpp"
 #include "adi/clip_commands.hpp"
+#include "adi/clip_property_ops.hpp"
 #include "adi/digest.hpp"
 #include "adi/edit_rows.hpp"
 #include "adi/history.hpp"
@@ -377,6 +378,102 @@ void testBulkClipImpact() {
           "measured previews leave the head, op journal and project unchanged");
     check(count(s, "SELECT COUNT(*) FROM temp.sqlite_schema WHERE name LIKE 'adi_agent_%'") == 0,
           "rolling back also removes the temporary counter and triggers");
+
+    Fixture fa("clip-impact-extended");
+    if (!fa.store) return;
+    Store& sa = *fa.store;
+    fa.db().exec(
+        "INSERT INTO clips(id,track_id,kind,name,pos_ticks,length_ticks) VALUES"
+        "(1,1,'audio','A1',0,960),(2,1,'audio','A2',960,960),"
+        "(3,2,'audio','A3',0,960),(4,2,'audio','A4',960,960),(5,2,'audio','A5',1920,960);"
+        "INSERT INTO scenes(id,ord,name) VALUES(1,0,'S1'),(2,1,'S2');"
+        "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(1,1,1),(2,1,3);"
+        "INSERT INTO plugin_refs(id,format,uid,name,subtype) "
+        "VALUES(2,'internal','org.adidaw.builtin.auto-filter','Auto Filter','effect');"
+        "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) "
+        "VALUES(8,1,1,2,'AF1'),(9,1,2,2,'AF2');"
+        "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,param_name,time_base,"
+        "value_domain,unit,default_value,min_value,max_value,enabled,visible,height) VALUES"
+        "(1,'device',8,'1','Type',0,'normalized','',0.0,0.0,1.0,1,0,0),"
+        "(3,'device',9,'1','Type',0,'normalized','',0.0,0.0,1.0,1,0,0);"
+        "CREATE TABLE IF NOT EXISTS object_info("
+        "  id INTEGER PRIMARY KEY,"
+        "  kind TEXT NOT NULL CHECK (kind IN ('track','clip','device','chain')),"
+        "  track_id INTEGER UNIQUE REFERENCES tracks(id) ON DELETE CASCADE,"
+        "  clip_id INTEGER UNIQUE REFERENCES clips(id) ON DELETE CASCADE,"
+        "  device_id INTEGER UNIQUE REFERENCES devices(id) ON DELETE CASCADE,"
+        "  chain_id INTEGER UNIQUE REFERENCES device_chains(id) ON DELETE CASCADE,"
+        "  text TEXT NOT NULL CHECK (length(text)>0)"
+        ") STRICT");
+    const Payload pts = Payload::array({{{"frame", 0.0}, {"db", -6.0}, {"tension", 0.0}}});
+    auto oneEnv = begin(sa, "one clip volume envelope", "m", kT0);
+    oneEnv.ops = {op("clip.setVolumeEnvelope", {{"id", 1}, {"points", pts}})};
+    const auto oneEnvPv = preview(sa, oneEnv, limits);
+    check(oneEnvPv.ok && oneEnvPv.bulkClipEdit == false,
+          "one clip volume envelope is exactly 20%: " + oneEnvPv.error);
+    auto twoEnv = begin(sa, "two clip volume envelopes", "m", kT0);
+    twoEnv.ops = {op("clip.setVolumeEnvelope", {{"id", 1}, {"points", pts}}),
+                  op("clip.setVolumeEnvelope", {{"id", 2}, {"points", pts}})};
+    const auto twoEnvPv = preview(sa, twoEnv, limits);
+    check(twoEnvPv.ok && twoEnvPv.bulkClipEdit == true,
+          "editing clip_volume_envelopes on >20% of clips marks bulkClipEdit: " + twoEnvPv.error);
+    auto trackInfo = begin(sa, "track note", "m", kT0);
+    trackInfo.ops = {op("info.setText", {{"kind", "track"}, {"id", 1}, {"text", "Lead"}}),
+                     op("info.setText", {{"kind", "track"}, {"id", 2}, {"text", "Sub"}})};
+    const auto trackInfoPv = preview(sa, trackInfo, limits);
+    check(trackInfoPv.ok && trackInfoPv.bulkClipEdit == false,
+          "track-scoped object_info rows do not count as clip touches: " + trackInfoPv.error);
+    auto clipInfo = begin(sa, "clip notes", "m", kT0);
+    clipInfo.ops = {op("info.setText", {{"kind", "clip"}, {"id", 1}, {"text", "Take 1"}}),
+                    op("info.setText", {{"kind", "clip"}, {"id", 2}, {"text", "Take 2"}})};
+    const auto clipInfoPv = preview(sa, clipInfo, limits);
+    check(clipInfoPv.ok && clipInfoPv.bulkClipEdit == true,
+          "clip-scoped object_info rows on >20% of clips mark bulkClipEdit: " + clipInfoPv.error);
+    auto moveSlots = begin(sa, "move session clips", "m", kT0);
+    moveSlots.ops = {op("session.setSlotClip", {{"track", 1}, {"scene", 2}, {"clip", 1}}),
+                     op("session.setSlotClip", {{"track", 2}, {"scene", 2}, {"clip", 3}})};
+    const auto moveSlotsPv = preview(sa, moveSlots, limits);
+    check(moveSlotsPv.ok && moveSlotsPv.bulkClipEdit == true,
+          "moving Session clips via clip_slots on >20% of clips marks bulkClipEdit: " + moveSlotsPv.error);
+    edit::RowEdits nonClipExtEdits(fa.db());
+    nonClipExtEdits.set("extensions", 101, arranger_loop::makeLoopRow(fa.db(), 101, {{"start", 0}, {"end", 960}}));
+    nonClipExtEdits.set("extensions", 102,
+                        edit::defaultRow(fa.db(), "extensions",
+                                         {{"id", 102}, {"ns", "org.adidaw.builtin.auto-filter"}, {"key", "type_11"},
+                                          {"scope_kind", "automation_lane"}, {"scope_id", 1},
+                                          {"criticality", "essential"}, {"min_reader", 0}, {"data", nullptr}}));
+    nonClipExtEdits.set("extensions", 103,
+                        edit::defaultRow(fa.db(), "extensions",
+                                         {{"id", 103}, {"ns", "org.adidaw.builtin.auto-filter"}, {"key", "type_11"},
+                                          {"scope_kind", "automation_lane"}, {"scope_id", 3},
+                                          {"criticality", "essential"}, {"min_reader", 0}, {"data", nullptr}}));
+    auto nonClipExt = begin(sa, "non-clip extensions", "m", kT0);
+    nonClipExt.ops = {op("arranger.splice", {{"id", 0}, {"changes", nonClipExtEdits.changes()}})};
+    const auto nonClipExtPv = preview(sa, nonClipExt, limits);
+    check(nonClipExtPv.ok && nonClipExtPv.bulkClipEdit == false,
+          "non-clip extensions rows do not count as clip touches: " + nonClipExtPv.error);
+    const auto scaleJson = Payload({{"root", 0}, {"scale", "Major"}, {"mask", 2741}}).dump();
+    const std::vector<std::uint8_t> scaleBytes(scaleJson.begin(), scaleJson.end());
+    edit::RowEdits clipExt(fa.db());
+    clipExt.set("extensions", 104,
+                edit::defaultRow(fa.db(), "extensions",
+                                 {{"id", 104}, {"ns", clip_properties::scaleMemoryNamespace},
+                                  {"key", clip_properties::scaleMemoryKey},
+                                  {"scope_kind", "clip"}, {"scope_id", 1},
+                                  {"criticality", "advisory"}, {"min_reader", 0},
+                                  {"mime", "application/json"}, {"data", Payload::binary(scaleBytes)}}));
+    clipExt.set("extensions", 105,
+                edit::defaultRow(fa.db(), "extensions",
+                                 {{"id", 105}, {"ns", clip_properties::scaleMemoryNamespace},
+                                  {"key", clip_properties::scaleMemoryKey},
+                                  {"scope_kind", "clip"}, {"scope_id", 3},
+                                  {"criticality", "advisory"}, {"min_reader", 0},
+                                  {"mime", "application/json"}, {"data", Payload::binary(scaleBytes)}}));
+    auto clipExtCs = begin(sa, "clip extensions", "m", kT0);
+    clipExtCs.ops = {op("arranger.splice", {{"id", 0}, {"changes", clipExt.changes()}})};
+    const auto clipExtPv = preview(sa, clipExtCs, limits);
+    check(clipExtPv.ok && clipExtPv.bulkClipEdit == true,
+          "clip-scoped extensions rows on >20% of clips mark bulkClipEdit: " + clipExtPv.error);
 }
 
 void testDescribeByContent() {

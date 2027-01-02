@@ -13,9 +13,11 @@
 #include "adi/blob.hpp"
 #include "adi/check.hpp"
 #include "adi/clip_commands.hpp"
+#include "adi/engine/plan.hpp"
 #include "adi/history.hpp"
 #include "adi/ops.hpp"
 #include "adi/store.hpp"
+#include "adi/store_rows.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
 
@@ -386,6 +388,51 @@ void testProjectCycles() {
     check(!has(checkProject(*f.store), "routing.mainCycle"), "disabling a main row breaks the cycle");
 }
 
+void testTrackOutputsBreakMainCycle() {
+    section("track_outputs (Sends Only / Ext. Out) suppresses main edges in cycle check");
+    Fixture f("track_outputs_cycle");
+    if (!f.store) throw std::runtime_error("create track_outputs fixture");
+    f.db().exec(
+        "CREATE TABLE track_outputs("
+        "  track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,"
+        "  mode TEXT NOT NULL CHECK (mode IN ('sends_only','ext_out')),"
+        "  output_ref TEXT,"
+        "  CHECK ((mode='ext_out') = (output_ref IS NOT NULL))"
+        ") STRICT;"
+        "INSERT INTO tracks(id,kind,name,parent_id) VALUES(2,'group','Bus',NULL);"
+        "UPDATE tracks SET parent_id=2 WHERE id=1;"
+        "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,enabled) VALUES(1,'track',2,'track',1,'main',1)");
+
+    OpJournal j(*f.store);
+    OpRequest sendsOnly;
+    sendsOnly.opType = "routing.setTrackAudioOutputMode";
+    sendsOnly.payload = {{"id", 1}, {"mode", "sends_only"}};
+    check(j.commit(sendsOnly).ok, "track 1 set to Sends Only");
+    check(!engine::planGraph(rows::readModel(*f.store)).cycle,
+          "planner accepts group -> child when child is Sends Only");
+    const auto sendsOnlyReport = checkProject(*f.store);
+    check(sendsOnlyReport.clean() && !has(sendsOnlyReport, "routing.mainCycle"),
+          "checkProject agrees Sends Only breaks the default parent edge: " + describe(sendsOnlyReport));
+
+    f.db().exec("INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,enabled) VALUES(2,'track',1,'track',2,'main',1)");
+    OpRequest extOut;
+    extOut.opType = "routing.setTrackAudioOutputMode";
+    extOut.payload = {{"id", 1}, {"mode", "ext_out"}, {"ref", "ext:stereo:1"}};
+    check(j.commit(extOut).ok, "track 1 set to Ext. Out");
+    check(!engine::planGraph(rows::readModel(*f.store)).cycle,
+          "planner accepts reverse main route when track 1 is Ext. Out");
+    const auto extOutReport = checkProject(*f.store);
+    check(extOutReport.clean() && !has(extOutReport, "routing.mainCycle"),
+          "checkProject agrees Ext. Out suppresses explicit main routes: " + describe(extOutReport));
+
+    OpRequest normal;
+    normal.opType = "routing.setTrackAudioOutputMode";
+    normal.payload = {{"id", 1}, {"mode", "normal"}};
+    check(j.commit(normal).ok, "track 1 restored to normal output");
+    check(has(checkProject(*f.store), "routing.mainCycle"),
+          "restoring normal output re-exposes the genuine cycle");
+}
+
 void testMediaEmbedding() {
     section("ADR-0136 -- media is never embedded: refused in 1.1, reported in 1.0");
     Fixture f("media");
@@ -543,6 +590,7 @@ int main() {
         testTimeBaseMismatch();
         testClipLengths();
         testProjectCycles();
+        testTrackOutputsBreakMainCycle();
         testNoInitialTempo();
         testMediaEmbedding();
         testRemarkTargets();

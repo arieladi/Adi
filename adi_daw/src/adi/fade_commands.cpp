@@ -222,7 +222,7 @@ PreparedEdit prepare(Store &store, Plan &&plan) {
             read.emplace(store.db(), SQLite::TransactionBehavior::DEFERRED);
         result.sourceFile = sqlite3_db_filename(store.db().getHandle(), "main");
         result.options.expectHead.emplace(OpJournal(store).headSeq());
-        plan(result, edit::TimeMap(store.db()));
+        plan(result, edit::TimeMap(store.db(), edit::TimeMap::Prelude::Playback));
         result.ok = true;
     } catch (const std::exception &error) {
         result.requests.clear();
@@ -257,6 +257,8 @@ void appendFade(PreparedEdit &result, const edit::TimeMap &time, const Clip &cli
                 const auto last = side == fadeIn ? peak : span - zero;
                 source = Span{edit::addTime(clip.sourceOffset, first), edit::addTime(clip.sourceOffset, last)};
             }
+        } else if (ticks > clip.placement[musical].length()) {
+            ticks = convertLength(clip, time, side, clip.sourceBase, musical, peak);
         }
         Payload edit{{"ticks", ticks}, {"curve", next.curve}};
         if (source) edit["source"] = {{"base", clip.sourceBase}, {"begin", source->begin}, {"end", source->end}};
@@ -455,7 +457,13 @@ PreparedEdit applyFades(Store &store, std::span<const std::int64_t> ids, const F
                     fade.tension.reset();
                 }
                 removeHidden[side] = setPeak[side] && fade.handles.peak == 0;
-                if (removeHidden[side] && (!edgeEdit || !edgeEdit->shape)) fade.shape.clear();
+                if (removeHidden[side]) {
+                    if (!edgeEdit || !edgeEdit->shape) fade.shape.clear();
+                    if (!edgeEdit || (!edgeEdit->curve && !edgeEdit->tension)) {
+                        fade.curve = 1;
+                        fade.tension.reset();
+                    }
+                }
             }
             appendFade(result, time, clip, sides, label, removeHidden);
         }
@@ -697,7 +705,22 @@ PreparedEdit prepareDefaultFade(Store &store, std::int64_t id, bool in) {
         edit_plan::detail::appendEdgeFades(fades, *detail::captureRow(store.db(), "clips", "id", id), in, !in, time,
                                            "Delete Fade");
         const auto &old = clip->fades[in ? fadeIn : fadeOut];
-        const bool already = !fades.empty() && fades.front().payload.at(in ? "in" : "out").at("ticks") == old.ticks &&
+        if (fades.empty()) {
+            if (old.ticks != 0 || old.source.has_value() || old.fade.curve != 1 || old.fade.tension.has_value() ||
+                !old.fade.shape.empty()) {
+                OpRequest request;
+                request.opType = "clip.setFades";
+                const char *key = in ? "in" : "out";
+                request.payload = {{"id", id}, {key, {{"ticks", 0}, {"curve", 1}, {"shape", Payload::array()}}}};
+                if (old.fade.tension) request.payload[key]["tension"] = nullptr;
+                request.targetKind = "clip";
+                request.targetId = id;
+                request.label = "Delete Fade";
+                result.requests.push_back(std::move(request));
+            }
+            return;
+        }
+        const bool already = fades.front().payload.at(in ? "in" : "out").at("ticks") == old.ticks &&
                              old.fade.curve == smoothCurve && !old.fade.tension && old.fade.shape.empty() && !old.source;
         if (!already) result.requests = std::move(fades);
     });

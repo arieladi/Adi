@@ -52,6 +52,7 @@
 #include "adi/marker_ops.hpp"
 #include "adi/midi_output_route.hpp"
 #include "adi/engine/plan.hpp"
+#include "adi/engine/snapshot.hpp"
 #include "adi/store_rows.hpp"
 #include "adi/track_audio_input.hpp"
 #include "adi/track_audio_output.hpp"
@@ -983,23 +984,25 @@ Payload captureUnwarpedTempoLengths(SQLite::Database& db, const Payload& p, bool
     Payload lengths = Payload::array();
     if (!clips.executeStep()) return lengths;
 
-    engine::TempoMap before, after;
+    std::vector<rows::TempoEvent> beforeRows, afterRows;
     const auto position = detail::signedInteger(p.at("pos"));
     SQLite::Statement points(db, "SELECT pos_ticks,bpm,curve,tension FROM tempo_map ORDER BY pos_ticks,id");
     while (points.executeStep()) {
-        const engine::TempoEvent event{points.getColumn(0).getInt64(), points.getColumn(1).getDouble(),
-                                       points.getColumn(2).getInt(), points.getColumn(3).getDouble()};
-        before.events.push_back(event);
-        if (event.posTicks != position) after.events.push_back(event);
+        const rows::TempoEvent event{points.getColumn(0).getInt64(), points.getColumn(1).getDouble(),
+                                     points.getColumn(2).getInt64(), points.getColumn(3).getDouble(), std::nullopt};
+        beforeRows.push_back(event);
+        if (event.posTicks != position) afterRows.push_back(event);
     }
     if (insert) {
-        const auto at = std::ranges::lower_bound(after.events, position, {}, &engine::TempoEvent::posTicks);
-        after.events.insert(at, engine::TempoEvent{position, p.at("bpm").get<double>(), p.value("curve", 0),
-                                                   p.value("tension", 0.)});
+        const std::int64_t curve =
+            p.contains("curve") && !p.at("curve").is_null() ? detail::signedInteger(p.at("curve")) : 0;
+        const double tension =
+            p.contains("tension") && !p.at("tension").is_null() ? p.at("tension").get<double>() : 0.0;
+        const auto at = std::ranges::lower_bound(afterRows, position, {}, &rows::TempoEvent::posTicks);
+        afterRows.insert(at, rows::TempoEvent{position, p.at("bpm").get<double>(), curve, tension, std::nullopt});
     }
-    for (auto* map : {&before, &after})
-        if (map->events.empty() || map->events.front().posTicks > 0)
-            map->events.insert(map->events.begin(), {0,120,0});
+    const auto before = engine::TempoMap::fromRows(beforeRows);
+    const auto after = engine::TempoMap::fromRows(afterRows);
 
     do {
         const auto start = clips.getColumn(1).getInt64();

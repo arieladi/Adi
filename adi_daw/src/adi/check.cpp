@@ -460,8 +460,35 @@ void checkProjectStructure(Ctx& c) {
                 "tracks", "track.parentCycle", "track parent links contain a cycle");
 
     // Match the planner's main edges, including ADR-0065's implicit output to
-    // a parent or the first master when there is no usable explicit main row.
-    checkCycles(c, R"sql(
+    // a parent or the first master when there is no usable explicit main row,
+    // and suppressing both explicit and default main edges for tracks whose
+    // track_outputs mode is sends_only or ext_out (plan.cpp).
+    const char* mainCycleSql = c.db.tableExists("track_outputs") ? R"sql(
+        WITH output_override AS (
+            SELECT track_id FROM track_outputs
+            WHERE (mode = 'sends_only' AND output_ref IS NULL)
+               OR (mode = 'ext_out' AND output_ref IS NOT NULL AND instr(output_ref, char(0)) = 0 AND (
+                   (output_ref GLOB 'ext:stereo:[1-9]*' AND substr(output_ref, 12) NOT GLOB '*[^0-9]*') OR
+                   (output_ref GLOB 'ext:mono:[1-9]*' AND substr(output_ref, 10) NOT GLOB '*[^0-9]*')
+               ))
+        ), main_output AS (
+            SELECT r.src_id, r.dst_id FROM routing r
+            JOIN tracks src ON src.id = r.src_id
+            JOIN tracks dst ON dst.id = r.dst_id
+            WHERE r.kind = 'main' AND r.enabled <> 0
+              AND r.src_kind = 'track' AND r.dst_kind = 'track'
+              AND NOT EXISTS (SELECT 1 FROM output_override o WHERE o.track_id = r.src_id)
+        ), defaults AS (
+            SELECT t.id, COALESCE(t.parent_id, (SELECT MIN(id) FROM tracks
+                                              WHERE kind = 'master')) AS dst_id
+            FROM tracks t WHERE t.kind NOT IN ('master', 'vca')
+            AND NOT EXISTS (SELECT 1 FROM output_override o WHERE o.track_id = t.id)
+            AND NOT EXISTS (SELECT 1 FROM main_output m WHERE m.src_id = t.id)
+        )
+        SELECT src_id, dst_id FROM main_output
+        UNION ALL
+        SELECT id, dst_id FROM defaults WHERE dst_id IS NOT NULL
+    )sql" : R"sql(
         WITH main_output AS (
             SELECT r.src_id, r.dst_id FROM routing r
             JOIN tracks src ON src.id = r.src_id
@@ -477,7 +504,8 @@ void checkProjectStructure(Ctx& c) {
         SELECT src_id, dst_id FROM main_output
         UNION ALL
         SELECT id, dst_id FROM defaults WHERE dst_id IS NOT NULL
-    )sql", "routing", "routing.mainCycle", "main track outputs contain a cycle");
+    )sql";
+    checkCycles(c, mainCycleSql, "routing", "routing.mainCycle", "main track outputs contain a cycle");
 }
 
 void checkTimeBase(Ctx& c) {

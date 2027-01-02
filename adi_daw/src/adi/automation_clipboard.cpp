@@ -953,13 +953,32 @@ void stageFilterClip(Store& store, RowEdits& rows, clip_edit::CopyIds& ids, cons
         const auto lane = rows.current("automation_lanes",id);
         if (!lane || !filter_scale::isType(store.db(), *lane)) throw std::runtime_error("The copied Type lane changed.");
         const bool source = scales.at(key), target = filter_scale::expanded(store.db(),id,&rows);
-        if (source == target || (!finish && !source)) continue;
-        auto stream = decode(data,lane->at("time_base").get<int>());
         if (!finish) {
-            if (std::any_of(stream.points.begin(),stream.points.end(),[](const auto& point) { return point.value >= .95; }))
+            if (!source || target) continue;
+            auto stream = decode(data,lane->at("time_base").get<int>());
+            const auto& ranges = children.at("automation_segment_ranges");
+            const bool pointNeedsEleven = std::any_of(stream.points.begin(),stream.points.end(),
+                                                      [](const auto& point) { return point.value >= .95; });
+            const bool rangeNeedsEleven = std::any_of(ranges.begin(),ranges.end(),[&](const Payload& range) {
+                return range.at("data_id") == data.at("id") &&
+                       (range.at("source_first").get<double>() >= .95 ||
+                        range.at("source_last").get<double>() >= .95);
+            });
+            if (pointNeedsEleven || rangeNeedsEleven)
                 filter_scale::promote(store.db(),rows,id,ids.next("extensions"));
             continue;
         }
+        if (source == target) {
+            if (source) {
+                rows.set("automation_data",detail::signedInteger(data.at("id")),data);
+                for (const auto& range : children.at("automation_segment_ranges")) {
+                    if (range.at("data_id") != data.at("id")) continue;
+                    rows.set("automation_segment_ranges",detail::signedInteger(range.at("id")),range);
+                }
+            }
+            continue;
+        }
+        auto stream = decode(data,lane->at("time_base").get<int>());
         const auto convert = source ? filter_scale::previous : filter_scale::current;
         for (auto& point : stream.points) point.value = convert(point.value);
         auto copy = data;
@@ -1075,8 +1094,15 @@ void pasteAutomationTime(Store& store,RowEdits& plan,clip_edit::CopyIds& ids,con
             throw std::runtime_error("automation clipboard does not cover its full time span");
         for(const auto& range:item.at("ranges"))addRange(copied,range);
         if (changed) {
-            if (steps == 11 && std::any_of(copied.points.begin(),copied.points.end(),
-                                          [](const auto& point) { return point.value >= .95; })) {
+            const bool pointNeedsEleven = std::any_of(copied.points.begin(),copied.points.end(),
+                                                      [](const auto& point) { return point.value >= .95; });
+            const bool rangeNeedsEleven = std::any_of(copied.ranges.begin(),copied.ranges.end(),
+                                                      [](const auto& entry) {
+                                                          const Payload& range = entry.second;
+                                                          return range.at("source_first").get<double>() >= .95 ||
+                                                                 range.at("source_last").get<double>() >= .95;
+                                                      });
+            if (steps == 11 && (pointNeedsEleven || rangeNeedsEleven)) {
                 filter_scale::promote(db,plan,laneId,ids.next("extensions"));
                 lane = plan.current("automation_lanes",laneId);
             } else {

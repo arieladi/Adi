@@ -168,5 +168,28 @@ void compositeTuningKeys() {
     check(p.store && History(*p.store).undo().ok && digestProject(*p.store).text==musical,"composite keys and BLOB metadata survive journal close/reopen");
 }
 
+void audioClipChildrenRestoreOrder() {
+    Project p;auto& db=p.store->db();
+    db.exec("INSERT INTO media_files(id,hash_blake3) VALUES(1,'abc');"
+        "INSERT INTO audio_clips(clip_id,media_id,src_len_frames) VALUES(7,1,48000);"
+        "INSERT INTO clip_beat_origins(clip_id,origin_ticks) VALUES(7,40000);"
+        "INSERT INTO clip_warp_settings(clip_id,preserve,loop_mode,transient_envelope) VALUES(7,8,1,40)");
+    const auto before=digestProject(*p.store).text;
+    edit::RowEdits plan(db);
+    plan.set("clips",7,std::nullopt);
+    plan.set("audio_clips",7,std::nullopt);
+    plan.set("clip_beat_origins",7,std::nullopt);
+    plan.set("clip_warp_settings",7,std::nullopt);
+    OpRequest request;request.opType="arranger.splice";request.payload={{"id",7},{"changes",plan.changes()}};
+    check(OpJournal(*p.store).commit(request).ok && db.execAndGet("SELECT count(*) FROM clips WHERE id=7").getInt()==0,
+        "captured deletion of an audio clip with beat origin and Warp settings commits");
+    check(History(*p.store).undo().ok && digestProject(*p.store).text==before &&
+          db.execAndGet("SELECT origin_ticks FROM clip_beat_origins WHERE clip_id=7").getInt64()==40000 &&
+          db.execAndGet("SELECT preserve FROM clip_warp_settings WHERE clip_id=7").getInt()==8,
+        "Undo restores audio_clips before clip_beat_origins and clip_warp_settings");
+    check(History(*p.store).redo().ok && db.execAndGet("SELECT count(*) FROM audio_clips WHERE clip_id=7").getInt()==0,
+        "Redo removes the audio clip and its children again");
 }
-int main(){try{updatesAndConflicts();mapOrder();linksAndChildren();aliasForest();defaultsAndRanges();compositeTuningKeys();arrangerReferences();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+
+}
+int main(){try{updatesAndConflicts();mapOrder();linksAndChildren();aliasForest();defaultsAndRanges();compositeTuningKeys();arrangerReferences();audioClipChildrenRestoreOrder();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
