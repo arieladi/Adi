@@ -4818,3 +4818,34 @@ CLAIMED SC-1426, checker, 2027-01-02 (planned +122/-10 plus register)
 CLAIMED SC-1447, checker, 2027-01-02 (planned +90/-1 plus register)
 CLAIMED SC-1526, checker, 2027-01-02 (planned +18/-3 plus register)
 CLAIMED SC-1527, checker, 2027-01-02 (planned +27/-0 plus register)
+
+## Document edits and warped playback · core-3 · 2 January 2027
+
+The shared test commit 3fc018a33 was planned at +1712/−2 and finished at +1764/−3, including the network-folder test hook. The lines below count each repair separately. The register adds twenty checks and a five-line heading.
+
+SC-1810 · renderClipFadesKeepsModulationAndGroove · planned +29/−0 · final +29/−0 · eafc6b78c.
+SC-1811 · testPreparedLoopTempoSlowdown · planned +1/−1 · final +1/−1 · 6debe53ef.
+SC-1812 · beatsTransposeModulationAcrossTempo · planned +92/−0 · final +103/−5 · 1799e12c2.
+SC-1813 · nativeModesAndOnsets · planned +2/−0 · final +2/−0 · 40caa6862.
+SC-1814 · adi_pitch_playback_tests (modulated Warp comparison) · planned +8/−4 · final +8/−4 · eafc6b78c.
+SC-1815 · preparedLapRetainedFades · planned +5/−7 · final +5/−7 · eafc6b78c.
+SC-1816 · hotSwapPresetClearsStaleParams · planned +5/−0 · final +5/−0 · 0ce7b9808.
+SC-1817 · testComplexProModulatedFormants, audioClipModulation · planned +9/−4 · final +9/−4 · 6debe53ef.
+SC-1818 · beatsPingPongTurnaround · planned +2/−2 · final +2/−2 · 40caa6862.
+SC-1819 · beatsPreserveBarResidentAndInvalidation · planned +29/−3 · final +29/−3 · 1fd51d9b3.
+SC-1820 · testSteadyLoopNoDrift · planned +10/−3 · final +13/−3 · 6debe53ef.
+SC-1821 · autoGainStageGuardsAndLiveState · planned +25/−3 · final +25/−3 · d955f5353.
+SC-1822 · trackRenderUnfreezeFlattenHistoryGuards · planned +35/−0 · final +35/−0 · d955f5353.
+SC-1823 · collectAndRelinkRespectActiveJobsAndExport · planned +37/−0 · final +37/−0 · d955f5353.
+SC-1824 · stopRecordingSettlesHeldSurfaceGesture · planned +45/−17 · final +49/−19 · 9935dab08.
+SC-1825 · refusedDeviceCutAndHotSwapKeepHistoryClean · planned +72/−3 · final +96/−11 · 0ce7b9808.
+SC-1826 · documentSnapshotSaveRecordAndCaptureMidiGuards · planned +44/−1 · final +44/−1 · d955f5353.
+SC-1827 · pagedLaunchSlotsVerifyNetworkMedia · planned +2/−0 · final +2/−0 · 1fd51d9b3.
+SC-1828 · trackRenderMenu · planned +1/−1 · final +1/−1 · 5e8a3432a.
+SC-1829 · runExportDoorsProbe · planned +4/−0 · final +4/−0 · 5e8a3432a.
+
+Linux on da98a6805 passed 446 of 447 tests with one skipped loudness reference. The full Mac run on 5e8a3432a passed 473 of 474 with the same skip. After merging landing 42, all 59 focused Mac checks passed. GCC 13 and 15 each compiled all 14 changed portable units with warnings as errors on both revisions.
+
+Windows on da98a6805 passed 6 validators, 18 window tests, 4 Export tests and 4 plug-in tests. The full core run had 440 passes, one skipped loudness reference and three failures in 444 entries. The failures were adi_ui_document_tests_large (automation during Bounce and Freeze), adi_ui_document_tests_render (render stalls) and adi_consent_tests (concurrent approvals). Each failed suite then passed three consecutive isolated runs on da98a6805, nine verified passes in total.
+
+For win: codex/document-and-warp at da98a6805f54f74abd2b9f0dced9b62f6e9d218e is ready.
