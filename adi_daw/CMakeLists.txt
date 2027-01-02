@@ -862,7 +862,6 @@ add_test(NAME adi_tests COMMAND adi_tests)
 # A separate binary from adi_tests so a store failure is distinguishable from a
 # blob failure at a glance in CI, without reading the log.
 add_executable(adi_store_tests tests/test_store.cpp)
-target_compile_definitions(adi_store_tests PRIVATE ADI_TRACK_ROUTING_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-routing-1.31.sql")
 target_link_libraries(adi_store_tests PRIVATE adi_core adi_warnings)
 add_test(NAME adi_store_tests COMMAND adi_store_tests)
 add_executable(adi_project_files_tests tests/test_project_files.cpp)
@@ -891,8 +890,6 @@ add_test(NAME adi_ops_tests COMMAND adi_ops_tests)
 
 add_executable(adi_track_delete_tests tests/test_track_delete.cpp)
 target_link_libraries(adi_track_delete_tests PRIVATE adi_core adi_warnings)
-target_compile_definitions(adi_track_delete_tests PRIVATE
-    ADI_TRACK_ROUTING_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-routing-1.31.sql")
 add_test(NAME adi_track_delete_tests COMMAND adi_track_delete_tests)
 
 add_executable(adi_history_move_tests tests/test_history_move.cpp)
@@ -1118,7 +1115,7 @@ add_executable(adi_migrate_tests tests/test_migrate.cpp)
 target_link_libraries(adi_migrate_tests PRIVATE adi_core adi_warnings)
 target_compile_definitions(adi_migrate_tests PRIVATE
     ADI_SCHEMA_HISTORY_DIR="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/history")
-set(_adi_migrate_parts versions files session warp)
+set(_adi_migrate_parts versions files session warp routing program)
 foreach(_part IN LISTS _adi_migrate_parts)
     add_test(NAME adi_migrate_tests_${_part}
         COMMAND adi_migrate_tests --part ${_part} ${_adi_migrate_parts})
@@ -1488,7 +1485,6 @@ add_test(NAME adi_realize_tests COMMAND adi_realize_tests)
 # ABIs; the JUCE half (adi_play) only has to prove a device callback
 # reaches it.
 add_executable(adi_cue_monitor_tests tests/test_cue_monitor.cpp)
-target_compile_definitions(adi_cue_monitor_tests PRIVATE ADI_TRACK_ROUTING_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-routing-1.31.sql")
 target_link_libraries(adi_cue_monitor_tests PRIVATE adi_core adi_warnings)
 add_test(NAME adi_cue_monitor_tests COMMAND adi_cue_monitor_tests)
 
@@ -1525,7 +1521,6 @@ endforeach()
 
 add_executable(adi_session_tests tests/test_session.cpp)
 target_link_libraries(adi_session_tests PRIVATE adi_core adi_warnings)
-target_compile_definitions(adi_session_tests PRIVATE ADI_TRACK_ROUTING_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-routing-1.31.sql")
 add_test(NAME adi_session_tests COMMAND adi_session_tests)
 add_executable(adi_external_tempo_tests tests/test_external_tempo.cpp)
 target_link_libraries(adi_external_tempo_tests PRIVATE adi_core adi_warnings)
@@ -2070,8 +2065,6 @@ if(ADI_WITH_JUCE)
             JUCE_STANDALONE_APPLICATION=1 JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0
             JUCE_DISABLE_JUCE_VERSION_PRINTING=1 JUCE_PLUGINHOST_VST3=1 JUCE_PLUGINHOST_VST=0
             JUCE_PLUGINHOST_AU=0 JUCE_PLUGINHOST_LV2=0 JUCE_PLUGINHOST_LADSPA=0 JUCE_PLUGINHOST_ARA=0)
-        target_compile_definitions(adi_vst3_key_tests PRIVATE
-            ADI_TRACK_ROUTING_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-routing-1.31.sql")
         if(TARGET adi_native_host_clap_fixture)
             target_compile_definitions(adi_vst3_key_tests PRIVATE ADI_OUTPUT_CLAP="${_adi_native_host_clap}")
             add_dependencies(adi_vst3_key_tests adi_native_host_clap_fixture)
@@ -2894,7 +2887,6 @@ add_test(NAME adi_gain_stage_tests COMMAND adi_gain_stage_tests)
 
 # ADR-0071/0205: queued offline master renders, isolated and published without replacement.
 add_executable(adi_render_queue_tests tests/test_render_queue.cpp)
-target_compile_definitions(adi_render_queue_tests PRIVATE ADI_TRACK_ROUTING_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-routing-1.31.sql")
 target_link_libraries(adi_render_queue_tests PRIVATE adi_core adi_warnings)
 if(TARGET FLAC::FLAC)
     target_link_libraries(adi_render_queue_tests PRIVATE FLAC::FLAC)

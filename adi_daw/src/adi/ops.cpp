@@ -17,6 +17,7 @@
 #include "adi/auto_filter_scale.hpp"
 #include "adi/cue_settings.hpp"
 #include "adi/track_image.hpp"
+#include "adi/track_audio_input.hpp"
 #include "adi/track_colours.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -648,6 +649,11 @@ CommitResult OpJournal::commitImpl(std::span<const OpRequest> reqs, const Commit
         }
         if (reqs.empty()) { r.ok = true; return r; }
 
+        // 1.31: the realiser drops an Audio From route that would close a
+        // loop. The ops refuse one each; this asks once more for the whole
+        // commit (`CommitLoopCheck`), as an agent's preview does.
+        CommitLoopCheck loops(store_, reqs, descs);
+
         const auto lastTxn = db.execAndGet("SELECT IFNULL(MAX(txn_id), 0) FROM ops").getInt64();
         if (rootSeed) {
             // The first inverse must see the original draw too.
@@ -762,6 +768,7 @@ CommitResult OpJournal::commitImpl(std::span<const OpRequest> reqs, const Commit
                 r.error = q.opType + ": " + err;
                 return r;
             }
+            loops.applied(q.opType, ctx);
 
             std::vector<std::byte> payloadBytes;
             if (i == 0 && rootSeed) {
@@ -822,6 +829,8 @@ CommitResult OpJournal::commitImpl(std::span<const OpRequest> reqs, const Commit
             if (!d->ephemeral) head = seq;   // the chain advances; ephemeral does not
         }
 
+        loops.refuseAdded();
+
         // The head move is in the SAME transaction as the mutations it
         // describes. Otherwise a crash between them leaves the project changed
         // and the head saying otherwise, which undo would then get wrong.
@@ -860,7 +869,7 @@ CommitResult OpJournal::commitImpl(std::span<const OpRequest> reqs, const Commit
         freeze::validate(
             store_,
             !(frozenWasValid && !options.beforeCommit && freeze::liveControlBatch(reqs) &&
-              freeze::groupControlsLive(db, reqs) &&
+              freeze::groupControlsLive(db, reqs) && freeze::liveControlsOutsideSources(store_, reqs) &&
               db.execAndGet(
                     "SELECT NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND tbl_name COLLATE "
                     "NOCASE IN ('tracks','mixer_strip','project') UNION ALL SELECT 1 FROM sqlite_temp_master "

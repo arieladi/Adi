@@ -1,6 +1,6 @@
 -- ============================================================================
 --  ADI DAW  —  .adi project format
---  Normative schema, version 1.30 (prior minors frozen under history/)
+--  Normative schema, version 1.31 (prior minors frozen under history/)
 --
 --  This file is executable and is verified by tools/validate_schema.py on
 --  every commit. If you change it, run that script.
@@ -24,7 +24,7 @@
 -- ============================================================================
 
 PRAGMA application_id = 1094994225;   -- 0x41444931 = 'ADI1'
-PRAGMA user_version   = 1030;         -- schema_major*1000 + schema_minor
+PRAGMA user_version   = 1033;         -- schema_major*1000 + schema_minor
 PRAGMA encoding       = 'UTF-8';
 PRAGMA foreign_keys   = ON;
 
@@ -41,7 +41,7 @@ CREATE TABLE adi_meta (
 -- user_version remains authoritative.
 INSERT INTO adi_meta(key, value) VALUES
     ('schema_major',        '1'),
-    ('schema_minor',        '30'),
+    ('schema_minor',        '33'),
     ('project_uuid',        ''),      -- stable identity across Save As
     ('created_utc',         ''),
     ('created_by',          ''),      -- "ADI DAW 0.1.0 (win32-x64)"
@@ -1419,3 +1419,67 @@ INSERT INTO extensions(id,ns,key,criticality,min_reader)
 VALUES(0,'org.adidaw.clip-warp','settings','essential',1030)
 ON CONFLICT(ns,key,scope_kind,IFNULL(scope_id,-1)) DO UPDATE SET
     criticality=excluded.criticality,min_reader=max(extensions.min_reader,excluded.min_reader);
+
+-- 1.31: a track's audio input from and output to another place (SC-277,
+-- MX-24, MX-25; ADR-0288 d7 to d9; ADR-0292). Two empty tables and an index.
+-- Main Out and Cue Out keep their choice in session_state (ADR-0291).
+
+-- SC-277, ADR-0292. One optional Audio From row per receiving track: another
+-- track's audio before its effects, after them, after its mixer, or one output
+-- of a hosted instrument on that track. The receiver owns the row. A source is
+-- a reference: the captured deletion of a source track removes its listeners'
+-- rows and Undo puts them back, so a copy of the source follows no ownership
+-- edge into other tracks. Removing the source device removes its routes.
+CREATE TABLE track_inputs (
+    track_id        INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+    source_track_id INTEGER NOT NULL REFERENCES tracks(id),
+    tap             TEXT NOT NULL CHECK (tap IN ('pre_fx','post_fx','post_mixer','plugin_output')),
+    source_device_id INTEGER REFERENCES devices(id) ON DELETE CASCADE,
+    output_index     INTEGER CHECK (output_index BETWEEN 0 AND 4294967294),
+    CHECK ((tap='plugin_output') = (source_device_id IS NOT NULL)),
+    CHECK ((tap='plugin_output') = (output_index IS NOT NULL)),
+    CHECK (track_id <> source_track_id)
+) STRICT;
+
+CREATE INDEX track_inputs_source ON track_inputs(source_track_id);
+
+-- SC-628, ADR-0288 d7. One optional Audio To mode per track. No row: the
+-- track feeds its saved destination, or its parent, or Main. Both modes
+-- bypass that destination and keep the sends. Only ext_out has a channel, in
+-- the grammar of tracks.input_ref (SPEC 6.7).
+CREATE TABLE track_outputs (
+    track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+    mode     TEXT NOT NULL CHECK (mode IN ('sends_only','ext_out')),
+    output_ref TEXT,
+    CHECK ((mode='ext_out') = (output_ref IS NOT NULL)),
+    CHECK (output_ref IS NULL OR (instr(output_ref, char(0))=0 AND (
+        (output_ref GLOB 'ext:stereo:[1-9]*' AND substr(output_ref,12) NOT GLOB '*[^0-9]*') OR
+        (output_ref GLOB 'ext:mono:[1-9]*' AND substr(output_ref,10) NOT GLOB '*[^0-9]*')
+    )))
+) STRICT;
+
+-- The tables change what plays. Every 1.31 song carries this marker for the
+-- life of the schema; the 1.31 step writes it into an older song. Its id is
+-- -1031. The 1.30 marker already holds id 0 (or a row of another tool does),
+-- so max(id) stays as the song had it and every id an edit gets is the one
+-- 1.30 gave.
+INSERT INTO extensions(id,ns,key,criticality,min_reader)
+VALUES(-1031,'org.adidaw.track-routing','audio_io','essential',1031)
+ON CONFLICT(ns,key,scope_kind,IFNULL(scope_id,-1)) DO UPDATE SET
+    criticality=excluded.criticality,min_reader=max(extensions.min_reader,excluded.min_reader);
+
+-- 1.32 stays empty (ADR-0318 d12).
+-- 1.33: a MIDI clip's Bank, Sub-Bank and Program (SC-56; Live 12 manual
+-- 8.3.2; ADR-0299). One empty table. No marker: a clip without a row sends
+-- no selector, as every clip of an older song did.
+
+-- SC-56. One optional row per MIDI clip, absent when all three are unset.
+-- Each selector is 1 to 128 as the Clip View shows it; playback sends it
+-- zero-based. NULL means no message for this selector.
+CREATE TABLE midi_clip_programs (
+    clip_id  INTEGER PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE,
+    bank     INTEGER CHECK (bank BETWEEN 1 AND 128),
+    sub_bank INTEGER CHECK (sub_bank BETWEEN 1 AND 128),
+    program  INTEGER CHECK (program BETWEEN 1 AND 128),
+    CHECK (bank IS NOT NULL OR sub_bank IS NOT NULL OR program IS NOT NULL)
+) STRICT;

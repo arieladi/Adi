@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cctype>
 #include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
 namespace adi::freeze {
@@ -233,30 +234,37 @@ Fingerprint fingerprint(Store &store, const FingerprintSpec &spec) {
     if (plan.cycle || !plan.problems.empty())
         throw std::runtime_error("cannot fingerprint unresolved routing");
     std::set<std::int64_t> selected = roots;
+    // Tracks that enter by an edge, MIDI To or a VCA. The rest of `selected` outside `roots` enter
+    // only as plug-in output sources (ADR-0292). Their render ends at the plug-in, before their mixer.
+    std::set<std::int64_t> mixed;
+    const auto reach = [&](std::int64_t track, bool viaMixer) {
+        bool grew = selected.insert(track).second;
+        if (viaMixer && !roots.contains(track))
+            grew = mixed.insert(track).second || grew;
+        return grew;
+    };
     if (!spec.prefixOnly)
         for (bool changed = true; changed;) {
             changed = false;
             for (const auto &edge : plan.edges)
                 if (!edge.feedback && selected.contains(plan.nodes.at(edge.to).trackId) &&
-                    !selected.contains(plan.nodes.at(edge.from).trackId)) {
-                    selected.insert(plan.nodes.at(edge.from).trackId);
+                    reach(plan.nodes.at(edge.from).trackId, true))
                     changed = true;
-                }
             for (const auto& source : model.tracks)
                 if (!spec.clipsOnly && source.midiTrackOutput &&
-                    selected.contains(source.midiTrackOutput->destination) && selected.insert(source.id).second)
+                    selected.contains(source.midiTrackOutput->destination) && reach(source.id, true))
                     changed = true;
             for (const auto& [receiver, input] : plan.trackInputs) {
                 if (input.tap == engine::Tap::PluginOutput && selected.contains(receiver) &&
-                    selected.insert(input.sourceTrack).second)
+                    reach(input.sourceTrack, false))
                     changed = true;
             }
+            // A plug-in output source's VCA scales only its fader, which the render does not hear.
             for (const auto &strip : model.strips)
-                if (selected.contains(strip.trackId) && strip.vcaGroupId && strip.trackId != spec.root &&
-                    !selected.contains(*strip.vcaGroupId)) {
-                    selected.insert(*strip.vcaGroupId);
+                if (strip.vcaGroupId && strip.trackId != spec.root &&
+                    (roots.contains(strip.trackId) || mixed.contains(strip.trackId)) &&
+                    reach(*strip.vcaGroupId, true))
                     changed = true;
-                }
             if (selected.size() > 4096)
                 throw std::runtime_error("freeze dependency limit exceeded");
         }
@@ -268,6 +276,33 @@ Fingerprint fingerprint(Store &store, const FingerprintSpec &spec) {
             if (!edge.feedback && plan.nodes.at(edge.to).trackId == spec.root &&
                 plan.nodes.at(edge.from).trackId != spec.root && edge.bus == engine::Bus::Main)
                 throw std::runtime_error("source-prefix freeze requires a live mixed-input mode");
+    }
+    std::set<std::int64_t> pluginOnly;
+    for (const auto track : selected)
+        if (!roots.contains(track) && !mixed.contains(track))
+            pluginOnly.insert(track);
+    // A track's Audio To counts where Normal would send it into the render: a child of a frozen
+    // group, or a track whose main output, explicit or default, ends in a selected track.
+    std::set<std::int64_t> heardOutput;
+    {
+        std::optional<std::int64_t> master;
+        for (const auto &track : model.tracks)
+            if (track.kind == "master" && (!master || track.id < *master))
+                master = track.id;
+        std::map<std::int64_t, std::int64_t> explicitMain;
+        for (const auto &route : model.routing)
+            if (route.kind == "main" && route.enabled && route.srcKind == "track" && route.dstKind == "track")
+                explicitMain.emplace(route.srcId, route.dstId);
+        for (const auto &track : model.tracks) {
+            if (!selected.contains(track.id) || track.id == spec.root || pluginOnly.contains(track.id))
+                continue;
+            const auto chosen = explicitMain.find(track.id);
+            const auto destination = chosen != explicitMain.end() ? std::optional(chosen->second)
+                                     : track.parentId               ? track.parentId
+                                                                    : master;
+            if (roots.contains(track.id) || (destination && selected.contains(*destination)))
+                heardOutput.insert(track.id);
+        }
     }
     Rows raw;
     std::vector<std::int64_t> capture{spec.root};
@@ -319,6 +354,9 @@ Fingerprint fingerprint(Store &store, const FingerprintSpec &spec) {
         const auto &value = row.value;
         if (!endpoint(value, "dst_kind", "dst_id"))
             continue;
+        // A VCA on a plug-in output source moves only its fader.
+        if (value.at("kind") == "vca" && value.at("dst_kind") == "track" && pluginOnly.contains(id(value, "dst_id")))
+            continue;
         if (spec.prefixOnly && value.at("kind") == "sidechain") {
             if ((value.at("dst_kind") == "device" && prefix.contains(id(value, "dst_id"))) ||
                 (value.at("dst_kind") == "track" && !prefix.empty()))
@@ -338,7 +376,8 @@ Fingerprint fingerprint(Store &store, const FingerprintSpec &spec) {
                        : owner == "device" ? devices.contains(target)
                        : owner == "clip"   ? clips.contains(target)
                                            : owner == "routing" && routes.contains(target);
-        if (owner == "track" && target == spec.root && liveStrip(value.at("param_ref").get<std::string>()))
+        if (owner == "track" && (target == spec.root || pluginOnly.contains(target)) &&
+            liveStrip(value.at("param_ref").get<std::string>()))
             include = false;
         if (include)
             automation.insert(id(value, "id"));
@@ -347,8 +386,23 @@ Fingerprint fingerprint(Store &store, const FingerprintSpec &spec) {
     for (const auto &[identity, row] : raw) {
         (void)identity;
         const auto &value = row.value;
+        // A beat origin only places the Clip View's beat grid (SC-210). No render reads it, so a
+        // frozen track keeps its cache. A clip's own Warp settings are heard and stay in.
         if (row.table == "clip_slots" || row.table == "clip_launch" || row.table == "scenes" ||
-            row.table == "auto_fade_settings")
+            row.table == "auto_fade_settings" || row.table == "clip_beat_origins")
+            continue;
+        // Where the root's sound goes after its mixer is live, as its outgoing main route is
+        // (ADR-0059 d4, SC-628). A child's Audio To in a frozen group still changes the group's sum,
+        // and so does that of a track whose main output Normal would send into the render.
+        if (row.table == "track_outputs" && !heardOutput.contains(id(value, "track_id")))
+            continue;
+        // A render plays no monitored input: offline admission refuses a track that monitors one,
+        // and the monitor switch is in the track's row. Only a plug-in output feed is rendered
+        // into the cache (ADR-0292), so only that one counts.
+        if (row.table == "track_inputs" && value.value("tap", std::string()) != "plugin_output")
+            continue;
+        // A plug-in output source is heard at the plug-in, before its fader and pan.
+        if (row.table == "mixer_pan_settings" && pluginOnly.contains(id(value, "track_id")))
             continue;
         if (row.table == "tracks" && !selected.contains(id(value, "id")))
             continue;
@@ -434,8 +488,11 @@ Fingerprint fingerprint(Store &store, const FingerprintSpec &spec) {
     Fingerprint result;
     result.tracks.assign(roots.begin(), roots.end());
     for (const auto track : selected)
-        if (!roots.contains(track))
+        if (!roots.contains(track)) {
             result.dependencies.push_back(track);
+            if (!pluginOnly.contains(track))
+                result.liveDependencies.push_back(track);
+        }
     result.source = {{"version", 1},
                      {"root", spec.root},
                      {"subtree", spec.subtree},
@@ -453,7 +510,10 @@ Fingerprint fingerprint(Store &store, const FingerprintSpec &spec) {
             if (id(value, "id") == spec.root)
                 erase(value, {"parent_id", "index_in_parent", "muted", "soloed", "solo_defeat"});
         }
-        if (entry.table == "mixer_strip" && id(value, "track_id") == spec.root)
+        if (entry.table == "tracks" && pluginOnly.contains(id(value, "id")))
+            erase(value, {"locked", "parent_id", "index_in_parent", "muted", "soloed", "solo_defeat"});
+        if (entry.table == "mixer_strip" &&
+            (id(value, "track_id") == spec.root || pluginOnly.contains(id(value, "track_id"))))
             for (const auto *field :
                  {"volume_db", "pan", "pan_law", "width", "phase_invert", "delay_samples", "vca_group_id"})
                 value.erase(field);

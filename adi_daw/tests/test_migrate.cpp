@@ -21,11 +21,15 @@
 #include "adi/edit_rows.hpp"
 #include "adi/engine/launch_store.hpp"
 #include "adi/engine/launcher.hpp"
+#include "adi/engine/plan.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/history.hpp"
 #include "adi/ops.hpp"
 #include "adi/store.hpp"
 #include "adi/store_rows.hpp"
+#include "adi/track_audio_input.hpp"
+#include "adi/track_audio_output.hpp"
+#include "adi/track_image.hpp"
 #include "adi/warp_commands.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -732,16 +736,28 @@ const std::string kWarpMarkerRow =
 const std::string kWarpRefusal =
     "Unsupported essential project extension org.adidaw.clip-warp/settings (minimum reader 1.30)";
 
-/// True when a reader's gate names nothing but the 1.30 Warp marker, which
-/// every song of 1.30 or later carries (or nothing at all).
+/// The marker every 1.31 song carries, as allRows() prints its row, under
+/// its id -1031.
+const std::string kRoutingMarkerRow =
+    "-1031|org.adidaw.track-routing|audio_io|project|NULL|essential|1031|application/octet-stream|NULL|";
+/// What a reader below 1.31 is told about that marker alone.
+const std::string kRoutingRefusal =
+    "Unsupported essential project extension org.adidaw.track-routing/audio_io (minimum reader 1.31)";
+/// What a reader below 1.30 is told about both markers.
+const std::string kWarpAndRoutingRefusal = kWarpRefusal + ", org.adidaw.track-routing/audio_io (minimum reader 1.31)";
+
+/// True when a reader's gate names nothing but the schema markers that every
+/// song of 1.30 or later carries: the Warp marker of 1.30 and the routing
+/// marker of 1.31 (or nothing at all).
 bool onlyWarpMarker(const std::string& problem) {
-    return problem.empty() || problem == kWarpRefusal;
+    return problem.empty() || problem == kWarpRefusal || problem == kRoutingRefusal ||
+           problem == kWarpAndRoutingRefusal;
 }
 
 /// The rows an upgrade from 1.`fromMinor` may add, taken out of `after`:
 /// each later minor's tables, which must be there and empty, the version
-/// stamp and project identity in adi_meta, and the one marker row the 1.30
-/// step writes. Returns what is wrong, or an empty string.
+/// stamp and project identity in adi_meta, and the marker rows the 1.30 and
+/// 1.31 steps write. Returns what is wrong, or an empty string.
 std::string takeUpgradeRows(std::map<std::string, std::vector<std::string>>& before,
                             std::map<std::string, std::vector<std::string>>& after, int fromMinor) {
     std::string wrong;
@@ -760,6 +776,12 @@ std::string takeUpgradeRows(std::map<std::string, std::vector<std::string>>& bef
         auto& rows = after["extensions"];
         const auto marker = std::find(rows.begin(), rows.end(), kWarpMarkerRow);
         if (marker == rows.end()) wrong += " the 1.30 step wrote no clip-warp marker;";
+        else rows.erase(marker);
+    }
+    if (fromMinor < kTrackRoutingSchemaUserVersion % 1000) {
+        auto& rows = after["extensions"];
+        const auto marker = std::find(rows.begin(), rows.end(), kRoutingMarkerRow);
+        if (marker == rows.end()) wrong += " the 1.31 step wrote no track-routing marker;";
         else rows.erase(marker);
     }
     for (const auto& [table, rows] : before)
@@ -1068,9 +1090,10 @@ void testOlderReaderRefusesSessionSong() {
     // it already knew the marker and opens a 1.25 song under SPEC 11 with the
     // sentence for a newer format.
     // Since 1.30 every song also carries the Warp settings marker, which the
-    // same sentence names first.
+    // same sentence names first, and since 1.31 the routing marker, last.
     check(older == "Unsupported essential project extension org.adidaw.clip-warp/settings (minimum reader 1.30), "
-                   "org.adidaw.session/clip_slots (minimum reader 1.25)",
+                   "org.adidaw.session/clip_slots (minimum reader 1.25), "
+                   "org.adidaw.track-routing/audio_io (minimum reader 1.31)",
           "a reader without Session code is told in one sentence what it cannot read: " + older);
     check(onlyWarpMarker(project->essentialExtensionProblem(kSessionSchemaUserVersion)),
           "a 1.25 reader has no Session marker to refuse");
@@ -1526,12 +1549,23 @@ void setWarpMarkers(SQLite::Database& db, std::int64_t clip, const std::vector<s
 /// synth with an MPE zone, Session scenes with a slotted clip and the Session
 /// marker, fades, a clip volume curve, a fade shape, automation and a foreign
 /// extension row. No 1.30 table exists in it.
+void fillWarpEraSong(SQLite::Database& old, const char* frozen, const char* projectName);
 fs::path buildSongAt28(const fs::path& dir, const char* name) {
     const auto file = dir / name;
     SQLite::Database old(media::pathUtf8(file), SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
+    fillWarpEraSong(old, "schema-1.28.sql", "Song before clip Warp settings");
+    return file;
+}
+
+/// The song of buildSongAt28(), written into `old` from the frozen schema
+/// `frozen` (1.28 or later).
+void fillWarpEraSong(SQLite::Database& old, const char* frozen, const char* projectName) {
     old.exec("PRAGMA page_size = 4096");
-    old.exec(readFile(fs::path(ADI_SCHEMA_HISTORY_DIR) / "schema-1.28.sql"));
-    old.exec("INSERT INTO project(id,name) VALUES(1,'Song before clip Warp settings');"
+    old.exec(readFile(fs::path(ADI_SCHEMA_HISTORY_DIR) / frozen));
+    SQLite::Statement project(old, "INSERT INTO project(id,name) VALUES(1,?)");
+    project.bind(1, projectName);
+    project.exec();
+    old.exec(
              "INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120.0),(23063040,96.5);"
              "INSERT INTO time_signature_map(pos_ticks,numerator,denominator) VALUES(0,4,4);"
              "INSERT INTO tracks(id,kind,name) VALUES(11,'audio','Loops'),(12,'midi','Keys'),(13,'group','Bus');"
@@ -1576,7 +1610,6 @@ fs::path buildSongAt28(const fs::path& dir, const char* name) {
     shapes.exec();
     insertMidiOutput(old, 201, 12, midiMap("out:synth-a", 1, "lower", 7));
     adi::test::seedSessionMarker(old);
-    return file;
 }
 
 /// What the player reads of every audio clip: its source window, Warp mode,
@@ -1834,10 +1867,12 @@ void testOlderReaderAndWarpSong() {
     check(project && error == StoreError::Ok, "the song opens read-only to be read by an older reader's gate");
     if (!project) return;
     // The reader's version gate: the same inspection Store::open runs, at 1.28.
+    // Since 1.31 the song also carries the routing marker, named last.
     const auto older = project->essentialExtensionProblem(kMidiMpeSchemaUserVersion);
-    check(older == kWarpRefusal, "a reader without the Warp settings code is told in one sentence: " + older);
-    check(project->essentialExtensionProblem(kClipBeatOriginSchemaUserVersion).empty(),
-          "a 1.30 reader has nothing to refuse");
+    check(older == kWarpAndRoutingRefusal, "a reader without the Warp settings code is told in one sentence: " + older);
+    check(project->essentialExtensionProblem(kClipBeatOriginSchemaUserVersion) == kRoutingRefusal &&
+              project->essentialExtensionProblem(kTrackRoutingSchemaUserVersion).empty(),
+          "a 1.30 reader has no Warp marker to refuse, only the 1.31 routing marker");
     const auto warp = warpRows(project->db());
     project.reset();
     check(readFile(file) == bytes, "the refused song is byte for byte unchanged");
@@ -1845,7 +1880,7 @@ void testOlderReaderAndWarpSong() {
     // A song with no setting carries the same marker: every 1.30 song does.
     project = Store::open(plain, error, true);
     check(project && project->db().execAndGet("SELECT count(*) FROM clip_warp_settings").getInt() == 0 &&
-              project->essentialExtensionProblem(kMidiMpeSchemaUserVersion) == kWarpRefusal &&
+              project->essentialExtensionProblem(kMidiMpeSchemaUserVersion) == kWarpAndRoutingRefusal &&
               project->essentialExtensionProblem().empty(),
           "a 1.30 song with no Warp settings still names the marker to a 1.28 reader's gate");
     project.reset();
@@ -2017,7 +2052,7 @@ void testWarpMarkerBesideRowAtZero() {
           "the song is upgraded, not refused");
     if (!project) return;
     auto& db = project->db();
-    check(extensionIds(db) == "-1:org.adidaw.clip-warp 0:org.test ",
+    check(extensionIds(db) == "-1031:org.adidaw.track-routing -1:org.adidaw.clip-warp 0:org.test ",
           "the row at 0 stays, and the marker goes one below it: " + extensionIds(db));
     const auto loop = OpJournal(*project).commit(sessionOp("arranger.setLoopRange", {{"start", 0}, {"end", 7680}}));
     check(loop.ok && arranger_loop::loopRow(db) && arranger_loop::loopRow(db)->at("id") == 1,
@@ -2026,6 +2061,569 @@ void testWarpMarkerBesideRowAtZero() {
               checkProject(*project).clean(),
           "the song carries its marker, a 1.28 reader is still refused, and the song checks clean");
     check(project->close(), "the upgraded song closes");
+}
+
+/// A 1.30 song as that format made it, from the frozen schema: the song of
+/// buildSongAt28() (warped clips, an MPE output, Session data, fades,
+/// automation, a foreign extension row) and what 1.30 added to it, the Warp
+/// settings of two clips and the beat origin of the pickup loop, beside a
+/// group with an audio track in it, a return fed by two sends, and an
+/// instrument with a plug-in on it. No 1.31 table exists in it.
+fs::path buildSongAt30(const fs::path& dir, const char* name) {
+    const auto file = dir / name;
+    SQLite::Database old(media::pathUtf8(file), SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
+    fillWarpEraSong(old, "schema-1.30.sql", "Song before track routing");
+    old.exec("INSERT INTO tracks(id,kind,name,parent_id,index_in_parent) VALUES(14,'audio','Vox',13,0),"
+             "(15,'return','Echo',NULL,0),(16,'instrument','Sampler',NULL,0);"
+             "INSERT INTO mixer_strip(track_id,volume_db,pan) VALUES(14,-3.0,-0.5),(15,0,0),(16,0,0);"
+             "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,gain_db,pre_fader) VALUES"
+             "(204,'track',11,'track',15,'send',-6.0,0),(205,'track',14,'track',15,'send',-12.0,1);"
+             "INSERT INTO plugin_refs(id,format,uid,name) VALUES(61,'vst3','stand-in-sampler','Sampler');"
+             "INSERT INTO device_chains(id,track_id) VALUES(62,16);"
+             "INSERT INTO devices(id,chain_id,plugin_ref_id,name) VALUES(63,62,61,'Sampler');"
+             "INSERT INTO clip_warp_settings(clip_id,preserve,loop_mode,transient_envelope) VALUES(21,8,1,40);"
+             "INSERT INTO clip_warp_settings(clip_id,formants,envelope) VALUES(22,75.0,200);");
+    SQLite::Statement origin(old, "INSERT INTO clip_beat_origins(clip_id,origin_ticks) VALUES(22,?)");
+    origin.bind(1, kQuarter);
+    origin.exec();
+    return file;
+}
+
+/// What the player reads of every track's routing: its Audio From, its
+/// Audio To mode and channel, its parent and its direct destination.
+std::string playedRouting(const Store& store) {
+    std::string out;
+    const auto model = rows::readModel(store);
+    for (const auto& track : model.tracks) {
+        out += std::to_string(track.id) + ":" + std::to_string(static_cast<int>(track.audioOutputMode)) + ":" +
+               track.outputRef + ":" + (track.parentId ? std::to_string(*track.parentId) : "-") + ":";
+        if (track.audioInput)
+            out += std::to_string(track.audioInput->sourceTrack) + "/" +
+                   std::to_string(static_cast<int>(track.audioInput->tap)) + "/" +
+                   std::to_string(track.audioInput->sourceDevice) + "/" +
+                   std::to_string(track.audioInput->outputIndex);
+        out += " ";
+    }
+    const auto plan = engine::planGraph(model);
+    out += plan.cycle ? "cycle" : "acyclic";
+    for (const auto& problem : plan.problems) out += " [" + problem + "]";
+    return out;
+}
+
+void testRoutingMigration() {
+    section("schema 1.31: a 1.30 song opens and nothing in it changes (step test a)");
+    const auto& steps = migrationSteps();
+    const auto routingStep = std::find_if(steps.begin(), steps.end(), [](const auto& step) {
+        return step.toMinor == kTrackRoutingSchemaUserVersion % 1000;
+    });
+    check(kTrackRoutingSchemaUserVersion == 1031 && kUserVersion >= kTrackRoutingSchemaUserVersion &&
+              routingStep != steps.end() && std::prev(routingStep)->toMinor == 30 &&
+              routingStep->objects == std::vector<std::string>{"track_inputs", "track_inputs_source", "track_outputs"},
+          "the 1.31 step is released right after 1.30 and adds its two tables and the source index");
+
+    adi::test::TempDirectory temp("migrate", "routing");
+    const auto file = buildSongAt30(temp.path(), "before-routing.adi");
+    {
+        // A song saved by an older ADI was last written by an older SQLite.
+        std::fstream header(file, std::ios::in | std::ios::out | std::ios::binary);
+        header.seekp(96);
+        const char olderSqlite[4]{0x00, 0x2E, 0x3F, static_cast<char>(0xD9)}; // 3031001
+        header.write(olderSqlite, sizeof olderSqlite);
+    }
+    std::set<Object> objectsBefore;
+    std::map<std::string, std::vector<std::string>> rowsBefore;
+    {
+        SQLite::Database old(media::pathUtf8(file), SQLite::OPEN_READONLY);
+        objectsBefore = objectsOf(old);
+        rowsBefore = allRows(old);
+        check(old.execAndGet("PRAGMA user_version").getInt() == 1030 && !old.tableExists("track_inputs") &&
+                  !old.tableExists("track_outputs") &&
+                  old.execAndGet("SELECT count(*) FROM clip_warp_settings").getInt() == 2 &&
+                  old.execAndGet("SELECT count(*) FROM clip_beat_origins").getInt() == 1 &&
+                  old.execAndGet("SELECT count(*) FROM audio_clips WHERE warp_enabled=1 AND warp_markers IS NOT NULL").getInt() == 2 &&
+                  old.execAndGet("SELECT count(*) FROM clip_slots WHERE clip_id IS NOT NULL").getInt() == 1 &&
+                  old.execAndGet("SELECT count(*) FROM clip_volume_envelopes").getInt() == 1 &&
+                  old.execAndGet("SELECT count(*) FROM clip_fade_shapes").getInt() == 1 &&
+                  old.execAndGet("SELECT count(*) FROM routing WHERE dst_kind='hw_out'").getInt() == 1 &&
+                  old.execAndGet("SELECT count(*) FROM routing WHERE kind='send'").getInt() == 2 &&
+                  old.execAndGet("SELECT count(*) FROM tracks WHERE kind IN ('group','return')").getInt() == 2 &&
+                  old.execAndGet("SELECT count(*) FROM tracks WHERE parent_id=13").getInt() == 1 &&
+                  old.execAndGet("SELECT count(*) FROM extensions WHERE criticality='essential'").getInt() == 4 &&
+                  old.execAndGet("SELECT id FROM extensions WHERE ns='org.adidaw.clip-warp'").getInt() == 0,
+              "the fixture is a real 1.30 song with groups, returns, sends, an MPE output, warped clips with "
+              "their settings and an origin, Session data and fades");
+    }
+    std::string routingBefore;
+    std::vector<rows::AudioClip> clipsBefore;
+    {
+        StoreError error{};
+        auto reader = Store::open(file, error, true);
+        check(reader && reader->readOnly() && error == StoreError::Ok, "the 1.30 song opens read-only as it is");
+        if (reader) {
+            routingBefore = playedRouting(*reader);
+            clipsBefore = playedClips(*reader);
+        }
+    }
+    const auto bytesBefore = readFile(file);
+    check(readFile(file) == bytesBefore && userVersion(file) == 1030, "the read-only open wrote nothing");
+
+    StoreError error{};
+    auto project = Store::open(file, error);
+    check(project && error == StoreError::Ok && !project->readOnly(), "the 1.30 song opens for writing");
+    if (!project) return;
+    auto& db = project->db();
+    check(project->schemaMinor() == kSchemaMinor && db.execAndGet("PRAGMA user_version").getInt() == kUserVersion &&
+              db.execAndGet("SELECT value FROM adi_meta WHERE key='schema_minor'").getString() ==
+                  std::to_string(kSchemaMinor),
+          "both version fields advance to the current minor");
+    const auto objectsAfter = objectsOf(db);
+    check(std::includes(objectsAfter.begin(), objectsAfter.end(), objectsBefore.begin(), objectsBefore.end()) &&
+              namesAdded(objectsBefore, objectsAfter) == objectsAddedAfter(30) &&
+              objectsAddedAfter(30).count("track_inputs") && objectsAddedAfter(30).count("track_inputs_source") &&
+              objectsAddedAfter(30).count("track_outputs"),
+          "the step adds its two tables and the index and rewrites no definition:" +
+              describeDiff(objectsBefore, objectsAfter));
+    auto rowsAfter = allRows(db);
+    check(rowsAfter.count("track_inputs") && rowsAfter.at("track_inputs").empty() &&
+              rowsAfter.count("track_outputs") && rowsAfter.at("track_outputs").empty(),
+          "both new tables are there and empty: no track gains an Audio From or an Audio To mode");
+    // The staged design, kept: the step writes the project-wide marker into
+    // every upgraded song, routes or none.
+    check(db.execAndGet("SELECT count(*) FROM extensions WHERE ns='org.adidaw.track-routing' AND key='audio_io' "
+                        "AND criticality='essential' AND min_reader=1031 AND scope_kind='project' "
+                        "AND scope_id IS NULL AND data IS NULL AND id=" + std::to_string(kTrackRoutingMarkerId)).getInt() == 1 &&
+              db.execAndGet("SELECT id FROM extensions WHERE ns='org.adidaw.clip-warp'").getInt() == 0 &&
+              db.execAndGet("SELECT max(id) FROM extensions").getInt() ==
+                  db.execAndGet("SELECT max(id) FROM extensions WHERE ns<>'org.adidaw.track-routing'").getInt(),
+          "the step writes the essential marker track-routing/audio_io at 1031 under id -1031, leaves the 1.30 "
+          "marker at 0 and max(id) as it was");
+    auto expected = rowsBefore;
+    const auto changed = takeUpgradeRows(expected, rowsAfter, 30);
+    check(changed.empty(), "every other row of every table is unchanged, the version stamp aside, "
+                           "Warp maps, channel maps and CBOR byte for byte:" +
+                               (changed.empty() ? std::string(" <none>") : changed));
+    check(playedRouting(*project) == routingBefore && playedClips(*project) == clipsBefore,
+          "the player reads every track's routing and every clip as the 1.30 song had them: " +
+              playedRouting(*project));
+    check(project->essentialExtensionProblem().empty() &&
+              midiOutputs(*project) == "201:12>out:synth-a/1/lower7 " &&
+              readClipWarpSettings(db).at(21).preserve == 8,
+          "the song has nothing this build must be warned of; the MPE output and the Warp settings stay");
+
+    section("schema 1.31: a safety copy of the 1.30 file lies beside it (step test b)");
+    const auto backup = project->upgradeBackupPath();
+    std::error_code ec;
+    check(project->upgradedFromMinor() == 30 && !backup.empty() && fs::is_regular_file(backup) &&
+              fs::canonical(backup.parent_path(), ec) == fs::canonical(file.parent_path(), ec) &&
+              backup.filename().string().rfind("Before upgrade from 1.30-", 0) == 0,
+          "the upgrade is reported and its copy sits in the song's own folder" + refusalOf(project));
+    if (!backup.empty() && fs::is_regular_file(backup)) {
+        // SQLite's backup writes the change counter (24-27), the schema cookie
+        // (40-43), the version-valid-for number (92-95) and the writer's
+        // SQLite number (96-99) anew. Every other byte is the 1.30 file.
+        auto copyBytes = readFile(backup);
+        auto originalBytes = bytesBefore;
+        const bool sized = copyBytes.size() == originalBytes.size() && copyBytes.size() > 100;
+        if (sized) {
+            for (const std::ptrdiff_t at :
+                 {std::ptrdiff_t{24}, std::ptrdiff_t{40}, std::ptrdiff_t{92}, std::ptrdiff_t{96}}) {
+                std::fill_n(copyBytes.begin() + at, 4, '\0');
+                std::fill_n(originalBytes.begin() + at, 4, '\0');
+            }
+        }
+        check(sized && copyBytes == originalBytes,
+              "the safety copy is byte for byte the 1.30 file, SQLite's header bookkeeping aside");
+        SQLite::Database original(media::pathUtf8(backup), SQLite::OPEN_READONLY);
+        check(original.execAndGet("PRAGMA user_version").getInt() == 1030 && !original.tableExists("track_inputs") &&
+                  allRows(original) == rowsBefore,
+              "the copy is still a 1.30 song with every row it had");
+    }
+    check(project->close(), "the upgraded song closes");
+    project.reset();
+    auto again = Store::open(file, error);
+    check(again && error == StoreError::Ok && !again->upgradedFromMinor().has_value() &&
+              again->upgradeBackupPath().empty() && playedRouting(*again) == routingBefore,
+          "the next open finds a current file, makes no second copy and reads the same routing");
+}
+
+/// A new song's tracks, as the window leaves them: a drum track with a send
+/// to a return, a track to resample it, an instrument hosting a plug-in with
+/// separate outputs (a stand-in row: no plug-in is loaded here) and a track
+/// for one of those outputs.
+void addRoutingTracks(SQLite::Database& db) {
+    db.exec("INSERT INTO tracks(id,kind,name) VALUES(41,'audio','Drums'),(42,'audio','Resample'),"
+            "(43,'instrument','Sampler'),(44,'audio','Kick'),(45,'return','Echo');"
+            "INSERT INTO mixer_strip(track_id) VALUES(41),(42),(43),(44),(45);"
+            "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,gain_db) VALUES"
+            "(71,'track',41,'track',45,'send',-6.0);"
+            "INSERT INTO plugin_refs(id,format,uid,name) VALUES(61,'vst3','stand-in-sampler','Sampler');"
+            "INSERT INTO device_chains(id,track_id) VALUES(62,43);"
+            "INSERT INTO devices(id,chain_id,plugin_ref_id,name) VALUES(63,62,61,'Sampler')");
+}
+
+/// The song's routing as text: both 1.31 tables and the routing rows.
+std::string routingRows(SQLite::Database& db) {
+    std::string out;
+    const auto rows = allRows(db);
+    for (const auto* table : {"track_inputs", "track_outputs", "routing", "devices"}) {
+        out += std::string(table) + ":";
+        for (const auto& row : rows.at(table)) out += " " + row;
+        out += "\n";
+    }
+    return out;
+}
+
+/// Commits an Audio To mode as the window does: prepared over the tracks,
+/// checked against the routing graph, then committed in one step.
+bool chooseAudioTo(Store& store, std::int64_t track, rows::TrackAudioOutputMode mode, std::string_view ref = {}) {
+    const std::array<std::int64_t, 1> sources{track};
+    const auto edit = prepareTrackAudioOutputMode(store, sources, mode, ref);
+    return edit.ok && !edit.requests.empty() && OpJournal(store).commit(edit.requests).ok;
+}
+
+void testRoutingSongSavesAndReopens() {
+    section("schema 1.31: a new song with Audio From and Audio To saves, closes and opens again with Undo "
+            "(step test c)");
+    using rows::TrackAudioInput;
+    using rows::TrackAudioOutputMode;
+    adi::test::TempDirectory temp("migrate", "routing-new");
+    const auto file = temp.path() / "routing-song.adi";
+    StoreError error{};
+    auto project = Store::create(file, error);
+    check(project && error == StoreError::Ok && project->schemaMinor() == kSchemaMinor &&
+              hasTrackAudioInputStorage(*project) && hasTrackAudioOutputStorage(*project),
+          "a new song is created at the current minor with both 1.31 tables");
+    if (!project) return;
+    addRoutingTracks(project->db());
+    const auto empty = routingRows(project->db());
+    std::vector<std::string> states{empty};
+    const auto record = [&](bool ok, const std::string& what) {
+        check(ok, what);
+        if (ok) states.push_back(routingRows(project->db()));
+        return ok;
+    };
+    const auto audioFrom = [&](std::int64_t receiver, std::optional<TrackAudioInput> route) {
+        return OpJournal(*project).commit(setTrackAudioInput(receiver, route)).ok;
+    };
+    // The edits as the mixer's choosers make them.
+    bool made = record(audioFrom(42, TrackAudioInput{41, engine::Tap::PreFx}), "Audio From Drums, Pre FX") &&
+                record(audioFrom(42, TrackAudioInput{41, engine::Tap::PostFx}), "Audio From Drums, Post FX") &&
+                record(audioFrom(42, TrackAudioInput{41, engine::Tap::PostMixer}), "Audio From Drums, Post Mixer") &&
+                record(audioFrom(44, TrackAudioInput{43, engine::Tap::PluginOutput, 63, 2}),
+                       "Audio From the Sampler's second output bus") &&
+                record(chooseAudioTo(*project, 41, TrackAudioOutputMode::SendsOnly), "Audio To Sends Only") &&
+                record(chooseAudioTo(*project, 41, TrackAudioOutputMode::ExtOut, "ext:stereo:3"),
+                       "Audio To Ext. Out on 3/4") &&
+                record(chooseAudioTo(*project, 43, TrackAudioOutputMode::ExtOut, "ext:mono:5"),
+                       "Audio To Ext. Out on mono 5 (SC-615 is on main)");
+    if (!made) return;
+    const auto authored = states.back();
+    const auto heard = playedRouting(*project);
+    // What the ops refuse, changing nothing.
+    const auto raw = [&](const char* type, Payload payload) {
+        return OpJournal(*project).commit(sessionOp(type, std::move(payload))).ok;
+    };
+    check(!raw("routing.setTrackAudioOutputMode", {{"id", 41}, {"mode", "ext_out"}, {"ref", "ext:mono:0"}}) &&
+              !raw("routing.setTrackAudioOutputMode", {{"id", 41}, {"mode", "ext_out"}, {"ref", "ext:stereo:03"}}) &&
+              !raw("routing.setTrackAudioOutputMode", {{"id", 41}, {"mode", "sends_only"}, {"ref", "ext:stereo:3"}}) &&
+              !raw("routing.setTrackAudioOutputMode", {{"id", 41}, {"mode", "no_output"}}) &&
+              !raw("routing.setTrackAudioInput", {{"id", 42}, {"source", 42}, {"tap", "pre_fx"}}) &&
+              !raw("routing.setTrackAudioInput", {{"id", 42}, {"source", 41}, {"tap", "side"}}) &&
+              !raw("routing.setTrackAudioInput",
+                   {{"id", 42}, {"source", 41}, {"tap", "plugin_output"}, {"device", 63}, {"output", 1}}) &&
+              !raw("routing.setTrackAudioInput",
+                   {{"id", 44}, {"source", 43}, {"tap", "plugin_output"}, {"device", 63}, {"output", 0}}) &&
+              routingRows(project->db()) == authored,
+          "a bad channel, a channel on Sends Only, No Output, a track on itself, an unknown tap, a device on "
+          "another track and VST3 bus 0 are refused and change nothing");
+    check(project->close(), "the song closes");
+    project.reset();
+
+    project = Store::open(file, error);
+    check(project && error == StoreError::Ok && !project->readOnly() && !project->upgradedFromMinor(),
+          "the song opens again for writing, with no upgrade");
+    if (!project) return;
+    check(routingRows(project->db()) == authored, "every Audio From, Audio To mode, channel and send is intact");
+    check(playedRouting(*project) == heard, "the player reads the same routing: it plays the same");
+    check(project->essentialExtensionProblem().empty(), "this build reads the routing marker");
+
+    History history(*project);
+    bool undone = true;
+    for (auto step = states.size() - 1; step > 0 && undone; --step) {
+        const auto result = history.undo();
+        undone = result.ok && routingRows(project->db()) == states[step - 1];
+        check(undone, "Undo after reopen restores step " + std::to_string(step - 1) + ": " + result.error);
+    }
+    check(undone && routingRows(project->db()) == empty && !history.canUndo(),
+          "after reopening, Undo takes every routing edit back, one by one, to the song without routes");
+    bool redone = true;
+    for (std::size_t step = 1; step < states.size() && redone; ++step)
+        redone = history.redo().ok && routingRows(project->db()) == states[step];
+    check(redone && routingRows(project->db()) == authored && playedRouting(*project) == heard,
+          "Redo brings every route back");
+
+    const auto inputs = [&] {
+        return project->db().execAndGet("SELECT group_concat(track_id||'<'||source_track_id||':'||tap, ' ') "
+                                        "FROM (SELECT * FROM track_inputs ORDER BY track_id)").getString();
+    };
+    check(inputs() == "42<41:post_mixer 44<43:plugin_output", "two Audio From routes before the deletes");
+    check(raw("track.delete", {{"id", 41}}) && inputs() == "44<43:plugin_output" &&
+              project->db().execAndGet("SELECT count(*) FROM routing WHERE id=71").getInt() == 0,
+          "deleting the source track clears its listener's route and its send");
+    check(history.undo().ok && routingRows(project->db()) == authored,
+          "Undo brings the source track, its listener's route, its Audio To mode and its send back");
+    check(raw("device.remove", {{"id", 63}}) && inputs() == "42<41:post_mixer",
+          "removing the source device clears its output's route");
+    check(history.undo().ok && routingRows(project->db()) == authored && playedRouting(*project) == heard,
+          "Undo brings the device and the route to its output back");
+    check(project->close(), "the song closes after Undo and Redo");
+    project.reset();
+    project = Store::open(file, error);
+    check(project && routingRows(project->db()) == authored && project->close(),
+          "and opens once more with every route");
+}
+
+/// Step test d. Every 1.31 song carries the essential marker
+/// org.adidaw.track-routing/audio_io at minimum reader 1031, routes or none:
+/// the marker is project-wide and every new song and every upgrade writes it.
+/// The gate Store::open and playback run refuses it at reader 1030. Main's
+/// builds (1.30 since landing 36) are not such readers: their playback
+/// gate is at 1036, they already read both tables, so under SPEC 11 they open
+/// a 1.31 song for writing and play it. This build stands in for them by
+/// opening a song one minor newer than itself. A reader that does not know
+/// the marker at all stands in as a marker whose minimum reader is above this
+/// build's playback gate: it opens read-only and refuses to play.
+void testOlderReaderAndRoutingSong() {
+    section("schema 1.31: an older reader and a song with track routing (step test d)");
+    using rows::TrackAudioInput;
+    adi::test::TempDirectory temp("migrate", "routing-older");
+    const auto file = temp.path() / "routing-song.adi";
+    const auto plain = temp.path() / "plain-song.adi";
+    {
+        StoreError error{};
+        auto project = Store::create(file, error);
+        check(project != nullptr, "create a song with track routing");
+        if (!project) return;
+        addRoutingTracks(project->db());
+        check(OpJournal(*project).commit(setTrackAudioInput(42, TrackAudioInput{41, engine::Tap::PostFx})).ok &&
+                  chooseAudioTo(*project, 41, rows::TrackAudioOutputMode::ExtOut, "ext:stereo:3"),
+              "store an Audio From and an Ext. Out");
+        check(project->close(), "the song closes");
+        auto empty = Store::create(plain, error);
+        check(empty != nullptr && empty->close(), "create a 1.31 song with no route");
+    }
+    const auto bytes = readFile(file);
+    StoreError error{};
+    auto project = Store::open(file, error, true);
+    check(project && error == StoreError::Ok, "the song opens read-only to be read by an older reader's gate");
+    if (!project) return;
+    // The reader's version gate: the same inspection Store::open runs, at 1.30.
+    const auto older = project->essentialExtensionProblem(kClipBeatOriginSchemaUserVersion);
+    check(older == kRoutingRefusal, "a 1.30 reader without the routing code is told in one sentence: " + older);
+    check(project->essentialExtensionProblem(kTrackRoutingSchemaUserVersion).empty() &&
+              project->essentialExtensionProblem().empty(),
+          "a 1.31 reader has nothing to refuse");
+    const auto routes = routingRows(project->db());
+    project.reset();
+    check(readFile(file) == bytes, "the refused song is byte for byte unchanged");
+
+    // A song with no route carries the same marker: every 1.31 song does.
+    project = Store::open(plain, error, true);
+    check(project && project->db().execAndGet("SELECT count(*) FROM track_inputs").getInt() == 0 &&
+              project->db().execAndGet("SELECT count(*) FROM track_outputs").getInt() == 0 &&
+              project->essentialExtensionProblem(kClipBeatOriginSchemaUserVersion) == kRoutingRefusal &&
+              project->essentialExtensionProblem().empty(),
+          "a 1.31 song with no route still names the marker to a 1.30 reader's gate");
+    project.reset();
+
+    // A reader that does not know the marker: Store::open's own gate.
+    const auto unknown = temp.path() / "unknown-marker.adi";
+    fs::copy_file(file, unknown);
+    {
+        SQLite::Database raw(media::pathUtf8(unknown), SQLite::OPEN_READWRITE);
+        raw.exec("UPDATE extensions SET min_reader=" + std::to_string(kPlaybackSchemaUserVersion + 1) +
+                 " WHERE ns='org.adidaw.track-routing'");
+    }
+    const auto unknownBytes = readFile(unknown);
+    project = Store::open(unknown, error);
+    check(project && project->readOnly() &&
+              project->lastError().find("org.adidaw.track-routing/audio_io") != std::string::npos,
+          "a reader that cannot read the routing marker opens the song read-only and names it: " +
+              (project ? project->lastError() : std::string{}));
+    if (project) {
+        engine::Session session;
+        const auto loaded = session.load(*project, [](const engine::DeviceRequest&, std::string&) {
+            return std::unique_ptr<device::DeviceInstance>{};
+        }, engine::SessionSpec{2, 48000, 128});
+        check(!loaded && session.error().find("org.adidaw.track-routing/audio_io") != std::string::npos,
+              "and refuses to play it, with the same sentence: " + session.error());
+    }
+    project.reset();
+    check(readFile(unknown) == unknownBytes, "the refused song is byte for byte unchanged");
+
+    // As main's builds see a 1.31 song: one minor newer than themselves.
+    {
+        SQLite::Database newer(media::pathUtf8(file), SQLite::OPEN_READWRITE);
+        newer.exec("PRAGMA user_version = " + std::to_string(kUserVersion + 1));
+    }
+    project = Store::open(file, error);
+    check(project && error == StoreError::Ok && !project->readOnly() && !project->upgradedFromMinor() &&
+              project->schemaMinor() == kSchemaMinor + 1,
+          "a build that knows the tables opens the newer song for writing and upgrades nothing");
+    if (!project) return;
+    check(routingRows(project->db()) == routes, "it reads every route");
+    const auto rename = OpJournal(*project).commit(sessionOp("track.rename", {{"id", 42}, {"name", "Resample 2"}}));
+    const auto cleared = OpJournal(*project).commit(setTrackAudioInput(42, std::nullopt));
+    History history(*project);
+    const auto restored = history.undo();
+    check(rename.ok && cleared.ok && restored.ok && routingRows(project->db()) == routes,
+          "an edit, clearing a route and its Undo keep every routing row byte for byte: " + rename.error +
+              cleared.error + restored.error);
+    check(project->close(), "the newer song closes");
+    project.reset();
+    check(userVersion(file) == kUserVersion + 1, "and keeps its newer version stamp");
+}
+
+/// The upgrade writes the routing marker outside the op log, under -1031. A
+/// 1.30 edit that freed an extension id must Undo under that id after the
+/// upgrade, and an edit that let SQLite choose an id must Redo under it.
+void testRoutingMarkerKeepsOlderUndo() {
+    section("schema 1.31: Undo of an edit made before the upgrade that freed an extension id");
+    adi::test::TempDirectory temp("migrate", "routing-marker-id");
+    const auto file = temp.path() / "freed-extension-id.adi";
+    const char* memory = "SELECT count(*) FROM extensions WHERE ns='org.adidaw.clip-scale' "
+                         "AND key='last-local-scale' AND scope_kind='clip' AND scope_id=21";
+    {
+        StoreError error{};
+        auto project = Store::create(file, error);
+        check(project != nullptr, "create the song that becomes a 1.30 song");
+        if (!project) return;
+        auto& db = project->db();
+        adi::test::dropObjectsAddedAfter(db, 30);
+        db.exec("INSERT INTO tracks(id,kind,name) VALUES(11,'midi','Keys');"
+                "INSERT INTO mixer_strip(track_id) VALUES(11);"
+                "INSERT INTO clips(id,track_id,kind,name,pos_ticks,length_ticks) VALUES(21,11,'midi','Riff',0,960);"
+                "INSERT INTO extensions(id,ns,key,scope_kind,scope_id,mime,data) VALUES(1,'org.adidaw.clip-scale',"
+                "'last-local-scale','clip',21,'application/json',CAST('{\"mask\":2741,\"root\":2,\"scale\":\"Major\"}' AS BLOB))");
+        db.exec("PRAGMA user_version=1030; UPDATE adi_meta SET value='30' WHERE key='schema_minor'");
+        check(extensionIds(db) == "0:org.adidaw.clip-warp 1:org.adidaw.clip-scale ",
+              "the 1.30 song holds its marker at 0 and the clip's remembered scale at 1: " + extensionIds(db));
+        const auto deleted = OpJournal(*project).commit(sessionOp("clip.delete", {{"id", 21}}));
+        check(deleted.ok && extensionIds(db) == "0:org.adidaw.clip-warp ",
+              "a 1.30 edit deletes the clip and its remembered scale, freeing id 1: " + deleted.error);
+        check(project->close(), "the 1.30 song closes");
+    }
+    StoreError error{};
+    auto project = Store::open(file, error);
+    check(project && error == StoreError::Ok && project->upgradedFromMinor() == 30 && !project->readOnly(),
+          "the 1.30 song with the delete in its history is upgraded" + refusalOf(project));
+    if (!project) return;
+    auto& db = project->db();
+    check(extensionIds(db) == "-1031:org.adidaw.track-routing 0:org.adidaw.clip-warp ",
+          "the routing marker sits at -1031, below the Warp marker at 0: " + extensionIds(db));
+    History history(*project);
+    const auto undone = history.undo();
+    check(undone.ok && db.execAndGet("SELECT count(*) FROM clips WHERE id=21").getInt() == 1 &&
+              db.execAndGet(memory).getInt() == 1 && db.execAndGet("SELECT id FROM extensions WHERE scope_id=21").getInt() == 1,
+          "Undo after the upgrade brings the clip and its remembered scale back under id 1: " + undone.error);
+    const auto redone = history.redo();
+    check(redone.ok && db.execAndGet("SELECT count(*) FROM clips WHERE id=21").getInt() == 0 &&
+              db.execAndGet(memory).getInt() == 0,
+          "Redo deletes them again: " + redone.error);
+    check(extensionIds(db) == "-1031:org.adidaw.track-routing 0:org.adidaw.clip-warp " && checkProject(*project).clean(),
+          "both markers are untouched throughout and the song checks clean");
+    check(project->close(), "the upgraded song closes");
+}
+
+void testRoutingMarkerKeepsOlderRedo() {
+    section("schema 1.31: Undo and Redo across the upgrade of edits that let SQLite choose an extension id");
+    adi::test::TempDirectory temp("migrate", "routing-marker-redo");
+    const auto file = temp.path() / "loop-then-silence.adi";
+    {
+        StoreError error{};
+        auto project = Store::create(file, error);
+        check(project != nullptr, "create the song that becomes a 1.30 song");
+        if (!project) return;
+        auto& db = project->db();
+        adi::test::dropObjectsAddedAfter(db, 30);
+        db.exec("PRAGMA user_version=1030; UPDATE adi_meta SET value='30' WHERE key='schema_minor'");
+        check(extensionIds(db) == "0:org.adidaw.clip-warp ", "the 1.30 song holds only its marker, at 0");
+        const auto loop = OpJournal(*project).commit(sessionOp("arranger.setLoopRange", {{"start", 0}, {"end", 7680}}));
+        check(loop.ok && extensionIds(db) == "0:org.adidaw.clip-warp 1:org.adidaw.arranger ",
+              "1.30 gives the loop row id 1: " + loop.error + " " + extensionIds(db));
+        const auto silence = clip_edit::prepareInsertSilence(*project, 0, 1920, 48000);
+        const auto inserted = clip_edit::commitPrepared(*project, silence);
+        check(silence.ok && inserted.ok, "a 1.30 Insert Silence moves the loop, naming its row by id: " + inserted.error);
+        check(project->close(), "the 1.30 song closes");
+    }
+    StoreError error{};
+    auto project = Store::open(file, error);
+    check(project && error == StoreError::Ok && project->upgradedFromMinor() == 30 && !project->readOnly(),
+          "the 1.30 song with both edits in its history is upgraded" + refusalOf(project));
+    if (!project) return;
+    auto& db = project->db();
+    History history(*project);
+    const auto first = history.undo();
+    const auto second = history.undo();
+    check(first.ok && second.ok && !arranger_loop::loopRow(db) &&
+              extensionIds(db) == "-1031:org.adidaw.track-routing 0:org.adidaw.clip-warp ",
+          "Undo twice after the upgrade takes back the Insert Silence and the loop: " + first.error + second.error);
+    const auto loopAgain = history.redo();
+    check(loopAgain.ok && arranger_loop::loopRow(db) && arranger_loop::loopRow(db)->at("id") == 1,
+          "Redo sets the loop again under id 1, as in 1.30: " + loopAgain.error + " ids " + extensionIds(db));
+    const auto silenceAgain = history.redo();
+    check(silenceAgain.ok, "Redo of the Insert Silence finds the loop row it names: " + silenceAgain.error);
+    const auto moved = arranger_loop::loopRow(db);
+    const auto region = moved ? arranger_loop::parseLoopData(*moved) : std::nullopt;
+    check(region && region->at("start") == 1920 && region->at("end") == 7680 + 1920 &&
+              extensionIds(db) == "-1031:org.adidaw.track-routing 0:org.adidaw.clip-warp 1:org.adidaw.arranger " &&
+              checkProject(*project).clean(),
+          "the loop moved by the silence, both markers stay, and the song checks clean");
+    check(project->close(), "the upgraded song closes");
+}
+
+/// The Warp marker of a 1.30 song may sit one below a row of another tool at
+/// id 0, or another tool may hold -1031. The upgrade keeps such rows, and
+/// max(id) stays where the row at 0 keeps it.
+void testRoutingMarkerBesideForeignRows() {
+    section("schema 1.31: a 1.30 song whose Warp marker went below a row at 0, and a row at -1031");
+    adi::test::TempDirectory temp("migrate", "routing-marker-foreign");
+    for (const bool takenId : {false, true}) {
+        const auto file = temp.path() / (takenId ? "row-at-1031.adi" : "row-at-zero.adi");
+        {
+            StoreError error{};
+            auto project = Store::create(file, error);
+            check(project != nullptr, "create the song that becomes a 1.30 song");
+            if (!project) return;
+            auto& db = project->db();
+            adi::test::dropObjectsAddedAfter(db, 30);
+            // As the 1.30 step leaves a song that held a row at 0 before it.
+            db.exec("UPDATE extensions SET id=-1 WHERE ns='org.adidaw.clip-warp'");
+            db.exec("INSERT INTO extensions(id,ns,key,data) VALUES(0,'org.test','kept',x'01')");
+            if (takenId) db.exec("INSERT INTO extensions(id,ns,key,data) VALUES(-1031,'org.test','low',x'02')");
+            db.exec("PRAGMA user_version=1030; UPDATE adi_meta SET value='30' WHERE key='schema_minor'");
+            check(project->close(), "the 1.30 song closes");
+        }
+        StoreError error{};
+        auto project = Store::open(file, error);
+        check(project && error == StoreError::Ok && project->upgradedFromMinor() == 30 && !project->readOnly(),
+              "the song is upgraded, not refused" + refusalOf(project));
+        if (!project) return;
+        auto& db = project->db();
+        const auto wanted = takenId
+            ? "-1032:org.adidaw.track-routing -1031:org.test -1:org.adidaw.clip-warp 0:org.test "
+            : "-1031:org.adidaw.track-routing -1:org.adidaw.clip-warp 0:org.test ";
+        check(extensionIds(db) == wanted,
+              std::string(takenId ? "the row at -1031 stays and the marker goes one below the lowest id: "
+                                  : "the marker takes -1031 beside the Warp marker at -1: ") + extensionIds(db));
+        const auto loop = OpJournal(*project).commit(sessionOp("arranger.setLoopRange", {{"start", 0}, {"end", 7680}}));
+        check(loop.ok && arranger_loop::loopRow(db) && arranger_loop::loopRow(db)->at("id") == 1,
+              "the next row with no id still gets 1: " + loop.error + " ids " + extensionIds(db));
+        check(project->essentialExtensionProblem(kUserVersion).empty() &&
+                  project->essentialExtensionProblem(1030) == kRoutingRefusal && checkProject(*project).clean(),
+              "the song carries its marker, a 1.30 reader is refused, and the song checks clean");
+        check(project->close(), "the upgraded song closes");
+    }
 }
 
 /// A 1.23 song as that format made it, with an audio clip, a faded clip and the
@@ -2049,6 +2647,317 @@ fs::path buildSongAt23(const fs::path& dir, const char* name) {
              "VALUES(21,70,0,48000),(22,70,48000,48000);"
              "INSERT INTO extensions(ns,key,criticality,data) VALUES('example.addon','notes','advisory',X'0102');");
     return file;
+}
+
+/// A 1.31 song as that format made it, from the frozen schema: the song of
+/// buildSongAt30() with its Warp settings and beat origin, plus an Audio From
+/// on another track, a plug-in output route and an Ext. Out. It has two MIDI
+/// clips, one of them in a Session slot, and no 1.33 table.
+fs::path buildSongAt31(const fs::path& dir, const char* name) {
+    const auto file = dir / name;
+    SQLite::Database old(media::pathUtf8(file), SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
+    fillWarpEraSong(old, "schema-1.31.sql", "Song before clip programs");
+    old.exec("INSERT INTO tracks(id,kind,name,parent_id,index_in_parent) VALUES(14,'audio','Vox',13,0),"
+             "(15,'return','Echo',NULL,0),(16,'instrument','Sampler',NULL,0),(17,'audio','Kick',NULL,0);"
+             "INSERT INTO mixer_strip(track_id,volume_db,pan) VALUES(14,-3.0,-0.5),(15,0,0),(16,0,0),(17,0,0);"
+             "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,gain_db,pre_fader) VALUES"
+             "(204,'track',11,'track',15,'send',-6.0,0),(205,'track',14,'track',15,'send',-12.0,1);"
+             "INSERT INTO plugin_refs(id,format,uid,name) VALUES(61,'vst3','stand-in-sampler','Sampler');"
+             "INSERT INTO device_chains(id,track_id) VALUES(62,16);"
+             "INSERT INTO devices(id,chain_id,plugin_ref_id,name) VALUES(63,62,61,'Sampler');"
+             "INSERT INTO clip_warp_settings(clip_id,preserve,loop_mode,transient_envelope) VALUES(21,8,1,40);"
+             "INSERT INTO track_inputs(track_id,source_track_id,tap) VALUES(14,11,'post_fx');"
+             "INSERT INTO track_inputs(track_id,source_track_id,tap,source_device_id,output_index) "
+             "VALUES(17,16,'plugin_output',63,2);"
+             "INSERT INTO track_outputs(track_id,mode,output_ref) VALUES(11,'ext_out','ext:stereo:3');");
+    SQLite::Statement origin(old, "INSERT INTO clip_beat_origins(clip_id,origin_ticks) VALUES(22,?)");
+    origin.bind(1, kQuarter);
+    origin.exec();
+    return file;
+}
+
+/// What the player reads of every MIDI clip's Bank, Sub-Bank and Program, in
+/// the Arrangement and in Session slots.
+std::string playedPrograms(const Store& store) {
+    std::string out;
+    const auto model = rows::readModel(store);
+    for (const auto* clips : {&model.clips, &model.slotClips})
+        for (const auto& clip : *clips)
+            if (clip.kind == "midi")
+                out += std::to_string(clip.id) + ":" + std::to_string(clip.midiProgram.bank) + "/" +
+                       std::to_string(clip.midiProgram.subBank) + "/" + std::to_string(clip.midiProgram.program) + " ";
+    return out;
+}
+
+/// The song's program rows as text, ordered by clip.
+std::string programRows(SQLite::Database& db) {
+    std::string out;
+    const auto rows = allRows(db);
+    for (const auto& row : rows.at("midi_clip_programs")) out += row + " ";
+    return out;
+}
+
+void testProgramMigration() {
+    section("schema 1.33: a 1.31 song opens and nothing in it changes (step test a)");
+    const auto& steps = migrationSteps();
+    const auto programStep = std::find_if(steps.begin(), steps.end(), [](const auto& step) {
+        return step.toMinor == kClipProgramSchemaUserVersion % 1000;
+    });
+    check(kClipProgramSchemaUserVersion == 1033 && kUserVersion >= kClipProgramSchemaUserVersion &&
+              programStep != steps.end() && std::prev(programStep)->toMinor == 31 &&
+              programStep->objects == std::vector<std::string>{"midi_clip_programs"} &&
+              std::none_of(steps.begin(), steps.end(), [](const auto& step) { return step.toMinor == 32; }) &&
+              !kRecordQuantizeTripletsReleased,
+          "the 1.33 step follows 1.31, passes over the empty 1.32 and adds only midi_clip_programs; the "
+          "triplet table staged under 1.32 stays unreleased");
+
+    adi::test::TempDirectory temp("migrate", "program");
+    const auto file = buildSongAt31(temp.path(), "before-programs.adi");
+    std::set<Object> objectsBefore;
+    std::map<std::string, std::vector<std::string>> rowsBefore;
+    {
+        SQLite::Database old(media::pathUtf8(file), SQLite::OPEN_READONLY);
+        objectsBefore = objectsOf(old);
+        rowsBefore = allRows(old);
+        check(old.execAndGet("PRAGMA user_version").getInt() == 1031 && !old.tableExists("midi_clip_programs") &&
+                  old.execAndGet("SELECT count(*) FROM clips WHERE kind='midi'").getInt() == 2 &&
+                  old.execAndGet("SELECT count(*) FROM clip_slots WHERE clip_id IS NOT NULL").getInt() == 1 &&
+                  old.execAndGet("SELECT count(*) FROM track_inputs").getInt() == 2 &&
+                  old.execAndGet("SELECT count(*) FROM track_outputs").getInt() == 1 &&
+                  old.execAndGet("SELECT count(*) FROM clip_warp_settings").getInt() == 1 &&
+                  old.execAndGet("SELECT count(*) FROM clip_beat_origins").getInt() == 1 &&
+                  old.execAndGet("SELECT count(*) FROM routing WHERE dst_kind='hw_out'").getInt() == 1 &&
+                  old.execAndGet("SELECT count(*) FROM extensions WHERE criticality='essential'").getInt() == 5,
+              "the fixture is a real 1.31 song: MIDI clips in the Arrangement and a slot, an MPE output, "
+              "Audio From and Ext. Out, Warp settings, Session data, fades and both markers");
+    }
+    std::string programsBefore, routingBefore;
+    {
+        StoreError error{};
+        auto reader = Store::open(file, error, true);
+        check(reader && reader->readOnly() && error == StoreError::Ok, "the 1.31 song opens read-only as it is");
+        if (reader) {
+            programsBefore = playedPrograms(*reader);
+            routingBefore = playedRouting(*reader);
+        }
+    }
+    const auto bytesBefore = readFile(file);
+    check(programsBefore == "24:0/0/0 26:0/0/0 " && userVersion(file) == 1031,
+          "read-only, the MIDI clips have no selectors and nothing was written: " + programsBefore);
+
+    StoreError error{};
+    auto project = Store::open(file, error);
+    check(project && error == StoreError::Ok && !project->readOnly(), "the 1.31 song opens for writing");
+    if (!project) return;
+    auto& db = project->db();
+    check(project->schemaMinor() == kSchemaMinor && db.execAndGet("PRAGMA user_version").getInt() == kUserVersion &&
+              db.execAndGet("SELECT value FROM adi_meta WHERE key='schema_minor'").getString() ==
+                  std::to_string(kSchemaMinor),
+          "both version fields advance to the current minor");
+    const auto objectsAfter = objectsOf(db);
+    check(std::includes(objectsAfter.begin(), objectsAfter.end(), objectsBefore.begin(), objectsBefore.end()) &&
+              namesAdded(objectsBefore, objectsAfter) == objectsAddedAfter(31) &&
+              objectsAddedAfter(31).count("midi_clip_programs") == 1,
+          "the step adds its table and rewrites no definition:" + describeDiff(objectsBefore, objectsAfter));
+    auto rowsAfter = allRows(db);
+    check(rowsAfter.count("midi_clip_programs") && rowsAfter.at("midi_clip_programs").empty() &&
+              rowsAfter.at("extensions") == rowsBefore.at("extensions"),
+          "the new table is empty and the step writes no marker: no clip gains a Bank, Sub-Bank or Program");
+    auto expected = rowsBefore;
+    const auto changed = takeUpgradeRows(expected, rowsAfter, 31);
+    check(changed.empty(), "every other row of every table is unchanged, the version stamp aside:" +
+                               (changed.empty() ? std::string(" <none>") : changed));
+    check(playedPrograms(*project) == programsBefore && playedRouting(*project) == routingBefore,
+          "the player reads every MIDI clip and every route as the 1.31 song had them");
+    check(project->essentialExtensionProblem().empty(), "the song has nothing this build must be warned of");
+
+    section("schema 1.33: a safety copy of the 1.31 file lies beside it (step test b)");
+    const auto backup = project->upgradeBackupPath();
+    std::error_code ec;
+    check(project->upgradedFromMinor() == 31 && !backup.empty() && fs::is_regular_file(backup) &&
+              fs::canonical(backup.parent_path(), ec) == fs::canonical(file.parent_path(), ec) &&
+              backup.filename().string().rfind("Before upgrade from 1.31-", 0) == 0,
+          "the upgrade is reported and its copy sits in the song's own folder" + refusalOf(project));
+    if (!backup.empty() && fs::is_regular_file(backup)) {
+        // SQLite's backup writes its header counters anew (as in step 1.31's test).
+        auto copyBytes = readFile(backup);
+        auto originalBytes = bytesBefore;
+        const bool sized = copyBytes.size() == originalBytes.size() && copyBytes.size() > 100;
+        if (sized) {
+            for (const std::ptrdiff_t at :
+                 {std::ptrdiff_t{24}, std::ptrdiff_t{40}, std::ptrdiff_t{92}, std::ptrdiff_t{96}}) {
+                std::fill_n(copyBytes.begin() + at, 4, '\0');
+                std::fill_n(originalBytes.begin() + at, 4, '\0');
+            }
+        }
+        check(sized && copyBytes == originalBytes,
+              "the safety copy is byte for byte the 1.31 file, SQLite's header bookkeeping aside");
+        SQLite::Database original(media::pathUtf8(backup), SQLite::OPEN_READONLY);
+        check(original.execAndGet("PRAGMA user_version").getInt() == 1031 &&
+                  !original.tableExists("midi_clip_programs") && allRows(original) == rowsBefore,
+              "the copy is still a 1.31 song with every row it had");
+    }
+    check(project->close(), "the upgraded song closes");
+    project.reset();
+    auto again = Store::open(file, error);
+    check(again && error == StoreError::Ok && !again->upgradedFromMinor().has_value() &&
+              again->upgradeBackupPath().empty() && playedPrograms(*again) == programsBefore,
+          "the next open finds a current file, makes no second copy and reads the same clips");
+}
+
+void testProgramSongSavesAndReopens() {
+    section("schema 1.33: a new song with clip programs saves, closes and opens again with Undo (step test c)");
+    adi::test::TempDirectory temp("migrate", "program-new");
+    const auto file = temp.path() / "program-song.adi";
+    StoreError error{};
+    auto project = Store::create(file, error);
+    check(project && error == StoreError::Ok && project->schemaMinor() == kSchemaMinor &&
+              project->db().tableExists("midi_clip_programs"),
+          "a new song is created at the current minor with midi_clip_programs");
+    if (!project) return;
+    project->db().exec("INSERT INTO tracks(id,kind,name) VALUES(12,'midi','Keys'),(11,'audio','Voice');"
+                       "INSERT INTO mixer_strip(track_id) VALUES(12),(11);"
+                       "INSERT INTO clips(id,track_id,kind,name,pos_ticks,length_ticks) VALUES"
+                       "(31,12,'midi','Verse',0,23063040),(32,12,'midi','Chorus',23063040,23063040),"
+                       "(33,11,'audio','Take',0,5765760)");
+    std::vector<std::string> states{programRows(project->db())};
+    const auto record = [&](bool ok, const std::string& what) {
+        check(ok, what);
+        if (ok) states.push_back(programRows(project->db()));
+        return ok;
+    };
+    const auto program = [&](Payload payload) {
+        return OpJournal(*project).commit(sessionOp("clip.setProgram", std::move(payload))).ok;
+    };
+    // The edits as the Clip View's choosers send them: each names the selectors that stay set.
+    bool made = record(program({{"id", 31}, {"bank", 1}}), "Bank 1 on the Verse") &&
+                record(program({{"id", 31}, {"bank", 1}, {"subBank", 17}}), "Sub-Bank 17") &&
+                record(program({{"id", 31}, {"bank", 1}, {"subBank", 17}, {"program", 128}}), "Program 128") &&
+                record(program({{"id", 32}, {"program", 5}}), "Program 5 alone on the Chorus");
+    if (!made) return;
+    const auto duplicate = clip_edit::prepareDuplicate(*project, 31, 34, 12, {0, 46126080}, 48000);
+    made = record(duplicate.ok && clip_edit::commitPrepared(*project, duplicate).ok &&
+                      project->db().execAndGet("SELECT count(*) FROM midi_clip_programs WHERE clip_id=34 AND bank=1 "
+                                               "AND sub_bank=17 AND program=128").getInt() == 1,
+                  "Duplicate gives the copy the same three selectors: " + duplicate.error);
+    if (!made) return;
+    const auto split = clip_edit::prepareSplit(*project, 34, 35, {0, 46126080 + 5765760}, 48000);
+    made = record(split.ok && clip_edit::commitPrepared(*project, split).ok &&
+                      project->db().execAndGet("SELECT count(*) FROM midi_clip_programs WHERE clip_id=35 AND bank=1 "
+                                               "AND sub_bank=17 AND program=128").getInt() == 1,
+                  "Split gives the right-hand piece the same three selectors: " + split.error);
+    if (!made) return;
+    // Duplicate Track, as the window's track copy makes it: its clips keep their selectors.
+    const auto trackCopy = detail::copyTrackContents(project->db(), detail::captureTrackForCopy(project->db(), 12), 0, 2);
+    const auto copiedTrack = trackCopy.at("root").get<std::int64_t>();
+    made = record(OpJournal(*project).commit(sessionOp("track.create", {{"id", copiedTrack}, {"kind", "midi"},
+                                                                        {"contents", trackCopy}})).ok &&
+                      project->db().execAndGet("SELECT group_concat(IFNULL(m.bank,0)||'/'||IFNULL(m.sub_bank,0)||'/'||"
+                                               "IFNULL(m.program,0), ' ') FROM (SELECT p.* FROM midi_clip_programs p "
+                                               "JOIN clips c ON c.id=p.clip_id WHERE c.track_id=" +
+                                               std::to_string(copiedTrack) + " ORDER BY c.pos_ticks) m").getString() ==
+                          "1/17/128 0/0/5 1/17/128 1/17/128",
+                  "Duplicate Track gives the copied clips their selectors");
+    if (!made) return;
+    made = record(OpJournal(*project).commit(sessionOp("track.delete", {{"id", copiedTrack}})).ok &&
+                      programRows(project->db()).find("|5|") != std::string::npos &&
+                      project->db().execAndGet("SELECT count(*) FROM midi_clip_programs").getInt() == 4,
+                  "deleting the copied track takes its clips' rows with it") &&
+           record(program({{"id", 32}}), "unsetting every selector of the Chorus removes its row") &&
+           record(OpJournal(*project).commit(sessionOp("clip.delete", {{"id", 31}})).ok,
+                  "deleting the Verse takes its row");
+    if (!made) return;
+    const auto authored = states.back();
+    check(authored == "34|1|17|128| 35|1|17|128| ", "two rows are left, the copy's pieces: " + authored);
+    check(!program({{"id", 34}, {"bank", 0}}) && !program({{"id", 34}, {"subBank", 129}}) &&
+              !program({{"id", 34}, {"program", -1}}) && !program({{"id", 33}, {"program", 1}}) &&
+              !program({{"id", 99}, {"program", 1}}) && programRows(project->db()) == authored,
+          "Bank 0, Sub-Bank 129, Program -1, an audio clip and a missing clip are refused and change nothing");
+    const auto heard = playedPrograms(*project);
+    check(project->close(), "the song closes");
+    project.reset();
+
+    project = Store::open(file, error);
+    check(project && error == StoreError::Ok && !project->readOnly() && !project->upgradedFromMinor(),
+          "the song opens again for writing, with no upgrade");
+    if (!project) return;
+    check(programRows(project->db()) == authored && playedPrograms(*project) == heard &&
+              heard == "32:0/0/0 34:1/17/128 35:1/17/128 ",
+          "the copy's Bank, Sub-Bank and Program are intact, and the player reads them: " + heard);
+    History history(*project);
+    bool undone = true;
+    for (auto step = states.size() - 1; step > 0 && undone; --step) {
+        const auto result = history.undo();
+        undone = result.ok && programRows(project->db()) == states[step - 1];
+        check(undone, "Undo after reopen restores step " + std::to_string(step - 1) + ": " + result.error);
+    }
+    check(undone && programRows(project->db()).empty() && !history.canUndo(),
+          "after reopening, Undo takes every edit back, one by one, to the song without selectors");
+    bool redone = true;
+    for (std::size_t step = 1; step < states.size() && redone; ++step)
+        redone = history.redo().ok && programRows(project->db()) == states[step];
+    check(redone && programRows(project->db()) == authored && playedPrograms(*project) == heard,
+          "Redo brings every selector back");
+    check(project->close(), "the song closes after Undo and Redo");
+    project.reset();
+    project = Store::open(file, error);
+    check(project && programRows(project->db()) == authored && project->close(), "and opens once more with them");
+}
+
+/// Step test d. 1.33 carries no marker, as staged: a clip without a row
+/// sends no selector, as every clip of an older song did. So the gate a 1.31
+/// reader runs has nothing to name, and SPEC 11 decides: a build one minor
+/// older opens the song for writing with the sentence for a newer format
+/// (test_ui_document's clipProgramsSaveAndReopen) and keeps every row. This
+/// build stands in for it by opening a song one minor newer than itself.
+void testOlderReaderAndProgramSong() {
+    section("schema 1.33: an older reader and a song with clip programs (step test d)");
+    adi::test::TempDirectory temp("migrate", "program-older");
+    const auto file = temp.path() / "program-song.adi";
+    {
+        StoreError error{};
+        auto project = Store::create(file, error);
+        check(project != nullptr, "create a song with clip programs");
+        if (!project) return;
+        project->db().exec("INSERT INTO tracks(id,kind,name) VALUES(12,'midi','Keys');"
+                           "INSERT INTO mixer_strip(track_id) VALUES(12);"
+                           "INSERT INTO clips(id,track_id,kind,name,pos_ticks,length_ticks) VALUES"
+                           "(31,12,'midi','Verse',0,23063040)");
+        check(OpJournal(*project).commit(sessionOp("clip.setProgram",
+                                                   {{"id", 31}, {"bank", 3}, {"subBank", 2}, {"program", 64}})).ok,
+              "store Bank 3, Sub-Bank 2 and Program 64");
+        check(project->db().execAndGet("SELECT count(*) FROM extensions WHERE min_reader > 1031").getInt() == 0 &&
+                  project->essentialExtensionProblem(kTrackRoutingSchemaUserVersion).empty(),
+              "the song carries no marker above 1.31, so a 1.31 reader's gate names nothing");
+        check(project->close(), "the song closes");
+    }
+    const auto rows = [&] {
+        SQLite::Database db(media::pathUtf8(file), SQLite::OPEN_READONLY);
+        return programRows(db);
+    };
+    check(rows() == "31|3|2|64| ", "the row is saved");
+    {
+        SQLite::Database newer(media::pathUtf8(file), SQLite::OPEN_READWRITE);
+        newer.exec("PRAGMA user_version = " + std::to_string(kUserVersion + 1));
+    }
+    StoreError error{};
+    auto project = Store::open(file, error);
+    check(project && error == StoreError::Ok && !project->readOnly() && !project->upgradedFromMinor() &&
+              project->schemaMinor() == kSchemaMinor + 1,
+          "a build that knows the table opens the newer song for writing and upgrades nothing");
+    if (!project) return;
+    check(playedPrograms(*project) == "31:3/2/64 ", "it plays the clip's selectors: " + playedPrograms(*project));
+    const auto rename = OpJournal(*project).commit(sessionOp("clip.setName", {{"id", 31}, {"name", "Verse 2"}}));
+    const auto cleared = OpJournal(*project).commit(sessionOp("clip.setProgram", {{"id", 31}}));
+    History history(*project);
+    const auto restored = history.undo();
+    check(rename.ok && cleared.ok && restored.ok && programRows(project->db()) == "31|3|2|64| ",
+          "an edit, clearing the selectors and its Undo keep the row byte for byte: " + rename.error +
+              cleared.error + restored.error);
+    check(project->close(), "the newer song closes");
+    project.reset();
+    check(userVersion(file) == kUserVersion + 1 && rows() == "31|3|2|64| ",
+          "and keeps its newer version stamp and its row");
 }
 
 std::string clipRows(SQLite::Database& db) {
@@ -2116,7 +3025,7 @@ void testFadeMigration() {
               db.execAndGet("SELECT count(*) FROM clip_fade_shapes").getInt() == 0 &&
               db.execAndGet("SELECT count(*) FROM auto_fade_settings").getInt() == 0 &&
               db.execAndGet("SELECT count(*) FROM extensions WHERE criticality='essential' "
-                            "AND ns<>'org.adidaw.clip-warp'").getInt() == 0,
+                            "AND ns NOT IN ('org.adidaw.clip-warp','org.adidaw.track-routing')").getInt() == 0,
           "the upgrade authors no curve, shape, Auto Fades row or fade marker");
     check(project->essentialExtensionProblem().empty(),
           "the upgraded song has nothing a reader must be warned of");
@@ -2133,7 +3042,7 @@ void testFadeMigration() {
     };
     check(markers("org.adidaw.clip-volume") == 1 && markers("org.adidaw.clip-fade-shapes") == 1 &&
               db.execAndGet("SELECT count(*) FROM extensions WHERE criticality='essential' "
-                            "AND ns<>'org.adidaw.clip-warp'").getInt() == 2,
+                            "AND ns NOT IN ('org.adidaw.clip-warp','org.adidaw.track-routing')").getInt() == 2,
           "the first curve and the first shape each write a marker that names no minimum reader");
     check(onlyWarpMarker(project->essentialExtensionProblem(kFadeSchemaUserVersion - 1)) &&
               project->essentialExtensionProblem().empty(),
@@ -2143,7 +3052,7 @@ void testFadeMigration() {
           "the volume marker leaves with the last curve; the shape marker stays");
     db.exec("DELETE FROM clip_fade_shapes");
     check(db.execAndGet("SELECT count(*) FROM extensions WHERE criticality='essential' "
-                        "AND ns<>'org.adidaw.clip-warp'").getInt() == 0 &&
+                        "AND ns NOT IN ('org.adidaw.clip-warp','org.adidaw.track-routing')").getInt() == 0 &&
               onlyWarpMarker(project->essentialExtensionProblem(kFadeSchemaUserVersion - 1)),
           "with no curve and no shape no fade marker is left");
 
@@ -2560,6 +3469,15 @@ int runAll(int argc, char **argv) {
     groups.run("warp", "testWarpMarkerKeepsOlderUndo", testWarpMarkerKeepsOlderUndo);
     groups.run("warp", "testWarpMarkerKeepsOlderRedo", testWarpMarkerKeepsOlderRedo);
     groups.run("warp", "testWarpMarkerBesideRowAtZero", testWarpMarkerBesideRowAtZero);
+    groups.run("routing", "testRoutingMigration", testRoutingMigration);
+    groups.run("routing", "testRoutingSongSavesAndReopens", testRoutingSongSavesAndReopens);
+    groups.run("routing", "testOlderReaderAndRoutingSong", testOlderReaderAndRoutingSong);
+    groups.run("routing", "testRoutingMarkerKeepsOlderUndo", testRoutingMarkerKeepsOlderUndo);
+    groups.run("routing", "testRoutingMarkerKeepsOlderRedo", testRoutingMarkerKeepsOlderRedo);
+    groups.run("routing", "testRoutingMarkerBesideForeignRows", testRoutingMarkerBesideForeignRows);
+    groups.run("program", "testProgramMigration", testProgramMigration);
+    groups.run("program", "testProgramSongSavesAndReopens", testProgramSongSavesAndReopens);
+    groups.run("program", "testOlderReaderAndProgramSong", testOlderReaderAndProgramSong);
     groups.run("warp", "testFadeMigration", testFadeMigration);
     groups.run("warp", "testFadeTablesInANewProject", testFadeTablesInANewProject);
     groups.run("warp", "testUpgradeSafety", testUpgradeSafety);

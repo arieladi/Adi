@@ -6,6 +6,7 @@
 #include "adi/auto_filter_scale.hpp"
 #include "adi/store_rows.hpp"
 #include "adi/textproj_store.hpp"
+#include "adi/track_audio_input.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
 
@@ -89,14 +90,15 @@ Refusal checkHead(const Store& store, const Changeset& cs, std::string& error) {
 // note edits write a stream, and one op can undo an earlier op's effect.
 void trackClipWrites(SQLite::Database& db) {
     db.exec("CREATE TEMP TABLE adi_agent_touched_clips(id INTEGER PRIMARY KEY)");
-    for (const std::string_view table : {"clips", "clip_properties", "clip_playback_details", "clip_ram",
-                                         "clip_warp_fade_domains", "clip_warp_settings", "clip_beat_origins",
+    for (const std::string_view table : {"clips", "clip_properties", "midi_clip_programs", "clip_playback_details",
+                                         "clip_ram", "clip_warp_fade_domains", "clip_warp_settings", "clip_beat_origins",
                                          "event_streams", "note_expression",
                                          "audio_clips", "automation_lanes", "automation_data",
                                          "automation_segment_ranges", "clip_modulation", "clip_grooves"}) {
         if ((table == "clip_modulation" || table == "clip_grooves") && !db.tableExists(std::string(table))) continue;
         if (table == "clip_warp_settings" && !db.tableExists("clip_warp_settings")) continue;
         if (table == "clip_ram" && !db.tableExists("clip_ram")) continue;
+        if (table == "midi_clip_programs" && !db.tableExists("midi_clip_programs")) continue;
         if (table == "clip_beat_origins" && !db.tableExists("clip_beat_origins"))
             continue;
         const auto record = [table](std::string_view row) {
@@ -479,8 +481,15 @@ Preview preview(Store& store, const Changeset& cs, const Limits& limits,
             clipsBefore = db.execAndGet("SELECT COUNT(*) FROM main.clips").getInt64();
             trackClipWrites(db);
         }
-        for (const auto& q : cs.ops) {
-            const auto* d = OpRegistry::instance().find(q.opType);
+        std::vector<const OpDescriptor*> descs;
+        descs.reserve(cs.ops.size());
+        for (const auto& q : cs.ops) descs.push_back(OpRegistry::instance().find(q.opType));
+        // 1.31: the journal's last question about the whole commit, asked the
+        // same way, so the review refuses the feedback loop Apply refuses.
+        CommitLoopCheck loops(store, cs.ops, descs);
+        for (std::size_t i = 0; i < cs.ops.size(); ++i) {
+            const auto& q = cs.ops[i];
+            const auto* d = descs[i];
             std::optional<Payload> inverse;
             std::string err;
             if (d->buildInverse && !d->ephemeral) {
@@ -497,8 +506,10 @@ Preview preview(Store& store, const Changeset& cs, const Limits& limits,
                 p.error = q.opType + ": " + err;
                 return p;
             }
+            loops.applied(q.opType, ctx);
             p.changes.push_back(describe(q, *d, inverse));
         }
+        loops.refuseAdded();
         rows::Model after = rows::readModel(store);
         dropReadTransactionNote(after);
         if (validate && !validate(after, p.error)) {

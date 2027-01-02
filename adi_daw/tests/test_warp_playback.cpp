@@ -326,8 +326,10 @@ void clipWarpSettings() {
     auto& db=controls.store->db();
     check(1000+controls.store->schemaMinor()>=kClipBeatOriginSchemaUserVersion && db.tableExists("clip_warp_settings"),
           "SC-211: a new song has the 1.30 Warp settings table, installed by no test");
-    check(!controls.store->essentialExtensionProblem(1029).empty() &&
-          controls.store->essentialExtensionProblem(1030).empty(),
+    // A 1.30 reader is told only of the 1.31 routing marker, never of Warp.
+    check(controls.store->essentialExtensionProblem(1029).find("org.adidaw.clip-warp/settings") != std::string::npos &&
+          controls.store->essentialExtensionProblem(1030).find("org.adidaw.clip-warp/settings") == std::string::npos &&
+          controls.store->essentialExtensionProblem().empty(),
           "SC-211: readers that ignore Warp settings cannot silently change the sound");
     const auto set=[&](Payload fields) {
         OpRequest request;

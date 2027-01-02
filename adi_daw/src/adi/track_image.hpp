@@ -3,7 +3,9 @@
 #include "adi/ops.hpp"
 #include "adi/rack_auto_select.hpp"
 #include <cstddef>
+#include <span>
 #include <string_view>
+#include <vector>
 namespace adi { class RowIds; }
 namespace adi::detail {
 inline constexpr std::size_t kRackUndoLimitBytes = 4 * 1024 * 1024;
@@ -45,6 +47,12 @@ ClipDropTrack copyTrackForClipDrop(SQLite::Database &, std::int64_t source, std:
 Payload captureLibraryRows(SQLite::Database &, std::int64_t track, std::optional<std::int64_t> clip);
 ClipDropTrack cloneLibraryRows(SQLite::Database &, const Payload &, std::optional<std::int64_t> clip,
                                std::int64_t index, std::int64_t retainedDeviceId, RowIds &ids);
+// Clone the whole tracks of one Browser import together. An Audio From or MIDI
+// To between two of them follows both copies; one to a track left behind is
+// cleared, as for a single track.
+std::vector<ClipDropTrack> cloneLibraryTracks(SQLite::Database &, std::span<const Payload> captures,
+                                              std::span<const std::int64_t> indices, std::int64_t retainedDeviceId,
+                                              RowIds &ids);
 // Split a cloned clip into device.insert packets and the remaining clip rows.
 std::vector<Payload> takeLibraryDevices(SQLite::Database &, Payload &rows);
 // Read-only causal source rows for render fingerprints. Includes restrictive

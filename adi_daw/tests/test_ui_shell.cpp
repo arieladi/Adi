@@ -87,6 +87,7 @@
 #include "chain_mix_fixture.hpp"
 #include "clip_ram_fixture.hpp"
 #include "return_project_fixture.hpp"
+#include "older_minor_fixture.hpp"
 #include "ui_fake_peer.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
@@ -4938,7 +4939,10 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
             return (info.flags & juce::ApplicationCommandInfo::isTicked) != 0;
         };
         const auto originalGrant = root.physicalOutputChannels;
-        engine::OutputChannelMap grant{0b110000}; // only physical outputs 5/6
+        // Only physical output 5: one output leaves no room for Cue. Since 1.31 one pair counts
+        // as two mono outputs only when Output Config offers them as mono, as this synthetic
+        // map's default does. The stereo-only pair is checked just below.
+        engine::OutputChannelMap grant{0b010000};
         root.physicalOutputChannels = [&] { return std::optional{grant}; };
         const auto enabled = [&](int id) {
             juce::ApplicationCommandInfo info(id);
@@ -4949,7 +4953,14 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
         const auto before = opCount();
         check(!enabled(AppCommands::SoloSwitches) && !enabled(AppCommands::CueSwitches) &&
                   !root.command(AppCommands::CueSwitches) && !root.current()->cue.cueMode && opCount() == before,
-              "SC-625: one physical output pair disables both options and refuses the Cue switch without an edit");
+              "SC-625: one physical output disables both options and refuses the Cue switch without an edit");
+        // One physical pair, 5/6, that Output Config offers only as stereo, as the device bridge
+        // starts (no mono outputs). Main and Cue cannot share it, so both options stay grey.
+        grant = engine::OutputChannelMap{0b110000, ~std::uint64_t{0}, 0};
+        check(!enabled(AppCommands::SoloSwitches) && !enabled(AppCommands::CueSwitches) &&
+                  !root.command(AppCommands::CueSwitches) && !root.current()->cue.cueMode && opCount() == before,
+              "SC-625: one stereo pair with a stereo-only Output Config disables both options too");
+        grant = engine::OutputChannelMap{0b010000};
         grant.enabled = 0b110011; // two nonadjacent physical pairs, 1/2 and 5/6
         root.command(AppCommands::SoloSwitches);
         check(enabled(AppCommands::SoloSwitches) && enabled(AppCommands::CueSwitches) && root.setCueOutput(4),
@@ -5017,19 +5028,22 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
             check(std::abs(root.current()->cue.volumeDb - kCueSilenceDb) < 1e-9, "Cue Volume reads -inf as silence");
             cueVolume.setValue(cueVolume.getValueFromText("-12 dB"), juce::sendNotificationSync);
         }
-        check(root.setCueOutput(2) && root.current()->cue.firstOutputChannel == 2 && !root.setCueOutput(3) &&
+        // Since 1.31 a stereo pair may start on any channel (ADR-0291 d2): 4/5 as well as 3/4.
+        check(root.setCueOutput(2) && root.current()->cue.firstOutputChannel == 2 && root.setCueOutput(3) &&
+                  root.current()->cue.firstOutputChannel == 3 && !root.current()->cue.monoOutput &&
+                  !root.setCueOutput(63) && root.current()->cue.firstOutputChannel == 3 && root.setCueOutput(2) &&
                   root.current()->cue.firstOutputChannel == 2,
-              "Cue Out takes a stereo pair (3/4); an odd first channel is refused");
+              "Cue Out takes a stereo pair (3/4 or 4/5); a pair past the last channel is refused");
         check(root.command(AppCommands::SoloSwitches) && !root.current()->cue.cueMode, "Solo Switches again");
         root.frame();
         column = rowOf(root.mixerView, 3);
         check(column != nullptr && column->solo.getButtonText() == "S" && column->solo.getTitle() == "Solo",
               "the Solo button is Solo's again");
         check(root.command(AppCommands::CueSwitches), "use Cue with both output pairs");
-        grant.enabled = 0b110000;
+        grant.enabled = 0b010000;
         root.frame();
         check(!root.current()->cue.cueMode && !enabled(AppCommands::CueSwitches),
-              "SC-625: reducing the device to one pair restores ordinary Solo switches");
+              "SC-625: reducing the device to one output restores ordinary Solo switches");
         root.physicalOutputChannels = originalGrant;
         root.say({});
     }
@@ -5175,7 +5189,8 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
             const auto capture = [&cueMenu](juce::PopupMenu menu) { cueMenu = std::move(menu); };
             root.mixer.contextMenuPresenter = capture;
             root.mixerView.contextMenuPresenter = capture;
-            const auto pairsMatch = [&cueMenu](bool firstSelected) {
+            juce::String offered;
+            const auto pairsMatch = [&cueMenu, &offered](bool firstSelected) {
                 juce::StringArray choices;
                 bool hasSettings = false;
                 for (juce::PopupMenu::MenuItemIterator it(cueMenu); it.next();) {
@@ -5188,6 +5203,7 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
                     }
                     choices.add(item.text + (item.isTicked ? " *" : ""));
                 }
+                offered = choices.joinIntoString(", ");
                 return hasSettings && choices == (firstSelected ? juce::StringArray{"1/2 *", "3/4"}
                                                                 : juce::StringArray{"1/2", "3/4 *"});
             };
@@ -5202,8 +5218,11 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
                 return false;
             };
             cueOut->onClick();
-            check(cueOut->getButtonText() == "3/4" && pairsMatch(false) && choose("1/2"),
-                  "SC-273: Arrangement Cue Out ticks the current pair and can select the other full pair");
+            // The menu is read before the message is built, so the message names what it offered.
+            const bool arrangementPairs = cueOut->getButtonText() == "3/4" && pairsMatch(false) && choose("1/2");
+            check(arrangementPairs,
+                  ("SC-273: Arrangement Cue Out ticks the current pair and can select the other full pair: " +
+                   offered.toStdString()).c_str());
             root.frame();
             cueMenu.clear();
             mainStrip->cueOutMenu();
@@ -24546,14 +24565,20 @@ class ClipFieldGesture {
     juce::Point<float> at_;
     ValueSlider *slider_;
 };
-void escapeClipField(AdiRootComponent &root, OpSubmitter &ops, ClipViewPanel::Field field, float delta = -8.f) {
-    auto &panel = root.clipView;
-    // On a low screen the column scrolls, and its lowest fields must be brought into view first.
+// On a low screen the column scrolls, and its lowest fields must be brought into view before a drag, as
+// the user scrolls to them. A MIDI clip's Bank, Sub-Bank and Program row (schema 1.33) makes the column
+// taller. Returns the scroll it found, to put back.
+int bringFieldIntoView(ClipViewPanel &panel, ClipViewPanel::Field field) {
     const int scrolled = panel.columnScroll();
     if (const auto view = panel.columnArea(), box = panel.fieldBox(field);
         !view.isEmpty() && box.getRight() <= view.getRight() && !view.contains(box))
         panel.scrollColumn(scrolled + (box.getY() < view.getY() ? box.getY() - view.getY() - 2
                                                                 : box.getBottom() - view.getBottom() + 2));
+    return scrolled;
+}
+void escapeClipField(AdiRootComponent &root, OpSubmitter &ops, ClipViewPanel::Field field, float delta = -8.f) {
+    auto &panel = root.clipView;
+    const int scrolled = bringFieldIntoView(panel, field);
     const auto point = panel.fieldBox(field).getCentre().toFloat();
     const ClipFieldGesture gesture(panel, point);
     auto *slider = gesture.slider();
@@ -25597,11 +25622,13 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
           "Scale at 50 per cent halves them");
     // A field dragged: four pixels a step.
     {
+        const int scrolled = bringFieldIntoView(panel, Field::VelocityLow);
         const auto box = panel.fieldBox(Field::VelocityLow).getCentre().toFloat();
         const ClipFieldGesture adjustLimit(panel, box);
         adjustLimit.down();
         adjustLimit.drag(box.translated(0.f, -120.f));
         adjustLimit.up(box.translated(0.f, -120.f));
+        panel.scrollColumn(scrolled);
     }
     check(panel.velocityLow == 31 && submitter.nextUndo()->label == "Compress Velocities", "the low limit dragged up by thirty steps: 31");
     check(panel.typeField(Field::VelocityHigh, "60") && panel.velocityHigh == 60, "the high limit typed");
@@ -25643,10 +25670,10 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
             juce::PNGImageFormat{}.writeImageToStream(picture, *stream);
     }
 
-    // SC-56, Live 12 section 8.3.2. Only MIDI clips with the staged table have these choosers.
-    check(panel.programBox(0).isEmpty() && !panel.chooseProgram(0, 1), "current format hides Bank");
-    store->db().exec("CREATE TABLE midi_clip_programs(clip_id INTEGER PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE,"
-                     "bank INTEGER,sub_bank INTEGER,program INTEGER) STRICT");
+    // SC-56, Live 12 section 8.3.2. Every song of schema 1.33 holds midi_clip_programs, so every MIDI clip
+    // has these choosers, each unset until chosen.
+    check(!panel.programBox(0).isEmpty() && panel.details()->midiProgram == MidiProgram{},
+          "a new song's MIDI clip shows Bank, Sub-Bank and Program, all three unset");
     open(2);
     check(panel.audio() && panel.programBox(2).isEmpty(), "audio clips have no Program chooser");
     open(1);
@@ -28353,11 +28380,13 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
         check(panel.typeField(Field::Stretch, "150") && note(3).durationTicks == 3 * beat && note(3).startTicks == 2 * beat && undoIs("Stretch Notes"),
               "Stretch typed as 150 makes the selected two-beat note three beats long");
         {
+            const int scrolled = bringFieldIntoView(panel, Field::Stretch);
             const auto box = panel.fieldBox(Field::Stretch).getCentre().toFloat();
             const ClipFieldGesture adjustStretch(panel, box);
             adjustStretch.down();
             adjustStretch.drag(box.translated(0.f, 40.f));
             adjustStretch.up(box.translated(0.f, 40.f));
+            panel.scrollColumn(scrolled);
         }
         check(note(3).durationTicks == 3 * beat / 2 && undoIs("Stretch Notes"), "dragged down ten steps it is 50 per cent: a beat and a half");
         const auto beforeBad = submitter.nextUndo()->txnId;
@@ -30087,10 +30116,6 @@ void clipToTrack(AppCommands &commands, const std::filesystem::path &dir) {
     if (!store)
         return;
     store->db().exec("INSERT INTO project(id,name) VALUES(1,'Clip To Track')");
-    if (!store->db().tableExists("track_inputs")) {
-        std::ifstream routing(ADI_TRACK_ROUTING_SCHEMA);
-        store->db().exec(std::string{std::istreambuf_iterator<char>(routing), std::istreambuf_iterator<char>()});
-    }
     engine::ProjectView view;
     view.refresh(*store);
     OpSubmitter submitter(*store, view);
@@ -47456,6 +47481,139 @@ void mixedRoutingChoices(AppCommands &commands, const std::filesystem::path &dir
           "SC-277: reverse the direction with an audio route");
     root.frame();
     check(midiChoice() == false, "SC-277: MIDI To excludes feedback over an Audio To edge");
+    check(root.command(AppCommands::Undo) && midiChoice() == true &&
+              root.setTrackAudioInput(4, rows::TrackAudioInput{3, engine::Tap::PostFx}) && root.setTrackAudioOutput(4, 2),
+          "1.31: 4 Audio hears the receiver and plays into the sender");
+    root.frame();
+    check(midiChoice() == false, "1.31: MIDI To excludes feedback through an Audio From");
+    // The drag into a group commits track.setParent, which refuses the loop
+    // like the agent's op: 4 Audio hears the group, so it cannot go inside.
+    root.arrangement.geometry.selection.track = 5;
+    check(root.command(AppCommands::GroupTracks), "1.31: group 5 Audio");
+    root.frame();
+    std::int64_t group = 0;
+    for (const auto &track : root.reader().tracks())
+        if (track && track->kind == "group") group = track->id;
+    const auto parentOf4 = [&] {
+        return doc->store().db().execAndGet("SELECT coalesce(parent_id,0) FROM tracks WHERE id=4").getInt64();
+    };
+    check(group != 0 && root.setTrackAudioOutput(4, 1) &&
+              root.setTrackAudioInput(4, rows::TrackAudioInput{group, engine::Tap::PostMixer}),
+          "1.31: 4 Audio plays to Main again and hears the new group");
+    root.frame();
+    check(!root.moveTracks(4, {group, 0}) && root.error().find("This would create a feedback loop.") != std::string::npos &&
+              parentOf4() == 0,
+          "1.31: 4 Audio cannot be dragged into the group it hears, and the Status Bar says why");
+    std::printf("1.31: the drag says \"%s\"\n", root.error().c_str());
+    check(root.command(AppCommands::Undo) && root.moveTracks(4, {group, 0}) && parentOf4() == group,
+          "1.31: with its Audio From undone it goes inside");
+}
+
+// 1.31: Audio From and Audio To offer only what the ops take, device keys
+// counted, and Audio To moves a grouped track that hears its group from the
+// Main to another track in one edit.
+void audioRoutingWindowLoops(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto doc = openProjectWithReturns(dir / "window-loops.adi", error);
+    check(doc != nullptr, "1.31: open a song for the window's loop checks");
+    if (!doc) return;
+    // 2 to 5 are audio tracks; 4 Audio keys a device on 5 Audio.
+    doc->store().db().exec("UPDATE tracks SET kind='audio' WHERE id IN (2,3);"
+                           "INSERT INTO plugin_refs(id,format,uid,name) VALUES(61,'vst3','loop-test','Keyed');"
+                           "INSERT INTO device_chains(id,track_id) VALUES(62,5);"
+                           "INSERT INTO devices(id,chain_id,plugin_ref_id,name) VALUES(63,62,61,'Keyed');"
+                           "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind) "
+                           "VALUES(99,'track',4,'device',63,'sidechain')");
+    doc->view().refresh(doc->store());
+    AdiRootComponent root(doc->view(), doc->ops(), doc->mailbox(), commands, doc->views(), doc->sessionState(),
+                          "window-loops");
+    root.afterEdit = [&] { doc->synchronise(); };
+    root.setSize(1440, 1100);
+    root.frame();
+    const auto offers = [](const std::vector<std::int64_t> &choices, std::int64_t id) {
+        return std::ranges::find(choices, id) != choices.end();
+    };
+    const std::string sourceLoop = "This Audio From source would create a feedback loop.";
+    check(offers(root.trackAudioInputChoices(5), 4), "1.31: Audio From offers 5 Audio the track that keys it");
+    check(!offers(root.trackAudioInputChoices(4), 5) && offers(root.trackAudioInputChoices(4), 3),
+          "1.31: Audio From does not offer 4 Audio the track it keys");
+    for (const auto tap : {engine::Tap::PreFx, engine::Tap::PostFx, engine::Tap::PostMixer})
+        check(!root.setTrackAudioInput(4, rows::TrackAudioInput{5, tap}) &&
+                  root.error().find(sourceLoop) != std::string::npos,
+              (std::string("1.31: and the op refuses it at ") + trackAudioTapLabel(tap) + ": " + root.error()).c_str());
+    // 2 Audio hears 5 Audio: 2 into 4 would go round through the key.
+    check(root.setTrackAudioInput(2, rows::TrackAudioInput{5, engine::Tap::PostFx}), "1.31: 2 Audio hears 5 Audio");
+    root.frame();
+    const auto outputs2 = root.audioOutputChoices(2);
+    check(!offers(outputs2, 4) && !offers(outputs2, 5) && offers(outputs2, 3) && offers(outputs2, 1),
+          "1.31: Audio To does not offer 2 Audio the track that keys what it hears");
+    check(!root.setTrackAudioOutput(2, 4) && root.error().find("This route would create a feedback loop.") != std::string::npos,
+          ("1.31: and the commit refuses it as a loop: " + root.error()).c_str());
+
+    // 3 Audio is grouped, plays to the Main and hears its group.
+    root.arrangement.geometry.selection.track = 3;
+    check(root.command(AppCommands::GroupTracks), "1.31: group 3 Audio");
+    root.frame();
+    std::int64_t group = 0;
+    for (const auto &track : root.reader().tracks())
+        if (track && track->kind == "group") group = track->id;
+    const auto mainOf3 = [&] {
+        return doc->store().db().execAndGet("SELECT coalesce(group_concat(dst_id),'') FROM routing WHERE src_id=3 AND "
+                                            "src_kind='track' AND dst_kind='track' AND kind='main' AND enabled=1")
+            .getString();
+    };
+    check(group != 0 && root.setTrackAudioOutput(3, 1) &&
+              root.setTrackAudioInput(3, rows::TrackAudioInput{group, engine::Tap::PostMixer}) && mainOf3() == "1",
+          "1.31: grouped 3 Audio plays to the Main and hears its group");
+    root.frame();
+    const auto outputs3 = root.audioOutputChoices(3);
+    check(offers(outputs3, 7) && !offers(outputs3, group), "1.31: Audio To offers B Delay and not the group it hears");
+    check(root.setTrackAudioOutput(3, 7) && mainOf3() == "7",
+          ("1.31: 3 Audio moves from the Main to B Delay in one edit: " + root.error()).c_str());
+    check(root.command(AppCommands::Undo) && mainOf3() == "1" && root.command(AppCommands::Redo) && mainOf3() == "7",
+          "1.31: Undo puts it back on the Main, and Redo moves it again");
+    check(!root.setTrackAudioOutput(3, group) && mainOf3() == "7" &&
+              root.error().find("This route would create a feedback loop.") != std::string::npos,
+          ("1.31: it still cannot go back into the group it hears: " + root.error()).c_str());
+
+    // 3 Audio back in its group, Sends Only or Ext. Out, hearing its group.
+    // Audio To switches the mode back to Normal first, then moves the route;
+    // the commit is judged as a whole, so the menu and the commit agree.
+    const auto modeOf3 = [&] {
+        return doc->store().db().execAndGet("SELECT coalesce((SELECT mode FROM track_outputs WHERE track_id=3),'normal')")
+            .getString();
+    };
+    const std::string outputLoop = "This output would create a routing loop.";
+    check(root.submitEdit("routing.setTrackAudioInput", {{"id", 3}}, "Audio From") && root.setTrackAudioOutput(3, group) &&
+              mainOf3().empty(),
+          ("1.31: 3 Audio clears its Audio From and plays into its group again: " + root.error()).c_str());
+    for (const auto mode : {rows::TrackAudioOutputMode::SendsOnly, rows::TrackAudioOutputMode::ExtOut}) {
+        const std::string named = mode == rows::TrackAudioOutputMode::SendsOnly ? "sends_only" : "ext_out";
+        const auto what = [&](const char *text) { return "1.31: " + named + ": " + text + ": " + root.error(); };
+        root.frame();
+        const bool hears =
+            root.setTrackAudioOutputMode(3, mode, mode == rows::TrackAudioOutputMode::ExtOut ? "ext:stereo:1" : "") &&
+            root.setTrackAudioInput(3, rows::TrackAudioInput{group, engine::Tap::PostMixer}) && modeOf3() == named;
+        check(hears, what("3 Audio leaves its group's input and hears the group").c_str());
+        root.frame();
+        const auto choices = root.audioOutputChoices(3);
+        check(offers(choices, 7) && offers(choices, 1) && !offers(choices, group),
+              what("Audio To offers B Delay and the Main, and not the group it hears").c_str());
+        for (const std::int64_t destination : {std::int64_t{7}, std::int64_t{1}}) {
+            const auto to = std::to_string(destination);
+            const bool moved = root.setTrackAudioOutput(3, destination) && modeOf3() == "normal" && mainOf3() == to;
+            check(moved, what(("3 Audio moves to " + to + " in one edit").c_str()).c_str());
+            const bool undone = moved && root.command(AppCommands::Undo) && modeOf3() == named && mainOf3().empty() &&
+                                root.command(AppCommands::Redo) && modeOf3() == "normal" && mainOf3() == to &&
+                                root.command(AppCommands::Undo) && modeOf3() == named && mainOf3().empty();
+            check(undone, what("Undo, Redo and Undo again").c_str());
+        }
+        const bool refused = !root.setTrackAudioOutput(3, group) && modeOf3() == named && mainOf3().empty() &&
+                             root.error().find(outputLoop) != std::string::npos;
+        check(refused, what("it cannot go back into the group it hears").c_str());
+        check(root.submitEdit("routing.setTrackAudioInput", {{"id", 3}}, "Audio From"),
+              what("3 Audio clears its Audio From").c_str());
+    }
 }
 
 void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir) {
@@ -47560,18 +47718,20 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
                 if (!it.getItem().isSeparator) labels.add(it.getItem().text);
             return labels;
         };
+        // A song without the 1.31 tables (one saved before 1.31) hides both
+        // modes; the upgrade Store::open runs brings them.
+        test::reshapeAsMinor(document->store().db(), 30);
         const auto before = items(popup(59));
         check(!before.contains("Ext. Out") && !before.contains("Sends Only") && !before.contains("No Output"),
-              "SC-628: 1.24 hides both staged output modes");
+              "SC-628: a 1.30 song hides both output modes");
         choose(row(root.mixer, audioId), {12.f, 59.f}, Chooser::AudioTo, "Main", "Configure...");
         check(audioSettings == 1 && !root.current()->findTrack(audioId)->audioOutput,
               "SC-628: Configure opens Audio Settings without editing a route");
-        std::ifstream schema(ADI_TRACK_ROUTING_SCHEMA);
-        document->store().db().exec(std::string{std::istreambuf_iterator<char>(schema), {}});
+        test::upgradeInPlace(document->store().db(), 30);
         const auto choices = items(popup(59));
         check(choices[0] == "Ext. Out" && choices[1] == "Configure..." && choices[2] == "Main" &&
                   choices.contains(returnName) && choices[choices.size() - 1] == "Sends Only" && !choices.contains("No Output"),
-              "SC-628: staged Audio To follows Live's order");
+              "SC-628: Audio To in a 1.31 song follows Live's order");
         const std::array<std::pair<int, std::string>, 2> singles{{{6, "Left feed"}, {7, "Right feed"}}};
         std::span<const std::pair<int, std::string>> configuredSingles = singles;
         root.monoAudioOutputs = [&] { return configuredSingles; };
@@ -48401,18 +48561,19 @@ void selectedAudioOutputs(AppCommands &commands, const std::filesystem::path &di
                 return true;
         return false;
     };
+    // A song without the 1.31 tables (one saved before 1.31) offers no track
+    // source; the upgrade Store::open runs brings them.
+    test::reshapeAsMinor(db, 30);
     auto *feederBefore = stripFor(10);
-    check(feederBefore && !hasSource(feederBefore->audioInputMenu(), 4),
-          "SC-277: schema 1.24 offers no track Audio From sources");
-
-    std::ifstream schema(ADI_TRACK_ROUTING_SCHEMA);
-    if (!schema)
-        throw std::runtime_error("Cannot read staged Track Audio From schema");
-    const std::string sql{std::istreambuf_iterator<char>(schema), std::istreambuf_iterator<char>()};
-    db.exec(sql);
+    check(feederBefore && !hasSource(feederBefore->audioInputMenu(), 4) &&
+              !hasSource(feederBefore->audioInputMenu(), 9),
+          "SC-277: a 1.30 song offers no track Audio From sources");
+    test::upgradeInPlace(db, 30);
+    check(feederBefore && hasSource(feederBefore->audioInputMenu(), 9),
+          "SC-277: a 1.31 song offers the other tracks as Audio From sources");
     // Track 10 feeds track 5 through Audio To. Add a monitor tap from track 5 to track 4.
     const bool tapped = root.setTrackAudioInput(4, rows::TrackAudioInput{5, engine::Tap::PostMixer});
-    check(tapped, "SC-277: the staged project taps a track that already receives an Audio To route");
+    check(tapped, "SC-277: a 1.31 song taps a track that already receives an Audio To route");
     if (tapped) {
         check(root.undoTitle(false) == "Undo Change \"Routing\"", "SC-526: a track audio input uses the same routing label");
         root.frame();
@@ -61977,7 +62138,7 @@ void settingsAvailabilityAndTestTone(const std::filesystem::path &dir) {
         // staged it offers only the five straight choices, as the menu does; the key still takes all nine.
         auto *quantizeRow = rowFor("record.quantize");
         auto *quantize = quantizeRow ? dynamic_cast<juce::ComboBox *>(quantizeRow->control.get()) : nullptr;
-        constexpr bool tripletsStaged = kUserVersion < kRecordQuantizeSchemaUserVersion;
+        constexpr bool tripletsStaged = !kRecordQuantizeTripletsReleased;
         const std::vector<juce::String> straight{"No Quantization", "Quarter-Note Quantization", "Eighth-Note Quantization",
                                                  "Sixteenth-Note Quantization", "Thirty-Second Note Quantization"};
         const std::vector<juce::String> nine{"No Quantization", "Quarter-Note Quantization", "Eighth-Note Quantization",
@@ -65395,6 +65556,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--routing-choosers-only") {
         deviceOutputGrantPublication();
         mixedRoutingChoices(commands, temp.path());
+        audioRoutingWindowLoops(commands, temp.path());
         routingChooserMenus(commands, temp.path());
         selectedAudioOutputs(commands, temp.path());
         moveAndUngroupRoutingValidation(commands, temp.path());
@@ -65525,6 +65687,7 @@ int main(int argc, char **argv) {
         runFixture("record", "deviceAutomationPlayback", [&] { deviceAutomationPlayback(commands, temp.path()); });
         runFixture("record", "armFollowsSelection", [&] { armFollowsSelection(commands, temp.path()); });
         runFixture("record", "mixedRoutingChoices", [&] { mixedRoutingChoices(commands, temp.path()); });
+        runFixture("record", "audioRoutingWindowLoops", [&] { audioRoutingWindowLoops(commands, temp.path()); });
         runFixture("record", "routingChooserMenus", [&] { routingChooserMenus(commands, temp.path()); });
         runFixture("record", "selectedAudioOutputs", [&] { selectedAudioOutputs(commands, temp.path()); });
         runFixture("record", "midiOutputBlockEpoch", [&] { midiOutputBlockEpoch(); });

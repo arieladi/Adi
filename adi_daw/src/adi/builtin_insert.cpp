@@ -914,6 +914,25 @@ PreparedDeviceMove prepareDeviceMove(Store& store, std::span<const DeviceMoveSou
                            hardware.getColumn(0).getInt64());
             }
         }
+        // ADR-0292: Audio From names a device on the top level of its source
+        // track. A device that leaves it takes the choice with it, in the same
+        // Undo step, as deleting it does. A new root chain belongs to `track`.
+        if (db.tableExists("track_inputs")) {
+            std::optional<std::int64_t> arrival = track;
+            if (destination) {
+                SQLite::Statement owner(db, "SELECT track_id FROM device_chains WHERE id=?");
+                owner.bind(1, *destination);
+                arrival.reset();
+                if (owner.executeStep() && !owner.getColumn(0).isNull()) arrival = owner.getColumn(0).getInt64();
+            }
+            SQLite::Statement inputs(db, "SELECT track_id,source_track_id,source_device_id FROM track_inputs "
+                                         "WHERE source_device_id IS NOT NULL ORDER BY track_id");
+            while (inputs.executeStep()) {
+                const auto receiver = inputs.getColumn(0).getInt64();
+                if (selected.contains(inputs.getColumn(2).getInt64()) && arrival != inputs.getColumn(1).getInt64())
+                    append("routing.setTrackAudioInput", {{"id", receiver}}, "track", receiver);
+            }
+        }
         if (!destination) {
             destination = RowIds(db).next("device_chains");
             append("chain.create", {{"id", *destination}, {"track", track}, {"ord", 0}, {"name", "Devices"}},

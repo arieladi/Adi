@@ -46,7 +46,6 @@ if(MSVC)
 endif()
 target_link_libraries(adi_ui_document_tests PRIVATE adi_settings adi_warnings)
 target_compile_definitions(adi_ui_document_tests PRIVATE ADI_CONTROLLER_LAYOUT_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-controller-layouts-1.37.sql"
-    ADI_TRACK_ROUTING_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-routing-1.31.sql"
     ADI_RECORD_QUANTIZE_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-record-quantize-1.32.sql")
 set(_adi_ui_document_parts files record takes large devices presets render)
 foreach(_part IN LISTS _adi_ui_document_parts)
@@ -160,7 +159,6 @@ if(ADI_WITH_JUCE)
     endif()
     target_compile_definitions(adi_ui_shell_tests PRIVATE ADI_UI_REFERENCES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/ui"
         ADI_CHAIN_COLOR_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/device-chain-color-1.42.sql"
-        ADI_TRACK_ROUTING_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-routing-1.31.sql"
         ADI_NOTE_VARIATION_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/note-variations-1.45.sql"
         ADI_CUSTOM_CONTROLLER_LAYOUT_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-custom-controller-layouts-1.51.sql"
         ADI_CONTROLLER_LAYOUT_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-controller-layouts-1.37.sql"

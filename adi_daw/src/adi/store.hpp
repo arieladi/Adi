@@ -40,6 +40,7 @@ namespace media { struct FileIdentity; class ProjectFileLease; }
 namespace plugin_editor_save { struct Image; }
 class RackAutoSelect;
 class Store;
+struct OpRequest;
 namespace ui { class ProjectDocument; }
 namespace control { [[nodiscard]] std::string projectFileConsentBinding(const Store&); }
 namespace freeze {
@@ -47,6 +48,7 @@ bool validated(Store&) noexcept;
 void remember(Store&) noexcept;
 void validate(Store&, bool source);
 std::vector<std::int64_t> staleVolumeTracks(Store&);
+bool liveControlsOutsideSources(Store&, std::span<const OpRequest>);
 }
 namespace detail {struct AppliedDomain; struct AppliedSourceAccess; void hardenProjectDatabase(SQLite::Database&) noexcept;}
 namespace gesture::detail {struct Domain; struct DomainAccess; class NavigationPermit;}
@@ -56,7 +58,7 @@ inline constexpr std::int32_t kApplicationId = 1094994225;
 inline constexpr char kExportEditRefusal[] = "Wait for the export to finish before changing the project.";
 inline constexpr char kProjectMoved[] = "The project moved while it was open. Reopen it from its new location.";
 inline constexpr int kSchemaMajor = 1;
-inline constexpr int kSchemaMinor = 30;   // 1.1: ADR-0136; 1.2: remarks (ADR-0131); 1.3: history snapshots (ADR-0128); 1.4: routes, agent requests (ADR-0146); 1.5: the plug-in panel (ADR-0154); 1.6: op clients and clocks (ADR-0161); 1.7: group summing (ADR-0174); 1.8: tuning systems (ADR-0178); 1.9: 44.1 kHz project default (ADR-0203 d18); 1.10: marker notes/prompts (N25); 1.11: split stereo pan (N12); 1.13: retained musical Warp fade domains; 1.14: track recording options; 1.15: return send taps (ADR-0203 d3); 1.16: local clip properties (N33); 1.18: whole-group freeze scope; 1.19: undo checkpoint (ADR-0203 d13); 1.20: content-addressed checkpoint rows (HI-02); 1.21: stored history baselines (HI-02); 1.22: device key taps (DEV-05/MX-24); 1.23: individual send taps (ADR-0245 d10); 1.24: the fade system's stored part: clip volume, Auto Fades, authored fade shapes (ADR-0272, ADR-0278); 1.25: Session View's data: scenes, clip slots, launch settings (TM-SV-02, ADR-0318 d12); 1.28: the MPE zone sent to a hardware MIDI output, optional keys of its channel_map (SC-406, ADR-0309 d6); 1.30: a clip's own Warp settings and its beat origin for Set 1.1.1 Here (SC-211, SC-210, TM-WT-02). 1.26, 1.27 and 1.29 stay empty (ADR-0318 d12)
+inline constexpr int kSchemaMinor = 33;   // 1.1: ADR-0136; 1.2: remarks (ADR-0131); 1.3: history snapshots (ADR-0128); 1.4: routes, agent requests (ADR-0146); 1.5: the plug-in panel (ADR-0154); 1.6: op clients and clocks (ADR-0161); 1.7: group summing (ADR-0174); 1.8: tuning systems (ADR-0178); 1.9: 44.1 kHz project default (ADR-0203 d18); 1.10: marker notes/prompts (N25); 1.11: split stereo pan (N12); 1.13: retained musical Warp fade domains; 1.14: track recording options; 1.15: return send taps (ADR-0203 d3); 1.16: local clip properties (N33); 1.18: whole-group freeze scope; 1.19: undo checkpoint (ADR-0203 d13); 1.20: content-addressed checkpoint rows (HI-02); 1.21: stored history baselines (HI-02); 1.22: device key taps (DEV-05/MX-24); 1.23: individual send taps (ADR-0245 d10); 1.24: the fade system's stored part: clip volume, Auto Fades, authored fade shapes (ADR-0272, ADR-0278); 1.25: Session View's data: scenes, clip slots, launch settings (TM-SV-02, ADR-0318 d12); 1.28: the MPE zone sent to a hardware MIDI output, optional keys of its channel_map (SC-406, ADR-0309 d6); 1.30: a clip's own Warp settings and its beat origin for Set 1.1.1 Here (SC-211, SC-210, TM-WT-02); 1.31: a track's Audio From another track or a plug-in output, and Audio To Sends Only or Ext. Out (SC-277, SC-331, ADR-0288, ADR-0292); 1.33: a MIDI clip's Bank, Sub-Bank and Program (SC-56, ADR-0299). 1.26, 1.27, 1.29 and 1.32 stay empty (ADR-0318 d12)
 inline constexpr int kUserVersion = kSchemaMajor * 1000 + kSchemaMinor;
 inline constexpr int kSessionSchemaUserVersion = 1025; // TM-SV-02: the first format that stores Session View (ADR-0278, ADR-0318 d12)
 inline constexpr int kMidiMpeSchemaUserVersion = 1028; // SC-406: the first format whose MIDI output row may hold an MPE zone (ADR-0309 d6)
@@ -76,11 +78,21 @@ inline constexpr int kClipBeatOriginSchemaUserVersion = 1030; // SC-210, SC-211:
 /// as the song had it, so every id an edit gets is the one 1.28 gave, and a
 /// saved inverse, a replayed edit or a copied row never meets the marker.
 inline constexpr std::int64_t kClipWarpMarkerId = 0;
-inline constexpr int kTrackRoutingSchemaUserVersion = 1031; // SC-277, staged
+inline constexpr int kTrackRoutingSchemaUserVersion = 1031; // SC-277, SC-331: the first format that stores a track's Audio From and its Audio To mode (ADR-0288, ADR-0292)
+/// The id of the essential marker org.adidaw.track-routing/audio_io. Every
+/// 1.31 song already holds a row at id 0 or above: the 1.30 marker, or the
+/// row of another tool it went below. A marker under -1031 therefore leaves
+/// max(id) as it was, and every id an edit gets is the one 1.30 gave.
+inline constexpr std::int64_t kTrackRoutingMarkerId = -1031;
 inline constexpr int kScaleModeSchemaUserVersion = 1039; // SC-362, staged
 inline constexpr int kTimeRulerSchemaUserVersion = 1038; // SC-361, staged
-inline constexpr int kRecordQuantizeSchemaUserVersion = 1032; // SC-562, staged
-inline constexpr int kClipProgramSchemaUserVersion = 1033; // SC-56, staged
+inline constexpr int kRecordQuantizeSchemaUserVersion = 1032; // SC-562, staged; 1.32 stays empty (ADR-0318 d12), so this table takes a free number when it lands (DF-E136, DF-E154)
+/// SC-562's triplets are staged under 1.32, a number ADR-0318 d12 leaves
+/// empty, so no format holds their table however far kSchemaMinor has passed
+/// 1.32. They take a free number when they land (DF-E136, DF-E154).
+inline constexpr bool kRecordQuantizeTripletsReleased =
+    kUserVersion >= kRecordQuantizeSchemaUserVersion && !emptySchemaMinor(kRecordQuantizeSchemaUserVersion % 1000);
+inline constexpr int kClipProgramSchemaUserVersion = 1033; // SC-56: the first format that stores a MIDI clip's Bank, Sub-Bank and Program; no marker (ADR-0299)
 inline constexpr int kClipModulationSchemaUserVersion = 1035; // SC-217, staged
 inline constexpr int kGrooveSchemaUserVersion = 1036; // MI-05, staged
 inline constexpr int kControllerLayoutSchemaUserVersion = 1037; // SC-242, staged
@@ -436,9 +448,12 @@ private:
     friend void freeze::remember(Store&) noexcept;
     friend void freeze::validate(Store&, bool source);
     friend std::vector<std::int64_t> freeze::staleVolumeTracks(Store&);
+    friend bool freeze::liveControlsOutsideSources(Store&, std::span<const OpRequest>);
     std::int64_t frozenValidationChanges_=-1,frozenValidationDataVersion_=-1;
     std::int64_t frozenValidationSchema_=-1,frozenValidationTempSchema_=-1;
     std::vector<std::int64_t> frozenVolumeStaleTracks_;
+    // Tracks a frozen render depends on whose live controls are in its source hash.
+    std::vector<std::int64_t> frozenLiveSources_;
 
     Store(std::unique_ptr<SQLite::Database>, std::filesystem::path, bool readOnly,
           std::shared_ptr<media::ProjectFileLease>);
@@ -533,12 +548,16 @@ bool migrateToCurrent(SQLite::Database&, int fromMinor, std::string& error);
 std::vector<std::string> tablesAddedAfter(int fromMinor);
 
 /// Writes the markers every song of minor `minor` carries, as schema.sql and
-/// the migration write them (today: org.adidaw.clip-warp/settings from 1.30).
-/// The migration and a restored history state share it, so a state saved
-/// before 1.30 cannot leave a 1.30 song without its marker. The marker goes
-/// under id 0 (kClipWarpMarkerId). Should an older song hold another row at
-/// id 0, it goes one below the lowest id: that row already keeps max(id) at 0
-/// or above, so the marker still changes no id an edit gets.
+/// the migration write them (today: org.adidaw.clip-warp/settings from 1.30
+/// and org.adidaw.track-routing/audio_io from 1.31). The migration and a
+/// restored history state share it, so a state saved before a minor cannot
+/// leave a song of that minor without its marker. The 1.30 marker goes under
+/// id 0 (kClipWarpMarkerId). Should an older song hold another row at id 0,
+/// it goes one below the lowest id: that row already keeps max(id) at 0 or
+/// above, so the marker still changes no id an edit gets. The 1.31 marker
+/// goes under -1031 (kTrackRoutingMarkerId), written after the 1.30 marker,
+/// so a row at 0 or above is always there; should another row hold -1031, it
+/// too goes one below the lowest id.
 void writeSchemaMarkers(SQLite::Database&, int minor);
 
 }  // namespace adi

@@ -340,6 +340,7 @@ Transfer prepare(Store &store, const Item &item, Id target, Id tick, Id retained
     RowIds ids(db);
     std::vector<detail::ClipDropTrack> copies;
     const bool acceptsVariations = db.tableExists("note_variations");
+    std::vector<Id> indices;
     for (const auto &image : item.tracks) {
         if (!acceptsVariations && !transfer.omittedVariations) {
             const auto &rows = image.at("rows");
@@ -347,10 +348,17 @@ Transfer prepare(Store &store, const Item &item, Id target, Id tick, Id retained
                 return entry.at("table") == "note_variations";
             });
         }
-        if (!copies.empty())
+        if (!indices.empty())
             index = edit::addTime(index, 1);
-        copies.push_back(detail::cloneLibraryRows(db, image, item.clip, index, retainedDeviceId, ids));
+        indices.push_back(index);
     }
+    // The tracks of one song come in together, so a route between two of
+    // them follows both copies.
+    if (item.clip)
+        copies.push_back(detail::cloneLibraryRows(db, item.tracks.front(), item.clip, indices.front(),
+                                                  retainedDeviceId, ids));
+    else
+        copies = detail::cloneLibraryTracks(db, item.tracks, indices, retainedDeviceId, ids);
     transfer.track = copies.front().id;
     transfer.clip = copies.front().clip;
     if (!item.clip || target == 0)

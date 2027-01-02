@@ -169,6 +169,97 @@ void newerSongKeepsMpeOutput(const std::filesystem::path &dir) {
     }
 }
 
+// Step 1.33 (SC-56) in the app's own document. Test c: the edits the Clip View's Bank, Sub-Bank and Program
+// choosers send save, close and open again, and Undo and Redo walk them after the reopen. Test d: this build
+// stands in for a 1.31 build facing a 1.33 song, one minor newer than itself (SPEC 11). It opens the song for
+// writing, says so in one sentence, and keeps every selector through an edit and a reopen.
+void clipProgramsSaveAndReopen(const std::filesystem::path &dir) {
+    const auto file = dir / "clip-programs.adi";
+    constexpr std::int64_t keys = 91, riff = 92;
+    const auto programOf = [](ui::ProjectDocument &doc) {
+        const auto read = engine::readClipDetails(doc.store(), riff, false);
+        return read.clip && read.clip->midiProgram ? *read.clip->midiProgram : MidiProgram{-1, -1, -1};
+    };
+    const auto submit = [](ui::ProjectDocument &doc, const char *type, Payload payload, const char *label) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        request.label = label;
+        return doc.ops().submit(request).ok && doc.synchronise();
+    };
+    const std::vector<MidiProgram> states{{}, {2, 0, 0}, {2, 5, 0}, {2, 5, 42}};
+    {
+        std::string error;
+        auto doc = ui::ProjectDocument::open(file, true, {}, error);
+        check(doc != nullptr && doc->store().schemaMinor() == kSchemaMinor &&
+                  doc->store().db().tableExists("midi_clip_programs"),
+              "1.33 test c: a new song holds midi_clip_programs, with no table installed by hand");
+        if (!doc)
+            return;
+        check(submit(*doc, "track.create", {{"id", keys}, {"kind", "midi"}, {"name", "Keys"}}, "Create track") &&
+                  submit(*doc, "clip.create",
+                         {{"id", riff}, {"track", keys}, {"kind", "midi"}, {"name", "Riff"}, {"pos", 0},
+                          {"length", textproj::kWhole}},
+                         "Create clip") &&
+                  programOf(*doc) == states[0],
+              "1.33 test c: a new MIDI clip has no Bank, Sub-Bank or Program");
+        // As the choosers send them: each edit names every selector that stays set.
+        check(submit(*doc, "clip.setProgram", {{"id", riff}, {"bank", 2}}, "Change Clip Program") &&
+                  programOf(*doc) == states[1] &&
+                  submit(*doc, "clip.setProgram", {{"id", riff}, {"bank", 2}, {"subBank", 5}}, "Change Clip Program") &&
+                  programOf(*doc) == states[2] &&
+                  submit(*doc, "clip.setProgram", {{"id", riff}, {"bank", 2}, {"subBank", 5}, {"program", 42}},
+                         "Change Clip Program") &&
+                  programOf(*doc) == states[3],
+              "1.33 test c: Bank 2, then Sub-Bank 5, then Program 42");
+        doc->release();
+    }
+    {
+        std::string error;
+        auto doc = ui::ProjectDocument::open(file, false, {}, error);
+        check(doc != nullptr && !doc->store().readOnly() && !doc->store().upgradedFromMinor() &&
+                  programOf(*doc) == states[3],
+              "1.33 test c: the song opens again for writing with Bank 2, Sub-Bank 5 and Program 42");
+        if (!doc)
+            return;
+        bool undone = true;
+        for (auto step = states.size() - 1; step > 0 && undone; --step)
+            undone = doc->ops().undo().ok && doc->synchronise() && programOf(*doc) == states[step - 1];
+        check(undone, "1.33 test c: after the reopen, Undo takes Program, Sub-Bank and Bank back one by one");
+        bool redone = true;
+        for (std::size_t step = 1; step < states.size() && redone; ++step)
+            redone = doc->ops().redo().ok && doc->synchronise() && programOf(*doc) == states[step];
+        check(redone, "1.33 test c: and Redo brings them back");
+        doc->release();
+    }
+    {
+        SQLite::Database newer(media::pathUtf8(file), SQLite::OPEN_READWRITE);
+        newer.exec("PRAGMA user_version = " + std::to_string(kUserVersion + 1));
+    }
+    const auto expected = "This project was made by a newer ADI (format 1." + std::to_string(kSchemaMinor + 1) +
+                          ", this build supports 1." + std::to_string(kSchemaMinor) +
+                          "). This build cannot show everything in the project. Unseen data is kept as it is.";
+    for (int pass = 0; pass < 2; ++pass) {
+        std::string error;
+        auto doc = ui::ProjectDocument::open(file, false, {}, error);
+        check(doc != nullptr && !doc->store().readOnly(), "1.33 test d: the older build opens the song for writing");
+        if (!doc)
+            return;
+        check(doc->warning().find(expected) != std::string::npos,
+              "1.33 test d: it says in one sentence that a newer ADI made the song");
+        check(programOf(*doc) == states[3], "1.33 test d: it reads the clip's Bank, Sub-Bank and Program");
+        if (pass == 0)
+            check(submit(*doc, "clip.setName", {{"id", riff}, {"name", "Riff 2"}}, "Rename Clip") &&
+                      programOf(*doc) == states[3],
+                  "1.33 test d: an edit in the older build keeps every selector");
+        doc->release();
+    }
+    SQLite::Database after(media::pathUtf8(file), SQLite::OPEN_READONLY);
+    check(after.execAndGet("PRAGMA user_version").getInt() == kUserVersion + 1 &&
+              after.execAndGet("SELECT count(*) FROM midi_clip_programs WHERE clip_id=92 AND bank=2 AND sub_bank=5 "
+                               "AND program=42").getInt() == 1,
+          "1.33 test d: the song keeps its newer version stamp and its row");
+}
 void detachedTransportStopsPlayback(const std::filesystem::path &dir) {
     std::string error;
     auto document = ui::ProjectDocument::open(dir / "detached-transport.adi", true, {}, error);
@@ -6804,12 +6895,9 @@ void trackAudioInputRecordingCompensatesSourceLatency(const std::filesystem::pat
     check(doc != nullptr, "Audio From: open project for latent Track Audio From recording");
     if (!doc)
         return;
-    std::ifstream schema(ADI_TRACK_ROUTING_SCHEMA);
-    if (!schema)
-        throw std::runtime_error("Cannot read staged Track Audio From schema");
-    const std::string sql{std::istreambuf_iterator<char>(schema), std::istreambuf_iterator<char>()};
+    // Every 1.31 song holds track_inputs.
     auto &db = doc->store().db();
-    db.exec(sql);
+    check(db.tableExists("track_inputs"), "Audio From: a new song holds track_inputs");
     const auto edit = [&](const char *type, Payload payload) {
         OpRequest request;
         request.opType = type;
@@ -6938,13 +7026,9 @@ void trackAudioInputRecording(const std::filesystem::path &dir) {
     check(doc != nullptr, "SC-277: open a document for Track Audio From");
     if (!doc)
         return;
-    check(!hasTrackAudioInputStorage(doc->store()), "SC-277: default projects leave the new format inactive");
-    std::ifstream schema(ADI_TRACK_ROUTING_SCHEMA);
-    if (!schema)
-        throw std::runtime_error("Cannot read staged Track Audio From schema");
-    const std::string sql{std::istreambuf_iterator<char>(schema), std::istreambuf_iterator<char>()};
+    check(hasTrackAudioInputStorage(doc->store()) && 1000 + doc->store().schemaMinor() >= kTrackRoutingSchemaUserVersion,
+          "SC-277: a new 1.31 song stores Audio From without any table installed by hand");
     auto &db = doc->store().db();
-    db.exec(sql);
     const auto edit = [&](const char *type, Payload payload) {
         OpRequest request;
         request.opType = type;
@@ -14146,15 +14230,8 @@ void shownArmRenders(const std::filesystem::path &dir) {
     check(poDoc != nullptr, "SC-691: a song for PluginOutput track arming");
     if (!poDoc)
         return;
-    {
-        std::ifstream schema(ADI_TRACK_ROUTING_SCHEMA);
-        check(schema.good(), "SC-691: staged Track Audio From schema is readable");
-        if (!schema) {
-            poDoc->release();
-            return;
-        }
-        poDoc->store().db().exec(std::string{std::istreambuf_iterator<char>(schema), std::istreambuf_iterator<char>()});
-    }
+    check(hasTrackAudioInputStorage(poDoc->store()),
+          "SC-691: a new 1.31 song stores Audio From without any table installed by hand");
     constexpr std::int64_t srcTrack = 2, storedOut = 4, buttonOut = 5;
     auto &poDb = poDoc->store().db();
     const auto poEdit = [&](std::string type, Payload payload) {
@@ -18857,6 +18934,7 @@ int main(int argc, char **argv) {
     groups.run("devices", "detachedTransportStopsPlayback", [&] { detachedTransportStopsPlayback(temp.path()); });
     groups.run("devices", "unusableFormatSaid", [&] { unusableFormatSaid(temp.path()); });
     groups.run("devices", "newerSongKeepsMpeOutput", [&] { newerSongKeepsMpeOutput(temp.path()); });
+    groups.run("devices", "clipProgramsSaveAndReopen", [&] { clipProgramsSaveAndReopen(temp.path()); });
     groups.run("devices", "refusedBeginOwnership", [&] { refusedBeginOwnership(temp.path()); });
     groups.run("devices", "playbackProblemProjection", [&] { playbackProblemProjection(); });
     groups.run("devices", "rateChangePreservesContinueAndSelection", [&] { rateChangePreservesContinueAndSelection(temp.path()); });

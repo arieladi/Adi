@@ -12,6 +12,7 @@
 // a real VST3 behind the loader -- is `adi_play`, and it is checked by ear.
 
 #include "temp_directory.hpp"
+#include "older_minor_fixture.hpp"
 #include "wait_for_event.hpp"
 #include "midi_destinations_fixture.hpp"
 #include "chain_mix_fixture.hpp"
@@ -1477,13 +1478,17 @@ void testLegacyTrackOutputs() {
         "(1,'audio','Default',0),(2,'audio','Routed',0),(3,'audio','Bus',0),(9,'master','Main',0);"
         "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,gain_db) VALUES"
         "(10,'track',2,'track',3,'main',0),(11,'track',1,'hw_out',2,'main',0);");
+    // The song as 1.30 saved it: no routing table.
+    test::reshapeAsMinor(song->db(), 30);
     song.reset();
     for (bool readOnly : {true, false}) {
         song = Store::open(path, status, readOnly);
         if (!song) { check(false, "SC-628: reopen original song"); return; }
-        check(!hasTrackAudioOutputStorage(*song) &&
+        // Read-only it stays 1.30; for writing it is upgraded to 1.31.
+        check(hasTrackAudioOutputStorage(*song) == !readOnly &&
+              song->upgradedFromMinor() == (readOnly ? std::nullopt : std::optional<int>{30}) &&
               song->db().execAndGet("SELECT count(*) FROM routing").getInt() == 2,
-              "SC-628: original routing rows are untouched before 1.31");
+              "SC-628: original routing rows are untouched, before 1.31 and by the upgrade to it");
         ToneNode direct(0.125f), routed(0.25f);
         Loader loader;
         Session session;
@@ -1511,10 +1516,28 @@ void testLegacyTrackOutputs() {
 void testTrackAudioOutputModes() {
     section("SC-277 -- Sends Only and Ext. Out keep the saved routes");
     const test::TempDirectory scratch{"session", "track-output-modes"};
+    const auto path = scratch.path() / "song.adi";
     StoreError status{};
-    auto store = Store::createEmpty(scratch.path() / "song.adi", status);
-    check(store != nullptr, "create staged output-mode fixture");
+    auto store = Store::createEmpty(path, status);
+    check(store != nullptr, "create output-mode fixture");
     if (!store) return;
+    {
+        // A song saved before 1.31 has no routing table; the edit is refused
+        // there, and opening the song for writing upgrades it.
+        const std::array<std::int64_t, 1> track{1};
+        test::reshapeAsMinor(store->db(), 30);
+        store->db().exec("INSERT INTO tracks(id,kind,name) VALUES(1,'audio','Source')");
+        check(!hasTrackAudioOutputStorage(*store) &&
+                  !prepareTrackAudioOutputMode(*store, track, rows::TrackAudioOutputMode::ExtOut, "ext:stereo:3").ok &&
+                  prepareTrackAudioOutputMode(*store, track, rows::TrackAudioOutputMode::Normal).ok,
+              "a 1.30 song keeps Normal audio routing");
+        store->db().exec("DELETE FROM tracks");
+        store.reset();
+        store = Store::open(path, status);
+        check(store && !store->readOnly() && store->upgradedFromMinor() == 30 && hasTrackAudioOutputStorage(*store),
+              "opening the 1.30 song for writing upgrades it to 1.31 with the routing tables");
+        if (!store) return;
+    }
     store->db().exec(
         "INSERT INTO tracks(id,kind,name,monitor_mode) VALUES"
         "(1,'audio','Source',0),(3,'audio','Receiver',0),(4,'return','Return',0),"
@@ -1534,14 +1557,6 @@ void testTrackAudioOutputModes() {
     using rows::TrackAudioOutputMode;
     const std::array<std::int64_t, 2> externalSources{1, 5};
     const std::array<std::int64_t, 1> audioSource{1};
-    check(!hasTrackAudioOutputStorage(*store) &&
-              !prepareTrackAudioOutputMode(*store, audioSource, TrackAudioOutputMode::ExtOut, "ext:stereo:3").ok &&
-              prepareTrackAudioOutputMode(*store, audioSource, TrackAudioOutputMode::Normal).ok,
-          "projects without the staged table keep Normal audio routing");
-    std::ifstream schema(ADI_TRACK_ROUTING_SCHEMA, std::ios::binary);
-    check(static_cast<bool>(schema), "open staged output mode schema");
-    if (!schema) return;
-    store->db().exec(std::string{std::istreambuf_iterator<char>(schema), std::istreambuf_iterator<char>()});
     const auto external = prepareTrackAudioOutputMode(*store, externalSources, TrackAudioOutputMode::ExtOut, "ext:stereo:3");
     const bool suppressed = external.ok && journal.commit(external.requests).ok;
     check(suppressed, "save Ext. Out before loading the Session");
@@ -1614,7 +1629,65 @@ void testTrackAudioOutputModes() {
     const auto source = std::ranges::find(loop.tracks, 1, &rows::Track::id);
     if (source != loop.tracks.end()) source->audioInput = rows::TrackAudioInput{3, Tap::PostMixer};
     check(source != loop.tracks.end() && !session.validateRouting(loop, reason),
-          "staged Audio From preflight refuses a feedback loop");
+          "Audio From preflight refuses a feedback loop");
+    // An agent's op has no session to ask. Its plan refuses the same loop,
+    // and passes the routing the preflight passes.
+    const auto agent = journal.commit(setTrackAudioInput(1, rows::TrackAudioInput{3, Tap::PostMixer}));
+    const auto kept = rows::readModel(*store);
+    const auto first = std::ranges::find(kept.tracks, 1, &rows::Track::id);
+    check(planGraph(loop).cycleWithInputs && !agent.ok && agent.error.find("loop") != std::string::npos &&
+              first != kept.tracks.end() && !first->audioInput,
+          "the Audio From op refuses that loop too, and stores nothing: " + agent.error);
+    check(!planGraph(kept).cycleWithInputs && session.validateRouting(kept, reason),
+          "the op's plan and the preflight both pass the legal routing");
+
+    // Schema 1.31, step test c: the routed song saves, closes and opens again,
+    // plays the same, and Undo and Redo work after the reopen.
+    check(monitor(true), "switch the receiver back to Monitor In");
+    render(0.5f, "before closing, Sends Only plays the return and the receiver hears its tap");
+    session.release();
+    check(store->close(), "the routed song closes");
+    store.reset();
+    store = Store::open(path, status);
+    check(store && !store->readOnly() && !store->upgradedFromMinor(), "the routed song opens again for writing");
+    if (!store) return;
+    Session reopened;
+    reopened.setSourcesFor([&](std::int64_t id) {
+        return id == 1 ? std::vector<Node*>{&tone} : std::vector<Node*>{};
+    });
+    if (!reopened.load(*store, loader.fn(), SessionSpec{2, 48000, 128})) {
+        check(false, reopened.error());
+        return;
+    }
+    reopened.transport().play();
+    Out again(128);
+    auto ioAgain = makeIo(again, 128);
+    const auto play = [&](float expected, const char* message) {
+        for (int block = 0; block < 3; ++block) {
+            reopened.process(ioAgain);
+            ioAgain.streamTimeSamples += ioAgain.frames;
+        }
+        check(again.last() == expected, message);
+    };
+    play(0.5f, "after reopening, the source reaches the receiver and Sends Only still feeds the return");
+    History afterReopen(*store);
+    check(afterReopen.undo().ok && reopened.refresh(*store), "Undo the Audio From after reopening");
+    play(0.25f, "Undo after reopening clears the receiver's tap; the return still plays");
+    check(afterReopen.redo().ok && reopened.refresh(*store), "Redo the Audio From after reopening");
+    play(0.5f, "Redo brings the tap back");
+    OpRequest deletion;
+    deletion.opType = "track.delete";
+    deletion.payload = {{"id", 1}};
+    check(OpJournal(*store).commit(deletion).ok && reopened.refresh(*store) &&
+              store->db().execAndGet("SELECT count(*) FROM track_inputs").getInt() == 0,
+          "deleting the source track clears the receiver's route");
+    play(0.f, "with the source gone nothing plays");
+    check(afterReopen.undo().ok && reopened.refresh(*store) &&
+              store->db().execAndGet("SELECT count(*) FROM track_inputs WHERE track_id=3 AND source_track_id=1 "
+                                     "AND tap='post_fx'").getInt() == 1,
+          "Undo brings the source track and the receiver's route back");
+    play(0.5f, "and both paths play again");
+    reopened.release();
 }
 
 int main() {
