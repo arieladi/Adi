@@ -212,6 +212,9 @@ WavReader::WavReader(const std::filesystem::path& path) {
         at+=size+(size&1U);
     }
     require(fmt && data && dataSize%align_==0); frames_=dataSize/align_;
+    // SC-391: WavWriter writes a valid empty header before recording and flushes PCM
+    // past limit until close(); refuse that unfinalized file so WavDecoder recovers it.
+    require(frames_!=0 || dataOffset_!=limit || physical-limit<align_);
     // BW64 reserves the RF64 sampleCount words and mandates ignoring them.
     require(kind!="RF64" || sampleCount64==0 || sampleCount64==frames_);
     seek(0);

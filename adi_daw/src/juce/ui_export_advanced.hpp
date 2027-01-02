@@ -156,6 +156,7 @@ class ExportAdvanced final : public juce::Component {
     std::vector<std::size_t> shownSources_; // the source lines' tracks, as filtered
     int editing_ = -1;
     juce::String cardShownPeak_; // the ceiling's text as the editor filled it: the card's exact value while unchanged
+    double cardExactPeak_ = -1;
     int partsHeight() const;     // the parts' list, as tall as its lines up to 13 of them
 };
 } // namespace adi::ui

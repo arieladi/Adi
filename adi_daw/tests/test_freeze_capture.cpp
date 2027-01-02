@@ -1,5 +1,8 @@
+#include "adi/blob.hpp"
+#include "adi/freeze_commands.hpp"
 #include "adi/media/blake3.hpp"
 #include "freeze_fixture.hpp"
+#include "midi_destinations_fixture.hpp"
 namespace {
 bool samples(const fs::path &path, float gain) {
     audio::WavReader reader(path);
@@ -181,6 +184,86 @@ void scopesOnlyPlayingAssets() {
     check(!audible.ready() && audible.error().find("muted.wav")!=std::string::npos,
           "the same missing source refuses Freeze once made playable");
 }
+void midiToOutsideSolo() {
+    struct MidiSynth final : device::DeviceInstance {
+        device::DeviceIdentity identity_;
+        bool playing = false;
+        MidiSynth() {
+            identity_.format = "vst3";
+            identity_.uid = "test.midisynth";
+            identity_.version = "1";
+        }
+        const device::DeviceIdentity &identity() const noexcept override { return identity_; }
+        bool loaded() const noexcept override { return true; }
+        bool processesDouble() const noexcept override { return true; }
+        engine::EventFlow eventFlow() const noexcept override { return engine::EventFlow::Consume; }
+        void process(const engine::NodeIo &io) noexcept override {
+            for (int i = io.blockOffset; i < io.blockOffset + io.frames; ++i) {
+                for (const auto &event : io.events) {
+                    if (event.frame != i) continue;
+                    if (event.type == engine::EventType::NoteOn) playing = true;
+                    if (event.type == engine::EventType::NoteOff) playing = false;
+                }
+                for (int c = 0; c < io.channels; ++c) {
+                    if (io.wide()) io.out64[c][i] = playing ? 0.125 : 0.0;
+                    else io.out[c][i] = playing ? 0.125f : 0.0f;
+                }
+            }
+        }
+    };
+    Project p;
+    auto &db = p.store->db();
+    test::installMidiTrackOutputs(*p.store);
+    db.exec("INSERT OR IGNORE INTO tempo_map(id,pos_ticks,bpm) VALUES(1,0,120);"
+            "DELETE FROM clips WHERE id=1; DELETE FROM devices WHERE id IN (1,3);"
+            "DELETE FROM plugin_state WHERE device_id=2;"
+            "UPDATE tracks SET kind='instrument' WHERE id=1;"
+            "UPDATE plugin_refs SET subtype='instrument' WHERE id=2;"
+            "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(3,'midi','Sender',3);"
+            "INSERT INTO mixer_strip(track_id) VALUES(3);"
+            "INSERT INTO midi_track_outputs VALUES(3,1,1);"
+            "INSERT INTO clips(id,track_id,kind,time_base,pos_ticks,length_ticks) VALUES(9,3,'midi',0,0,200000)");
+    NoteRecord note{};
+    note.note_id = 1;
+    note.start_ticks = 2000;
+    note.dur_ticks = 180000;
+    note.key = 60;
+    note.vel_on = 100;
+    note.probability = 10000;
+    const std::array<NoteRecord, 1> notes{note};
+    if (!p.store->putEventStream(9, "notes", writeStream<NoteRecord>(FourCC::Notes, notes)))
+        throw std::runtime_error("cannot write MIDI To freeze note");
+    const auto synthLoader = [](const engine::DeviceRequest &, std::string &) {
+        return std::make_unique<MidiSynth>();
+    };
+    const auto readPeak = [](const fs::path &path) {
+        audio::WavReader reader(path);
+        std::vector<float> pcm(static_cast<std::size_t>(reader.frames()) * reader.channels());
+        if (reader.read(pcm.data(), static_cast<std::uint32_t>(reader.frames())) != reader.frames())
+            return 0.0f;
+        float peak = 0.0f;
+        for (const float v : pcm)
+            if (const float mag = std::abs(v); mag > peak) peak = mag;
+        return peak;
+    };
+    db.exec("UPDATE tracks SET soloed=1 WHERE id=2");
+    for (const bool multiTrack : {false, true}) {
+        auto spec = p.spec();
+        spec.tracks = multiTrack ? std::vector<std::int64_t>{1, 2} : std::vector<std::int64_t>{1};
+        spec.endSample = 3000;
+        auto captured = render::captureFreezeAudio(*p.store, spec, synthLoader);
+        check(captured.ready(), captured.error().empty() ? "MIDI To freeze succeeds with outside Solo"
+                                                         : captured.error().c_str());
+        if (!captured.ready()) continue;
+        check(readPeak(captured.streams().front().preFx) > 0.1f &&
+                  readPeak(captured.streams().front().postFx) > 0.1f,
+              multiTrack ? "multi-track Freeze with soloed sibling captures audible MIDI To synth"
+                         : "single-track Freeze ignores unrelated track Solo on MIDI To sender");
+        auto prepared = freeze::prepareFreeze(*p.store, std::move(captured), 0, multiTrack ? 120 : 100);
+        check(prepared.ready(), prepared.error().empty() ? "captured snapshot fingerprint matches live store"
+                                                         : prepared.error().c_str());
+    }
+}
 } // namespace
 int main() {
     try {
@@ -188,6 +271,7 @@ int main() {
         failureCases();
         foregroundHardwareAdmission();
         scopesOnlyPlayingAssets();
+        midiToOutsideSolo();
     } catch (const std::exception &error) {
         check(false, error.what());
     }

@@ -77,7 +77,11 @@ void checkGroup(const rows::Model &model, std::int64_t root, const std::set<std:
     for (const auto &track : model.tracks) {
         if (capturing && track.soloed)
             throw std::runtime_error("turn off solo before capturing a whole group mix");
-        if (!members.contains(track.id) || track.id == root)
+        if (!members.contains(track.id))
+            continue;
+        if (capturing && track.locked)
+            throw std::runtime_error("unlock every track in the group before freezing");
+        if (track.id == root)
             continue;
         if (track.kind == "master" || track.frozen)
             throw std::runtime_error("unfreeze group members first; a group cannot contain the master");

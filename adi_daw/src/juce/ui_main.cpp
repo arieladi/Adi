@@ -1003,7 +1003,11 @@ class AdiApplication final : public juce::JUCEApplication,
             line.depth = static_cast<int>(row.place.depth);
             line.colour = root_->arrangement.colourFor(at).getARGB();
             line.frozen = track.frozen;
-            line.hardwareMidi = track.midiOutput.has_value();
+            const render::Source hardwareSource{line.id, engine::OfflineTap::PostFader};
+            line.hardwareMidi = track.midiOutput.has_value() &&
+                                !render::offlineAdmissionError(document_->session(), std::span(&hardwareSource, 1),
+                                                               render::OfflineAdmission::Foreground)
+                                     .empty();
             tracks.push_back(std::move(line));
         }
         meters = root_->reader().meters();
@@ -5806,6 +5810,33 @@ class AdiApplication final : public juce::JUCEApplication,
                       exportPage_->exportButton.isEnabled() && exportPage_->exportButton.getButtonText() == "Export 1 file",
                   "the advanced side leaves the hardware track out by name and admits the rest");
             exportPage_->setAdvanced(false);
+        }
+        if (check(root_->submitEdit("track.setMute", {{"id", outboard}, {"muted", true}}, "Mute Outboard") &&
+                      document_->synchronise(),
+                  "mute the MIDI-only hardware track")) {
+            root_->frame();
+            if (openPage(outboard)) {
+                check(!exportPage_->renderedTrack.isItemEnabled(3),
+                      "a muted MIDI-only hardware track does not enable Selected Tracks Only");
+                exportPage_->setAdvanced(true);
+                auto &side = exportPage_->advanced();
+                side.all.onClick();
+                const auto &lines = side.sourceList.lines();
+                const auto it = std::find_if(lines.begin(), lines.end(),
+                                             [&](const ExportTickList::Line &line) { return line.id == outboard; });
+                const auto &allSources = exportPage_->choices().batch.sources;
+                check(it != lines.end() && !it->enabled && !it->on &&
+                          std::find(allSources.begin(), allSources.end(), outboard) == allSources.end(),
+                      "Advanced Export does not tick a muted MIDI-only hardware track as an audio stem");
+                side.selectedTracks.onClick();
+                check(exportPage_->choices().batch.sources.empty() && !exportPage_->exportButton.isEnabled(),
+                      "Selected tracks on a muted MIDI-only hardware track does not enable silent stem export");
+                exportPage_->setAdvanced(false);
+            }
+            check(root_->submitEdit("track.setMute", {{"id", outboard}, {"muted", false}}, "Unmute Outboard") &&
+                      document_->synchronise(),
+                  "restore unmuted state of the hardware MIDI track");
+            root_->frame();
         }
         if (check(root_->submitEdit("routing.disconnect", {{"id", hardwareRoute}}, "Disconnect hardware") && document_->synchronise(),
                   "the route can be absent when the Export choices are made") && openPage(audioTrack, {outboard})) {

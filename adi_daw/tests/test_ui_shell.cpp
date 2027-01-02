@@ -14083,6 +14083,13 @@ void clipViewDeleteKeepsClip(AppCommands &commands, const std::filesystem::path 
         clickThroughPeer(peer, envelopes, spot, juce::ModifierKeys::rightButtonModifier);
         root.frame();
         check(clipKept() && points() == 0, "SC-682: a right-click deletes the breakpoint");
+        const auto headAfterRightDelete = OpJournal(document->store()).headSeq();
+        clickThroughPeer(peer, envelopes, spot, juce::ModifierKeys::rightButtonModifier);
+        root.frame();
+        clickThroughPeer(peer, envelopes, spot, juce::ModifierKeys::middleButtonModifier);
+        root.frame();
+        check(points() == 0 && OpJournal(document->store()).headSeq() == headAfterRightDelete,
+              "right-clicking or middle-clicking empty audio envelope space does not add a breakpoint");
         check(envelopes.hasKeyboardFocus(true) && press(), "SC-682: Delete once more in the envelopes leaves the open clip");
         // A key the user gave to Delete instead: after a breakpoint is drawn, and with none chosen.
         auto *mappings = commands.manager.getKeyMappings();
@@ -24773,6 +24780,56 @@ void clipControllerEnvelope(AppCommands &commands, const std::filesystem::path &
         peer.removeChildComponent(&root);
         peer.removeFromDesktop();
     }
+    // Non-left clicks and clicks outside plotArea in ClipControllerEditor.
+    {
+        check(editor.chooseLane(mod.id), "choose mod wheel lane for non-left-click and pickup checks");
+        root.frame();
+        const auto modNow = current(mod.id);
+        const auto pt0 = editor.pointPosition(modNow[0]);
+        editor.mouseDown(pressAt(editor, pt0));
+        editor.mouseUp(pressAt(editor, pt0));
+        check(editor.hasSelectedBreakpoint(), "left-clicking a controller breakpoint selects it");
+        const juce::Point<float> outside{2.f, 2.f};
+        editor.mouseDown(pressAt(editor, outside));
+        editor.mouseUp(pressAt(editor, outside));
+        check(!editor.hasSelectedBreakpoint(),
+              "clicking outside the MIDI controller plot area clears breakpoint selection");
+        const auto headBeforeMiddle = OpJournal(document->store()).headSeq();
+        const auto emptySpot = editor.pointPosition({0, 2 * beat, 0.5});
+        editor.mouseDown(pressAt(editor, emptySpot, juce::ModifierKeys::middleButtonModifier));
+        editor.mouseUp(pressAt(editor, emptySpot, juce::ModifierKeys::middleButtonModifier));
+        root.frame();
+        check(current(mod.id).size() == 2 && OpJournal(document->store()).headSeq() == headBeforeMiddle,
+              "middle-clicking empty MIDI controller space does not add a breakpoint");
+        editor.mouseDown(pressAt(editor, pt0));
+        editor.mouseUp(pressAt(editor, pt0));
+        editor.mouseDown(pressAt(editor, emptySpot, juce::ModifierKeys::rightButtonModifier));
+        editor.mouseUp(pressAt(editor, emptySpot, juce::ModifierKeys::rightButtonModifier));
+        check(!editor.hasSelectedBreakpoint() && current(mod.id).size() == 2 &&
+                  OpJournal(document->store()).headSeq() == headBeforeMiddle,
+              "right-clicking empty MIDI controller space clears selection without adding a breakpoint");
+    }
+    // Looped MIDI clip pickup (startMarkerTicks < loopStartTicks) stays visible and editable.
+    {
+        check(root.submitEdit("clip.setLoop",
+                              {{"id", clip}, {"on", true}, {"start", 2 * beat}, {"length", 2 * beat}},
+                              "Loop With Pickup"),
+              "enable MIDI clip loop starting after startMarkerTicks");
+        root.frame();
+        const auto pickupPoint = current(mod.id).front(); // timeTicks == beat < loopStartTicks (2 * beat)
+        const auto pickupPos = editor.pointPosition(pickupPoint);
+        check(editor.plotArea().contains(pickupPos.toInt()),
+              "ClipControllerEditor window includes audible looped MIDI pickup before loopStartTicks");
+        editor.mouseDown(pressAt(editor, pickupPos));
+        editor.mouseUp(pressAt(editor, pickupPos));
+        check(editor.hasSelectedBreakpoint(),
+              "a MIDI controller breakpoint in a looped clip pickup can be clicked and selected");
+        const auto loopEndPos = editor.pointPosition({0, 4 * beat, 0.5});
+        check(loopEndPos.x >= static_cast<float>(editor.plotArea().getRight() - 2),
+              "ClipControllerEditor window still reaches loopStartTicks + loopLengthTicks");
+        check(root.command(AppCommands::Undo), "undo MIDI clip loop pickup setup");
+        root.frame();
+    }
 
     allocations = 0;
     audit = true;
@@ -33224,6 +33281,30 @@ void trackRenderMenu(AppCommands &commands, const std::filesystem::path &dir) {
     selection.end = textproj::kWhole;
     check(enabled(menuFor(20), "Bounce to New Track") == true,
           "SC-532: a time selection on the group includes its child clips");
+    lock.payload = {{"id", 20}, {"locked", true}};
+    check(document->ops().submit(lock).ok && document->synchronise(), "lock enclosing group 20");
+    root.frame();
+    selection = {};
+    selection.track = 2;
+    selection.clip = 91;
+    auto lockedChildMenu = menuFor(2);
+    check(enabled(lockedChildMenu, "Freeze Track") == false &&
+              enabled(lockedChildMenu, "Bounce Track in Place") == false &&
+              enabled(lockedChildMenu, "Bounce to New Track") == false,
+          "a locked enclosing group greys out Freeze, Bounce in Place and Bounce to New Track on its child");
+    lock.payload = {{"id", 20}, {"locked", false}};
+    check(document->ops().submit(lock).ok && document->synchronise(), "unlock group 20");
+    lock.payload = {{"id", 2}, {"locked", true}};
+    check(document->ops().submit(lock).ok && document->synchronise(), "lock child 2 inside unlocked group 20");
+    root.frame();
+    selection = {};
+    selection.track = 20;
+    selection.end = textproj::kWhole;
+    check(enabled(menuFor(20), "Bounce to New Track") == false,
+          "an unlocked group with a locked child greys out Bounce to New Track");
+    lock.payload = {{"id", 2}, {"locked", false}};
+    check(document->ops().submit(lock).ok && document->synchronise(), "unlock child 2");
+    root.frame();
     selection = {};
     selection.track = 2;
     selection.clip = 91;
@@ -38063,6 +38144,25 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
                 check(editor.choose(clip_mod::Gain), "SC-217: return to Gain");
             };
             offsetEdits();
+            {
+                check(root.submitEdit("clip.setLoop",
+                                      {{"id", id}, {"on", true}, {"start", 0}, {"length", 2 * textproj::kWhole}},
+                                      "Extend Clip Loop"),
+                      "extend looped warped clip past endMarkerTicks");
+                root.frame();
+                const auto late = editor.plotArea().toFloat().getRelativePoint(.75f, .5f);
+                const auto pressLate = pressAt(editor, late, juce::ModifierKeys::leftButtonModifier);
+                editor.mouseDown(pressLate);
+                editor.mouseUp(pressLate);
+                root.frame();
+                const auto loopPoints = knot().points;
+                check(loopPoints.size() == 2 && loopPoints.back().time > textproj::kWhole &&
+                          std::abs(loopPoints.back().time - 6 * textproj::kPPQ) <= textproj::kPPQ / 16,
+                      "linked audio envelope plot spans the clip loop when the loop extends past endMarkerTicks");
+                check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo),
+                      "undo linked loop breakpoint and loop extension");
+                root.frame();
+            }
             check(editor.toggleLink() && editor.toggleLoop(), "SC-217: unlink and enable the envelope loop");
             root.frame();
             check(!knot().linked && knot().loop, "SC-217: the envelope has its own loop");
@@ -52996,7 +53096,26 @@ void exportAdvanced(const std::filesystem::path &dir) {
         side.cardDone.onClick();
         check(page.choices().batch.formats[0].normalization.targetLufs == -18 && page.exportButton.isEnabled(),
               "and kept when the card is edited");
+        // Reverting the ceiling field back to its initial text restores the original exact value.
+        const_cast<ExportFormat &>(first).normalization.truePeakCeilingDb = -1.25;
         side.edit(0);
+        const auto initialPeakText = side.cardPeak.getText();
+        side.cardPeak.setText("2", false);
+        side.cardPeak.onTextChange();
+        check(!page.exportButton.isEnabled(), "an out-of-range ceiling blocks Export while editing a card");
+        side.cardPeak.setText(initialPeakText, false);
+        side.cardPeak.onTextChange();
+        check(page.exportButton.isEnabled() &&
+                  std::abs(page.choices().batch.formats[0].normalization.truePeakCeilingDb + 1.25) < 1e-9,
+              "reverting an invalid card ceiling to its shown text restores the exact ceiling and unblocks Export");
+        side.cardPeak.setText("-3.0 dBTP", false);
+        side.cardPeak.onTextChange();
+        side.cardPeak.setText(initialPeakText, false);
+        side.cardPeak.onTextChange();
+        check(std::abs(page.choices().batch.formats[0].normalization.truePeakCeilingDb + 1.25) < 1e-9,
+              "reverting a changed card ceiling to its shown text does not keep the discarded edit");
+        side.cardPeak.setText("-1.0 dBTP", false);
+        side.cardPeak.onTextChange();
         side.cardLoudness.setSelectedId(1, juce::sendNotificationSync);
         side.cardDone.onClick();
     }
@@ -53220,6 +53339,22 @@ void exportAdvanced(const std::filesystem::path &dir) {
     check(!page.isAdvanced() && page.getWidth() == ExportPage::kWidth && page.renderedTrack.isVisible() && !side.isVisible() &&
               !page.preset.isVisible() && page.exportButton.getButtonText() == "Export",
           "sheet 2: Simple gives the sheet 1 page back");
+    // Toggling tail or loop on Simple and switching to Advanced keeps the switches in sync with the refusals.
+    page.includeTail.setToggleState(true, juce::dontSendNotification);
+    page.includeTail.onClick();
+    page.renderAsLoop.setToggleState(true, juce::dontSendNotification);
+    page.renderAsLoop.onClick();
+    page.side.setChoice(1, juce::sendNotificationSync);
+    check(side.tail.getToggleState() && side.renderAsLoop.getToggleState() && !page.exportButton.isEnabled(),
+          "switching from Simple to Advanced syncs Include tail and Render as Loop with the active refusals");
+    side.tail.setToggleState(false, juce::dontSendNotification);
+    side.tail.onClick();
+    side.renderAsLoop.setToggleState(false, juce::dontSendNotification);
+    side.renderAsLoop.onClick();
+    check(!page.choices().includeTail && !page.choices().renderAsLoop && !page.includeTail.getToggleState() &&
+              !page.renderAsLoop.getToggleState() && page.exportButton.isEnabled(),
+          "turning each switch off once on Advanced clears both sides and unblocks Export");
+    page.side.setChoice(0, juce::sendNotificationSync);
 }
 void exportPreferences(const std::filesystem::path &dir) {
     settings::AppSettings settings(appdata::App::Daw, dir / "export-settings.json");

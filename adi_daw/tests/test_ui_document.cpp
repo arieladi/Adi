@@ -62,8 +62,10 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <complex>
 #include <cstdio>
 #include <cstdlib>
@@ -15224,6 +15226,91 @@ void recordedWaveformHandoff() {
           "landing another reference preserves the decoded waveform");
 }
 
+void waveformRetryClearsTransients() {
+    engine::AudioClipSource cachedAudio;
+    cachedAudio.mediaId = 10;
+    cachedAudio.sourceLengthFrames = 2048;
+    cachedAudio.mediaInfo = engine::AudioMediaIdentity{"relink-cached-peaks", 48000, 1, 2048, false, "drums.wav", {}};
+    const media::MediaPeaks cachedPeaks{"relink-cached-peaks", 48000, 1, 2048, 2048, {{-.5f, .5f}}};
+    std::atomic<bool> relinked{false};
+    std::atomic<int> transientRuns{0};
+    ui::WaveformCache cache(
+        [&](std::optional<std::int64_t> mediaId, const std::string &, std::stop_token) -> media::PeakResult {
+            if (mediaId == 10)
+                return {media::PeakProblem::none, {}, cachedPeaks};
+            if (!relinked.load())
+                return {media::PeakProblem::missingMedia, "missing", {}};
+            return {media::PeakProblem::none, {}, media::MediaPeaks{"relink-cold-peaks", 48000, 1, 2048, 2048, {{-.25f, .25f}}}};
+        },
+        [&](std::int64_t, const std::string &, std::stop_token) -> std::vector<std::uint64_t> {
+            transientRuns.fetch_add(1);
+            if (!relinked.load())
+                return {};
+            return {128, 512};
+        });
+    // Case 1: peaks already in kept_ (from offline cache) while transients returned empty offline.
+    (void)cache.peaks(cachedAudio);
+    check(test::waitForEvent("cached peaks ready", [&] { return cache.idle(); }), "cached peaks worker idles");
+    (void)cache.transients(cachedAudio);
+    check(test::waitForEvent("offline transients ready", [&] { return cache.idle(); }), "offline transients worker idles");
+    const auto beforeCached = cache.transients(cachedAudio);
+    check(beforeCached && beforeCached->empty(), "offline transient probe starts empty");
+    relinked.store(true);
+    cache.retry("relink-cached-peaks");
+    check(cache.peaks(cachedAudio) != nullptr && cache.builds() == 1,
+          "retry keeps already valid peaks without rebuilding them");
+    (void)cache.transients(cachedAudio);
+    check(test::waitForEvent("relinked cached transients", [&] { return cache.idle(); }), "relinked transients worker idles");
+    const auto afterCached = cache.transients(cachedAudio);
+    check(afterCached && *afterCached == std::vector<std::uint64_t>({128, 512}) && transientRuns.load() == 2,
+          "retry clears offline transients even when peaks were already cached");
+
+    // Case 2: cold cache (!kept_) and an in-flight pre-relink transient build finishing after retry.
+    engine::AudioClipSource coldAudio;
+    coldAudio.mediaId = 20;
+    coldAudio.sourceLengthFrames = 2048;
+    coldAudio.mediaInfo = engine::AudioMediaIdentity{"relink-cold-peaks", 48000, 1, 2048, false, "loop.wav", {}};
+    std::mutex gateMutex;
+    std::condition_variable gateCv;
+    bool firstEntered = false, releaseFirst = false;
+    std::atomic<bool> coldRelinked{false};
+    ui::WaveformCache coldCache(
+        [&](std::optional<std::int64_t>, const std::string &, std::stop_token) -> media::PeakResult {
+            if (!coldRelinked.load())
+                return {media::PeakProblem::missingMedia, "missing", {}};
+            return {media::PeakProblem::none, {}, media::MediaPeaks{"relink-cold-peaks", 48000, 1, 2048, 2048, {{-.25f, .25f}}}};
+        },
+        [&](std::int64_t, const std::string &, std::stop_token) -> std::vector<std::uint64_t> {
+            if (!coldRelinked.load()) {
+                std::unique_lock lock(gateMutex);
+                firstEntered = true;
+                gateCv.notify_all();
+                gateCv.wait(lock, [&] { return releaseFirst; });
+                return {};
+            }
+            return {256, 768};
+        });
+    (void)coldCache.transients(coldAudio);
+    {
+        std::unique_lock lock(gateMutex);
+        gateCv.wait(lock, [&] { return firstEntered; });
+    }
+    coldRelinked.store(true);
+    coldCache.retry("relink-cold-peaks");
+    {
+        std::lock_guard lock(gateMutex);
+        releaseFirst = true;
+    }
+    gateCv.notify_all();
+    check(test::waitForEvent("pre-relink transient drains", [&] { return coldCache.idle(); }), "stale transient finishes");
+    check(coldCache.transients(coldAudio) == nullptr,
+          "stale pre-relink transient completion does not poison cache after retry");
+    check(test::waitForEvent("post-relink transient ready", [&] { return coldCache.idle(); }), "post-relink transient idles");
+    const auto afterCold = coldCache.transients(coldAudio);
+    check(afterCold && *afterCold == std::vector<std::uint64_t>({256, 768}),
+          "retry re-runs and populates real transients on cold relinked media");
+}
+
 void reversedWaveform() {
     constexpr auto quarter = textproj::kPPQ;
     engine::ClipNode clip;
@@ -18736,6 +18823,7 @@ int main(int argc, char **argv) {
         peakSpans();
         punchedWaveformBounds();
         recordedWaveformHandoff();
+        waveformRetryClearsTransients();
         reversedWaveform();
         {
             test::TempDirectory offsetDir("ui_document", "wave-offsets");

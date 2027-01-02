@@ -117,7 +117,12 @@ void AudioEnvelopeEditor::sync() {
         data_.length=details->loopLengthTicks.value_or(end);
         if(data_.length<1)data_.length=end;
     }
-    extent_=data_.linked?end:std::max(data_.end,data_.loopStart+data_.length);
+    auto linkedEnd=end;
+    if(details->loopEnabled && details->loopLengthTicks && *details->loopLengthTicks>0 &&
+       details->loopStartTicks>=0 &&
+       *details->loopLengthTicks<=std::numeric_limits<std::int64_t>::max()-details->loopStartTicks)
+        linkedEnd=std::max(linkedEnd,details->loopStartTicks+*details->loopLengthTicks);
+    extent_=data_.linked?linkedEnd:std::max(data_.end,data_.loopStart+data_.length);
     link_.setButtonText(data_.linked?"Linked":"Unlinked");
     loop_.setToggleState(data_.loop,juce::dontSendNotification);
     loop_.setEnabled(!data_.linked);
@@ -245,7 +250,21 @@ void AudioEnvelopeEditor::mouseDown(const juce::MouseEvent& e) {
         if(position(data_.points[i]).getDistanceFrom(e.position)<6)selected_=i;
         id=std::max(id,data_.points[i].point_id+1);
     }
-    if(selected_ && (e.mods.isRightButtonDown() || e.getNumberOfClicks()>1)) {
+    if(e.mods.isPopupMenu() || e.mods.isRightButtonDown()) {
+        if(selected_) {
+            data_.points.erase(data_.points.begin()+static_cast<std::ptrdiff_t>(*selected_));
+            selected_.reset();
+            commit();
+        } else {
+            repaint();
+        }
+        return;
+    }
+    if(e.mods.isMiddleButtonDown()) {
+        repaint();
+        return;
+    }
+    if(selected_ && e.getNumberOfClicks()>1) {
         data_.points.erase(data_.points.begin()+static_cast<std::ptrdiff_t>(*selected_));
         selected_.reset();
         commit();return;
@@ -475,9 +494,12 @@ std::pair<std::int64_t, std::int64_t> ClipControllerEditor::window() const noexc
     const auto* clip = panel_.details();
     if (clip == nullptr)
         return {0, textproj::kPPQ};
-    const auto first = std::clamp(clip->loopEnabled ? clip->loopStartTicks : clip->startMarkerTicks, -limit, limit - 1);
+    const auto loopStart = std::clamp(clip->loopStartTicks, -limit, limit - 1);
+    const auto first = std::clamp(clip->loopEnabled ? std::min(clip->startMarkerTicks, clip->loopStartTicks)
+                                                    : clip->startMarkerTicks,
+                                  -limit, limit - 1);
     const auto last = clip->loopEnabled && clip->loopLengthTicks && *clip->loopLengthTicks > 0
-                          ? first + std::min(*clip->loopLengthTicks, limit - first)
+                          ? loopStart + std::min(*clip->loopLengthTicks, limit - loopStart)
                           : clip->endMarkerTicks.value_or(first + std::clamp<std::int64_t>(
                                 clip->lengthTicks.value_or(textproj::kPPQ), 1, limit - first));
     return {first, std::clamp(last, first + 1, limit)};
@@ -655,17 +677,24 @@ void ClipControllerEditor::paint(juce::Graphics& g) {
 }
 
 void ClipControllerEditor::mouseDown(const juce::MouseEvent& e) {
-    if (!clip_ || !plotArea().contains(e.getPosition()))
+    if (!clip_ || !plotArea().contains(e.getPosition())) {
+        if (selected_ != 0) {
+            selected_ = 0;
+            repaint();
+        }
         return;
+    }
     focusIfShowing(*this);
     cancelGesture();
     pressed_ = e.position;
     pressMoved_ = false;
     const auto* point = pointAt(pressed_);
     selected_ = point ? point->id : 0;
-    if (e.mods.isPopupMenu()) {
-        if (!selected_)
+    if (e.mods.isPopupMenu() || e.mods.isRightButtonDown()) {
+        if (!selected_) {
+            repaint();
             return;
+        }
         const auto id = selected_;
         const auto clip = clip_->id;
         const auto clickedLane = lane()->id;
@@ -679,6 +708,11 @@ void ClipControllerEditor::mouseDown(const juce::MouseEvent& e) {
                 safe->deletePoints(ids);
             }
         });
+        repaint();
+        return;
+    }
+    if (e.mods.isMiddleButtonDown()) {
+        repaint();
         return;
     }
     gestureHead_ = OpJournal(panel_.root.editStore()).headSeq();

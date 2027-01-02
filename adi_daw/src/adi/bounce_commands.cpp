@@ -43,10 +43,28 @@ bool exists(SQLite::Database &db, const char *table, std::int64_t id) {
     q.bind(1, id);
     return q.executeStep();
 }
+bool trackOrAncestorLocked(SQLite::Database &db, std::int64_t track) {
+    SQLite::Statement locked(db,
+        "WITH RECURSIVE enclosing(id,parent_id,locked) AS ("
+        " SELECT id,parent_id,locked FROM tracks WHERE id=?"
+        " UNION SELECT t.id,t.parent_id,t.locked FROM tracks t JOIN enclosing e ON t.id=e.parent_id)"
+        " SELECT 1 FROM enclosing WHERE locked<>0 LIMIT 1");
+    locked.bind(1, track);
+    return locked.executeStep();
+}
+bool trackOrDescendantLocked(SQLite::Database &db, std::int64_t track) {
+    SQLite::Statement locked(db,
+        "WITH RECURSIVE subtree(id,locked) AS ("
+        " SELECT id,locked FROM tracks WHERE id=?"
+        " UNION SELECT t.id,t.locked FROM tracks t JOIN subtree s ON t.parent_id=s.id)"
+        " SELECT 1 FROM subtree WHERE locked<>0 LIMIT 1");
+    locked.bind(1, track);
+    return locked.executeStep();
+}
 // track.create's captured image supports mixer fields without separate ops,
 // including pan law and VCA membership. Read track defaults from the schema.
 Payload bouncedTrackContents(SQLite::Database &db, const Payload &track, Payload mixer,
-                             std::optional<Payload> splitPan) {
+                             std::optional<Payload> splitPan, std::optional<Payload> trackOutput) {
     const auto id = track.at("id").get<std::int64_t>();
     SQLite::Statement table(db, "SELECT sql FROM sqlite_master WHERE type='table' AND name='tracks'");
     if (!table.executeStep())
@@ -71,6 +89,11 @@ Payload bouncedTrackContents(SQLite::Database &db, const Payload &track, Payload
     mixer["input_gain_db"] = 0.; // The wet render contains the source's input gain.
     rows.push_back({{"table", "mixer_strip"}, {"key", {{"track_id", id}}},
                     {"before", std::move(mixer)}, {"after", nullptr}});
+    if (trackOutput) {
+        (*trackOutput)["track_id"] = id;
+        rows.push_back({{"table", "track_outputs"}, {"key", {{"track_id", id}}},
+                        {"before", std::move(*trackOutput)}, {"after", nullptr}});
+    }
     rows.push_back({{"table", "tracks"}, {"key", {{"id", id}}}, {"before", *root}, {"after", nullptr}});
     return {{"version", 1}, {"root", id}, {"rows", std::move(rows)}};
 }
@@ -127,10 +150,14 @@ void isolateBounce(Store &store, render::Control &control, const rows::Model &mo
         const auto original = tracks.size();
         for (bool changed = true; changed;) {
             changed = false;
-            for (const auto &track : model.tracks)
+            for (const auto &track : model.tracks) {
                 if (track.midiTrackOutput && tracks.contains(track.midiTrackOutput->destination) &&
                     tracks.insert(track.id).second)
                     changed = true;
+                if (track.audioInput && track.audioInput->tap == engine::Tap::PluginOutput &&
+                    tracks.contains(track.id) && tracks.insert(track.audioInput->sourceTrack).second)
+                    changed = true;
+            }
         }
         if (group || tracks.size() != original)
             for (const auto &track : model.tracks)
@@ -139,7 +166,17 @@ void isolateBounce(Store &store, render::Control &control, const rows::Model &mo
     }
     if (omit.empty() && unmuteGroups.empty() && ancestorMuteLanes.empty() && outsideSolos.empty())
         return;
-    control.pinnedProject = render::PinnedProject::capture(store);
+    std::shared_ptr<const render::PinnedProject> isolated;
+    if (control.pinnedProject) {
+        StoreError err{};
+        auto sourcePinned = Store::open(control.pinnedProject->path(), err, true);
+        if (!sourcePinned || err != StoreError::Ok)
+            throw std::runtime_error("cannot open the project's pinned bounce revision");
+        isolated = render::PinnedProject::capture(*sourcePinned);
+    } else {
+        isolated = render::PinnedProject::capture(store);
+    }
+    control.pinnedProject = std::move(isolated);
     SQLite::Database copy(media::pathUtf8(control.pinnedProject->path()), SQLite::OPEN_READWRITE);
     const auto update = [&](const char *sql, const std::vector<std::int64_t> &ids) {
         if (ids.empty()) return;
@@ -157,15 +194,36 @@ void isolateBounce(Store &store, render::Control &control, const rows::Model &mo
     update("UPDATE clips SET muted=1 WHERE id=?", omit);
 }
 void isolateTrack(Store &store, render::Control &control, std::int64_t source, bool group) {
-    if (control.pinnedProject) return;
-    if (!group) {
-        if (!store.db().tableExists("midi_track_outputs")) return;
-        SQLite::Statement sender(store.db(), "SELECT 1 FROM midi_track_outputs WHERE destination_track_id=? "
-                                             "AND EXISTS(SELECT 1 FROM tracks WHERE soloed=1)");
-        sender.bind(1, source);
-        if (!sender.executeStep()) return;
+    rows::Model model;
+    {
+        std::unique_ptr<Store> pinned;
+        if (control.pinnedProject) {
+            StoreError err{};
+            pinned = Store::open(control.pinnedProject->path(), err, true);
+            if (!pinned || err != StoreError::Ok)
+                throw std::runtime_error("cannot open the project's pinned bounce revision");
+        }
+        auto &effective = pinned ? *pinned : store;
+        if (!group) {
+            const bool hasMidi = effective.db().tableExists("midi_track_outputs");
+            const bool hasInputs = effective.db().tableExists("track_inputs");
+            if (!hasMidi && !hasInputs) return;
+            if (effective.db().execAndGet("SELECT EXISTS(SELECT 1 FROM tracks WHERE soloed=1)").getInt() == 0)
+                return;
+            if (hasMidi && !hasInputs) {
+                SQLite::Statement sender(effective.db(),
+                                         "SELECT 1 FROM midi_track_outputs WHERE destination_track_id=?");
+                sender.bind(1, source);
+                if (!sender.executeStep()) return;
+            } else if (!hasMidi && hasInputs) {
+                SQLite::Statement sender(effective.db(),
+                                         "SELECT 1 FROM track_inputs WHERE track_id=? AND tap='plugin_output'");
+                sender.bind(1, source);
+                if (!sender.executeStep()) return;
+            }
+        }
+        model = rows::readModel(effective);
     }
-    const auto model = rows::readModel(store);
     auto tracks = group ? freeze::groupMembers(model, source) : std::set<std::int64_t>{source};
     isolateBounce(store, control, model, std::move(tracks), group ? source : 0, {});
 }
@@ -205,6 +263,8 @@ TrackBounce prepareBounceToNewTrack(Store &store, const TrackBounceOptions &opti
                  source.getColumn(0).getString() != "instrument" &&
                  source.getColumn(0).getString() != "group") ||
                 source.getColumn(5).getInt() != 0 ||
+                trackOrAncestorLocked(store.db(), options.sourceTrack) ||
+                (source.getColumn(0).getString() == "group" && trackOrDescendantLocked(store.db(), options.sourceTrack)) ||
                 (!options.copyMixerSettings && source.getColumn(6).getInt() != 0))
                 throw std::runtime_error(
                     "bounce source is missing, locked, frozen or not a regular track/group");
@@ -236,7 +296,11 @@ TrackBounce prepareBounceToNewTrack(Store &store, const TrackBounceOptions &opti
                 auto mixer = detail::captureRow(store.db(), "mixer_strip", "track_id", options.sourceTrack);
                 if (mixer) {
                     auto splitPan = detail::captureRow(store.db(), "mixer_pan_settings", "track_id", options.sourceTrack);
-                    track["contents"] = bouncedTrackContents(store.db(), track, std::move(*mixer), std::move(splitPan));
+                    auto trackOutput = store.db().tableExists("track_outputs")
+                                           ? detail::captureRow(store.db(), "track_outputs", "track_id", options.sourceTrack)
+                                           : std::nullopt;
+                    track["contents"] = bouncedTrackContents(store.db(), track, std::move(*mixer), std::move(splitPan),
+                                                             std::move(trackOutput));
                 }
             }
             add(prefix, "track.create", std::move(track));
@@ -365,11 +429,15 @@ TrackBounce prepareBounceSelection(Store &store, const TrackBounceOptions &setti
                 tracks = freeze::groupMembers(model,group);
             }
         }
+        if (group)
+            for (const auto memberId : tracks)
+                if (trackOrAncestorLocked(store.db(), memberId))
+                    throw std::runtime_error("unlock every track in the group before bouncing");
         // Group members share the root's cache even though their own frozen flag is clear.
         for (const auto &[root,members] : freeze::groups(store.db()))
             for (const auto &member : members) frozen[member.id] = root;
         std::vector<std::int64_t> omit;
-        std::set<std::int64_t> uncovered;
+        std::set<std::int64_t> uncovered, audioTracks;
         for (const auto &clip : model.clips) {
             if (clip.laneId || clip.muted || !tracks.contains(clip.trackId)) continue;
             const auto source = group ? group : clip.trackId;
@@ -396,20 +464,29 @@ TrackBounce prepareBounceSelection(Store &store, const TrackBounceOptions &setti
             if (!frozenSource && (left || right))
                 splits.push_back({clip.id,left ? range.begin : range.end,
                                   left && right ? std::optional(range.end) : std::nullopt});
+            if (clip.kind == "audio") audioTracks.insert(source);
             pieces[source].push_back({clip.id,left ? begin : start,right ? end : last,clip.name,left,frozenSource});
         }
         if (pieces.empty()) throw std::runtime_error("no active clips to bounce");
+        for (const auto &entry : pieces)
+            if (trackOrAncestorLocked(store.db(), entry.first))
+                throw std::runtime_error("unlock the track or its enclosing group before bouncing");
         isolateBounce(store, control, model, std::move(tracks), frozen.contains(group) ? 0 : group, omit);
         std::erase_if(model.tracks,[&](const auto &track) { return !pieces.contains(track.id); });
         for (const auto &track : model.tracks) {
             for (const auto &piece : pieces.at(track.id))
                 if (uncovered.contains(piece.frozenSource))
                     throw std::runtime_error("To bounce a frozen track, include all active clips in full.");
-            if (track.kind!="midi" && track.kind!="instrument") continue;
+            if ((track.kind!="midi" && track.kind!="instrument") || audioTracks.contains(track.id)) continue;
             SQLite::Statement instrument(store.db(),
-                "SELECT 1 FROM device_chains c JOIN devices d ON d.chain_id=c.id "
-                "LEFT JOIN plugin_refs p ON p.id=d.plugin_ref_id WHERE c.track_id=? "
-                "AND COALESCE(NULLIF(p.subtype,''),d.rack_kind,'') IN ('instrument','drum')");
+                "WITH RECURSIVE chains(id) AS ("
+                " SELECT id FROM device_chains WHERE track_id=?"
+                " UNION"
+                " SELECT c.id FROM device_chains c JOIN devices d ON d.id=c.parent_device_id"
+                " JOIN chains p ON p.id=d.chain_id WHERE d.is_rack=1 AND d.rack_kind IS NULL) "
+                "SELECT 1 FROM chains c JOIN devices d ON d.chain_id=c.id "
+                "LEFT JOIN plugin_refs p ON p.id=d.plugin_ref_id "
+                "WHERE COALESCE(NULLIF(p.subtype,''),d.rack_kind,'') IN ('instrument','drum') LIMIT 1");
             instrument.bind(1,track.id);
             if (!instrument.executeStep()) {
                 // SC-697: named as its header shows it (render::Control::shownNames).
@@ -560,7 +637,8 @@ TrackBounce prepareBounceInPlace(Store &store, const InPlaceBounceOptions &optio
             if (!track.executeStep() ||
                 (track.getColumn(0).getString() != "audio" && track.getColumn(0).getString() != "midi" &&
                  track.getColumn(0).getString() != "instrument") ||
-                track.getColumn(2).getInt() != 0 || track.getColumn(3).getInt() != 0)
+                track.getColumn(2).getInt() != 0 ||
+                trackOrAncestorLocked(store.db(), options.sourceTrack) || track.getColumn(3).getInt() != 0)
                 throw std::runtime_error(
                     "Bounce in Place source is missing, locked, frozen or not a regular track");
             name = options.name.empty() ? track.getColumn(1).getString() + " (Bounce)" : options.name;

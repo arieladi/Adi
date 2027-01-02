@@ -174,11 +174,16 @@ class WaveformCache {
             return nullptr;
         return peaks(audio.mediaId, audio.mediaInfo->contentHash);
     }
-    // A verified relink preserves valid peaks; a failed build may try the new path.
+    // A verified relink preserves valid peaks; failed peaks and stale transients may try the new path.
     void retry(const std::string &hash) {
         std::lock_guard lock(mutex_);
-        if (kept_.contains(hash))
+        ++retryEpoch_[hash];
+        transients_.erase(hash);
+        transientAsked_.erase(hash);
+        if (kept_.contains(hash)) {
+            std::erase_if(queue_, [&hash](const Request &request) { return request.transient && request.hash == hash; });
             return;
+        }
         asked_.erase(hash);
         std::erase_if(queue_, [&hash](const Request &request) { return request.hash == hash; });
     }
@@ -246,7 +251,7 @@ class WaveformCache {
             return found->second;
         wanted_.insert(hash);
         if (transientAsked_.insert(hash).second) {
-            queue_.push_back({audio.mediaId, hash, true});
+            queue_.push_back({audio.mediaId, hash, true, retryEpochForLocked(hash)});
             start();
             wake_.notify_one();
         }
@@ -277,6 +282,7 @@ class WaveformCache {
         std::erase_if(asked_, [&used](const std::string &hash) { return !used.contains(hash); });
         std::erase_if(transients_, [&used](const auto &entry) { return !used.contains(entry.first); });
         std::erase_if(transientAsked_, [&used](const std::string &hash) { return !used.contains(hash); });
+        std::erase_if(retryEpoch_, [&used](const auto &entry) { return !used.contains(entry.first); });
         std::erase_if(queue_, [&used](const Request &r) { return !used.contains(r.hash); });
         wanted_ = std::move(used);
     }
@@ -317,11 +323,16 @@ class WaveformCache {
         std::optional<std::int64_t> mediaId;
         std::string hash;
         bool transient = false;
+        std::uint64_t epoch = 0;
     };
+    std::uint64_t retryEpochForLocked(const std::string &hash) const {
+        const auto found = retryEpoch_.find(hash);
+        return found != retryEpoch_.end() ? found->second : 0;
+    }
     void requestLocked(std::optional<std::int64_t> mediaId, const std::string &hash) {
         wanted_.insert(hash);
         if (asked_.insert(hash).second) {
-            queue_.push_back({mediaId, hash});
+            queue_.push_back({mediaId, hash, false, retryEpochForLocked(hash)});
             start();
             wake_.notify_one();
         }
@@ -353,7 +364,8 @@ class WaveformCache {
                 {
                     std::lock_guard lock(mutex_);
                     busy_ = false;
-                    if (built && !stop.stop_requested() && wanted_.contains(next.hash))
+                    if (built && !stop.stop_requested() && wanted_.contains(next.hash) &&
+                        next.epoch == retryEpochForLocked(next.hash))
                         transients_.emplace(std::move(next.hash), std::move(built));
                     delivered_.fetch_add(1, std::memory_order_acq_rel);
                 }
@@ -374,7 +386,8 @@ class WaveformCache {
                 std::lock_guard lock(mutex_);
                 busy_ = false;
                 if (!built) {
-                    problem_ = result.detail.empty() ? "the file's peaks could not be built" : result.detail;
+                    if (next.epoch == retryEpochForLocked(next.hash))
+                        problem_ = result.detail.empty() ? "the file's peaks could not be built" : result.detail;
                     continue; // asked_ keeps it: a file that fails is not tried again this session
                 }
                 // Kept under the hash the worker read; dropped when the document let the file go.
@@ -398,6 +411,7 @@ class WaveformCache {
     std::map<std::string, std::shared_ptr<const WaveformPeaks>> provisional_;
     std::map<std::string, std::shared_ptr<const std::vector<std::uint64_t>>> transients_;
     std::set<std::string> asked_, transientAsked_, wanted_;
+    std::map<std::string, std::uint64_t> retryEpoch_;
     std::string problem_;
     bool busy_ = false;
     std::size_t detailValues_ = 0;

@@ -228,6 +228,59 @@ void refusals(const fs::path& root) {
         check(frames == 4800, "a WAV with zeroed size fields plays its 4800 frames: " + std::to_string(frames) + " " + why);
     }
     {
+        // SC-391: WavWriter writes a valid empty RIFF header before recording and flushes PCM past it
+        // until close(); simulating power loss mid-take must recover every flushed sample, not return 0 frames.
+        const auto livePath = root / "live-recording.wav";
+        const auto interruptedPath = root / "crashed-wavwriter.wav";
+        std::vector<float> written(4800);
+        for (std::size_t i = 0; i < written.size(); ++i)
+            written[i] = static_cast<float>(static_cast<int>(i % 13) - 6) * 0.125f;
+        {
+            WavWriter live(livePath, 48000, 1, WavFormat::Float32);
+            live.write(written.data(), static_cast<std::uint32_t>(written.size()));
+            live.flush();
+            std::ifstream in(livePath, std::ios::binary);
+            std::ofstream out(interruptedPath, std::ios::binary | std::ios::trunc);
+            out << in.rdbuf();
+        }
+        bool refusedDirect = false;
+        try { WavReader direct(interruptedPath); } catch (const std::exception&) { refusedDirect = true; }
+        check(refusedDirect, "WavReader refuses an unfinalized WavWriter file with flushed PCM past RIFF end");
+        const auto recoveredPath = cache.playable(interruptedPath);
+        const auto recovered = load(recoveredPath);
+        cache.release(recoveredPath);
+        check(recoveredPath != interruptedPath && recovered.frames() == 4800 && recovered.samples == written,
+              "crashed WavWriter recording recovers all 4800 flushed samples bit-exact");
+
+        // A finalized zero-frame WAV with no trailing audio remains readable by WavReader.
+        const auto emptyFinalized = root / "empty-finalized.wav";
+        { WavWriter w(emptyFinalized, 44100, 1, WavFormat::Pcm16); w.close(); }
+        check(WavReader(emptyFinalized).frames() == 0, "finalized empty WAV stays valid for WavReader");
+
+        // Out-of-bounds WAVs must not bypass DecodeCache::playable or playableFile as passthrough.
+        const auto beforeOver = cache.entries().size();
+        const auto overRate = root / "over-rate.wav";
+        {
+            WavWriter w(overRate, 1000000, 1, WavFormat::Pcm16);
+            const std::array<float, 4> four{0.25f, -0.25f, 0.5f, -0.5f};
+            w.write(four.data(), 4);
+            w.close();
+        }
+        const auto overChannels = root / "over-channels.wav";
+        {
+            WavWriter w(overChannels, 48000, 65, WavFormat::Pcm16);
+            const std::vector<float> wide(65u * 4u, 0.1f);
+            w.write(wide.data(), 4);
+            w.close();
+        }
+        check(problemOf([&] { (void)cache.playable(overRate); }) == DecodeProblem::Unsupported &&
+              problemOf([&] { (void)playableFile(overRate); }) == DecodeProblem::Unsupported &&
+              problemOf([&] { (void)cache.playable(overChannels); }) == DecodeProblem::Unsupported &&
+              problemOf([&] { (void)playableFile(overChannels); }) == DecodeProblem::Unsupported &&
+              cache.entries().size() == beforeOver,
+              "WAV passthrough refuses rates over 768 kHz and channel counts over 64 as decode.unsupported");
+    }
+    {
         // SC-391: keep the original MP3 length header, then cut through the fifth audio frame.
         // This 192 kbps, 48 kHz fixture has a 576-byte Info frame and 576-byte audio frames.
         const auto partial = root / "interrupted.mp3";
@@ -292,6 +345,44 @@ void refusals(const fs::path& root) {
         std::string msg;
         check(problemOf([&] { (void)cache.playable(badOgg); }, &msg) == DecodeProblem::Corrupt,
               "a truncated Ogg Vorbis header is refused as decode.corrupt: " + msg);
+    }
+    {
+        // A finalized zero-frame WAV or AIFF with trailing metadata inside its container must be
+        // refused as empty, never decoded as raw PCM noise from ASCII metadata chunks.
+        const auto emptyWavMeta = root / "empty-u8-meta.wav";
+        {
+            std::vector<unsigned char> b;
+            const auto putLe = [&b](std::uint32_t v, int n) { for (int i = 0; i < n; ++i) b.push_back(static_cast<unsigned char>(v >> (8 * i))); };
+            const auto tag = [&b](const char* t) { b.insert(b.end(), t, t + 4); };
+            tag("RIFF"); putLe(88, 4); tag("WAVE");
+            tag("fmt "); putLe(16, 4); putLe(1, 2); putLe(1, 2); putLe(48000, 4); putLe(48000, 4); putLe(1, 2); putLe(8, 2);
+            tag("data"); putLe(0, 4);
+            tag("LIST"); putLe(44, 4); tag("INFO"); tag("IART"); putLe(32, 4);
+            const char text[] = "ADI Studio Metadata Description!";
+            b.insert(b.end(), text, text + 32);
+            std::ofstream out(emptyWavMeta, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+        }
+        check(problemOf([&] { (void)cache.playable(emptyWavMeta); }) == DecodeProblem::Corrupt,
+              "empty 8-bit WAV with trailing LIST/INFO metadata is refused instead of decoding ASCII as PCM");
+        const auto emptyAiffMeta = root / "empty-meta.aiff";
+        {
+            std::vector<unsigned char> b;
+            const auto putBe = [&b](std::uint32_t v, int n) { for (int i = n - 1; i >= 0; --i) b.push_back(static_cast<unsigned char>(v >> (8 * i))); };
+            const auto tag = [&b](const char* t) { b.insert(b.end(), t, t + 4); };
+            tag("FORM"); putBe(86, 4); tag("AIFF");
+            tag("COMM"); putBe(18, 4); putBe(1, 2); putBe(0, 4); putBe(16, 2);
+            const unsigned char rate48k[10] = {0x40, 0x0E, 0xBB, 0x80, 0, 0, 0, 0, 0, 0};
+            b.insert(b.end(), rate48k, rate48k + 10);
+            tag("SSND"); putBe(8, 4); putBe(0, 4); putBe(0, 4);
+            tag("ANNO"); putBe(32, 4);
+            const char text[] = "ADI Studio AIFF Metadata Chunk!!";
+            b.insert(b.end(), text, text + 32);
+            std::ofstream out(emptyAiffMeta, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+        }
+        check(problemOf([&] { (void)cache.playable(emptyAiffMeta); }) == DecodeProblem::Corrupt,
+              "empty AIFF with trailing ANNO metadata is refused instead of decoding ASCII as PCM");
     }
     check(cache.entries().size() == cached && leftovers(folder) == 0, "a refused decode leaves no file in the cache, not even a partial one");
     check(std::string(toString(DecodeProblem::AudioThread)) == "decode.audio_thread", "problem names");
@@ -500,6 +591,29 @@ void cleanup(const fs::path& root) {
     check(cleaned && cleaned.filesRemoved == 1 && cleaned.bytesAfter == 0 && !fs::exists(lonePcm) &&
               !fs::exists(emptyAnalysis.folder()),
           "Cleanup also removes unused PCM before the first analysis has been published: " + error);
+
+    // Externally removed decoded files must be pruned from DecodeCache's accounting and index.
+    const auto ghostRoot = root / "ghost-decoded-cleanup";
+    DecodeCache ghostDecoded(ghostRoot / "decoded", unlimited(), clock.hooks());
+    media::AnalysisCache ghostAnalysis(ghostRoot / "analysed");
+    const auto keptPinned = ghostDecoded.playable(fixture("tone16.flac"));
+    const auto goneUnpinned = ghostDecoded.playable(fixture("tone24.flac"));
+    const auto goneHash = goneUnpinned.stem().string();
+    const auto keptBytes = static_cast<std::uint64_t>(fs::file_size(keptPinned));
+    ghostDecoded.release(goneUnpinned);
+    fs::remove(goneUnpinned);
+    const auto pruned = media::cleanupMediaCache(ghostAnalysis, ghostDecoded, {}, error);
+    nlohmann::json savedIndex;
+    { std::ifstream in(ghostDecoded.folder() / "index.json"); savedIndex = nlohmann::json::parse(in, nullptr, false); }
+    check(pruned && ghostDecoded.entries().size() == 1 && ghostDecoded.totalBytes() == keptBytes &&
+              savedIndex.is_object() && savedIndex.contains("entries") &&
+              !savedIndex["entries"].contains(goneHash),
+          "Cleanup prunes externally missing unpinned decoded entries from accounting and index.json: " + error);
+    ghostDecoded.release(keptPinned);
+    fs::remove(keptPinned);
+    const auto prunedAll = media::cleanupMediaCache(ghostAnalysis, ghostDecoded, {}, error);
+    check(prunedAll && ghostDecoded.entries().empty() && ghostDecoded.totalBytes() == 0,
+          "Cleanup clears remaining missing decoded entries once unpinned: " + error);
 }
 
 void settings() {
