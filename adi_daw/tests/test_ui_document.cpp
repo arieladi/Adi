@@ -19570,7 +19570,11 @@ static bool documentLifetime(test::TempDirectory &temp) {
         // Color Cab's sample slot (D5; N28, #414): a fixture WAV assigned to Impulse is one undo step
         // and reads back; a moved file reads missing; Clear empties the slot. With Pd off the engine
         // refuses, with its reason.
+#if ADI_WITH_PD
+        auto cab = ui::ProjectDocument::open(temp.path() / "color-cab.adi", true, device::withBuiltinDevices(), error);
+#else
         auto cab = ui::ProjectDocument::open(temp.path() / "color-cab.adi", true, {}, error);
+#endif
         check(cab != nullptr, "a project for Color Cab's sample");
         if (cab) {
             const auto wav = temp.path() / "impulse.wav";
@@ -19588,22 +19592,15 @@ static bool documentLifetime(test::TempDirectory &temp) {
                         return slot.get();
                 return nullptr;
             };
-            // Every outcome of `ParamOps::appliedState`: this document has no loader for built-ins, so
-            // the device has no live instance here and the call lands on `unknownDevice`; in the app
-            // the instance takes the state. What is checked is that the window hands it over.
-            const auto handed = [&] {
-                const auto &st = cab->parameterStats();
-                return st.statesApplied + st.statesAppliedEqual + st.statesCleared + st.statesRefused + st.unknownDevice;
-            };
-            const auto appliedBefore = handed();
+            const auto appliedBefore = cab->parameterStats().statesApplied;
             cab->copyImportedMedia = [] { return false; }; // exercise missing media in an in-place slot
             check(cab->assignSample(device, 1, wav, 7) && cab->ops().nextUndo() &&
                       cab->ops().nextUndo()->label == "Assign device sample",
                   "a fixture WAV assigned to Impulse, one step named Assign device sample");
             check(slotOf() != nullptr && !slotOf()->empty && !slotOf()->missing && slotOf()->name == "Impulse",
                   "the snapshot reads it back: Impulse, holding a sample, its file present");
-            check(handed() > appliedBefore,
-                  "the new state is handed to the live device (ParamOps::appliedState), as the engine's contract asks");
+            check(cab->parameterStats().statesApplied == appliedBefore + 1,
+                  "the live Color Cab receives its new impulse exactly once");
             check(cab->ops().undo().ok && cab->synchronise() && (slotOf() == nullptr || slotOf()->empty),
                   "one undo empties the slot again");
             check(cab->ops().redo().ok && cab->synchronise() && slotOf() != nullptr && !slotOf()->empty, "redo assigns it again");

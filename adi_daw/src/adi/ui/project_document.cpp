@@ -4200,11 +4200,10 @@ std::optional<ProjectDocument::HotSwapTargetInfo> ProjectDocument::hotSwapTarget
         SQLite::Statement device(store_->db(),
                                  "SELECT p.format,p.uid,p.shell_id,p.subtype FROM devices d "
                                  "JOIN plugin_refs p ON p.id=d.plugin_ref_id JOIN device_chains c ON c.id=d.chain_id "
-                                 "WHERE d.id=? AND c.id=? AND c.track_id=? AND d.is_rack=0");
+                                 "WHERE d.id=? AND c.id=? AND d.is_rack=0");
         device.bind(1, target.id);
         device.bind(2, target.chain);
-        device.bind(3, target.track);
-        if (!device.executeStep())
+        if (!device.executeStep() || adi::detail::deviceChainOwner(store_->db(), target.chain) != target.track)
             throw std::runtime_error("The Hot-Swap device is no longer on that track and chain.");
         SQLite::Statement editable(store_->db(),
             "WITH RECURSIVE enclosing(id,parent_id,frozen,locked) AS ("
@@ -5053,15 +5052,6 @@ bool ProjectDocument::moveDevices(std::span<const DevicePanelData> selected, std
     return true;
 }
 namespace {
-// Commits a prepared sample batch and hands each new state to the live device, as the engine's
-// contract asks (ENGINE-SAMPLE-SLOTS.md): forward payloads after the commit.
-std::vector<Payload> loadStates(const PreparedSampleAssignment &prepared) {
-    std::vector<Payload> out;
-    for (const auto &r : prepared.requests)
-        if (r.opType == "device.loadState")
-            out.push_back(r.payload);
-    return out;
-}
 // Keep the destination chain as the single pad facing the Drum Rack. Move the
 // devices themselves so a layer keeps its instrument, effects and live state.
 void layerDrumPads(Store &store, std::int64_t track, std::int64_t rack, int from, int to,
@@ -5332,30 +5322,22 @@ bool ProjectDocument::commitSampleEdit(PreparedSampleAssignment prepared) {
         error_.clear();
         return true;
     }
-    // A freshly inserted or restored instrument needs its receipt acknowledged
-    // while it is still the current generation. A replacement can now carry
-    // both the sample and its Mode, Loop and Gate in the same batch.
-    const bool changesControls = std::any_of(prepared.requests.begin(), prepared.requests.end(),
-                                             [](const auto &op) { return op.opType == "device.setParam"; });
-    if (changesControls)
-        (void)parameterOps_.retryApplied(captureNowMs());
-    const auto states = changesControls ? std::vector<Payload>{} : loadStates(prepared);
+    // Flush any earlier pending receipt before committing this batch, then
+    // deliver the committed sample state (and any OneShot control changes) once
+    // through ParamOps's receipt queue so tick() never replays an opener.
+    (void)parameterOps_.retryApplied(captureNowMs());
     const auto result = ops_.commitPrepared(std::move(prepared), [](Store &s, PreparedSampleAssignment &p, Actor actor) {
         return commitSampleAssignment(s, p, actor);
     });
     error_ = result.error;
     if (!result.ok)
         return false;
-    for (const auto &state : states)
-        parameterOps_.appliedState(*store_, state, captureNowMs());
     if (!synchronise())
         return false;
-    if (changesControls) {
-        const auto applied = parameterOps_.retryApplied(captureNowMs());
-        if (applied.state == engine::AppliedDeliveryState::Refused || applied.state == engine::AppliedDeliveryState::Invalidated) {
-            error_ = "The sample was recorded, but could not be delivered to the device. " + applied.error;
-            return false;
-        }
+    const auto applied = parameterOps_.retryApplied(captureNowMs());
+    if (applied.state == engine::AppliedDeliveryState::Refused || applied.state == engine::AppliedDeliveryState::Invalidated) {
+        error_ = "The sample was recorded, but could not be delivered to the device. " + applied.error;
+        return false;
     }
     feed_.publish(session_, realisedGeneration_);
     return true;

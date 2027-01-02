@@ -113,7 +113,8 @@ public:
                     if (grouped) choke.tag(event.frame, RackChoke::Tag::Attack);
                     attack = true;
                 }
-            } else if (event.type == EventType::NoteOff || event.type == EventType::NoteExpression) {
+            } else if (event.type == EventType::NoteOff ||
+                       (event.type == EventType::NoteExpression && event.noteId != 0)) {
                 std::size_t i = 0;
                 for (; i < count_; ++i) {
                     const auto& voice = admitted_[i];

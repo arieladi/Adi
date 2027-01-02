@@ -1515,3 +1515,11 @@ Faults and small gaps found by checking ADI against the Live 12 public manual (c
 |---|---|---|---|---|---|---|---|
 | SC-2048 | I can adjust a loop already present on unwarped audio. Once disabled, turning Loop back on requires Warp. | B | Done | `clip_property_ops.cpp` | clips | 2 | `legacyAudioLoop` covers editing, Undo, Redo and the switch back on. |
 | SC-2049 | I can delete, create, reorder or enable scenes even if a Follow Action would then reach a scene with its own clock. Only setting the Follow Action checks that target. | B | Done | `session_ops.cpp` | edit | 2 | `clockSceneFollows` checks deletion, Undo, Redo, reorder, enabling, creation and direct refusal. |
+
+### Sample instruments and Settings, January 2027
+
+| SC | Basic, and what happens today | Grade | State | Where | Queue | Wave | Row |
+|---|---|---|---|---|---|---|---|
+| SC-1850 | Hot-Swap resolves a nested pad or rack device through its chain to its editable track. | A | Done on branch | `src/adi/ui/project_document.cpp` (`hotSwapTarget`) | device | 1 | `dropSampleInstrument` checks a Drum Pad and a locked track. |
+| SC-1851 | Enabled rack chains pass channel pitch bend and pressure while filtering expression for unadmitted notes. | A | Done on branch | `src/adi/engine/rack_gate.hpp` (`RackGate::process`) | midi | 1 | `testRackGateLiveExpression` in `adi_session_tests`. |
+| SC-1852 | A sample edit delivers its committed state once, including when the batch changes no controls. | A | Done on branch | `src/adi/ui/project_document.cpp` (`commitSampleEdit`) | device | 1 | `dropSampleInstrument` and `documentLifetime` in `adi_ui_document_tests`. |
