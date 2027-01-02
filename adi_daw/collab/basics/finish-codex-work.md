@@ -1132,3 +1132,15 @@ Beside SC-142 and SC-421. Test b4099a1cf on 5a675c26d failed only the check for 
 1,652/1,652 Browser checks passed. Warnings as errors, 41 GUI groups, five native export checks, library, library query and smoke passed.
 
 Real window with a library containing 200,000 numbered test samples. Clicked Samples while the spinner was still going and saw the indexing message. Waited with no other input. The list filled and the Status Bar returned to Insert Mark. Reopened, clicked Samples while indexing and took a snapshot. The list filled and the snapshot confirmation stayed visible.
+
+## Identify unnamed missing plug-ins by their saved names · Codex work seat · 2 January 2027
+
+For win: codex-work/plugin-label at 04986424e is ready
+
+Beside SC-151 on 5a675c26d. Test 25f027674 first failed on the card name and the issue name. With the fix both use the saved plug-in name when an external device is unavailable and its own name is empty. An explicit device name takes precedence and the numbered issue remains when neither name exists. Loaded device naming and the saved rows are unchanged.
+
+439/439 device checks passed. Warnings as errors, 41 GUI groups, five native exports, session, parameter operations and smoke passed.
+
+Real window with the missing instrument from the walk. The formerly blank card title now shows Tes… at its narrow width. Its accessible group and button read Test keys. Clicking 1 playback issue gives Test keys not found and the Rescan instruction where it used to say Plug-in #1. After closing, the stored device name was still empty and the plug-in name still Test keys.
+
+All five claims in this batch reported. Next comes the second evening with shortcuts on main.
