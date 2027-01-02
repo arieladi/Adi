@@ -2048,6 +2048,33 @@ void interruptedStartup(const std::filesystem::path &dir) {
           "SC-674: the trace brackets each startup step once, including the overlapping scan and MIDI ports");
 }
 
+void missingPluginNames(const std::filesystem::path &path) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(path, true, {}, error);
+    if (!doc) throw std::runtime_error(error);
+    doc->store().db().exec(
+        "INSERT INTO plugin_refs(id,format,uid,name) VALUES(91,'clap','test.pad','Pad'),(92,'clap','test.empty','');"
+        "INSERT INTO device_chains(id,track_id) VALUES(91,4);"
+        "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES"
+        "(91,91,0,91,''),(92,91,1,91,'My Pad'),(93,91,2,92,'')");
+    doc.reset();
+    doc = ui::ProjectDocument::open(path, false, {}, error);
+    if (!doc) throw std::runtime_error(error);
+    const auto panels = doc->parameterFeed().current();
+    const auto named = [&](std::int64_t id, const char *name) {
+        return panels && std::ranges::any_of(*panels, [&](const auto &panel) { return panel.id == id && panel.name == name; });
+    };
+    const auto listed = [&](const std::string &label) {
+        return std::ranges::any_of(doc->session().problems(), [&](const auto &problem) {
+            return problem.starts_with(label + ": kept as a placeholder");
+        });
+    };
+    check(named(91, "Pad"), "SC-151: the missing device card falls back to the saved plug-in name");
+    check(listed("devices#91 (Pad)"), "SC-151: the playback issue names the saved plug-in too");
+    check(named(92, "My Pad") && listed("devices#92 (My Pad)"), "SC-151: a device's own name wins");
+    check(listed("devices#93"), "SC-151: a plug-in with neither name keeps its numbered issue");
+}
+
 // SC-320 (ADR-0258 d16): a plug-in that brought ADI down as the project loaded leaves the marker naming it;
 // the next open holds the plug-ins off, and the user then loads all but that one, or all.
 void heldOffAfterACrash(const std::filesystem::path &dir) {
@@ -19042,6 +19069,7 @@ int main(int argc, char **argv) {
     groups.run("devices", "playbackProblemProjection", [&] { playbackProblemProjection(); });
     groups.run("devices", "rateChangePreservesContinueAndSelection", [&] { rateChangePreservesContinueAndSelection(temp.path()); });
     groups.run("devices", "interruptedStartup", [&] { interruptedStartup(temp.path()); });
+    groups.run("devices", "missingPluginNames", [&] { missingPluginNames(temp.path() / "missing-names.adi"); });
     groups.run("devices", "heldOffAfterACrash", [&] { heldOffAfterACrash(temp.path()); });
     groups.run("devices", "rememberedRouteStartsANewInstance", [&] { rememberedRouteStartsANewInstance(temp.path()); });
     groups.run("devices", "importWithChoices", [&] { importWithChoices(temp.path()); });
