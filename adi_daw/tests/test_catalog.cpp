@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <limits>
 #include <optional>
@@ -644,6 +645,17 @@ void testUnwarpedTempoRampTensionAndLeadIn() {
     check(h.redo().ok && h.redo().ok &&
           scalarInt(s, "SELECT length_ticks FROM clips WHERE id=?", 10) == lengthAfterBend,
           "redo replays exact bent length");
+
+    // Start with the bent map this time. Losing its tension while reading
+    // the old clock changes the wall time even if the 180 BPM lead-in is right.
+    const auto bentDuration = engine::TempoMap::fromRows(bentRows).ticksToSeconds(lengthAfterBend);
+    check(run(j, "project.removeTempoEvent", {{"pos", 0}}, err), "remove the bent start: " + err);
+    const auto constantTicks = scalarInt(s, "SELECT length_ticks FROM clips WHERE id=?", 10);
+    const double ticksAt180 = bentDuration * 3.0 * static_cast<double>(kBeat);
+    check(std::abs(static_cast<double>(constantTicks) - ticksAt180) <= 0.501,
+          "removing a bent first tempo keeps the unwarped duration at the new lead-in rate");
+    check(h.undo().ok && scalarInt(s, "SELECT length_ticks FROM clips WHERE id=?", 10) == lengthAfterBend,
+          "undo restores the bent clip length exactly");
 }
 
 }  // namespace
