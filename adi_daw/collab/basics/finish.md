@@ -4597,3 +4597,22 @@ SC-1830 and SC-1831 are covered by SC-2034 and SC-756. Both new regression cases
 Windows 7691167da passed 6 validators, 443 core, 18 UI, 4 export and 4 plug-in checks. Linux 7691167da passed 446 core tests. After merging main 7b85aa81b, Windows 9092cfee6 passed 6 validators, 19 core and all 9 UI shell parts. Mac 9092cfee6 passed 473 tests, including all 27 GUI targets. Each full run skipped only the optional FFmpeg test. GCC 13.4 and 15.2 each compiled all 15 changed core and test translation units with warnings as errors on both commits.
 
 For win: codex/mixer-launch-browser at 9092cfee6039d5e3e543d612adc756e57bfb07dc is ready.
+
+## Sample instruments and Settings · Codex Pro recorder · 2 January 2027
+
+CLAIMED SC-1850, recorder, 2027-01-02 · Resolve Drum Pad hot-swap ownership through racks. Plan +5 / -4.
+CLAIMED SC-1851, recorder, 2027-01-02 · Forward live channel expression through Rack Gate. Plan +4 / -2.
+CLAIMED SC-1852, recorder, 2027-01-02 · Deliver each sample state edit once. Plan +27 / -30.
+CLAIMED SC-1853, recorder, 2027-01-02 · Apply On Drum Rack defaults to dropped pads. Plan +50 / -10.
+CLAIMED SC-1854, recorder, 2027-01-02 · Check locks and Freeze before storing edited samples. Plan +35 / -8.
+CLAIMED SC-1855, recorder, 2027-01-02 · Check locks and Freeze before device insertion. Plan +5 / -1.
+CLAIMED SC-1856, recorder, 2027-01-02 · Keep Sampler gains aligned and silence bank voices on reset. Plan +55 / -15.
+CLAIMED SC-1857, recorder, 2027-01-02 · Show live controls in Settings Find. Plan +125 / -35.
+CLAIMED SC-1858, recorder, 2027-01-02 · Restore live audio defaults. Plan +47 / -9.
+CLAIMED SC-1859, recorder, 2027-01-02 · Show the open audio input. Plan +12 / -6.
+CLAIMED SC-1860, recorder, 2027-01-02 · Restore input after a failed output-only change. Plan +20 / -5.
+CLAIMED SC-1861, recorder, 2027-01-02 · Allow supported Browser racks on pads and returns. Plan +10 / -5.
+CLAIMED SC-1862, recorder, 2027-01-02 · Route nested single-axis card gestures. Plan +6 / -5.
+CLAIMED SC-1863, recorder, 2027-01-02 · Edit integer Sampler controls and label slice values. Plan +32 / -10.
+CLAIMED SC-1864, recorder, 2027-01-02 · Refresh the Settings theme after restoring defaults. Plan +8 / -2.
+Shared regression tests planned +575 / -12. Keep only demonstrated fixes.
