@@ -4324,6 +4324,30 @@ CLAIMED SC-1672, core-1, 31 December 2026. Plan 40 lines on codex/files-and-expo
 CLAIMED SC-1673, core-1, 31 December 2026. Plan 160 lines on codex/files-and-exports.
 CLAIMED SC-1674, core-1, 1 January 2027. Plan 30 lines on codex/files-and-exports for the background Freeze refusal seen in SC-693.
 
+SC-1660 · batchDoesNotExhaustDescriptors · plan 150 lines, final +126/-14 · f9fb82192.
+SC-1661 · movedSongBackupRecoveryReachesRecordedMedia · plan 235 lines, final +131/-6 · 40d35261b + b01544204.
+SC-1662 · testReadModelNeverThrowsOnFutureOrCorruptAuxiliaryTables · plan 310 lines, final +237/-60 · b1cf6a1c3.
+SC-1663 · testNavigationReadsInsideWriteTransaction · plan 210 lines, final +183/-34 · 4f9dd061f + 16271059c.
+SC-1664 · publicationRetries and publication · plan 260 lines, final +174/-74 · f9fb82192.
+SC-1665 · offlineRouteAdmission · plan 185 lines, final +150/-8 · 7c3a3dbab.
+SC-1666 · serviceHostRunsOnOwnerThread · plan 80 lines, final +43/-2 · eb36d6dd6.
+SC-1667 · integration · plan 85 lines, final +42/-9 · eb36d6dd6.
+SC-1668 · testUpgradeOnExhaustedDiskQuota · plan 330 lines, final +237/-1 · b7c8e600d.
+SC-1669 · changedLocalMediaWarnsOnSave · plan 125 lines, final +48/-5 · 40d35261b.
+SC-1670 · moveBetweenReadsOnlyTraversedOpBlobs · plan 200 lines, final +136/-35 · 4f9dd061f.
+SC-1671 · aiffExports · plan 110 lines, final +55/-8 · bb0b54087.
+SC-1672 · aiffExports · plan 40 lines, final +19/-6 · bb0b54087.
+SC-1673 · exportPage · plan 160 lines, final +101/-23 · db6ad546a.
+SC-1674 · mutedMidiDoesNotForward · plan 30 lines, final +25/-0 · e5544a322.
+
+Tests 08b64b2fa and ccf3411c0. The 15 rows share five more lines for the register heading and table. Total +1712/-285 against main 7b85aa81b. GCC 13 and 15 accepted all 21 changed translation units. No real quota or network share exercised.
+
+Full Linux 446 passed and Mac 473 passed at 16271059c, one optional loudness skip each. Windows at 16271059c failed render queue and document rendering. Queue passed three isolated runs. Document rendering passed twice then hit the SC-693 cap. Three main comparisons passed. SC-1674 now refuses that background Freeze before the first block. Six related suites passed on both Linux and Mac at e5544a322.
+
+Windows all e5544a322 failed 8/444 core and 4/18 window, optional loudness skipped, validators 6/6, export 4/4 and plug-in 4/4 passed. Merged landing 42 at 2bf622b8a. Linux 19/19 and Mac 21/21 passed. Windows retested the affected suites and all earlier failures. The combined run failed 2/21 core and 2/5 window. All four passed three times alone on the same tree in the same slot (automatic fades, document render, large document and shell recording). The four migration variants passed separately. Full-run failures and the isolated outcomes are reported separately.
+
+For win: codex/files-and-exports at 2bf622b8ab7ad5357c27dc8e8f07753d1fce18d0 is ready.
+
 ## Song lifecycle and Mix View keyboard navigation · core-4 · 1 January 2027
 
 CLAIMED SC-1700, core-4, 1 January 2027 · planned +1/-1
