@@ -205,13 +205,13 @@ void duplicateAndDeleteWarpRows() {
 }
 // Every staged clip child table stays behind when the receiving project lacks
 // it, and the paste says it left settings out. clip_warp_settings has been in
-// the schema since 1.30 and midi_clip_programs since 1.33 (no fixture); their
-// receivers are shaped as a 1.28 and a 1.31 song.
+// the schema since 1.30, midi_clip_programs since 1.33 and clip_ram since 1.34
+// (no fixture); their receivers are shaped as a 1.28, a 1.31 and a 1.33 song.
 void pasteStagedTablesIntoPlainProject() {
     struct Staged { const char* fixture; const char* table; bool midi; std::string row; int olderMinor; };
     const std::array<Staged,4> cases{{
         {nullptr,"midi_clip_programs",true,"INSERT INTO midi_clip_programs(clip_id,program) VALUES(7,5)",31},
-        {"clip-ram-1.34.sql","clip_ram",false,"INSERT INTO clip_ram(clip_id) VALUES(7)",0},
+        {nullptr,"clip_ram",false,"INSERT INTO clip_ram(clip_id) VALUES(7)",33},
         {nullptr,"clip_warp_settings",false,"INSERT INTO clip_warp_settings(clip_id,preserve) VALUES(7,1)",28},
         {"clip-pitch-edits-1.27.sql","clip_pitch_edits",false,
          "INSERT INTO clip_pitch_edits(clip_id,source_hash,sample_rate,source_frames,analysis_version,analysis_configuration,edits) "
@@ -223,11 +223,7 @@ void pasteStagedTablesIntoPlainProject() {
         if(staged.fixture) {
             std::ifstream in(std::filesystem::path(__FILE__).parent_path().parent_path()/"docs/format/pending"/staged.fixture);
             if(!in)throw std::runtime_error(std::string("could not open the staged schema ")+staged.fixture);
-            std::string schema{std::istreambuf_iterator<char>(in),std::istreambuf_iterator<char>()};
-            // The RAM fixture's carry-over from Session clips needs the Session
-            // tables; only its table is wanted here.
-            if(const auto carry=schema.find("-- Preserve RAM mode"); carry!=std::string::npos)schema.resize(carry);
-            db.exec(schema);
+            db.exec(std::string{std::istreambuf_iterator<char>(in),std::istreambuf_iterator<char>()});
         }
         if(staged.midi)db.exec("INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(7,21,'midi',0,5765760)");
         else {

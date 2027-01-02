@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "temp_directory.hpp"
-#include "clip_ram_fixture.hpp"
+#include "older_minor_fixture.hpp"
+#include "adi/store_rows.hpp"
 
 #include "adi/history.hpp"
 #include "adi/ops.hpp"
@@ -127,16 +128,19 @@ void scenesAndSettings() {
 
 void clipRamSettings() {
     Project p;
+    // A 1.33 song, before clip RAM had a table of its own (schema 1.34).
+    test::reshapeAsMinor(p.store->db(),kClipProgramSchemaUserVersion%1000);
     p.edit("scene.create",{{"id",11},{"ord",0}});
-    // Migrate a clip which already uses RAM in a Session slot.
+    // Upgrade a song whose Session slot already plays a clip from RAM.
     p.edit("session.setSlotClip",{{"track",21},{"scene",11},{"clip",42}});
     p.edit("session.setLaunchSettings",{{"clip",42},{"ram",true}});
     const Payload on{{"id",41},{"ram",true}};
-    if (!rows::clipRamAvailable(*p.store))
-        require(p.refuses("audioClip.setRam",on),"SC-219: no RAM edit on the older Arrangement schema");
-    test::applyClipRamSchema(*p.store);
-    require(p.scalar("SELECT count(*) FROM clip_ram WHERE clip_id=42")==1,
-            "SC-219: migrate a Session clip's existing RAM preference");
+    require(!rows::clipRamAvailable(*p.store) && p.refuses("audioClip.setRam",on),
+            "SC-219: no RAM edit on the older Arrangement schema");
+    test::upgradeInPlace(p.store->db(),kClipProgramSchemaUserVersion%1000);
+    require(rows::clipRamAvailable(*p.store) && p.scalar("SELECT count(*) FROM clip_ram")==1 &&
+            p.scalar("SELECT count(*) FROM clip_ram WHERE clip_id=42")==1,
+            "SC-219: the 1.34 step carries a Session clip's RAM mode into clip_ram, and only its own");
     require(p.refuses("audioClip.setRam",{{"id",42},{"ram",false}}),
             "SC-219: an Arrangement edit cannot bypass the slot's launch settings");
     p.edit("session.setLaunchSettings",{{"clip",42},{"ram",false}});

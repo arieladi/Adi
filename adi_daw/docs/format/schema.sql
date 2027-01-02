@@ -24,7 +24,7 @@
 -- ============================================================================
 
 PRAGMA application_id = 1094994225;   -- 0x41444931 = 'ADI1'
-PRAGMA user_version   = 1033;         -- schema_major*1000 + schema_minor
+PRAGMA user_version   = 1034;         -- schema_major*1000 + schema_minor
 PRAGMA encoding       = 'UTF-8';
 PRAGMA foreign_keys   = ON;
 
@@ -41,7 +41,7 @@ CREATE TABLE adi_meta (
 -- user_version remains authoritative.
 INSERT INTO adi_meta(key, value) VALUES
     ('schema_major',        '1'),
-    ('schema_minor',        '33'),
+    ('schema_minor',        '34'),
     ('project_uuid',        ''),      -- stable identity across Save As
     ('created_utc',         ''),
     ('created_by',          ''),      -- "ADI DAW 0.1.0 (win32-x64)"
@@ -1482,4 +1482,15 @@ CREATE TABLE midi_clip_programs (
     sub_bank INTEGER CHECK (sub_bank BETWEEN 1 AND 128),
     program  INTEGER CHECK (program BETWEEN 1 AND 128),
     CHECK (bank IS NOT NULL OR sub_bank IS NOT NULL OR program IS NOT NULL)
+) STRICT;
+
+-- 1.34: a clip's RAM flag (SC-219; Live 12's Clip RAM Mode switch). One
+-- empty table. No marker: a reader without it streams the same sound from
+-- disk. The step copies the RAM mode of Session audio clips into it; a new
+-- song has no row.
+
+-- SC-219. One optional row per audio clip, absent when the clip streams from
+-- disk. It asks for resident playback and stores no sample data.
+CREATE TABLE clip_ram (
+    clip_id INTEGER PRIMARY KEY REFERENCES audio_clips(clip_id) ON DELETE CASCADE
 ) STRICT;
