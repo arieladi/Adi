@@ -505,7 +505,7 @@ Hearing hearing(const rows::Model& model, const GraphPlan& plan, const HearingFl
     };
     std::vector<PlannedSend> sends;
     for (const PlannedEdge& e : plan.edges) {
-        if (e.routingId == 0 || e.from >= n || e.to >= n) continue;
+        if (e.routingId == 0 || e.bus != Bus::Main || e.keyDevice != 0 || e.from >= n || e.to >= n) continue;
         const auto row = sendRow.find(e.routingId);
         const bool carries = row != sendRow.end() && row->second->enabled &&
                              row->second->gainDb > kSilenceDb;   // false for NaN too
@@ -873,7 +873,7 @@ void MixerStrips::sync(const rows::Model& model, const Transport* transport,
     // ramping away from the one it last played.
     std::map<std::int64_t, Tap> tapOf;
     for (const PlannedEdge& e : plan.edges)
-        if (e.routingId != 0) tapOf[e.routingId] = e.tap;
+        if (e.routingId != 0 && e.bus == Bus::Main && e.keyDevice == 0) tapOf[e.routingId] = e.tap;
     std::map<std::int64_t, std::vector<SendNode*>> postSendsOf;   // by source track
     for (const rows::Routing& r : model.routing) {
         if (r.kind != "send" || !tapOf.count(r.id)) continue;

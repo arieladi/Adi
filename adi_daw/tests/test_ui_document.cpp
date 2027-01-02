@@ -10516,6 +10516,37 @@ void recordedControllerLayouts(const std::filesystem::path &path, bool record) {
     }
 }
 
+void captureMidiNonZeroTempoLeadIn(const std::filesystem::path &path) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(path, true, {}, error);
+    check(doc != nullptr, "playing Capture project for non-zero first tempo row");
+    if (!doc) return;
+    doc->store().db().exec("DELETE FROM tempo_map; INSERT INTO tempo_map(id,pos_ticks,bpm,curve) VALUES(1," +
+                           std::to_string(4 * textproj::kPPQ) + ",75,0)");
+    OpRequest arm;
+    arm.opType = "track.setArm";
+    arm.payload = {{"id", 2}, {"armed", true}};
+    check(doc->ops().submit(arm).ok && doc->synchronise(), "arm MIDI track for playing Capture lead-in test");
+    doc->prepare(48000, 64);
+    using engine::EventType;
+    auto &session = doc->session();
+    check(session.enqueueMidiInput(4, {0, EventType::NoteOn, 1, 64, 19, 0, 1.0}) &&
+              session.enqueueMidiInput(28, {0, EventType::NoteOff, 1, 64, 19, 0, 0.0}),
+          "playing Capture input before a non-zero first tempo row reaches the live queue");
+    std::array<float, 64> left{}, right{};
+    float *outputs[]{left.data(), right.data()};
+    doc->process({outputs, nullptr, 2, 0, 64, 0});
+    const auto captured = doc->captureRecentMidi(textproj::kPPQ, true);
+    check(captured.ok && captured.clips.size() == 1 &&
+              doc->store()
+                      .db()
+                      .execAndGet("SELECT pos_ticks FROM clips WHERE id=" +
+                                  std::to_string(captured.clips.front()))
+                      .getInt64() == textproj::kPPQ - 9009,
+          "playing Capture places the clip against the playback lead-in tempo when no tick-zero tempo row exists");
+    doc->release();
+}
+
 void arrangementMidiRecord(const std::filesystem::path &path, bool mixed, bool quantize = false, bool filtered = false) {
     std::string error;
     constexpr std::int32_t upstreamLatency = 16;
@@ -18745,6 +18776,7 @@ int main(int argc, char **argv) {
         arrangementMidiLateReleaseAcrossWrap(midiRecordingDir.path() / "late-wrap.adi");
         recordedControllerLayouts(midiRecordingDir.path() / "tuned-record.adi", true);
         recordedControllerLayouts(midiRecordingDir.path() / "tuned-capture.adi", false);
+        captureMidiNonZeroTempoLeadIn(midiRecordingDir.path() / "capture-leadin.adi");
         adi::test::TempDirectory midiFilterDir("ui_document", "midi-input-filter");
         arrangementMidiRecord(midiFilterDir.path() / "midi.adi", false, false, true);
         test::TempDirectory mixedRecordingDir("ui_document", "record-mixed");

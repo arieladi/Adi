@@ -440,15 +440,24 @@ void OneShot::noteOn(const engine::Event &e, const Sample &s,
     v.end = end;
     v.loop = v.end - (v.end - v.begin) * p[LoopLength] / 100.;
     if (p[Snap] > 0) {
-        auto snap = [&](double x) {
+        auto snapForward = [&](double x, double limit) {
             auto it = std::lower_bound(s.zeros.begin(), s.zeros.end(), static_cast<std::size_t>(x));
-            if (it == s.zeros.end())
+            if (it == s.zeros.end() || static_cast<double>(*it) >= limit)
                 return x;
             return static_cast<double>(*it);
         };
-        v.begin = snap(v.begin);
-        v.loop = snap(v.loop);
-        v.end = std::min(frames, snap(v.end));
+        auto snapEnd = [&](double x, double lower) {
+            if (x >= frames)
+                return frames;
+            auto it = std::upper_bound(s.zeros.begin(), s.zeros.end(), static_cast<std::size_t>(x));
+            if (it == s.zeros.begin())
+                return x;
+            const double z = static_cast<double>(*(it - 1));
+            return z > lower ? z : x;
+        };
+        v.begin = snapForward(v.begin, end);
+        v.end = std::min(frames, snapEnd(v.end, v.begin));
+        v.loop = snapForward(v.loop, v.end);
     }
     v.end = std::max(v.begin + 1, v.end);
     v.loop = std::clamp(v.loop, v.begin, v.end - 1);

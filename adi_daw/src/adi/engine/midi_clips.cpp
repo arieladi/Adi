@@ -728,8 +728,16 @@ public:
             launched->adoptProgram(generation);
         const auto midiControls = launchControllers();
         if (!transport.playing()) {
-            if (launched)
-                (void)launched->release(out, 0, midiControls);
+            if (launched) {
+                if (state->expected >= 0) {
+                    const auto channels = launched->activeChannels();
+                    for (std::uint16_t channel = 0; channel < 16; ++channel)
+                        if (channels & (1u << channel))
+                            state->stopChannels[channel] = true;
+                }
+                if (!launched->release(out, 0, midiControls))
+                    return;
+            }
             (void)scheduleArrangement(out, 0, frames);
             return;
         }

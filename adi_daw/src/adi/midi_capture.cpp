@@ -10,6 +10,7 @@
 #include <sqlite3.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <map>
 #include <set>
@@ -31,9 +32,11 @@ engine::TempoMap tempoOf(Store& store) {
         const auto tick=q.getColumn(0).getInt64();const auto bpm=q.getColumn(1).getDouble();
         if(tick<0 || !std::isfinite(bpm) || bpm<=0 || bpm>=1000 ||
            (!tempo.events.empty() && tick<=tempo.events.back().posTicks))throw std::runtime_error("MIDI Capture requires an unambiguous valid tempo map");
-        tempo.events.push_back({tick,bpm,q.getColumn(2).getInt(),q.getColumn(3).getDouble()});
+        const int curve=q.getColumn(2).getInt();const double tension=q.getColumn(3).getDouble();
+        tempo.events.push_back({tick,bpm,curve>=0 && curve<=2 ? curve : 0,std::isfinite(tension) ? tension : 0.0});
     }
-    if(tempo.events.empty() || tempo.events.front().posTicks!=0)tempo.events.insert(tempo.events.begin(),{0,120,0});
+    if(tempo.events.empty() || tempo.events.front().posTicks!=0)
+        tempo.events.insert(tempo.events.begin(),{0,tempo.events.empty() ? 120.0 : tempo.events.front().bpm,0});
     return tempo;
 }
 struct Clock {

@@ -1370,6 +1370,7 @@ void Graph::prepare(double sampleRate, std::int32_t maxFrames) {
         s.transportWakeRevision = 0;
         s.transportPlaying = false;
         s.silent = true;
+        s.hadRawNotePath = true;
         s.zeroed = true;                 // `assign` above filled it with zeros
         s.dozeGlides = kLinesUnchecked;
         if (s.node != nullptr) {
@@ -1440,6 +1441,9 @@ void Graph::prepare(double sampleRate, std::int32_t maxFrames) {
     // One extra split beyond the maximum distinct frame count.
     splits_.assign(fr + 2, 0);
     frameMark_.assign(fr, 0);
+    noteReachMark_.assign(slots_.size(), 0);
+    noteReachStack_.assign(slots_.size(), kInvalidNode);
+    noteReachGen_ = 0;
     now_ = 0;
 
     // ADR-0058 decisions 2-5, after the buffers exist: a delay line is a
@@ -1522,8 +1526,8 @@ void Graph::release() {
 }
 
 std::int32_t Graph::adoptBypassHistory(const Graph& old) noexcept {
-    // A changed rate describes a different time base, not the same history.
-    if (sampleRate_ != old.sampleRate_) return 0;
+    // A released graph or changed rate does not carry the same time base.
+    if (!old.ok_ || sampleRate_ != old.sampleRate_) return 0;
     std::size_t i = 0, j = 0;
     std::int32_t carried = 0;
     while (i < bypassNodes_.size() && j < old.bypassNodes_.size()) {
@@ -1542,7 +1546,7 @@ std::int32_t Graph::adoptBypassHistory(const Graph& old) noexcept {
 }
 
 std::int32_t Graph::adoptNodeHistory(const Graph& old) noexcept {
-    if(sampleRate_!=old.sampleRate_)return 0;
+    if(!old.ok_ || sampleRate_!=old.sampleRate_)return 0;
     const bool sameFormat = precision_ == old.precision_ && channels_ == old.channels_ && maxFrames_ == old.maxFrames_;
     std::int32_t carried=0;
     const auto unownedRelease = [](const Event& e) noexcept {
@@ -1675,14 +1679,26 @@ std::int32_t Graph::releaseArrivedNotes(const Graph& old) noexcept {
     std::size_t j = 0;
     for (const auto& [node, id] : eventNodes_) {
         while (j < old.eventNodes_.size() && std::less<Node*>{}(old.eventNodes_[j].first, node)) ++j;
-        if (node->eventFlow() != EventFlow::Consume || !node->heldNotes().any()) continue;
+        if (!node->heldNotes().any()) continue;
         auto& slot = slots_[static_cast<std::size_t>(id)];
+        const bool consume = node->eventFlow() == EventFlow::Consume;
+        if (!consume && !slot.output.owner) continue;
         bool stayed = false;
-        for (auto k = j; k < old.eventNodes_.size() && old.eventNodes_[k].first == node; ++k)
-            stayed = stayed || old.slots_[static_cast<std::size_t>(old.eventNodes_[k].second)].track == slot.track;
+        bool hadRaw = false;
+        for (auto k = j; k < old.eventNodes_.size() && old.eventNodes_[k].first == node; ++k) {
+            const auto& oldSlot = old.slots_[static_cast<std::size_t>(old.eventNodes_[k].second)];
+            if (oldSlot.track == slot.track) {
+                stayed = true;
+                hadRaw = hadRaw || oldSlot.hadRawNotePath;
+            }
+        }
         if (!stayed) {
-            slot.releaseHeld = true;
-            ++released;
+            if (consume) {
+                slot.releaseHeld = true;
+                ++released;
+            }
+        } else {
+            slot.hadRawNotePath = hadRaw;
         }
     }
     return released;
@@ -2043,8 +2059,9 @@ void Graph::forwardEvents(std::int32_t frames, std::span<const NodeId> nodes, bo
 
             const auto forward = [&](Event e, Node* origin) {
                 // A voice started on the dry side also needs its original address when
-                // the effect comes back and begins transposing releases again.
-                if (u.output.owner && u.bypassForBlock &&
+                // the effect comes back and begins transposing releases again; keep an
+                // upstream producer's owner intact so deleting it releases its notes.
+                if (u.output.owner && u.bypassForBlock && !e.paramId &&
                     (e.type == EventType::NoteOn || e.type == EventType::NoteOff))
                     e.paramId = u.output.owner | 0x80000000u;
                 const bool ownedOff = e.type == EventType::NoteOff && e.paramId && !s.producers.empty();
@@ -2760,14 +2777,61 @@ void Graph::processWithExcludedTracks(const AudioIo& io, std::span<const std::in
                 : io.transport->timelineSample + frames;
             s.node->noteRevision_ = io.transport->transportRevision;
         }
+        // Walk upstream Through inputs stopping at active producers so an
+        // inserted MIDI effect cannot mask unreachable upstream/raw note-offs.
+        bool rawReachable = s.producers.empty();
+        std::uint32_t reachMark = 0;
+        if (!s.producers.empty()) {
+            if (noteReachGen_ > std::numeric_limits<std::uint32_t>::max() - 2u) {
+                std::fill(noteReachMark_.begin(), noteReachMark_.end(), std::uint32_t{0});
+                noteReachGen_ = 0;
+            }
+            const std::uint32_t visitMark = noteReachGen_ + 1u;
+            reachMark = noteReachGen_ + 2u;
+            noteReachGen_ = reachMark;
+            std::size_t top = 0;
+            for (NodeId in : s.inputs) {
+                const auto ui = static_cast<std::size_t>(in);
+                if (noteReachMark_[ui] < visitMark) {
+                    noteReachMark_[ui] = visitMark;
+                    noteReachStack_[top++] = in;
+                }
+            }
+            while (top > 0) {
+                const NodeId cur = noteReachStack_[--top];
+                const auto ci = static_cast<std::size_t>(cur);
+                const Slot& u = slots_[ci];
+                if (!u.node || u.eventFlowForBlock != EventFlow::Through) continue;
+                if (u.output.owner) {
+                    noteReachMark_[ci] = reachMark;
+                    if (!u.bypassForBlock) continue;
+                }
+                bool hasThroughInput = false;
+                for (NodeId up : u.inputs) {
+                    const auto upi = static_cast<std::size_t>(up);
+                    const Slot& upSlot = slots_[upi];
+                    if (!upSlot.node || upSlot.eventFlowForBlock != EventFlow::Through) continue;
+                    hasThroughInput = true;
+                    if (noteReachMark_[upi] < visitMark) {
+                        noteReachMark_[upi] = visitMark;
+                        noteReachStack_[top++] = up;
+                    }
+                }
+                if (!hasThroughInput) rawReachable = true;
+            }
+        }
+        const bool releaseRaw = s.hadRawNotePath && !rawReachable;
         const auto connected = [&](std::uint32_t owner) {
             return std::any_of(s.producers.begin(), s.producers.end(), [&](NodeId id) {
-                const auto& source = slots_[static_cast<std::size_t>(id)];
+                const auto ui = static_cast<std::size_t>(id);
+                if (noteReachMark_[ui] != reachMark) return false;
+                const auto& source = slots_[ui];
                 if ((stopped || (jumped && source.node->transformsNotes_)) &&
                     source.node->resetsNotesOnTransportDiscontinuity()) return false;
                 return (source.output.owner | (source.bypassForBlock ? 0x80000000u : 0u)) == owner;
             });
         };
+        bool releasedAll = true;
         if (std::exchange(s.releaseHeld, false)) {
             // An off already in this block's list, or queued into this slot and
             // not cancelled below, is on its way. Doubling it would release twice.
@@ -2779,18 +2843,24 @@ void Graph::processWithExcludedTracks(const AudioIo& io, std::span<const std::in
                        std::any_of(s.pending.begin(), s.pending.begin() + s.pendingCount,
                                    [&](const Slot::Pending& p) {
                                        return same(p.e) &&
-                                           !(p.e.paramId && !s.producers.empty() && !connected(p.e.paramId));
+                                           !(!s.producers.empty() &&
+                                             ((p.e.paramId && !connected(p.e.paramId)) ||
+                                              (!p.e.paramId && releaseRaw)));
                                    });
             };
-            s.node->heldNotes().releaseAll(s.events, releasing);
-        } else if (s.node->heldNotes().any()) s.node->heldNotes().releaseMissing(s.events, connected);
+            releasedAll = s.node->heldNotes().releaseAll(s.events, releasing);
+            if (!releasedAll) s.releaseHeld = true;
+        } else if (s.node->heldNotes().any()) {
+            releasedAll = s.node->heldNotes().releaseMissing(s.events, connected, releaseRaw);
+        }
+        if (!releaseRaw || releasedAll) s.hadRawNotePath = rawReachable;
         if (!s.events.empty()) std::fill_n(s.eventOrigins.data(), s.events.size(), nullptr);
         // Cancel both halves of a delayed note before its onset can escape a retired route.
         if (s.pendingCount && !s.producers.empty()) {
             const auto last = std::remove_if(s.pending.begin(), s.pending.begin() + s.pendingCount,
                 [&](const Slot::Pending& p) {
                     return (p.e.type == EventType::NoteOn || p.e.type == EventType::NoteOff) &&
-                           p.e.paramId && !connected(p.e.paramId);
+                           ((p.e.paramId && !connected(p.e.paramId)) || (!p.e.paramId && releaseRaw));
                 });
             s.pendingCount = static_cast<std::int32_t>(last - s.pending.begin());
         }

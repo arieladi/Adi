@@ -387,6 +387,18 @@ void clocksAndSourceConventions() {
     const auto played=f.play(Precision::Float64);bool exact=true;
     for(std::size_t frame=0;frame<played.audio.size();++frame)exact=exact && played.audio[frame]==expected(static_cast<std::int64_t>(frame)-4);
     check(exact,"project placement and changing tempo preserve exact relative captured sample timing");
+    Fixture lead;
+    lead.store->db().exec("INSERT INTO tempo_map(id,pos_ticks,bpm,curve) VALUES(1," +
+                          std::to_string(4 * textproj::kPPQ) + ",90,0)");
+    const auto leadPrepared=capture::prepareMidi(*lead.store,transcript(),spec(),error);
+    check(leadPrepared && capture::commitMidi(*lead.store,*leadPrepared).ok,
+          "Capture prepares and commits before a non-zero first tempo row");
+    if(leadPrepared) {
+        const auto leadPlayed=lead.play(Precision::Float64);bool leadExact=true;
+        for(std::size_t frame=0;frame<leadPlayed.audio.size();++frame)
+            leadExact=leadExact && leadPlayed.audio[frame]==expected(static_cast<std::int64_t>(frame));
+        check(leadExact,"Capture matches playback lead-in tempo when the first tempo event is after tick zero");
+    }
 }
 void guardsAndTransactions() {
     Fixture f;const auto source=transcript();std::string error;auto prepared=capture::prepareMidi(*f.store,source,spec(),error);check(prepared.has_value(),"guard fixture");if(!prepared)return;

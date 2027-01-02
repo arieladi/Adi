@@ -886,8 +886,33 @@ void relativeScalarOrigins() {
         "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,gain_db,pan) "
         "VALUES(4,'track',2,'track',9,'send',-20,-0.3);"
         "UPDATE routing SET gain_db=-10,pan=0.2 WHERE id=3;"
+        "UPDATE tracks SET kind='group' WHERE id=2");
+    {
+        auto masterDrive = g::scalarProducer({g::ScalarKind::GroupSummingDrive, 9});
+        const auto masterOrigin = masterDrive->captureOrigin(*f.store, base);
+        check(masterOrigin.status.ok() && masterOrigin.value,
+              "single summing drive gesture captures when group_summing row is absent");
+        if (masterOrigin.status.ok() && masterOrigin.value) {
+            const auto moved = masterDrive->prepare(*f.store, base, *masterOrigin.value, g::ScalarInput(6));
+            const auto zero = masterDrive->prepare(*f.store, base, *masterOrigin.value, g::ScalarInput(0));
+            check(moved.status.ok() && moved.value.requests.size() == 1 &&
+                      moved.value.requests.front().opType == "group.setSummingDrive" &&
+                      moved.value.requests.front().payload.at("id").get<std::int64_t>() == 9 &&
+                      moved.value.requests.front().payload.at("db").get<double>() == 6.0 &&
+                      zero.status.ok() && zero.value.requests.empty(),
+                  "absent group_summing row defaults to 0 dB for live scalar gestures");
+        }
+        auto [absentDrive, absentOrigin] =
+            capture({g::ScalarKind::GroupSummingDrive, 2, {9, 2}, {-12, 24, {}}});
+        values(*absentDrive, *absentOrigin, 6, {{2, 6}, {9, 6}},
+               "absent group_summing rows default to 0 dB in relative summing drive gestures");
+        values(*absentDrive, *absentOrigin, 0, {},
+               "returning absent group_summing rows to 0 dB emits no operations");
+        check(!g::scalarProducer({g::ScalarKind::GroupSummingDrive, 1})->captureOrigin(*f.store, base).status.ok(),
+              "summing drive gesture refuses non-group audio tracks");
+    }
+    f.store->db().exec(
         "INSERT INTO group_summing(track_id,drive_db) VALUES(9,20);"
-        "UPDATE tracks SET kind='group' WHERE id=2;"
         "INSERT INTO group_summing(track_id,drive_db) VALUES(2,0)");
     for (const auto kind : {g::ScalarKind::TrackPan, g::ScalarKind::RoutingPan}) {
         const auto a = kind == g::ScalarKind::TrackPan ? 1 : 3;

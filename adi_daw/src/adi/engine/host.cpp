@@ -210,6 +210,8 @@ std::int32_t GraphHost::handover(const PublishedGraph& from,
                                 const PublishedGraph& to) noexcept {
     Graph& ga = from.graph().graph();
     Graph& gb = to.graph().graph();
+    // A stopped graph or a different sample rate is not the same time base.
+    if (!ga.ok() || ga.sampleRate() != gb.sampleRate()) return 0;
     // The edges between tracks, (track, track, bus); then the edges inside
     // them, which delay too: a track delay on a strip that is not the last
     // node of its chain, a source compensated against a later input.

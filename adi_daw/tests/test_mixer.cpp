@@ -962,6 +962,61 @@ void testHearing() {
         }();
         check(is(ms.track, 2) && is(ms.track, 7) && is(ms.send, 11), "the master soloed is ignored: all heard");
     }
+    {
+        // ADR-0163 d4: a device sidechain key from a soloed track into a device on a
+        // return track is not a send, so Solo in Place must not open the return or its group.
+        rows::Model mm;
+        rows::Track master;
+        master.id = 1;
+        master.kind = "master";
+        master.name = "Master";
+        rows::Track kick;
+        kick.id = 2;
+        kick.kind = "audio";
+        kick.name = "Kick";
+        kick.soloed = true;
+        rows::Track grp;
+        grp.id = 6;
+        grp.kind = "group";
+        grp.name = "FxGroup";
+        rows::Track ret;
+        ret.id = 7;
+        ret.kind = "return";
+        ret.name = "Reverb";
+        ret.parentId = 6;
+        mm.tracks = {master, kick, grp, ret};
+        rows::DeviceChain chain;
+        chain.id = 70;
+        chain.trackId = 7;
+        mm.deviceChains.push_back(chain);
+        rows::Device comp;
+        comp.id = 700;
+        comp.chainId = 70;
+        comp.name = "Comp";
+        mm.devices.push_back(comp);
+        rows::Routing key;
+        key.id = 51;
+        key.srcKind = "track";
+        key.srcId = 2;
+        key.dstKind = "device";
+        key.dstId = 700;
+        key.kind = "sidechain";
+        key.keyTap = "post_mixer";
+        mm.routing.push_back(key);
+
+        const GraphPlan plan = planGraph(mm);
+        check(!plan.cycle && plan.problems.empty(), "sidechain key into return device plans cleanly");
+        const Hearing h = hearing(mm, plan);
+        check(is(h.track, 2) && !is(h.track, 7) && !is(h.track, 6),
+              "soloing a track that sidechain-keys a return device does not open the return or its group");
+        check(h.send.find(51) == h.send.end(),
+              "device sidechain routing id is not entered in Hearing::send under solo");
+
+        mm.tracks[1].soloed = false;
+        const Hearing all = hearing(mm, plan);
+        check(all.send.find(51) == all.send.end(),
+              "device sidechain routing id is not entered in Hearing::send without solo");
+    }
 }
 
 /// A main route row: what the user's own output routing writes.
@@ -2696,6 +2751,82 @@ void testNestedMasterSumming() {
           "disabling master summing removes only its halves, preserving group colour");
 }
 
+void testSurroundSummingPreservesExtraChannels() {
+    section("ADR-0174 -- group summing drive leaves surround channels 3..N at unity");
+
+    class WideConstNode final : public Node {
+    public:
+        explicit WideConstNode(double v) : v_(v) {}
+        [[nodiscard]] bool processesDouble() const noexcept override { return true; }
+        void process(const NodeIo& io) noexcept override {
+            for (std::int32_t c = 0; c < io.channels; ++c) {
+                if (io.wide()) {
+                    for (std::int32_t i = 0; i < io.frames; ++i) io.out64[c][io.blockOffset + i] = v_;
+                } else {
+                    for (std::int32_t i = 0; i < io.frames; ++i)
+                        io.out[c][io.blockOffset + i] = static_cast<float>(v_);
+                }
+            }
+        }
+    private:
+        double v_;
+    };
+
+    constexpr std::int32_t kChannels = 4;
+    constexpr std::int32_t kFrames = 64;
+    constexpr double kInput = 0.1;
+    const float drive = static_cast<float>(std::pow(10.0, 18.0 / 20.0));
+    const float makeup = static_cast<float>(summingUnityGain("console9")) / drive;
+
+    for (const Precision precision : {Precision::Float32, Precision::Float64}) {
+        WideConstNode src(kInput);
+        auto channel = makeConsoleHalf("console9", false);
+        auto buss = makeConsoleHalf("console9", true);
+        check(channel != nullptr && buss != nullptr, "created console9 channel and buss halves");
+        if (!channel || !buss) continue;
+        channel->setGains(drive, 1.0f);
+        buss->setGains(1.0f, makeup);
+
+        Graph g;
+        g.setChannels(kChannels);
+        g.setPrecision(precision);
+        const NodeId nSrc = g.addNode(src);
+        const NodeId nCh = g.addNode(*channel);
+        const NodeId nBuss = g.addNode(*buss);
+        g.connect(nSrc, nCh);
+        g.connect(nCh, nBuss);
+        g.setOutput(nBuss);
+        g.prepare(48000.0, kFrames);
+
+        std::vector<std::vector<float>> out32(static_cast<std::size_t>(kChannels),
+                                              std::vector<float>(static_cast<std::size_t>(kFrames), 0.0f));
+        std::vector<float*> ptrs32(static_cast<std::size_t>(kChannels), nullptr);
+        std::vector<std::vector<double>> out64(static_cast<std::size_t>(kChannels),
+                                               std::vector<double>(static_cast<std::size_t>(kFrames), 0.0));
+        std::vector<double*> ptrs64(static_cast<std::size_t>(kChannels), nullptr);
+        for (std::size_t c = 0; c < static_cast<std::size_t>(kChannels); ++c) {
+            ptrs32[c] = out32[c].data();
+            ptrs64[c] = out64[c].data();
+        }
+        AudioIo io;
+        io.numOut = kChannels;
+        io.frames = kFrames;
+        io.out = ptrs32.data();
+        io.out64 = precision == Precision::Float64 ? ptrs64.data() : nullptr;
+        g.process(io);
+
+        const std::string tag = precision == Precision::Float64 ? "64-bit" : "32-bit";
+        for (std::size_t c = 2; c < static_cast<std::size_t>(kChannels); ++c) {
+            const double got = precision == Precision::Float64
+                                   ? out64[c][static_cast<std::size_t>(kFrames - 1)]
+                                   : static_cast<double>(out32[c][static_cast<std::size_t>(kFrames - 1)]);
+            check(near(got, kInput, precision == Precision::Float64 ? 1e-12 : 1e-6),
+                  tag + " surround channel " + std::to_string(c + 1) +
+                      " stays at unity with +18 dB drive (got " + std::to_string(got) + ")");
+        }
+    }
+}
+
 void testScopeTaps() {
     section("ADR-0175 -- the scope's taps: a wait-free ring, stamped with when each frame is heard");
 
@@ -3085,6 +3216,7 @@ int runMixerSuites(bool masterOnly, bool groupOnly) {
             testNestedMasterSumming();
         } else if (groupOnly) {
             testGroupSumming();
+            testSurroundSummingPreservesExtraChannels();
             testSendsHoldTheirLevel();
         } else {
             testPanLaws();

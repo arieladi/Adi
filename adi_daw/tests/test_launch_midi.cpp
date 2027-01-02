@@ -771,6 +771,38 @@ void chaseFlagsRespectSettings() {
         }
     }
 }
+
+void wrappedStartPlayOne() {
+    rows::Clip region{};
+    region.id = 14;
+    region.kind = "midi";
+    region.loopEnabled = true;
+    region.loopStartTicks = 2;
+    region.loopLenTicks = 8;
+    region.contentOffsetTicks = 20; // Wraps twice into [2, 10) -> tick 4 (!= loopStart).
+    auto first = note(14, 4, 2, 101, 60);
+    auto second = note(14, 6, 2, 102, 64);
+    first.variation.group = 8;
+    first.variation.playOne = true;
+    second.variation.group = 8;
+    second.variation.playOne = true;
+    std::array rows{first, second};
+    const auto clip = LaunchMidiClip::prepare(14, rows, {}, {}, nullptr, {}, &region);
+    check(clip.has_value(), "prepare looped Session clip with wrapped Start and Play One group");
+    if (!clip) return;
+    Driver driver;
+    driver.block.sample = 4;
+    const auto before = allocations;
+    countAllocations = true;
+    const bool ok = driver.render(section(14, 4, 10, 6, 4), &*clip);
+    countAllocations = false;
+    int onCount = 0;
+    for (auto i = 0; i < driver.output.size(); ++i)
+        if (driver.output.at(i).type == EventType::NoteOn)
+            ++onCount;
+    check(ok && allocations == before && onCount == 1,
+          "a looped Session clip with wrapped Start plays exactly one Play One member on pass 1");
+}
 } // namespace
 
 int main() {
@@ -785,6 +817,7 @@ int main() {
     rateLimitedRegionEditKeepsHeldNote();
     driverAllocations();
     chaseFlagsRespectSettings();
+    wrappedStartPlayOne();
     chaseAfterGroove();
     adoptedGrooveReleaseAfterUnassign();
     std::printf("launch MIDI: %d checks, %d failures\n", checks, failures);
