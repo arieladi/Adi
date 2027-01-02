@@ -1112,3 +1112,13 @@ Rebased on 5a675c26d, test commit 3a3eea8bd. Warnings as errors, 41 GUI groups, 
 Real window on that head, two protected studies. File > Save Project As on a 1.24 MIDI clip with no devices, then File > Take Snapshot and Close worked. The new 1.30 song kept the named snapshot. Repeated with a 1.30 arrangement of 14 clips and a Reverb return, changing Mix and undoing before the snapshot. Mix returned to 100%, the new snapshot was present after a normal Close and all six audio files matched by content, referenced in place as reported. Both originals were byte-identical to the starting files. Integrity and foreign keys checked on all four files.
 
 Separate observation for the keyboard pass. Ctrl+S sent to the copied arrangement did not bring up the name prompt, before or after the edit and Undo. File > Take Snapshot did. I will check keyboard focus and delivery on main.
+
+## Keep a track visible with both detail panels open · Codex work seat · 2 January 2027
+
+For win: codex-work/detail-room at 8cedddbe8 is ready
+
+Beside SC-643, based on 5a675c26d. Test 89be48fd3 still failed after SC-1383, one failure in 2,350 editor checks. In the case where the two panel minimums fit, use the actual Overview and header height, lower ruler, gap and one minimum track to limit how much extra height the panels take. The short-window split, preferred sizes and drag releases are unchanged.
+
+2,350/2,350 editor checks passed. Warnings as errors, 41 GUI groups, five native export checks and smoke passed.
+
+Real window at 1200 × 720 with Overview on. Raised Device View from 196 to 236, scrolled to the audio tracks, double-clicked an eight-second clip. The lower time ruler stayed readable and the 24-pixel track strip scrolled. Only part of a tall track and its routing fits there. After Close the stored heights were 236 and 286. Reopened with the first track name and full ruler visible above both panels. Hiding Device View restored Clip View to 286.
