@@ -645,6 +645,84 @@ int main() {
     boundedCapture();
     directSpectrumAndIndependentIntervals();
     preparedWindowGain();
+    {
+        // Parked silence: sample-rate replacement, Clear, second-mode attach, and stopped seek.
+        std::array<std::shared_ptr<ScopeTap>, 2> taps{
+            std::make_shared<ScopeTap>(48000., .25), std::make_shared<ScopeTap>(48000., .25)};
+        auto broker = std::make_shared<SharedAnalysis>(
+            [&](std::int64_t track, ScopePoint) -> std::shared_ptr<const ScopeTap> {
+                return track == 1 ? taps[0] : track == 2 ? taps[1] : nullptr;
+            },
+            [](std::int64_t, ScopePoint) {}, SharedAnalysis::Mode::Manual);
+        AnalysisComparison cmp(broker);
+        check(cmp.configure(endpoint(1), endpoint(2, 2)) && cmp.setVisible(true),
+              "parked comparison starts visible");
+        const float *quiet = nullptr;
+        taps[0]->write(quiet, quiet, 1024, 0, false, 1);
+        taps[1]->write(quiet, quiet, 1024, 0, false, 1);
+        broker->pump();
+        cmp.frame();
+        check(cmp.view().status == Status::Independent, "parked silence initially produces Independent comparison");
+
+        // Sample rate change while stopped settles on new taps before the UI polls.
+        taps[0] = std::make_shared<ScopeTap>(96000., .25);
+        taps[1] = std::make_shared<ScopeTap>(96000., .25);
+        broker->refreshSources(true);
+        taps[0]->write(quiet, quiet, 1024, 0, false, 1);
+        taps[1]->write(quiet, quiet, 1024, 0, false, 1);
+        broker->pump();
+        cmp.frame();
+        taps[0]->write(quiet, quiet, 256, 0, false, 1);
+        taps[1]->write(quiet, quiet, 256, 0, false, 1);
+        broker->pump();
+        cmp.frame();
+        check(cmp.view().status == Status::Independent && cmp.view().a.metadata &&
+                  cmp.view().a.metadata->sampleRate == 96000.,
+              "parked comparison recovers after sample-rate change without getting stuck Unavailable");
+
+        // Clear on parked silence recovers on the next quiet hop.
+        check(cmp.clear(), "Clear succeeds on parked comparison");
+        taps[0]->write(quiet, quiet, 256, 0, false, 1);
+        taps[1]->write(quiet, quiet, 256, 0, false, 1);
+        broker->pump();
+        cmp.frame();
+        check(cmp.view().status == Status::Independent,
+              "Clear on parked silence recovers on the next quiet hop");
+
+        // Second mode joining after ring rollover and stopped seek must not overrun or wipe sibling history.
+        SharedAnalysis::Request specReq{1};
+        specReq.outputs = SharedAnalysis::Spectrogram;
+        auto spec = broker->acquire(specReq);
+        taps[0]->write(quiet, quiet, 1024, 0, false, 1);
+        broker->pump();
+        const auto beforeRollover = spec.read();
+        taps[0]->write(quiet, quiet, static_cast<std::int32_t>(taps[0]->capacity()) + 2048, 0, false, 1);
+        broker->pump();
+        SharedAnalysis::Request avgReq{1};
+        avgReq.outputs = SharedAnalysis::Average1s;
+        auto avg = broker->acquire(avgReq);
+        taps[0]->write(quiet, quiet, 256, 0, false, 1);
+        broker->pump();
+        const auto afterJoin = spec.read();
+        const auto avgRes = avg.readAverage();
+        check(beforeRollover && afterJoin && afterJoin->sourceEpoch == beforeRollover->sourceEpoch &&
+                  afterJoin->overrunCount == beforeRollover->overrunCount &&
+                  avgRes && avgRes->status == SharedAnalysis::AverageStatus::Ready,
+              "joining 1s Average on a rolled-over parked domain preserves Spectrogram without false Overrun");
+        avg.reset();
+        taps[0]->write(quiet, quiet, 1024, 0, false, 1);
+        broker->pump();
+        const auto beforeSeek = spec.read();
+        taps[0]->write(quiet, quiet, static_cast<std::int32_t>(taps[0]->capacity()) + 2048, 0, false, 1);
+        broker->pump();
+        taps[0]->write(quiet, quiet, 1024, 0, false, 2);
+        broker->pump();
+        const auto afterSeek = spec.read();
+        check(beforeSeek && afterSeek && afterSeek->transportRevision == 2 &&
+                  afterSeek->overrunCount == beforeSeek->overrunCount &&
+                  afterSeek->gapCount == beforeSeek->gapCount + 1,
+              "seeking while stopped after ring rollover records one discontinuity with zero false Overruns");
+    }
     std::printf("AnalysisComparison: %d checks, %d failures, %zu exact compared bins\n", checks, failures,
                 comparedBins);
     return failures ? 1 : 0;

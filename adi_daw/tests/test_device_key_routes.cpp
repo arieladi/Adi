@@ -790,11 +790,82 @@ void cyclicDisconnectAndRackEnable() {
               "enabling a bypassed Drum Rack that feeds a sidechain source back into its track is refused");
     }
 }
+void sidechainListenClearedAcrossReleasePrepare() {
+    struct ConstantNode final : Node {
+        float amp;
+        explicit ConstantNode(float value) : amp(value) {}
+        void process(const NodeIo &io) noexcept override {
+            for (int c = 0; c < io.channels; ++c)
+                std::fill_n(io.out[c] + io.blockOffset, io.frames, amp);
+        }
+    };
+    Fixture f;
+    auto &db = f.store->db();
+    db.exec("INSERT INTO plugin_refs(id,format,uid,name) VALUES(77,'internal','owned-key-fixture','Key fixture');"
+            "UPDATE devices SET plugin_ref_id=77 WHERE id=30;");
+    const auto file = f.temp.path() / "keys.adi";
+    f.store.reset();
+    std::string error;
+    auto doc = ui::ProjectDocument::open(
+        file, false, [](const DeviceRequest &, std::string &) { return std::make_unique<KeyInstance>(); }, error);
+    check(doc != nullptr, "open sidechain-listen restart fixture");
+    if (!doc)
+        return;
+    ConstantNode keySignal(0.40f), programmeSignal(0.15f);
+    auto &session = doc->session();
+    session.setSourcesFor([&](std::int64_t track) {
+        if (track == 2) return std::vector<Node *>{&keySignal};
+        if (track == 3) return std::vector<Node *>{&programmeSignal};
+        return std::vector<Node *>{};
+    });
+    doc->prepare(48000, 64);
+    session.graph().setFadeFrames(0);
+    session.transport().play();
+    doc->tick(1);
+    const auto feed = doc->parameterFeed().current();
+    check(feed && !feed->empty(), "sidechain-listen fixture publishes target device");
+    if (!feed || feed->empty())
+        return;
+    const auto target = feed->front();
+    check(doc->setDeviceKey(target, 2, "post_mixer"), "connect key track to target device");
+    doc->tick(2);
+    const auto routed = doc->parameterFeed().current();
+    check(routed && !routed->empty() && doc->setDeviceSidechainListen(routed->front(), true),
+          "enable S/C Listen on external plug-in");
+    std::array<float, 64> left{}, right{};
+    std::array<float *, 2> output{left.data(), right.data()};
+    AudioIo io;
+    io.out = output.data();
+    io.numOut = 2;
+    io.frames = 64;
+    auto renderSample = [&] {
+        session.process(io);
+        session.process(io);
+        return left.back();
+    };
+    const float whileListening = renderSample();
+    check(session.deviceSidechainListen(30) && std::abs(whileListening - 0.80f) < 1e-4f,
+          "S/C Listen sums key (0.40) + sidechain-listen output (0.40) = 0.80 before restart");
+
+    doc->release();
+    doc->prepare(96000, 64);
+    session.graph().setFadeFrames(0);
+    session.transport().play();
+    doc->tick(3);
+    const auto afterRestart = doc->parameterFeed().current();
+    const float outputAfterRestart = renderSample();
+    check(!session.deviceSidechainListen(30) && afterRestart && !afterRestart->empty() &&
+              !afterRestart->front().sidechainListen,
+          "S/C Listen reports OFF after audio device release and sample-rate change");
+    check(std::abs(outputAfterRestart - 0.55f) < 1e-4f,
+          "audio output returns to key (0.40) + programme (0.15) = 0.55 instead of staying stuck on sidechain key");
+}
 } // namespace
 int main() {
     try {
         persistence();
         preparedAndDocument();
+        sidechainListenClearedAcrossReleasePrepare();
         for (auto which : {KeyEdit::Move, KeyEdit::MovePre, KeyEdit::Send, KeyEdit::Group, KeyEdit::Tap, KeyEdit::Reopen})
             cyclicEdit(which);
         cyclicDisconnectAndRackEnable();

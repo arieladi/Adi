@@ -657,6 +657,29 @@ void arpClock() {
                 ++chordOns;
         check(chordOns == 6, "Arpeggiator Chord Trigger with Repeats=2 plays 2 chords (6 notes), not 6 chords");
     }
+    {
+        auto hold = load("arpeggiator");
+        if (hold) {
+            Fixture hf(*hold);
+            set(*hold, "Sync", 0);
+            set(*hold, "Time", 2);
+            set(*hold, "Hold", 1);
+            hf.clock.timelineSample = 0;
+            // Standard non-MPE MIDI (noteId == 0): release one key of a held chord,
+            // re-press and release it while another key stays down, then disable Hold.
+            hf.play({note(EventType::NoteOn, 0, 60, 0), note(EventType::NoteOn, 0, 67, 0)}, 64);
+            hf.play({note(EventType::NoteOff, 0, 60, 0)}, 64);
+            hf.play({note(EventType::NoteOn, 0, 60, 0)}, 64);
+            hf.play({note(EventType::NoteOff, 0, 60, 0), note(EventType::NoteOff, 10, 67, 0)}, 64);
+            set(*hold, "Hold", 0);
+            hf.play({}, 256);
+            hf.play({}, 256);
+            int stuckOns = 0;
+            for (int i = 0; i < hf.instrument.count; ++i)
+                if (hf.instrument.received[static_cast<std::size_t>(i)].type == EventType::NoteOn) ++stuckOns;
+            check(stuckOns == 0, "releasing a re-pressed key under Hold does not stick after Hold is turned off");
+        }
+    }
 }
 void ccControl() {
     auto d = load("cc-control");
@@ -718,6 +741,48 @@ void mpeControl() {
           out[1].value < 1, "pressure smoothing continues into later samples");
     f.play({note(EventType::NoteOff, 7)});
     check(!f.instrument.heldNotes().any(), "MPE release stays with its transformed identity");
+    {
+        auto slide = load("mpe-control");
+        if (slide) {
+            Fixture sf(*slide);
+            set(*slide, "Slide Curve", 2);
+            set(*slide, "Slide Mode", 1);
+            sf.play({note(EventType::NoteOn, 0, 60, 1), note(EventType::NoteExpression, 4, 2, 1, .5)});
+            double initialSlide = -1;
+            for (int i = 0; i < sf.instrument.count; ++i) {
+                const auto& e = sf.instrument.received[static_cast<std::size_t>(i)];
+                if (e.type == EventType::NoteExpression && e.dim == 2) initialSlide = e.value;
+            }
+            check(std::abs(initialSlide - .5) < 1.e-10,
+                  "relative slide starts at center when Slide Curve is non-linear");
+            set(*slide, "Slide Mode", 2);
+            sf.play({note(EventType::NoteOn, 0, 62, 2), note(EventType::NoteExpression, 4, 2, 2, .5)});
+            double fixedSlide = -1;
+            for (int i = 0; i < sf.instrument.count; ++i) {
+                const auto& e = sf.instrument.received[static_cast<std::size_t>(i)];
+                if (e.type == EventType::NoteExpression && e.dim == 2) fixedSlide = e.value;
+            }
+            check(std::abs(fixedSlide - .25) < 1.e-10,
+                  "fixed slide applies Slide Curve to the captured onset value");
+        }
+    }
+    {
+        auto smooth = load("mpe-control");
+        if (smooth) {
+            Fixture sf(*smooth);
+            set(*smooth, "Rise", 10);
+            sf.play({note(EventType::NoteOn, 0, 60, 1), note(EventType::NoteExpression, 0, 1, 1, 1),
+                     note(EventType::NoteExpression, 48, 1, 1, 1)}, 96);
+            double at48 = -1;
+            for (int i = 0; i < sf.instrument.count; ++i) {
+                const auto& e = sf.instrument.received[static_cast<std::size_t>(i)];
+                if (e.type == EventType::NoteExpression && e.dim == 1 && e.frame == 48) at48 = e.value;
+            }
+            const double expected = 1. - std::exp(-49. / 480.);
+            check(std::abs(at48 - expected) < 1.e-6,
+                  "continuous MPE updates advance Rise smoothing by elapsed samples");
+        }
+    }
 }
 void delayedReleaseSurvivesRebuild() {
     struct LatentProducer final : Node {

@@ -3583,6 +3583,129 @@ void compareHoldSurvivesInvalidA() {
     root.removeFromDesktop();
 }
 
+void scopeWaveformVisibleAcrossWidthsAndSilence() {
+    Fixture f;
+    Root root;
+    root.setSize(1200, 300);
+    root.setVisible(true);
+    root.addToDesktop(0);
+    SharedSpectrumView view;
+    view.setMode(SharedSpectrumView::Mode::Scope);
+    view.setBounds(0, 0, 1200, 300);
+    root.addAndMakeVisible(view);
+    view.present(f.broker, 1);
+
+    std::array<float, 1024> sine{};
+    for (std::size_t i = 0; i < sine.size(); ++i)
+        sine[i] = static_cast<float>(std::sin(2. * std::numbers::pi * 8. * static_cast<double>(i) / 1024.));
+    f.tap->write(sine.data(), sine.data(), 1024, 0, true, 1);
+    f.broker->pump();
+    view.frame();
+    const auto widePic = softwarePicture(view);
+    int wideLitColumns = 0;
+    for (int x = 10; x < 1150; ++x) {
+        for (int y = 30; y < 250; ++y) {
+            if (widePic.getPixelAt(x, y) != adi::ui::look::display) {
+                ++wideLitColumns;
+                break;
+            }
+        }
+    }
+    check(wideLitColumns > 900,
+          "wide Scope plot (>= 1024 px) renders a continuous full-scale waveform instead of disappearing");
+
+    view.setBounds(0, 0, 400, 200);
+    std::array<float, 1024> silent{};
+    f.tap->write(silent.data(), silent.data(), 1024, 1024, true, 1);
+    f.broker->pump();
+    view.frame();
+    const auto narrowPic = softwarePicture(view);
+    int silentLitColumns = 0;
+    for (int x = 10; x < 360; ++x) {
+        for (int y = 30; y < 150; ++y) {
+            if (narrowPic.getPixelAt(x, y) != adi::ui::look::display) {
+                ++silentLitColumns;
+                break;
+            }
+        }
+    }
+    check(silentLitColumns > 300,
+          "narrow Scope plot renders a continuous centerline on flat silence instead of blank columns");
+    root.removeFromDesktop();
+}
+
+void mixAnalysersLineSpectrumUnlock() {
+    using namespace adi::ui;
+    using Page = MixAnalysers::Page;
+    using Mode = SharedSpectrumView::Mode;
+    Fixture f;
+    Root root;
+    root.setBounds(0, 0, 800, 500);
+    root.setVisible(true);
+    root.addToDesktop(0);
+    MixAnalysers mix, detached;
+    SharedSpectrumView info(true);
+    info.setMode(Mode::Spectrum);
+    root.addAndMakeVisible(detached);
+    detached.setBounds(root.getLocalBounds());
+    detached.startFromInfo(mix, info, f.broker);
+    check(detached.page() == Page::Spectrum && detached.detail.mode() == Mode::Spectrum &&
+              !detached.spectrumTraceBox.isVisible(),
+          "detached Analysers launched from Info Line Spectrum starts in Line Spectrum");
+    detached.setPage(Page::Scope);
+    detached.setPage(Page::Spectrum);
+    check(detached.detail.mode() == Mode::FilledSpectrum && detached.spectrumTraceBox.isVisible(),
+          "leaving and returning to Page::Spectrum clears Line Spectrum lock and restores trace selector");
+    detached.startFromInfo(mix, info, f.broker);
+    detached.setMode(Mode::FilledSpectrum);
+    check(detached.detail.mode() == Mode::FilledSpectrum && detached.spectrumTraceBox.isVisible(),
+          "setMode(FilledSpectrum) clears Line Spectrum lock and shows trace selector");
+    detached.startFromInfo(mix, info, f.broker);
+    detached.setMode(Mode::SpectrumCumulativeMaximum);
+    check(detached.detail.mode() == Mode::FilledSpectrum && detached.spectrumTraceBox.isVisible() &&
+              detached.detail.view.filledSpectrumCurve() == SharedAnalysis::FilledCurve::HeldMaximum,
+          "setMode(SpectrumCumulativeMaximum) clears Line Spectrum lock and selects Held Maximum");
+    root.removeFromDesktop();
+}
+
+void mixAnalysersAllPageSyncsFilledCurve() {
+    using namespace adi::ui;
+    using Page = MixAnalysers::Page;
+    using Mode = SharedSpectrumView::Mode;
+    using Curve = SharedAnalysis::FilledCurve;
+    auto snapshot = std::make_shared<adi::engine::Snapshot>();
+    auto main = std::make_shared<adi::engine::TrackNode>();
+    main->id = 1;
+    main->kind = "master";
+    main->name = "Main";
+    snapshot->tracks = {main};
+    const SnapshotReader reader{snapshot};
+    Fixture f;
+    Root root;
+    root.setBounds(0, 0, 1040, 620);
+    root.setVisible(true);
+    root.addToDesktop(0);
+    MixAnalysers pages;
+    pages.setBounds(root.getLocalBounds());
+    root.addAndMakeVisible(pages);
+    pages.setPage(Page::Spectrum);
+    pages.spectrumTraceBox.setSelectedId(static_cast<int>(Curve::Average) + 1, juce::sendNotificationSync);
+    check(pages.detail.view.filledSpectrumCurve() == Curve::Average,
+          "selecting Average on Page::Spectrum updates detail filledSpectrumCurve");
+    pages.setPage(Page::All);
+    pages.frame(f.broker, reader, 1, 1);
+    SharedSpectrumView *filledTile = nullptr;
+    for (auto *child : pages.getChildren()) {
+        if (auto *view = dynamic_cast<SharedSpectrumView *>(child); view && view->mode() == Mode::FilledSpectrum) {
+            filledTile = view;
+            break;
+        }
+    }
+    check(filledTile != nullptr && filledTile->filledSpectrumCurve() == Curve::Average,
+          "Page::All Filled Spectrum tile syncs detail filledSpectrumCurve");
+    root.removeFromDesktop();
+}
+
 } // namespace
 int main() {
     juce::ScopedJuceInitialiser_GUI initialiser;
@@ -3592,7 +3715,8 @@ int main() {
           compactAnalyzerDock(); wordsMaskedInComparison(); paletteMenuTheme(); palettesAndFrozenRaster(); restartedRasterDomain();
           clearSpectrogramWhileWorkerAhead(); freshActionsWithSharedConsumer(); backlogAndLifecycleFreshness(); spectrumSlopeProjection(); filledSpectrumProjection(); thirdOctaveAndPeriodSurface(); colourWaveformSurface(); spectrumDetailScale(); spectrumExtendedScale();
           spectrumDeviceScale(); spectrogramHistoryMotion(); spectrogramFrequencyScales(); spectrogramCursor(); compactSpectrogramCursor(); compactSpectrogramPeakReadout(); classicScopeSurface();
-          classicScopeSweep(); classicScopeUnchangedTrace(); mixAnalyserPages(); compareAndAveragePages(); compareHoldSurvivesInvalidA(); }
+          classicScopeSweep(); classicScopeUnchangedTrace(); mixAnalyserPages(); compareAndAveragePages(); compareHoldSurvivesInvalidA();
+          scopeWaveformVisibleAcrossWidthsAndSilence(); mixAnalysersLineSpectrumUnlock(); mixAnalysersAllPageSyncsFilledCurve(); }
     catch (const std::exception &e) { ++failures; std::printf("FAIL exception: %s\n", e.what()); }
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

@@ -1347,6 +1347,99 @@ void focusScopeSideDemand() {
           "short Side Difference subtracts A minus B before folding and needs no additional acquisition");
 }
 
+void focusBarScopeLatencySkew() {
+    using Source = adi::engine::ScopeSource;
+    using Status = SharedAnalysis::BarScopeStatus;
+    constexpr std::int32_t firLatency = 14400; // 300 ms at 48 kHz (> 0.25 s default tap)
+    const std::array sources{Source{1, ScopePoint::PostFader, 0}, Source{2, ScopePoint::PostFader, 0}};
+    std::array<std::shared_ptr<ScopeTap>, 2> taps;
+    std::array<double, 2> leasedSeconds{};
+    SharedAnalysis broker([&](Source source, double seconds) -> std::shared_ptr<const ScopeTap> {
+        const auto i = static_cast<std::size_t>(source.track - 1);
+        if (!taps[i] || leasedSeconds[i] != seconds) {
+            leasedSeconds[i] = seconds;
+            taps[i] = std::make_shared<ScopeTap>(48000., seconds);
+            taps[i]->setLatency(i == 0 ? firLatency : 0);
+        }
+        return taps[i];
+    }, [](Source) {}, SharedAnalysis::Mode::Manual);
+
+    auto lease = broker.acquireBarScope(sources, 32);
+    check(lease && lease.sampleRate() == 48000. && taps[1] &&
+              taps[1]->capacity() >= firLatency + 12000 && lease.request({0, 4096, 48000.}, 5),
+          "bar scope sizes lower-latency lane tap for >= 250 ms latency skew");
+    if (!lease) return;
+
+    std::array<float, 256> ones{}, neg{};
+    ones.fill(.5f);
+    neg.fill(-.5f);
+    // Simulate real-time callbacks: track 2 (0 latency) emits stamp t while track 1 emits t - firLatency.
+    for (std::int64_t callback = 0; callback < firLatency + 4096; callback += 256) {
+        taps[0]->write(ones.data(), ones.data(), 256, callback - firLatency, true, 5);
+        taps[1]->write(neg.data(), neg.data(), 256, callback, true, 5);
+        broker.pump();
+    }
+    const auto result = lease.read();
+    check(lease.status() == Status::Ready && result && result->firstStamp == 0 && result->frames == 4096 &&
+              result->projection && result->projection->complete(),
+          "bar scope completes aligned bar across 300 ms latency skew without overrunning");
+}
+
+void parkedSilenceFreshBarrierAndRollover() {
+    Fixture f;
+    f.tap = std::make_shared<ScopeTap>(48000., .25);
+    SharedAnalysis::Request meterReq{1};
+    meterReq.outputs = SharedAnalysis::Meters;
+    SharedAnalysis::Request specReq{1};
+    specReq.outputs = SharedAnalysis::Spectrogram;
+    auto meters = f.broker.acquire(meterReq);
+    auto sibling = f.broker.acquire(specReq);
+
+    const float *quiet = nullptr;
+    f.tap->write(quiet, quiet, 1024, 0, false, 1);
+    f.broker.pump();
+    check(meters.read() && sibling.read(), "parked silence settles before Reset");
+
+    // Reset barrier after ring rollover wakes one fresh quiet hop without overrunning sibling.
+    f.tap->write(quiet, quiet, static_cast<std::int32_t>(f.tap->capacity()) + 2048, 0, false, 1);
+    f.broker.pump();
+    const auto resetBarrier = meters.sourcePosition();
+    f.tap->write(quiet, quiet, 256, 0, false, 1);
+    f.broker.pump();
+    const auto afterReset = meters.read();
+    const auto afterResetSibling = sibling.read();
+    check(afterReset && afterReset->firstSequence + afterReset->request.fftSize > resetBarrier.written &&
+              afterResetSibling && afterResetSibling->overrunCount == 0,
+          "sourcePosition fresh barrier wakes rolled-over parked silence without overrunning sibling");
+
+    // Re-acquiring (Unfreeze / reshow) on a shared rolled-over parked domain recovers cleanly.
+    meters.reset();
+    f.tap->write(quiet, quiet, static_cast<std::int32_t>(f.tap->capacity()) + 2048, 0, false, 1);
+    f.broker.pump();
+    meters = f.broker.acquire(meterReq);
+    const auto resumeBarrier = meters.sourcePosition();
+    f.tap->write(quiet, quiet, 256, 0, false, 1);
+    f.broker.pump();
+    const auto afterResume = meters.read();
+    const auto afterResumeSibling = sibling.read();
+    check(afterResume && afterResume->firstSequence + afterResume->request.fftSize > resumeBarrier.written &&
+              afterResumeSibling && afterResumeSibling->overrunCount == 0,
+          "re-acquiring on a shared parked-silent domain wakes one fresh quiet hop");
+
+    // Sample-rate replacement settling before the consumer arms its new-generation barrier.
+    f.tap = std::make_shared<ScopeTap>(96000., .25);
+    f.broker.refreshSources(true);
+    f.tap->write(quiet, quiet, 1024, 0, false, 1);
+    f.broker.pump();
+    const auto rateBarrier = meters.sourcePosition();
+    f.tap->write(quiet, quiet, 256, 0, false, 1);
+    f.broker.pump();
+    const auto afterRate = meters.read();
+    check(afterRate && afterRate->sampleRate == 96000. &&
+              afterRate->firstSequence + afterRate->request.fftSize > rateBarrier.written,
+          "sample-rate change while stopped recovers past the new-generation barrier");
+}
+
 void focusBarScopeBrokerBoundaries() {
     using Source = adi::engine::ScopeSource;
     using Status = SharedAnalysis::BarScopeStatus;
@@ -3445,7 +3538,7 @@ ADI_TEST_NOINLINE void operator delete(void *p,std::size_t) noexcept {::operator
 ADI_TEST_NOINLINE void operator delete[](void *p,std::size_t) noexcept {::operator delete(p);}
 #undef ADI_TEST_NOINLINE
 int main() {
-    try { continuousCapture(); captureBoundaries(); captureSharesLiveTap(); focusScopeBarTiming(); focusScopeBarProjection(); focusScopeMidBeforeBinning(); focusScopeWindows(); focusBarScopeBroker(); focusBarScopeMidDemand(); focusScopeDifference(); focusScopeSideDemand(); focusBarScopeBrokerBoundaries(); focusScopeSumProjection(); focusScopeFlatPath(); focusLagPreviewRequests(); focusLagPreviewCases(); focusLagTapReads(); focusMatchWindows(); parkedSilence(); sharing(); configurationsAndMoves(); refreshAndLifetime(); refusalsAndBounds(); shutdown(); workerLifecycle();
+    try { continuousCapture(); captureBoundaries(); captureSharesLiveTap(); focusScopeBarTiming(); focusScopeBarProjection(); focusScopeMidBeforeBinning(); focusScopeWindows(); focusBarScopeBroker(); focusBarScopeLatencySkew(); focusBarScopeMidDemand(); focusScopeDifference(); focusScopeSideDemand(); focusBarScopeBrokerBoundaries(); focusScopeSumProjection(); focusScopeFlatPath(); focusLagPreviewRequests(); focusLagPreviewCases(); focusLagTapReads(); focusMatchWindows(); parkedSilence(); parkedSilenceFreshBarrierAndRollover(); sharing(); configurationsAndMoves(); refreshAndLifetime(); refusalsAndBounds(); shutdown(); workerLifecycle();
           sharedModesAndCursors(); clippedSampleWindows(); exactZeroSpectrum(); exactSilentStereoLanes(); periodScopeReference(); contiguousPeriodScopeDemand(); colourWaveformReference(); continuousColourWaveformDemand(); filledSpectrumCurves(); realtimeMaximumSpectrum(); realtimeMaximumDecayAndAdmission(); cumulativeMaximumSpectrum(); cumulativeMaximumParkedRollover(); sharedAverage(); averageActivationAndOverflow(); averageChronologyAndEpochs(); averagePreparationFailure(); averagePendingBoundaries(); averageHistoryAndSanitation(); averagePublicationFailure(); boundsAndDeviceSources(); historyRenegotiation(); fairFrameBudget(); lazyPlansAndIdleDemand(); boundedImmutableHistory(); fullHistoryBursts(); finiteExtremeSpectrum(); actualRateHistory(); lateRateAndFailedNegotiation(); stereoMeterReferenceProfiles(); stereoMeterSharingAndIntervals(); stereoMeterTransportContinuity(); parkedStereoMeter(); }
     catch (const std::exception &e) { ++failures; std::printf("FAIL exception: %s\n", e.what()); }
     std::printf("%d checks, %d failures\n", checks, failures);

@@ -20,6 +20,7 @@
 #include "../src/juce/ui_builtin_cards.hpp"
 #include "../src/juce/builtin_cards/vocoder.hpp"
 #include "../src/juce/builtin_cards/eq.hpp"
+#include "../src/juce/builtin_cards/shaper.hpp"
 #include "adi/dsp/multiband_dynamics.hpp"
 #include "adi/digest.hpp"
 #include "adi/track_image.hpp"
@@ -46621,6 +46622,23 @@ void builtinPanelWithoutConfigure(AppCommands &commands, const std::filesystem::
     meters->power[39].store(.1f);
     check(barPixel(true) != silent && barPixel(false) == silent,
           "Vocoder: the last meter responds to the live envelope and clears when stopped");
+
+    const auto bandStripRightEdge = [](double lowSplit, double highSplit) {
+        DevicePanelData shaperData;
+        shaperData.records.push_back({.id = "2", .name = "Bands", .playing = 1., .text = "Three"});
+        shaperData.records.push_back({.id = "3", .name = "Low", .playing = lowSplit, .text = {}});
+        shaperData.records.push_back({.id = "4", .name = "High", .playing = highSplit, .text = {}});
+        builtin_card::Selection selection;
+        selection.index[1] = 1;
+        juce::Image strip(juce::Image::ARGB, 400, 32, true, juce::SoftwareImageType{});
+        { // Direct2D must finish drawing before pixel readback.
+            juce::Graphics graphics(strip);
+            builtin_card::shaper_card::paintBandStrip(graphics, strip.getBounds().toFloat(), shaperData, selection);
+        }
+        return strip.getPixelAt(399, 5);
+    };
+    check(bandStripRightEdge(1., .5) == bandStripRightEdge(.94, 1.),
+          "ADI-Shaper: three-band Low Split above 14.14 kHz keeps High Split inside the strip");
 }
 void chordCombInfo(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;

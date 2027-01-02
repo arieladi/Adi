@@ -288,6 +288,60 @@ void run() {
     const auto changed = prepareClipPitchRender(plan, {}, &decoded, &cache);
     check(changed.problem == ClipPitchRenderProblem::Source && !changed.prepared,
           "new bytes with unchanged source dimensions cannot reuse authored pitch data");
+
+    // Streaming Re-Pitch comparison on clips below 44.1 kHz (native source rate, 1:1 ratio).
+    {
+        constexpr std::uint32_t lowRate = 22050;
+        constexpr std::uint32_t lowFrames = 18000;
+        constexpr std::uint32_t lowStart = 1000, lowLength = 14000;
+        const auto lowPath = temporary.path() / "voice-22k.wav";
+        const auto lowWork = temporary.path() / "work-22k";
+        std::vector<float> lowStereo(static_cast<std::size_t>(lowFrames) * channels);
+        std::vector<float> lowMono(lowFrames);
+        for (std::uint32_t frame = 2400; frame < 12000; ++frame) {
+            const auto edge = std::min(frame - 2400, 12000 - frame);
+            const auto wet = std::min(1.0, static_cast<double>(edge) / 480);
+            const double phase = 2 * std::numbers::pi * 220 * frame / lowRate;
+            const auto tone = static_cast<float>(wet * 0.42 * std::sin(phase));
+            lowStereo[2 * frame] = tone;
+            lowStereo[2 * frame + 1] = tone * 0.38f;
+            lowMono[frame] = static_cast<float>((static_cast<double>(lowStereo[2 * frame]) + lowStereo[2 * frame + 1]) / 2);
+        }
+        {
+            audio::WavWriter lowFile(lowPath, lowRate, channels, audio::WavFormat::Float32);
+            lowFile.write(lowStereo.data(), lowFrames);
+            lowFile.close();
+        }
+        const auto lowHash = blake3File(lowPath);
+        check(static_cast<bool>(lowHash), "hash 22.05 kHz source");
+        if (lowHash) {
+            const AnalysisIdentity lowId{lowHash.hex, lowRate, channels, lowFrames};
+            const auto lowAnalysed = buildSourcePitchAnalysisFromMono(lowId, lowMono, &cache);
+            check(lowAnalysed && !lowAnalysed.analysis->notes.empty(), "22.05 kHz fixture has voiced pitch analysis");
+            if (lowAnalysed && !lowAnalysed.analysis->notes.empty()) {
+                const auto& lowNote = lowAnalysed.analysis->notes.front();
+                auto lowEdits = std::make_shared<clip_edit::ClipPitchEdits>();
+                lowEdits->clipId = 5;
+                lowEdits->sourceHash = lowHash.hex;
+                lowEdits->sampleRate = lowRate;
+                lowEdits->sourceFrames = lowFrames;
+                lowEdits->analysisVersion = kPitchAnalysisVersion;
+                lowEdits->analysisConfiguration = kPitchAnalysisConfiguration;
+                auto lowEdit = audio::resolvePitchNoteEdit(*lowAnalysed.analysis, {}, 0);
+                lowEdit.pitchShiftCents = 100;
+                lowEdits->rows.push_back({lowNote.startFrame, lowNote.endFrame, lowEdit});
+                const ClipPitchRenderPlan lowPlan{lowPath, lowWork, lowEdits, lowStart, lowLength, false, {}, 0};
+                const auto lowCompare = prepareClipPitchCompare(lowPlan, {}, &decoded, &cache, lowRate);
+                check(lowCompare && lowCompare.prepared->rate() == lowRate &&
+                          lowCompare.prepared->channels() == channels &&
+                          lowCompare.prepared->frames() == lowLength,
+                      "native-rate streaming Re-Pitch comparison succeeds below 44.1 kHz");
+                const auto badLowRate = prepareClipPitchCompare(lowPlan, {}, &decoded, &cache, 16000);
+                check(badLowRate.problem == ClipPitchRenderProblem::Unsupported && !badLowRate.prepared,
+                      "non-native comparison rate below 44.1 kHz is still refused");
+            }
+        }
+    }
 }
 } // namespace
 

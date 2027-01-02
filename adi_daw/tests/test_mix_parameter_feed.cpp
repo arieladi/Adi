@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include "adi/freeze_commands.hpp"
 #include "adi/ui/project_document.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -233,6 +234,74 @@ void pluginTablesShared() {
           "a plug-in that renames a parameter gets a new table; the one held before is unchanged");
 }
 
+void frozenDeviceIdentityStable() {
+    test::TempDirectory temp("mix_parameter_feed", "frozen-identity");
+    engine::DeviceLoader loader = [](const engine::DeviceRequest &, std::string &) {
+        return std::make_unique<SparsePlugin>();
+    };
+    std::string error;
+    auto doc = ui::ProjectDocument::open(temp.path() / "frozen.adi", true, loader, error);
+    check(doc != nullptr, "open frozen-identity fixture");
+    if (!doc)
+        return;
+    auto &db = doc->store().db();
+    db.exec("INSERT INTO plugin_refs(id,format,uid,name) VALUES(77,'vst3','owned.sparse','Sparse');"
+            "INSERT INTO device_chains(id,track_id) VALUES(77,2);"
+            "INSERT INTO devices(id,chain_id,plugin_ref_id,name) VALUES(77,77,77,'Sparse');");
+    doc->view().refresh(doc->store());
+    check(doc->synchronise(), "synchronise live device before freeze");
+    doc->tick(1);
+    const auto livePub = doc->parameterFeed().current();
+    check(livePub && livePub->size() == 1 && livePub->front().available, "live device published before freeze");
+    if (!livePub || livePub->empty())
+        return;
+    const auto liveInstance = livePub->front().instance;
+
+    render::FreezeCaptureSpec spec;
+    spec.tracks = {2};
+    spec.endSample = 256;
+    spec.session = {2, 48000, 64};
+    auto captured = render::captureFreezeAudio(doc->store(), spec, loader);
+    check(captured.ready(), "capture freeze audio for frozen-identity check");
+    if (!captured.ready())
+        return;
+    auto edit = freeze::prepareFreeze(doc->store(), std::move(captured), 0, 100);
+    check(edit.ready(), "prepare freeze edit for frozen-identity check");
+    if (!edit.ready())
+        return;
+    const auto committed = freeze::commitFreeze(doc->store(), edit, 0);
+    check(committed.ok, "commit freeze for frozen-identity check");
+    if (!committed.ok)
+        return;
+    doc->view().refresh(doc->store());
+    check(doc->synchronise(), "synchronise parked device after freeze");
+
+    doc->tick(2);
+    const auto frozenFirst = doc->parameterFeed().current();
+    check(frozenFirst && frozenFirst->size() == 1 && !frozenFirst->front().available &&
+              frozenFirst->front().instance != liveInstance,
+          "freezing a track transitions the device identity once and marks it unavailable");
+    if (!frozenFirst || frozenFirst->empty())
+        return;
+    const auto frozenInstance = frozenFirst->front().instance;
+    for (int t = 3; t <= 6; ++t) {
+        doc->tick(t);
+        const auto next = doc->parameterFeed().current();
+        check(next == frozenFirst && next->front().instance == frozenInstance,
+              "subsequent UI polls keep frozen device identity and publication pointer stable");
+    }
+
+    check(doc->unfreezeTrack(2), "unfreeze track restores live device");
+    doc->tick(7);
+    const auto unfrozen = doc->parameterFeed().current();
+    check(unfrozen && unfrozen->size() == 1 && unfrozen->front().available &&
+              unfrozen->front().instance != frozenInstance,
+          "unfreezing transitions the restored live device to a fresh identity");
+    doc->tick(8);
+    check(doc->parameterFeed().current() == unfrozen &&
+              doc->parameterFeed().current()->front().instance == unfrozen->front().instance,
+          "restored live device identity stays stable on subsequent polls");
+}
 }
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -246,6 +315,7 @@ int main() {
     try {
         sparseVisibility();
         pluginTablesShared();
+        frozenDeviceIdentityStable();
         test::TempDirectory temporary("mix_parameter_feed", "demand-cache");
         std::map<std::int64_t, std::shared_ptr<Probe>> probes;
         engine::DeviceLoader loader = [&](const engine::DeviceRequest &request, std::string &error)

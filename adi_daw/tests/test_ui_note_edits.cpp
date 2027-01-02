@@ -718,6 +718,12 @@ void pasting() {
     auto audio = c;
     audio.kind = "audio";
     check(!pasteNotes(audio, {a}, 0).refusal.empty(), "an audio clip takes no notes");
+    auto grace = a;
+    grace.startTicks = 0;
+    grace.durationTicks = 10;
+    const auto pastedGrace = pasteNotes(c, {grace}, 4 * beat);
+    check(pastedGrace.ops.size() == 1 && pastedGrace.ops[0].payload.at("dur") == 10,
+          "pasteNotes preserves sub-shortest note durations instead of stretching them");
 }
 
 void overlaps() {
@@ -1305,6 +1311,13 @@ void clipTime() {
           "SC-593: with Loop off, crop cuts crossing notes at Start and preserves their end and velocity");
     c.notes.pop_back();
     check(cropNotes(c, 0, 8 * beat, true).ops.empty() && cropNotes(c, 4 * beat, 4 * beat, true).ops.empty(), "nothing outside, nothing to do; no range, nothing");
+    {
+        ClipDetails tiny = c;
+        tiny.notes = {note(1, 60, 2 * beat + 10, 10), note(2, 62, 6 * beat - 10, beat)};
+        const auto croppedTiny = cropNotes(tiny, 2 * beat, 6 * beat, true);
+        check(!kind(croppedTiny, 1, "note.resize") && value(croppedTiny, 2, "note.resize", "dur") == 10,
+              "Crop Clip neither lengthens short interior notes nor extends notes past the crop end");
+    }
     // Duplicate Time, beats 3 to 5.
     const auto twice = duplicateTime(c, 3 * beat, 5 * beat);
     int inserts = 0;
@@ -1327,6 +1340,13 @@ void clipTime() {
     check(value(gone, 6, "note.resize", "dur") == 4 * beat && !kind(gone, 6, "note.move"), "a note sounding across the whole deleted time loses that much length");
     const auto into = deleteTime(c, 2 * beat, 4 * beat);
     check(value(into, 2, "note.resize", "dur") == beat, "a note from before that ends inside the deleted time ends where it begins");
+    {
+        ClipDetails shortEdge = c;
+        shortEdge.notes = {note(1, 60, 2 * beat - 10, beat)};
+        const auto cutEdge = deleteTime(shortEdge, 2 * beat, 4 * beat);
+        check(value(cutEdge, 1, "note.resize", "dur") == 10,
+              "Delete Time trims notes ending inside the deleted span at the cut without stretching past it");
+    }
     // Insert Time, beats 3 to 5.
     const auto room = insertTime(c, 3 * beat, 5 * beat);
     check(room.ops.size() == 3 && value(room, 3, "note.move", "start") == 5 * beat && value(room, 4, "note.move", "start") == 7 * beat &&
@@ -1371,6 +1391,52 @@ void clipTime() {
                                                    static_cast<std::uint8_t>(engine::CurveShape::SCurve), 0.9f);
         check(hasLogTail && std::abs(tailAtQuarter - expected) < 1e-5,
               "Insert Time at the integer midpoint of an odd-length S-curve preserves its logarithmic upper half");
+    }
+    {
+        controllers::ReadResult leading;
+        leading.ok = true;
+        leading.lanes.push_back({13, 7, 0, 74, {{1, 2 * beat, 0.8, 0.0f, 0, 0}}, {}, {}});
+        NoteEdit envEdit;
+        cropEnvelopes(envEdit, leading, 0, beat);
+        const auto written = std::find_if(envEdit.ops.begin(), envEdit.ops.end(),
+                                          [](const OpRequest &r) { return r.opType == "cc.write"; });
+        bool keptLeading = false;
+        if (written != envEdit.ops.end()) {
+            const auto &pts = written->payload.at("points");
+            keptLeading = pts.size() == 1 && pts[0].at("time").get<std::int64_t>() == 0 &&
+                          std::abs(pts[0].at("value").get<double>() - 0.8) < 1e-12;
+        }
+        check(keptLeading,
+              "Crop Clip preserves a lane's leading held value when all breakpoints lie at or after the crop end");
+        NoteEdit emptyCrop;
+        cropEnvelopes(emptyCrop, leading, beat, beat);
+        check(emptyCrop.ops.empty(), "Crop Clip leaves envelopes untouched on an empty range");
+    }
+    {
+        controllers::ReadResult curved;
+        curved.ok = true;
+        curved.lanes.push_back({14, 7, 0, 11,
+                                {{1, 0, 0.0, 0.8f, static_cast<std::uint8_t>(engine::CurveShape::SCurve), 0},
+                                 {2, 4 * beat, 1.0, 0.0f, 0, 0}},
+                                {},
+                                {}});
+        NoteEdit envEdit;
+        cropEnvelopes(envEdit, curved, 2 * beat, 3 * beat);
+        const auto written = std::find_if(envEdit.ops.begin(), envEdit.ops.end(),
+                                          [](const OpRequest &r) { return r.opType == "cc.write"; });
+        double midVal = -1.0;
+        if (written != envEdit.ops.end()) {
+            const auto &pts = written->payload.at("points");
+            if (pts.size() == 2) {
+                midVal = engine::curveValue(pts[0].at("value").get<double>(), pts[1].at("value").get<double>(),
+                                            0.5, pts[0].at("curve").get<std::uint8_t>(),
+                                            pts[0].at("tension").get<float>());
+            }
+        }
+        const double expected = engine::curveValue(0.0, 1.0, 0.625,
+                                                   static_cast<std::uint8_t>(engine::CurveShape::SCurve), 0.8f);
+        check(std::abs(midVal - expected) < 1e-5,
+              "Crop Clip re-fits curved MIDI controller ramps to match the original trajectory inside the cropped range");
     }
 }
 

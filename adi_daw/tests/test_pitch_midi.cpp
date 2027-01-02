@@ -294,6 +294,33 @@ void expressionAndDestinations() {
           relocated.clip->noteExpressions.curves.size() == 2,
           "native clipboard paste relocates MIDI and keeps per-note pitch");
     if (!paste.ok) std::printf("MIDI clipboard paste error: %s\n", paste.error.c_str());
+
+    // Cross-project paste must not fail for a missing tuning key.
+    StoreError foreignErr{};
+    auto foreignStore = Store::createEmpty(f.temp.path() / "b.adi", foreignErr);
+    check(foreignStore != nullptr, "open second project for cross-project Pitch MIDI paste");
+    if (foreignStore) {
+        foreignStore->db().exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(2,'midi','Dest',0);");
+        const auto foreignPasted = preparePaste(*foreignStore, *copied.data, 60, 2, {0, 2 * quarter}, 48000);
+        const auto foreignCommit = commitPrepared(*foreignStore, foreignPasted);
+        const auto foreignClip = engine::readClipDetails(*foreignStore, 60, true, true);
+        check(foreignPasted.ok && foreignCommit.ok && foreignClip.clip &&
+                  foreignClip.clip->posTicks == 2 * quarter &&
+                  foreignClip.clip->noteExpressions.curves.size() == 2,
+              "Pitch MIDI clipboard pastes cleanly into another project");
+    }
+
+    // Same-project paste onto an unfrozen MIDI track must succeed even when the source audio track is frozen.
+    db.exec("UPDATE tracks SET frozen=1 WHERE id=1;");
+    const auto frozenCopied = copyPitchMidi(*f.store, f.analysis, options);
+    check(static_cast<bool>(frozenCopied), "copy Pitch MIDI from a frozen source audio track");
+    if (frozenCopied) {
+        const auto frozenPasted = preparePaste(*f.store, *frozenCopied.data, 51, 2, {0, 9 * quarter}, 48000);
+        const auto frozenCommit = commitPrepared(*f.store, frozenPasted);
+        const auto frozenClip = engine::readClipDetails(*f.store, 51, true, true);
+        check(frozenPasted.ok && frozenCommit.ok && frozenClip.clip && frozenClip.clip->posTicks == 9 * quarter,
+              "Pitch MIDI copied from a frozen audio track pastes onto an unfrozen MIDI track");
+    }
 }
 
 void analyzedMelody() {

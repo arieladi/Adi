@@ -1119,6 +1119,73 @@ void crushHoldClockBlocks() {
     check(std::abs(left[64] - left[65]) > .49f,
           "A transport locate moves the Crush hold contour into its full-rate segment");
 }
+
+void threeBandSlopeToggleSilence() {
+    constexpr std::size_t chargeFrames = 2048;
+    constexpr std::size_t silentFrames = 8192;
+    constexpr std::size_t checkFrames = 256;
+    const std::vector<float> zeros(silentFrames, 0.0f);
+    std::vector<float> outL(silentFrames), outR(silentFrames);
+
+    // Low slope toggle (6 -> 12 -> 6 dB) must not fire stale high.poles[1] out of silence.
+    {
+        Shaper rack;
+        rack.prepare(48000);
+        rack.set(Shaper::VolumeBands, 3);
+        flat(rack, Stage::Volume, Band::Low, 0);
+        const std::vector<float> dc(chargeFrames, 0.9f);
+        rack.process(dc.data(), dc.data(), outL.data(), outR.data(), chargeFrames);
+        rack.set(Shaper::VolumeLowSlope, 1);
+        rack.process(zeros.data(), zeros.data(), outL.data(), outR.data(), silentFrames);
+        rack.set(Shaper::VolumeLowSlope, 0);
+        rack.process(zeros.data(), zeros.data(), outL.data(), outR.data(), checkFrames);
+        float peak = 0.0f;
+        for (std::size_t i = 0; i < checkFrames; ++i)
+            peak = std::max({peak, std::abs(outL[i]), std::abs(outR[i])});
+        check(peak < 1.0e-6f, "Volume 3-band Low Slope 6->12->6 dB emits no pop on silence");
+    }
+
+    // High slope toggle (6 -> 12 -> 6 dB) must not fire stale low.poles[1] out of silence.
+    {
+        Shaper rack;
+        rack.prepare(48000);
+        rack.set(Shaper::VolumeBands, 3);
+        rack.set(static_cast<Shaper::Param>(Shaper::VolumeBands + 1), 1000.0f);
+        rack.set(static_cast<Shaper::Param>(Shaper::VolumeBands + 2), 1500.0f);
+        flat(rack, Stage::Volume, Band::High, 0);
+        std::vector<float> tone(chargeFrames);
+        for (std::size_t i = 0; i < chargeFrames; ++i)
+            tone[i] = 0.9f * static_cast<float>(std::sin(2.0 * std::numbers::pi * 1200.0 * static_cast<double>(i) / 48000.0));
+        rack.process(tone.data(), tone.data(), outL.data(), outR.data(), chargeFrames);
+        rack.set(Shaper::VolumeHighSlope, 1);
+        rack.process(zeros.data(), zeros.data(), outL.data(), outR.data(), silentFrames);
+        rack.set(Shaper::VolumeHighSlope, 0);
+        rack.process(zeros.data(), zeros.data(), outL.data(), outR.data(), checkFrames);
+        float peak = 0.0f;
+        for (std::size_t i = 0; i < checkFrames; ++i)
+            peak = std::max({peak, std::abs(outL[i]), std::abs(outR[i])});
+        check(peak < 1.0e-6f, "Volume 3-band High Slope 6->12->6 dB emits no pop on silence");
+    }
+
+    // Mod stages (Filter/Sweep/Drive/Crush) share the same 3-band crossover path.
+    {
+        Shaper rack;
+        rack.prepare(48000);
+        rack.set(Shaper::FilterOn, 1);
+        rack.set(static_cast<Shaper::Param>(Shaper::FilterOn + 1), 3);
+        rack.set(Shaper::modParam(Stage::Filter, Band::Low, Shaper::Type), 2); // HP 6 blocks DC
+        const std::vector<float> dc(chargeFrames, 0.9f);
+        rack.process(dc.data(), dc.data(), outL.data(), outR.data(), chargeFrames);
+        rack.set(static_cast<Shaper::Param>(Shaper::FilterOn + 4), 1);
+        rack.process(zeros.data(), zeros.data(), outL.data(), outR.data(), silentFrames);
+        rack.set(static_cast<Shaper::Param>(Shaper::FilterOn + 4), 0);
+        rack.process(zeros.data(), zeros.data(), outL.data(), outR.data(), checkFrames);
+        float peak = 0.0f;
+        for (std::size_t i = 0; i < checkFrames; ++i)
+            peak = std::max({peak, std::abs(outL[i]), std::abs(outR[i])});
+        check(peak < 1.0e-6f, "Filter 3-band Low Slope 6->12->6 dB emits no pop on silence");
+    }
+}
 } // namespace
 
 int main() {
@@ -1144,6 +1211,7 @@ int main() {
     driveDryAndLatency();
     driveAndCrush();
     crushHoldClockBlocks();
+    threeBandSlopeToggleSilence();
     if (failures == 0) std::puts("ADI-Shaper DSP fixtures passed");
     return failures == 0 ? 0 : 1;
 }

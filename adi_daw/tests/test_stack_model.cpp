@@ -4209,6 +4209,54 @@ const char *stream(std::uint64_t seed, int frameStep, std::vector<std::uint64_t>
     return firstBroken;
 }
 
+void presentedCaptureToleratesScrollRounding() {
+    section("presented-capture-scroll-rounding");
+    Fixture f;
+    f.kinds.clear();
+    for (TrackId id = 1; id <= 12; ++id) {
+        f.add(id, "Track " + std::to_string(id));
+        f.item(id, id * 10, ItemClass::Plugin, "Gain");
+    }
+    StackModel m(mixChannelGeometry());
+    m.setViewport(1200, 400, 0);
+    m.setRows(f.input(), 0);
+    m.scrollTo(1.0 / 3.0, 10);
+    check(std::abs(m.scroll() - 1.0 / 3.0) < 1e-12, "fractional scroll is retained without clamping");
+
+    std::vector<RowGeo> visibleRows;
+    m.forEachVisibleRow([&](const RowGeo &g) { visibleRows.push_back(g); });
+    bool checkedRounding = false;
+    bool allAccepted = !visibleRows.empty();
+    for (const auto &rowGeo : visibleRows) {
+        const auto laneGeo = m.lane(rowGeo.shown);
+        std::vector<ItemGeo> items;
+        m.forEachChainItem(rowGeo.shown, [&](const ItemGeo &g) { items.push_back(g); });
+        if (items.empty())
+            continue;
+        // Row and lane positions can be computed in a different order. Exercise one
+        // representable step even when the two evaluations happen to agree.
+        if (items[0].top == rowGeo.top)
+            items[0].top = std::nextafter(rowGeo.top, rowGeo.top + 1.0);
+        checkedRounding = true;
+        const auto captured = m.beginCapturePresented(CaptureKind::Drag, items[0].ref, rowGeo, laneGeo, items, 20);
+        if (captured.refusal != CaptureRefusal::None)
+            allAccepted = false;
+        else
+            m.endCapture(captured.ref, 25);
+    }
+    check(checkedRounding && allAccepted, "beginCapturePresented accepts a visible row despite top rounding");
+
+    // Genuine row/item top mismatch must still be refused.
+    const auto &firstRow = visibleRows.front();
+    const auto firstLane = m.lane(firstRow.shown);
+    std::vector<ItemGeo> badItems;
+    m.forEachChainItem(firstRow.shown, [&](const ItemGeo &g) { badItems.push_back(g); });
+    badItems[0].top = firstRow.top + 1.0;
+    const auto rejected = m.beginCapturePresented(CaptureKind::Drag, badItems[0].ref, firstRow, firstLane, badItems, 30);
+    check(rejected.refusal == CaptureRefusal::NotShown,
+          "beginCapturePresented still refuses a genuine top coordinate mismatch");
+}
+
 void stress() {
     section("seeded streams of every event: the invariants hold, and no frame rate is in them");
     std::size_t events = 0;
@@ -4311,6 +4359,7 @@ int main() {
     clockContract();
     lifetimes();
     chipTiming();
+    presentedCaptureToleratesScrollRounding();
     stress();
     std::printf("%s -- %d checks, %d failure(s)\n", failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;

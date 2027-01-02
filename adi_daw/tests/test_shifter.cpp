@@ -213,6 +213,54 @@ void pitchFlutter(){
   std::printf("METRIC pitch flutter +%.0f st @ 1012.5 Hz: min/max RMS ratio %.4f\n",semitones,ratio);
   check(ratio>0.70,"Pitch engine maintains steady envelope without deep AM flutter");
  }
+ auto binSlice=[](const std::vector<float>& x,std::size_t start,std::size_t count,double hz){
+  std::complex<double> z=0,ph=1,step=std::polar(1.,-2*std::numbers::pi*hz/48000);
+  for(std::size_t i=0;i<count;++i){z+=static_cast<double>(x[start+i])*ph;ph*=step;}
+  return 2*std::abs(z)/static_cast<double>(count);
+ };
+ // Crossing 0 st (-12 -> +12 st) must not slam downward-launched grains into the 2-sample floor.
+ {
+  const auto x=tone(1000,48000);
+  S s;s.prepare(48000);s.set(S::Mode,0);s.set(S::Window,350);s.set(S::Coarse,-12);
+  std::vector<float> l(x.size()),r(x.size());
+  s.process(x.data(),x.data(),l.data(),r.data(),24000);
+  s.set(S::Coarse,12);
+  s.process(x.data()+24000,x.data()+24000,l.data()+24000,r.data()+24000,x.size()-24000);
+  double worstUnshifted=0.0,minShifted=1e9;
+  for(std::size_t start=24400;start+2048<=32000;start+=512){
+   worstUnshifted=std::max(worstUnshifted,binSlice(l,start,2048,1000.0));
+   minShifted=std::min(minShifted,binSlice(l,start,2048,2000.0));
+  }
+  std::printf("METRIC pitch -12->+12 st (350 ms): worst1k=%.4f min2k=%.4f\n",worstUnshifted,minShifted);
+  check(worstUnshifted<0.02 && minShifted>0.18,"Pitch shift crossing 0 st stays shifted without clamping to dry");
+ }
+ // Expanding Window (10 -> 350 ms) while shifting up must not pin active grains at 2 samples.
+ {
+  const auto x=tone(1000,40000);
+  S s;s.prepare(48000);s.set(S::Mode,0);s.set(S::Window,10);s.set(S::Coarse,12);
+  std::vector<float> l(x.size()),r(x.size());
+  s.process(x.data(),x.data(),l.data(),r.data(),20000);
+  s.set(S::Window,350);
+  s.process(x.data()+20000,x.data()+20000,l.data()+20000,r.data()+20000,x.size()-20000);
+  const double unshifted=binSlice(l,21024,4096,1000.0);
+  const double shifted=binSlice(l,21024,4096,2000.0);
+  std::printf("METRIC pitch Window 10->350 ms (+12 st): 1k=%.4f 2k=%.4f\n",unshifted,shifted);
+  check(unshifted<0.02 && shifted>0.18,"expanding Pitch Window while shifting up does not drop to unshifted pitch");
+ }
+ // Steady downward pitch shift keeps midpoint delay aligned with reported half-Window latency (SC-603).
+ {
+  std::vector<float> burst(32000,0.f);
+  for(std::size_t i=12000;i<16000;++i)
+   burst[i]=static_cast<float>(0.5*std::sin(2*std::numbers::pi*1000.0*static_cast<double>(i)/48000.0));
+  S s;s.prepare(48000);s.set(S::Mode,0);s.set(S::Window,80);s.set(S::Coarse,-12);
+  const auto out=render(s,burst);
+  double energy=0.0,weighted=0.0;
+  for(std::size_t i=0;i<out.size();++i){const double e=static_cast<double>(out[i])*out[i];energy+=e;weighted+=static_cast<double>(i)*e;}
+  const double delaySamples=energy>0.0?weighted/energy-14000.0:0.0;
+  std::printf("METRIC pitch -12 st (80 ms): centroid delay=%.1f samples (latency=%d)\n",delaySamples,s.latency());
+  check(std::abs(delaySamples-static_cast<double>(s.latency()))<480.0,
+        "downward Pitch shift stays aligned to reported half-Window latency");
+ }
 }
 // Silence in -> exact zero out in every mode with all features active (no DC offset).
 void silenceNoDc(){
@@ -445,6 +493,59 @@ void reviewRegressions(){
                 std::printf("METRIC Random LFO shape=%d stereoMode=%d (zero offset): max|L-R|=%.5f\n",shape,stereoMode,maxDiff);
                 check(lm==rm,"Random LFO shares left stream in Phase (0 deg) and Spin (0%) modes");
             }
+            // Disabled Duty and Spin controls must not alter Random LFO output.
+            {
+                S d10,d90;
+                d10.prepare(48000);d10.set(S::Mode,1);d10.set(S::LfoShape,shape);d10.set(S::LfoRate,8);d10.set(S::LfoAmount,12);d10.set(S::Duty,10);
+                d90.prepare(48000);d90.set(S::Mode,1);d90.set(S::LfoShape,shape);d90.set(S::LfoRate,8);d90.set(S::LfoAmount,12);d90.set(S::Duty,90);
+                std::vector<float> l10(probe.size()),r10(probe.size()),l90(probe.size()),r90(probe.size());
+                d10.process(probe.data(),probe.data(),l10.data(),r10.data(),probe.size());
+                d90.process(probe.data(),probe.data(),l90.data(),r90.data(),probe.size());
+                check(l10==l90 && r10==r90,"Random LFO ignores disabled Duty control");
+
+                S sp;sp.prepare(48000);sp.set(S::Mode,1);sp.set(S::LfoShape,shape);sp.set(S::LfoRate,8);
+                sp.set(S::LfoAmount,12);sp.set(S::StereoMode,1);sp.set(S::Spin,20);
+                std::vector<float> ls(probe.size()),rs(probe.size());
+                sp.process(probe.data(),probe.data(),ls.data(),rs.data(),probe.size());
+                check(ls==rs,"Random LFO ignores disabled Spin control");
+            }
+        }
+        // S&H (shape 9) must honour Phase and synced Offset.
+        {
+            S sh;sh.prepare(48000);sh.set(S::Mode,1);sh.set(S::LfoShape,9);sh.set(S::LfoRate,4);
+            sh.set(S::LfoAmount,12);sh.set(S::StereoMode,0);sh.set(S::Phase,180);
+            std::vector<float> l(probe.size()),r(probe.size());
+            sh.process(probe.data(),probe.data(),l.data(),r.data(),probe.size());
+            check(rmsDiff(l,r)>0.10,"S&H LFO applies stereo Phase offset between L and R");
+
+            S o0,o180;
+            for(auto* inst:{&o0,&o180}){
+                inst->prepare(48000);inst->set(S::Mode,1);inst->set(S::LfoShape,9);inst->set(S::LfoSync,1);
+                inst->set(S::LfoBeats,1);inst->tempo(120);inst->set(S::LfoAmount,12);
+            }
+            o0.set(S::Offset,0);o180.set(S::Offset,180);
+            std::vector<float> a(probe.size()),b(probe.size()),ra(probe.size()),rb(probe.size());
+            o0.process(probe.data(),probe.data(),a.data(),ra.data(),probe.size());
+            o180.process(probe.data(),probe.data(),b.data(),rb.data(),probe.size());
+            check(rmsDiff(a,b)>0.10,"S&H LFO applies synced Offset");
+        }
+        // Smooth Random (shape 8) with non-zero Phase must stay continuous across phase wraps.
+        {
+            const std::vector<float> dc(48000,1.0f);
+            S sr;sr.prepare(48000);sr.set(S::Mode,2);sr.set(S::Coarse,24);sr.set(S::LfoShape,8);
+            sr.set(S::LfoRate,4);sr.set(S::LfoAmount,18);sr.set(S::StereoMode,0);sr.set(S::Phase,180);
+            std::vector<float> l(dc.size()),r(dc.size());
+            sr.process(dc.data(),dc.data(),l.data(),r.data(),dc.size());
+            double prevAvg=-1.0,maxDelta=0.0;
+            for(std::size_t start=1;start+256<=r.size();start+=256){
+                double sum=0.0;
+                for(std::size_t i=start;i<start+256;++i)sum+=std::abs(static_cast<double>(r[i])-r[i-1]);
+                const double avg=sum/256.0;
+                if(prevAvg>=0.0)maxDelta=std::max(maxDelta,std::abs(avg-prevAvg));
+                prevAvg=avg;
+            }
+            std::printf("METRIC Smooth Random Phase=180 maxDelta=%.5f\n",maxDelta);
+            check(maxDelta<0.015,"Smooth Random LFO with non-zero Phase has no jump discontinuities");
         }
     }
 }

@@ -9,6 +9,7 @@
 #include <complex>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <new>
 #include <numbers>
 #include <vector>
@@ -997,6 +998,97 @@ void extremeRates() {
               "8 and 12 kHz with 12 kHz Mid-High crossover stay finite and bounded");
     }
 }
+
+void nonFiniteAndInvalidRate() {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    check(std::isfinite(MD::rmsAmplitude(inf)) && MD::rmsAmplitude(nan) == 0.0f,
+          "rmsAmplitude guards non-finite mean square");
+
+    std::vector<float> clean(4096);
+    for (std::size_t i = 0; i < clean.size(); ++i)
+        clean[i] = 0.25f * static_cast<float>(std::sin(2.0 * std::numbers::pi * 440.0 * static_cast<double>(i) / 48000.0));
+    std::vector<float> bad(64, 0.0f);
+    bad[4] = nan;
+    bad[12] = inf;
+    bad[20] = -inf;
+    bad[28] = 1e25f;
+    bad[36] = -1e25f;
+
+    for (double peakMode : {0.0, 1.0}) {
+        MD m;
+        adi::dsp::MultibandMonitor monitor;
+        m.attachMonitor(&monitor);
+        neutral(m);
+        m.set(MD::PeakMode, peakMode);
+        m.set(MD::InputGainMid, 24.0);
+        m.set(MD::AboveRatioMid, -0.75);
+        m.prepare(48000);
+        (void)render(m, mono(bad));
+        const auto after = render(m, mono(clean));
+        bool allFinite = true;
+        float peak = 0.0f;
+        for (std::size_t i = 0; i < after.l.size(); ++i) {
+            allFinite &= std::isfinite(after.l[i]) && std::isfinite(after.r[i]);
+            peak = std::max({peak, std::abs(after.l[i]), std::abs(after.r[i])});
+        }
+        bool metersFinite = true;
+        for (std::size_t b = 0; b < 3; ++b) {
+            metersFinite &= std::isfinite(monitor.level[b].load()) &&
+                            std::isfinite(monitor.gainChangeDb[b].load());
+        }
+        check(allFinite && peak > 0.05f && metersFinite,
+              "main NaN/Inf/1e25 input does not lock MultibandDynamics outputs or meters to NaN");
+    }
+
+    {
+        MD m;
+        adi::dsp::MultibandMonitor monitor;
+        m.attachMonitor(&monitor);
+        neutral(m);
+        m.set(MD::AboveRatioMid, -0.75);
+        m.set(MD::SidechainOn, 1);
+        m.set(MD::SidechainGain, 24.0);
+        m.set(MD::SidechainMix, 100.0);
+        m.prepare(48000);
+        const Stereo badSc = mono(bad);
+        const Stereo quiet = mono(std::vector<float>(bad.size(), 0.1f));
+        m.set(MD::SidechainListen, 1);
+        const auto heard = render(m, quiet, 64, &badSc);
+        const auto finite = [](float x) { return std::isfinite(x); };
+        check(std::all_of(heard.l.begin(), heard.l.end(), finite) &&
+              std::all_of(heard.r.begin(), heard.r.end(), finite),
+              "Sidechain Listen keeps non-finite key samples out of the output");
+        m.set(MD::SidechainListen, 0);
+        m.set(MD::SidechainOn, 0);
+        const auto after = render(m, mono(clean));
+        bool allFinite = true;
+        float peak = 0.0f;
+        for (std::size_t i = 0; i < after.l.size(); ++i) {
+            allFinite &= std::isfinite(after.l[i]) && std::isfinite(after.r[i]);
+            peak = std::max({peak, std::abs(after.l[i]), std::abs(after.r[i])});
+        }
+        bool metersFinite = true;
+        for (std::size_t b = 0; b < 3; ++b) {
+            metersFinite &= std::isfinite(monitor.level[b].load()) &&
+                            std::isfinite(monitor.gainChangeDb[b].load());
+        }
+        check(allFinite && peak > 0.05f && metersFinite,
+              "sidechain NaN/Inf/1e25 input does not lock MultibandDynamics outputs or meters to NaN");
+    }
+
+    for (double rate : {std::numeric_limits<double>::infinity(),
+                        std::numeric_limits<double>::quiet_NaN(), 8000.0}) {
+        MD m;
+        neutral(m);
+        m.set(MD::MidHighCrossover, 15000.0);
+        m.prepare(rate);
+        const auto out = render(m, mono(clean));
+        const bool ok = std::all_of(out.l.begin(), out.l.end(), [](float v) { return std::isfinite(v); }) &&
+                        std::all_of(out.r.begin(), out.r.end(), [](float v) { return std::isfinite(v); });
+        check(ok, "non-finite or low sample rate in prepare() keeps filters stable and finite");
+    }
+}
 } // namespace
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);  // a crash must not lose the lines before it
@@ -1018,6 +1110,7 @@ int main() {
     silenceAndDenormals();
     sidechainFader();
     extremeRates();
+    nonFiniteAndInvalidRate();
     std::printf("%s -- %d checks, %d failure(s)\n", failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;
 }
