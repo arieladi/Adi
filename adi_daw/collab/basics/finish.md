@@ -4567,3 +4567,33 @@ For win: codex/sc721-automation-echo at 38d188ac852300c5057c3a2ee580bc9b2cf8d7cf
 The tests failed first at 5a7ddfe8a. Full runs on dd03d1774 before the main merge. Mac 473 passed and one optional skip. Linux 445 passed, one optional skip and metronome_clicks failed to start playback, then passed alone in 40.52, 34.50 and 37.03 seconds. GNU 15 full core build and GNU 13 syntax checks passed. Windows full core had two failures in 444. Freeze preparation stalled at 30 seconds in auto_fade_renders and consent dropped a concurrent approval. The shared slot was reused before the final status was read. Rechecked the two suites plus all UI 18/18, export 4/4 and plug 4/4 on the same commit. Three further isolated passes each, auto_fade_renders in 13.99, 13.61 and 13.68 seconds, consent in 0.68, 0.58 and 0.62 seconds. Extra GUI 24/24.
 
 Merge note for J337 and SC-723. The parameter list must stay protected while the device restarts. Avoid a nested ReactivationGate::Hold that opens the gate before activate. Keep the existing outer hold across prepare and use a single hold for a standalone rescan.
+
+## Mixer, Session launches and Browser · Codex Pro recorder · 2 January 2027
+
+SC-1830 · adi_session_scene_clock_tests · planned +18/-6, final +0/-0 · c53c0c5a9, 72b3ffa49.
+SC-1831 · adi_session_performance_capture_tests · planned +18/-7, final +0/-0 · b7e58778b, 72b3ffa49.
+SC-1832 · adi_library_tests / vanishedRootFailsWithoutMarkingMissing · planned +45/-10, final +124/-22 shared 1832–33 · dd8c93aa6.
+SC-1833 · adi_library_tests / names · planned +106/-25, final +124/-22 shared 1832–33 · dd8c93aa6, 7691167da.
+SC-1834 · adi_launcher_tests / sceneFollowRecoversAfterStop · planned +19/-6, final +23/-7 shared 1834–36, 1838 · e28a3b97f.
+SC-1835 · adi_launcher_tests / quantizedSceneLaunchLongLegatoCue · planned +6/-4, final +23/-7 shared 1834–36, 1838 · e28a3b97f.
+SC-1836 · adi_launcher_tests / deletedPlayingClipCancelsFollowAndRepeat · planned +17/-8, final +23/-7 shared 1834–36, 1838 · e28a3b97f.
+SC-1837 · adi_session_performance_capture_tests / instrumentTrackHeldControllerCapture · planned +5/-2, final +1/-1 · a81982d0f.
+SC-1838 · adi_launcher_tests / captureRetargetPreservesPendingRegionEdit · planned +7/-2, final +23/-7 shared 1834–36, 1838 · e28a3b97f.
+SC-1839 · adi_mixer_tests / testHearing · planned +110/-18, final +93/-43 · 7a8176b6a.
+SC-1840 · adi_browser_sample_query_tests · planned +10/-1, final +0/-0 · 72b3ffa49.
+SC-1841 · multiTrackSendDrag · planned +109/-12, final +141/-55 shared 1841–42, 1846 · f019d2a35, 9092cfee6.
+SC-1842 · rackMixer, plainRackDrag · planned +87/-39, final +141/-55 shared 1841–42, 1846 · f019d2a35, 7691167da, 9092cfee6.
+SC-1843 · browserPreview · planned +35/-7, final +55/-11 shared 1843–44, 1848–49 · 21e3d8a0d.
+SC-1844 · browserDevices · planned +32/-9, final +55/-11 shared 1843–44, 1848–49 · 21e3d8a0d.
+SC-1845 · adi_device_ops_tests / testDrumEdits, adi_mixer_tests / testSoloAcrossSends, drumEditor · planned +85/-21, final +53/-10 · 994721fa6, 7691167da.
+SC-1846 · sendKnobs · planned +23/-12, final +141/-55 shared 1841–42, 1846 · f019d2a35, 9092cfee6.
+SC-1847 · firstSendDragHeard, returnInGroup · planned +70/-8, final +39/-7 · 74daebc71, 859da374b.
+SC-1848 · browserMissingPlace · planned +14/-7, final +55/-11 shared 1843–44, 1848–49 · 21e3d8a0d.
+SC-1849 · browserPlaceScan · planned +18/-7, final +55/-11 shared 1843–44, 1848–49 · 21e3d8a0d.
+
+Rows sharing a repair show the same group total. Shared tests planned +1250/-35, final +965/-0. Total against landing 42 is +529/-156 in source and +25/-0 in the register, plus tests.
+SC-1830 and SC-1831 are covered by SC-2034 and SC-756. Both new regression cases passed on the landing changes. SC-1840 compiled on all three platforms, so the proposed path hash replacement was dropped.
+
+Windows 7691167da passed 6 validators, 443 core, 18 UI, 4 export and 4 plug-in checks. Linux 7691167da passed 446 core tests. After merging main 7b85aa81b, Windows 9092cfee6 passed 6 validators, 19 core and all 9 UI shell parts. Mac 9092cfee6 passed 473 tests, including all 27 GUI targets. Each full run skipped only the optional FFmpeg test. GCC 13.4 and 15.2 each compiled all 15 changed core and test translation units with warnings as errors on both commits.
+
+For win: codex/mixer-launch-browser at 9092cfee6039d5e3e543d612adc756e57bfb07dc is ready.
