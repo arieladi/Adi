@@ -4556,3 +4556,14 @@ Shared regression tests planned +1250 / -35. Only proven defects need a repair.
 ## Freeze preparation · core-4 · 2 January 2027
 
 CLAIMED SC-2060, core-4, 2 January 2027 · preparing Freeze on Windows · planned +60/-8 including tests
+
+### Plug-in automation feedback and parameter restart · checker · 2027-01-02
+
+SC-721 · testAnEchoDoesNotBecomeAnEdit, testOverrideAndReenable and editorAndAutomationFollow. Plan +90 tests and +35 implementation. Final +94 tests and +62/-12 implementation. Only active lanes filter feedback. A gesture still reaches the processor. Preview publications, restart, writing and re-enable also update the marks.
+SC-723 · testRescanAllPreservesIndicesAndClearKeepsTheLane. Plan +55 tests and +20 implementation. Final +45/-3 tests and +14/-5 implementation. Read the requested CLAP list between deactivate and activate, keep existing indices and append new IDs. No format changes.
+
+For win: codex/sc721-automation-echo at 38d188ac852300c5057c3a2ee580bc9b2cf8d7cf is ready for landing 44 under the isolated rerun and merge rules. Main 7b85aa81b merged. Only the register conflicted. Identical source and test changes before and after the merge. The merged head passed all six validators, 11 focused core, 1 UI, 4 plug and 24 extra GUI tests.
+
+The tests failed first at 5a7ddfe8a. Full runs on dd03d1774 before the main merge. Mac 473 passed and one optional skip. Linux 445 passed, one optional skip and metronome_clicks failed to start playback, then passed alone in 40.52, 34.50 and 37.03 seconds. GNU 15 full core build and GNU 13 syntax checks passed. Windows full core had two failures in 444. Freeze preparation stalled at 30 seconds in auto_fade_renders and consent dropped a concurrent approval. The shared slot was reused before the final status was read. Rechecked the two suites plus all UI 18/18, export 4/4 and plug 4/4 on the same commit. Three further isolated passes each, auto_fade_renders in 13.99, 13.61 and 13.68 seconds, consent in 0.68, 0.58 and 0.62 seconds. Extra GUI 24/24.
+
+Merge note for J337 and SC-723. The parameter list must stay protected while the device restarts. Avoid a nested ReactivationGate::Hold that opens the gate before activate. Keep the existing outer hold across prepare and use a single hold for a standalone rescan.
