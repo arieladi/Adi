@@ -3372,14 +3372,16 @@ void AdiRootComponent::resized() {
         dock = floorSum > 0 ? usable * state_.deviceFloor / floorSum : 0;
         clip = usable - dock;
     } else {
+        const int detailRoom = body - gap - arrangement.topHeight() - ArrangementView::kTimeRulerHeight -
+                               ArrangementGeometry::kMinTrackHeight;
         const int clipFloor = state_.clipView ? kClipViewFloor + gap : 0;
         dock = state_.docked ? std::min(detailBudget, std::max(state_.deviceFloor,
-                                                               std::min(state_.deviceHeight, body - 100 - clipFloor)))
+                                                               std::min(state_.deviceHeight, detailRoom - clipFloor)))
                              : 0;
         const int clipMax = std::max(0, detailBudget - dock - (dock > 0 ? gap : 0));
-        const int clipRoom = std::max(0, body - dock - (dock > 0 ? gap : 0));
+        const int clipRoom = detailRoom - dock - (dock > 0 ? gap : 0);
         clip = state_.clipView
-                   ? std::min(clipMax, std::max(kClipViewFloor, std::min(state_.clipViewHeight, clipRoom - 100)))
+                   ? std::min(clipMax, std::max(kClipViewFloor, std::min(state_.clipViewHeight, clipRoom)))
                    : 0;
     }
     const int detail = dock + clip + (dock > 0 && clip > 0 ? gap : 0);
