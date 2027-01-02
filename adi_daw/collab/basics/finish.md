@@ -4886,3 +4886,16 @@ CLAIMED SC-2067, recorder, 2027-01-02
 CLAIMED SC-2068, recorder, 2027-01-02
 CLAIMED SC-2069, recorder, 2027-01-02
 CLAIMED SC-2070, recorder, 2027-01-02
+
+## MIDI and Key Map · core-1 · 2 January 2027
+CLAIMED SC-2071, core-1, 2 January 2027. Plan 360 lines on codex/map-everything. MIDI input resolution and relative modes, manual inventory.
+CLAIMED SC-2072, core-1, 2 January 2027. Plan 410 lines on codex/map-everything. Stored note ranges, key and high-resolution sources.
+CLAIMED SC-2073, core-1, 2 January 2027. Plan 380 lines on codex/map-everything. Mapping browser, range and mode editing.
+CLAIMED SC-2074, core-1, 2 January 2027. Plan 340 lines on codex/map-everything. Keyboard learn, dispatch and held inputs.
+CLAIMED SC-2075, core-1, 2 January 2027. Plan 260 lines on codex/map-everything. Mixer and crossfader targets.
+CLAIMED SC-2076, core-1, 2 January 2027. Plan 390 lines on codex/map-everything. Session slots and scenes.
+CLAIMED SC-2077, core-1, 2 January 2027. Plan 300 lines on codex/map-everything. Relative Session navigation and stops.
+CLAIMED SC-2078, core-1, 2 January 2027. Plan 510 lines on codex/map-everything. Clip View mappings.
+CLAIMED SC-2079, core-1, 2 January 2027. Plan 350 lines on codex/map-everything. Copy, duplicate, delete, Collect and old songs.
+CLAIMED SC-2080, core-1, 2 January 2027. Plan 260 lines on codex/map-everything. Recording, override, held controls and integration.
+QUESTION FOR WIN: reserve a schema minor for SC-2072 if needed for controller_maps note_low and note_high (nullable MIDI note bounds, msg_num remains root). May I extend the existing protocol/msg_type/mode vocabulary for computer keys, 14-bit CC, relative variants and momentary, plus scene targets and track slot:<scene id> parameters? Existing columns otherwise suffice. No schema change until your reply.
