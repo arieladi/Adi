@@ -41,6 +41,7 @@
 
 #include <clap/clap.h>
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -509,6 +510,12 @@ private:
     DeviceIdentity id_;
     std::vector<ParamDescriptor> params_;
     std::vector<clap_id> paramIds_;
+    /// Audio-thread mirror of `params_[i].missing`, rebuilt only while
+    /// deactivated or under `gate_` so main-thread `params.clear` never races
+    /// `addressesAMissingParam()` during live playback.
+    void syncMissingFlags();
+    std::unique_ptr<std::atomic<std::uint8_t>[]> missingParams_;
+    std::size_t missingParamsCount_ = 0;
     bool activated_ = false;
     bool double64_ = false;            ///< every port takes 64 bits (see processesDouble)
     std::int32_t mainInputBus_=0, keyInputBus_=-1, keyChannels_=0;
@@ -695,7 +702,12 @@ public:
     /// `mark_dirty` is. Main thread.
     void userStateChange() noexcept { stateSignal(); }
     /// SC-329: what the plug-in said through `clap_host_preset_load.on_error`, taken once. Main thread.
-    [[nodiscard]] std::string takePresetError() { return std::exchange(presetError_, std::string()); }
+    [[nodiscard]] std::string takePresetError() {
+        auto text = std::exchange(presetError_, std::string());
+        const bool offThread = offThreadPresetError_.exchange(false, std::memory_order_acq_rel);
+        if (text.empty() && offThread) return "the plug-in could not load the preset";
+        return text;
+    }
     /// Signals that arrived inside our own `loadState`, and were not counted.
     [[nodiscard]] std::uint64_t mutedStateSignals() const noexcept {
         return mutedStateSignals_.load(std::memory_order_acquire);
@@ -800,9 +812,20 @@ private:
     std::atomic<std::uint64_t> mutedStateSignals_{0};
     std::atomic<std::uint64_t> flushRequests_{0};
     std::atomic<std::uint64_t> paramListRescans_{0};
-    /// MAIN THREAD only: params.h annotates `clear` `[main-thread]`, so this
-    /// needs no lock and no atomic.
+    /// MAIN THREAD only for owner-thread calls; off-thread plug-in calls
+    /// publish into the fixed lock-free ring below so wrong-thread callbacks
+    /// never race `clears_` or allocate on an audio thread.
     std::vector<ClearRequest> clears_;
+    static constexpr std::size_t kOffThreadClearCap = 256;
+    struct OffThreadClearSlot {
+        std::atomic<std::uint64_t> seq{0};
+        clap_id id = 0;
+        clap_param_clear_flags flags = 0;
+    };
+    std::array<OffThreadClearSlot, kOffThreadClearCap> offThreadClears_{};
+    std::atomic<std::uint64_t> offThreadClearWrite_{0};
+    std::uint64_t offThreadClearRead_ = 0;
+    std::atomic<bool> offThreadPresetError_{false};
     DeviceInstance* stateDevice_ = nullptr;
     int muteDepth_ = 0;                          ///< main thread only
     clap_host_latency_t     latencyExt_{};
@@ -875,6 +898,12 @@ struct ClapPluginRef {
 ///
 /// No JUCE: CLAP needs none, so this scans, loads and instantiates on every
 /// ABI the suite runs on. `Vst3Host` cannot.
+/// Resolve the loadable Mach-O executable inside a macOS `.clap` bundle
+/// directory, reading `Contents/Info.plist`'s `CFBundleExecutable` first and
+/// falling back to `<stem>` or a single file inside `Contents/MacOS/`.
+/// Exposed so all platforms test macOS bundle resolution deterministically.
+[[nodiscard]] std::string resolveClapBundleBinary(const std::string& bundlePath);
+
 class ClapHost {
 public:
     ClapHost();

@@ -372,12 +372,20 @@ FenceResult registerProducer(const AppliedSource& source, std::size_t capacity) 
 bool StateProducerFence::beginSignal() noexcept {
     if (!data_ || reserve(data_->domain) == ProducerFence::Reservation::RejectedClosed) return false;
     auto before = data_->reserved.load(std::memory_order_acquire);
-    const auto consumed = data_->consumed.load(std::memory_order_acquire);
-    if (before == std::numeric_limits<std::uint64_t>::max() || before - consumed >= data_->capacity ||
-        !data_->reserved.compare_exchange_strong(before, before + 1, std::memory_order_acq_rel)) {
-        fault(data_->domain, data_->fault); release(data_->domain, 1); return false;
+    for (;;) {
+        const auto consumed = data_->consumed.load(std::memory_order_acquire);
+        if (before < consumed) {
+            before = data_->reserved.load(std::memory_order_acquire);
+            continue;
+        }
+        if (before == std::numeric_limits<std::uint64_t>::max() || before - consumed >= data_->capacity) {
+            fault(data_->domain, data_->fault); release(data_->domain, 1); return false;
+        }
+        if (data_->reserved.compare_exchange_weak(before, before + 1,
+                                                  std::memory_order_acq_rel,
+                                                  std::memory_order_acquire))
+            return true;
     }
-    return true;
 }
 void StateProducerFence::finishSignal() noexcept { if (data_) data_->published.fetch_add(1, std::memory_order_release); }
 void StateProducerFence::captureFault() noexcept { if (data_) fault(data_->domain, data_->fault); }
@@ -989,8 +997,15 @@ CommitOutcome Session::commit() {
             result.durable = OpJournal(*domain->store).commitCaptured({}, domain->source, options, inputs);
             domain->journalAdmission = false;
             if (result.durable->ok) {
-                result.semanticNoOp = true; entry->state = State::Committed; entry->lease.reset();
-                entry->presentationStatus = entry->presentation->clear(entry->owner); entry->preview.reset();
+                result.semanticNoOp = true;
+                entry->presentationStatus = entry->presentation->clear(entry->owner);
+                entry->preview.reset();
+                if (entry->presentationStatus.state == PresentationState::Current ||
+                    entry->presentationStatus.state == PresentationState::Detached) {
+                    entry->state = State::Committed; entry->lease.reset();
+                } else {
+                    entry->state = State::Cancelling;
+                }
             }
         } else {
             auto offered = detail::offerCaptured(*this);

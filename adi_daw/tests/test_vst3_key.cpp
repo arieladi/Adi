@@ -630,6 +630,39 @@ void stateCaptureContract(device::Vst3Host &host, const juce::PluginDescription 
           "SC-430: losing a previously captured controller stream fails capture");
     check(!baseline.empty() && capture(*adapter, 0) == baseline,
           "SC-430: a healthy retry returns both intact VST3 streams");
+    check(!adapter->loadState("chunk", {}) && !adapter->loadState("chunk", {1, 2, 3}),
+          "VST3 loadState refuses empty and malformed non-VST3PluginState chunks");
+    {
+        const auto corruptChild = [&](const char *tag) {
+            auto badXml = juce::AudioProcessor::getXmlFromBinary(baseline.data(), static_cast<int>(baseline.size()));
+            if (!badXml) return std::vector<std::uint8_t>{};
+            if (auto *node = badXml->getChildByName(tag)) {
+                node->deleteAllTextElements();
+                const char badMagic[16] = "BAD!corruptdata";
+                node->addTextElement(juce::MemoryBlock(badMagic, sizeof badMagic).toBase64Encoding());
+            }
+            juce::MemoryBlock encoded;
+            juce::AudioProcessor::copyXmlToBinary(*badXml, encoded);
+            const auto *rawBytes = static_cast<const std::uint8_t *>(encoded.getData());
+            return std::vector<std::uint8_t>(rawBytes, rawBytes + encoded.getSize());
+        };
+        std::string driveId;
+        for (std::int32_t i = 0; i < adapter->paramCount(); ++i)
+            if (const auto *d = adapter->paramAt(i); d && d->name == "Drive") { driveId = d->id; break; }
+        check(!driveId.empty() && adapter->setParam(driveId, device::ParamValue::fromNormalized(0.85)),
+              "fixture Drive parameter moves off baseline before refusal checks");
+        const auto modified = capture(*adapter, 0);
+        check(!modified.empty() && modified != baseline,
+              "modified VST3 state differs from baseline before refusal checks");
+        const auto refusedComp = corruptChild("IComponent");
+        check(!refusedComp.empty() && !adapter->loadState("chunk", refusedComp) && capture(*adapter, 0) == modified,
+              "VST3 loadState reports false and preserves existing state when IComponent::setState refuses");
+        const auto refusedCtrl = corruptChild("IEditController");
+        check(!refusedCtrl.empty() && !adapter->loadState("chunk", refusedCtrl) && capture(*adapter, 0) == modified,
+              "VST3 loadState reports false and keeps component intact when IEditController::setState refuses");
+        check(adapter->loadState("chunk", baseline) && capture(*adapter, 0) == baseline,
+              "VST3 loadState still restores a valid chunk cleanly after refusals");
+    }
 
     auto stateless = make();
     check(hasStreams(capture(*stateless, componentStream | controllerStream), 0),
@@ -1148,9 +1181,11 @@ void contract() {
     documentContract(host, *stereo, {first, last, channels, inPlace}, refuseStreams);
 }
 } // namespace
+bool runPluginEditorJuceTests();
 int main() {
     juce::ScopedJuceInitialiser_GUI init;
     try {
+        check(runPluginEditorJuceTests(), "plug-in editor ownership, bus shape, tail refresh, and zero-size guards");
         contract();
     } catch (const std::exception &e) {
         ++failures;

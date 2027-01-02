@@ -2061,7 +2061,8 @@ if(ADI_WITH_JUCE)
 
         juce_add_console_app(adi_vst3_key_tests PRODUCT_NAME "adi_vst3_key_tests")
         target_sources(adi_vst3_key_tests PRIVATE tests/test_vst3_key.cpp
-            src/juce/vst3_host.cpp src/juce/vst3_events.cpp)
+            tests/test_plugin_editor_juce.cpp
+            src/juce/vst3_host.cpp src/juce/editor_host_component.cpp src/juce/vst3_events.cpp)
         target_link_libraries(adi_vst3_key_tests PRIVATE adi_core juce::juce_audio_processors)
         target_include_directories(adi_vst3_key_tests SYSTEM PRIVATE ${_adi_proc_incs})
         target_compile_definitions(adi_vst3_key_tests PRIVATE
