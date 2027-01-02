@@ -32,10 +32,10 @@
 #
 # "Green" for N is decided by land_checks.py beside this file: adi_daw's "gate" check is SUCCESS,
 # nothing is pending or failed, the two heavy macOS legs ran and passed when the run built code,
-# and Step 7 UI shows all three "GUI shell / ..." checks SUCCESS or SKIPPED (or its one
-# Markdown-only placeholder SKIPPED). The old rule, at least 20 OK checks, applies only to a PR
-# whose newest adi_daw run has no "gate" check, only with the same other rules, and only when two
-# polls in a row agree.
+# and Step 7 UI shows three "GUI shell / ..." checks SUCCESS or SKIPPED and a green GUI memory
+# check (or its Markdown-only placeholder SKIPPED). The old rule, at least 20 OK checks, applies
+# only to a PR whose newest adi_daw run has no "gate" check, only with the same other rules, and
+# only when two polls in a row agree.
 # THE HEAVY macOS LEGS: ci.yml runs them, and the Pd leg at 64 bits beside them, for a pull request
 # only when it carries the label full-ci when the run starts. A label alone starts no run, and one
 # given as the pull request is opened is not in its first run. A run that built code without them is

@@ -222,3 +222,46 @@ jobs:
           name: ui-renders-${{ matrix.os }}
           path: ${{ env.ADI_UI_BUILD }}/*-actual.png
           if-no-files-found: ignore
+  # The ordinary shell builds missed SC-1865 on some runs. Use ASan with
+  # full-ci, on main and on dispatch. The same changes job excuses documents
+  # and code already proved by a run that included this check.
+  window-memory:
+    name: GUI memory check
+    needs: changes
+    if: needs.changes.outputs.code != 'false' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux build headers (no display server)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libjack-jackd2-dev libfreetype-dev libfontconfig1-dev libx11-dev libxcomposite-dev libxcursor-dev libxext-dev libxinerama-dev libxrandr-dev libxrender-dev libxi-dev libglu1-mesa-dev mesa-common-dev libegl-dev
+      - name: Fetch pinned sources
+        run: bash adi_daw/tools/fetch_external.sh --with-juce
+      - name: Build the shell and document suites with AddressSanitizer
+        env:
+          CC: clang
+          CXX: clang++
+        run: |
+          set -euo pipefail
+          flags='-g1 -fsanitize=address -fno-omit-frame-pointer'
+          cmake -S adi_daw -B "$RUNNER_TEMP/adi-memory" -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+                -DADI_WITH_JUCE=ON -DADI_WITH_PD=ON \
+                "-DCMAKE_C_FLAGS_DEBUG=$flags" "-DCMAKE_CXX_FLAGS_DEBUG=$flags"
+          cmake --build "$RUNNER_TEMP/adi-memory" --parallel 3 --target adi_ui_shell_tests adi_ui_document_tests
+      - name: Check the nine shell and seven document parts
+        env:
+          ASAN_OPTIONS: detect_leaks=0:detect_stack_use_after_return=1
+        run: |
+          set -euo pipefail
+          re='^adi_ui_(shell|document)_tests_[a-z]+$'
+          n=$(ctest --test-dir "$RUNNER_TEMP/adi-memory" -N -R "$re" | grep -c 'Test *#' || true)
+          if [ "$n" -ne 16 ]; then
+            echo "::error::expected 16 window tests under AddressSanitizer, found $n"
+            exit 1
+          fi
+          env -u DISPLAY ctest --test-dir "$RUNNER_TEMP/adi-memory" --parallel 2 -R "$re" --no-tests=error --output-on-failure

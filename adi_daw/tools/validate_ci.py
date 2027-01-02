@@ -40,6 +40,9 @@ skipped by accident passes. So every kind of run in KINDS is played through: the
 conditions are worked out as GitHub does, the first job's script and the gate's
 own run on the answers, and the gate must pass that run and no other.
 
+Check 11 keeps the separate window memory check on full runs of ui.yml.
+The ordinary UI builds would still select its tests if that job disappeared.
+
 WHAT CHECK 6 CANNOT SEE. It reads the CMake files as text; it does not run
 CMake. So:
 
@@ -849,6 +852,36 @@ def played_kinds(jobs: dict, blocks: dict[str, str]) -> list[str]:
     return wrong
 
 
+def window_memory_problems(ui: str, runs: list[CtestRun]) -> list[str]:
+    """The ordinary builds also cover these names. Check [6] alone cannot
+    catch the loss of the separate SC-1865 regression run."""
+    jobs = re.split(r"^  (?=[\w-]+:\s*$)", ui.partition("\njobs:\n")[2], flags=re.M)
+    memory = [block for block in jobs if block.startswith("window-memory:")]
+    if len(memory) != 1:
+        return ["ui.yml needs exactly one window-memory job"]
+    block = memory[0]
+    wrong = []
+    for line in ("runs-on: ubuntu-latest", "needs: changes"):
+        if "    " + line not in block.splitlines():
+            wrong.append(f"ui.yml window-memory needs {line!r}")
+    ask = re.search(r"^    if: (.+)$", block, re.M)
+    for kind, facts, want in (("ordinary PR", PR, False), ("full-ci", {**PR, **LABEL}, True),
+                              ("main", PUSH, True), ("dispatch", HAND, True)):
+        for code in ("true", "false"):
+            env = {**facts, "needs.changes.outputs.code": code}
+            if not ask or bool(expression(ask[1], env)) != (want and code == "true"):
+                wrong.append(f"ui.yml window-memory: wrong condition for {kind}, code={code}")
+    selected = [r for r in runs if r.workflow == UI.name and r.job == "window-memory" and not r.listing]
+    if len(selected) != 1 or selected[0].regex != "^adi_ui_(shell|document)_tests_[a-z]+$":
+        wrong.append("ui.yml window-memory must select the shell and document parts once")
+    for word in ("-fsanitize=address", "-fno-omit-frame-pointer", "ADI_WITH_JUCE=ON",
+                 "ADI_WITH_PD=ON", "--target adi_ui_shell_tests adi_ui_document_tests",
+                 "ASAN_OPTIONS: detect_leaks=0:detect_stack_use_after_return=1"):
+        if word not in block:
+            wrong.append(f"ui.yml window-memory lost {word!r}")
+    return wrong
+
+
 def main() -> int:
     if not CI.exists():
         print(f"not found: {CI}")
@@ -1173,6 +1206,12 @@ def main() -> int:
     problems += wrong
     if not wrong:
         oks.append(f"{len(KINDS)} kinds of run: each skips what it should, and its gate passes that and no other skip")
+
+    print("[11] full UI runs include the window memory check")
+    try:
+        problems += window_memory_problems(UI.read_text(encoding="utf-8"), runs)
+    except ValueError as e:
+        problems.append(f"check [11] cannot read the condition in ui.yml: {e}")
 
     for o in oks:
         print(f"  ok    {o}")

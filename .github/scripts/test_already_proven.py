@@ -33,7 +33,8 @@ SRC, DOC, READ = "adi_daw/src/a.cpp", "adi_daw/docs/NOTES.md", "adi_daw/docs/REA
 FORMAT, LOG = "adi_daw/docs/format/x.md", "adi_daw/collab/a-log.md"
 CI_LEGS = [lc.PLAN, *lc.HEAVY_LEGS, *lc.LIGHT_LEGS, "validators (py3.13 · ubuntu-latest)",
            "dependency provenance", lc.GATE]
-UI_LEGS = [lc.GUI_PLAN, *(lc.GUI_PREFIX + s for s in ("windows-latest", "macos-latest", "ubuntu-latest"))]
+UI_LEGS = [lc.GUI_PLAN, *(lc.GUI_PREFIX + s for s in ("windows-latest", "macos-latest", "ubuntu-latest")),
+           lc.GUI_MEMORY]
 PD = lc.PD_LEG
 ENV = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
            GIT_AUTHOR_NAME="test", GIT_AUTHOR_EMAIL="test@example.invalid",
@@ -293,8 +294,11 @@ def rows(work: pathlib.Path):
               a_run(head, tree, conclusion="failure"), a_run(head, tree, run=600))
     yield one("the run was rerun: only its first attempt has the notice", ("same-tree", 500), dict(ok, run_attempt=3))
     yield one("the run was started by hand on the head", ("same-tree", 500), a_run(head, tree, event="workflow_dispatch"))
-    yield one("the GUI workflow: three shells passed", ("same-tree", 500), a_run(head, tree, wf=UI), wf=UI)
-    yield one("the GUI workflow: two shells", full, a_run(head, tree, wf=UI, drop=UI_LEGS[3:]), wf=UI)
+    yield one("the GUI workflow: three shells and memory check passed", ("same-tree", 500), a_run(head, tree, wf=UI), wf=UI)
+    yield one("the GUI workflow: two shells", full, a_run(head, tree, wf=UI, drop=UI_LEGS[3:4]), wf=UI)
+    yield one("the GUI workflow: no memory check", full, a_run(head, tree, wf=UI, drop=[lc.GUI_MEMORY]), wf=UI)
+    yield one("the GUI workflow: memory check skipped", full,
+              a_run(head, tree, wf=UI, **{lc.GUI_MEMORY: "skipped"}), wf=UI)
     yield one("the GUI workflow: a shell skipped", full, a_run(head, tree, wf=UI, **{UI_LEGS[1]: "skipped"}), wf=UI)
     yield one("the GUI workflow: only a run of the main workflow", full, ok, wf=UI)
     below = r.commit({"adi_daw/src/below.cpp": "int below;\n"}, on=r.base)

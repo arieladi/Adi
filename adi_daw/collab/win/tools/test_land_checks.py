@@ -46,6 +46,8 @@ LEGS = [
 ]
 GUI = ["GUI shell / windows-latest", "GUI shell / macos-latest", "GUI shell / ubuntu-latest"]
 UI_PLAN = "ui: which jobs run"
+MEMORY = "GUI memory check"
+UI_BUILDS = GUI + [MEMORY]
 CODE = ["adi_daw/src/adi/core/store.cpp"]          # a file both workflows watch
 COLLAB = ["adi_daw/collab/win.md"]                 # a file neither watches
 DOCS = ["adi_daw/docs/PLAN.md"] + COLLAB           # a records pull request
@@ -68,8 +70,8 @@ def check(name, conclusion="SUCCESS", workflow=ADI, run=500, started="2026-11-19
 
 def full_run(run=500, ui_run=600, gate="SUCCESS", ui=True, heavy=True, **over):
     """Every leg of a pull request run that carries the label full-ci, the
-    gate, and Step 7 UI's run: its 'ui: which jobs run' and the three GUI shell
-    checks. heavy=False: no label, so no heavy macOS leg and no Pd leg.
+    gate, and Step 7 UI's run: its 'ui: which jobs run', the three GUI shells
+    and the memory check. heavy=False skips the extra jobs.
     ui=False: Step 7 UI never ran."""
     names = LEGS + (HEAVY + [PD_LEG] if heavy else [])
     out = [check(n, over.get(n, "SUCCESS"), ADI, run) for n in names]
@@ -78,6 +80,7 @@ def full_run(run=500, ui_run=600, gate="SUCCESS", ui=True, heavy=True, **over):
     if ui:
         out.append(check(UI_PLAN, "SUCCESS", UI, ui_run, "2026-11-19T09:00:00Z"))
         out += [check(n, over.get(n, "SUCCESS"), UI, ui_run) for n in GUI]
+        out.append(check(MEMORY, over.get(MEMORY, "SUCCESS" if heavy else "SKIPPED"), UI, ui_run))
     return out
 
 
@@ -93,6 +96,7 @@ def markdown_only_run(run=500, ui_run=600):
             check("JUCE on · ${{ matrix.name }}", "SKIPPED", ADI, run),
             check("gate", "SUCCESS", ADI, run, "2026-11-19T11:00:00Z"),
             check(UI_PLAN, "SUCCESS", UI, ui_run),
+            check(MEMORY, "SKIPPED", UI, ui_run),
             check("GUI shell / ${{ matrix.os }}", "SKIPPED", UI, ui_run)]
     return out
 
@@ -106,6 +110,7 @@ def fork_run(run=500, ui_run=600):
             check(LEGS[9], "SUCCESS", ADI, run),
             check("gate", "SUCCESS", ADI, run, "2026-11-19T11:00:00Z"),
             check(UI_PLAN, "SUCCESS", UI, ui_run),
+            check(MEMORY, "SKIPPED", UI, ui_run),
             check("GUI shell / ${{ matrix.os }}", "SKIPPED", UI, ui_run)]
 
 
@@ -116,6 +121,7 @@ def draft_run(run=400, ui_run=450):
             check("matrix.name", "SKIPPED", ADI, run),
             check("gate", "SKIPPED", ADI, run),
             check(UI_PLAN, "SKIPPED", UI, ui_run),
+            check(MEMORY, "SKIPPED", UI, ui_run),
             check("GUI shell / ${{ matrix.os }}", "SKIPPED", UI, ui_run)]
 
 
@@ -124,7 +130,7 @@ def legacy_run(n_ok=None, run=300, heavy=True):
     The heavy legs come first, so a shorter run still has them. n_ok None:
     every check passed."""
     out = [check(n, "SUCCESS", ADI, run) for n in (HEAVY if heavy else []) + LEGS]
-    out += [check(n, "SUCCESS", UI, run + 1) for n in GUI]
+    out += [check(n, "SUCCESS", UI, run + 1) for n in UI_BUILDS]
     return out[:n_ok]
 
 
@@ -164,13 +170,15 @@ def stack_cases():
     yield "stack top without the label: the heavy legs are owed before anything else", \
         full_run(heavy=False, ui=False), "HEAVY", top
 
-    every = [ui_job(UI_PLAN)] + [ui_job(n) for n in GUI]
+    every = [ui_job(UI_PLAN)] + [ui_job(n) for n in UI_BUILDS]
     yield "stack top, dispatched, no job created yet", full_run(ui=False), "WAIT", \
         dict(top, ui_run=dispatched([], status="queued", conclusion=""))
     yield "stack top, dispatched, planned, no shell created yet", full_run(ui=False), "WAIT", \
         dict(top, ui_run=dispatched([ui_job(UI_PLAN)], status="in_progress", conclusion=""))
     yield "stack top, dispatched run green", full_run(ui=False), "LAND", \
         dict(top, ui_run=dispatched(every))
+    yield "stack top, dispatched with only the three shells", full_run(ui=False), "WAIT", \
+        dict(top, ui_run=dispatched(every[:-1]))
     yield "stack top, a dispatched shell still running", full_run(ui=False), "WAIT", \
         dict(top, ui_run=dispatched(every[:3] + [ui_job(GUI[2], None)], "in_progress", ""))
     yield "stack top, a dispatched shell failed", full_run(ui=False), "FAILED", \
@@ -289,6 +297,15 @@ def cases():
     yield "a leg still running", full_run(**{"windows x86_64 · msvc · ms stl · suites 1 of 2": None}), "WAIT"
     r = full_run(gate="FAILURE", **{"windows x86_64 · msvc · ms stl · suites 2 of 2": "FAILURE"})
     yield "one half of the Windows suites failed: that half is named", r, "FAILED"
+    yield "all three shells but no memory check yet", without(full_run(), MEMORY), "WAIT"
+    stale = without(full_run(), MEMORY) + [check(MEMORY, "SUCCESS", UI, 599)]
+    yield "an older run passed the memory check", stale, "WAIT"
+    other = without(full_run(), MEMORY) + [check(MEMORY, "SUCCESS", "another workflow", 600)]
+    yield "an unrelated workflow passed a job with the same name", other, "WAIT"
+    yield "the memory check still running", full_run(**{MEMORY: None}), "WAIT"
+    yield "the memory check skipped", full_run(**{MEMORY: "SKIPPED"}), "WAIT"
+    yield "the memory check failed", full_run(**{MEMORY: "FAILURE"}), "FAILED"
+    yield "the memory check cancelled", full_run(**{MEMORY: "CANCELLED"}), "CANCELLED"
     yield "a GUI shell still running", full_run(**{GUI[1]: None}), "WAIT"
 
     r = full_run(gate="FAILURE", **{"ubuntu x86_64 · gcc · libstdc++": "FAILURE"})
@@ -467,6 +484,8 @@ def workflow_names() -> list[tuple[str, bool]]:
         (f"ui.yml is the workflow {land_checks.GUI_WORKFLOW!r}",
          top_name(ui) == land_checks.GUI_WORKFLOW),
         (f"ui.yml has a job named {land_checks.GUI_PLAN!r}", land_checks.GUI_PLAN in job_names(ui)),
+        ("ui.yml has exactly one window memory check under the expected name",
+         job_names(ui).count(MEMORY) == 1 and land_checks.GUI_MEMORY == MEMORY),
         (f"ui.yml's shell job is named {land_checks.GUI_PREFIX!r}...",
          any(n.startswith(land_checks.GUI_PREFIX) for n in job_names(ui))),
         (f"ui.yml's shell matrix has GUI_SHELLS = {land_checks.GUI_SHELLS} systems "
@@ -592,7 +611,7 @@ def main_run(run=7000, sha=SHA_B, status="completed", conclusion="success", drop
 
 
 def main_ui_run(run=7001, sha=SHA_B, status="completed", conclusion="success", drop=(), **over):
-    jobs = [ui_job(n, over.get(n, "success"), run) for n in [UI_PLAN] + GUI if n not in drop]
+    jobs = [ui_job(n, over.get(n, "success"), run) for n in [UI_PLAN] + UI_BUILDS if n not in drop]
     return dispatched(jobs, status, conclusion, run, sha)
 
 
@@ -602,7 +621,7 @@ def skipped_run(mode, proof=500, run=7000, sha=SHA_B, wf=ADI, record="success", 
     name = land_checks.proof_name(mode, proof)
     if wf == UI:
         jobs = [ui_job(UI_PLAN, "success", run), ui_job(name, record, run),
-                ui_job("GUI shell / ${{ matrix.os }}", "skipped", run)]
+                ui_job(MEMORY, "skipped", run), ui_job("GUI shell / ${{ matrix.os }}", "skipped", run)]
     else:
         ran = {LEGS[0], "gate", *(LEGS[1:6] if mode == land_checks.DOCUMENTS else [])}
         legs = [n for n in MAIN_LEGS if n not in HEAVY and n not in LEGS[12:]] + ["matrix.name"]
@@ -614,7 +633,7 @@ def skipped_run(mode, proof=500, run=7000, sha=SHA_B, wf=ADI, record="success", 
 
 def proof_run(run=500, sha=SHA_A, wf=ADI, heavy=True, **over):
     """The pull request's run that is named as the proof, as land_read.py reads it."""
-    names = [UI_PLAN] + GUI if wf == UI else LEGS + (HEAVY if heavy else []) + [PD_LEG, "gate"]
+    names = [UI_PLAN] + UI_BUILDS if wf == UI else LEGS + (HEAVY if heavy else []) + [PD_LEG, "gate"]
     jobs = [ui_job(n, over.get(n, "success"), run) for n in names]
     jobs.append(ui_job("already proven:", "skipped", run))
     return dict(dispatched(jobs, over.get("status", "completed"), over.get("conclusion", "success"), run, sha),
@@ -646,6 +665,7 @@ def proof_checks() -> list[tuple[str, bool]]:
         ("the Pd leg failed", same, proof_run(**{PD_LEG: "failure"}), ADI, []),
         ("the Pd leg cancelled", same, proof_run(**{PD_LEG: "cancelled"}), ADI, []),
         ("the Pd leg still running", same, proof_run(**{PD_LEG: None}), ADI, []),
+        ("the window memory check skipped", same, proof_run(wf=UI, **{MEMORY: "skipped"}), UI, []),
         ("two GUI shells of three", same, proof_run(wf=UI, **{GUI[2]: "skipped"}), UI, []),
     ]
     out = [(f"proof refused: {label}", bool(pp(m, r, wf, f))) for label, m, r, wf, f in bad]
@@ -741,7 +761,11 @@ def main_state_cases():
     yield "main: the run ended with no job", st(dispatched([], "completed", "failure", 7000, SHA_B), ADI), \
         "RED", []
     yield "main: queued, no job yet", st(dispatched([], "queued", "", 7000, SHA_B), ADI), "WAIT", []
-    yield "main: Step 7 UI, three shells green", st(main_ui_run(), UI), "GREEN", []
+    yield "main: the memory check missing", st(main_ui_run(drop=(MEMORY,)), UI), "RED", []
+    yield "main: the memory check skipped", st(main_ui_run(**{MEMORY: "skipped"}), UI), "RED", []
+    yield "main: the memory check failed", \
+        st(main_ui_run(conclusion="failure", **{MEMORY: "failure"}), UI), "RED", [MEMORY]
+    yield "main: Step 7 UI, three shells and the memory check green", st(main_ui_run(), UI), "GREEN", []
     yield "main: Step 7 UI, a shell failed", \
         st(main_ui_run(conclusion="failure", **{GUI[0]: "failure"}), UI), "RED", [GUI[0]]
     yield "main: Step 7 UI ended with two shells of three", st(main_ui_run(drop=(GUI[2],)), UI), "RED", []
@@ -951,7 +975,7 @@ def read_checks() -> list[tuple[str, bool]]:
     out.append(("read main: both runs on the head commit, green", res["verdict"] == "GREEN"
                 and text.splitlines()[0] == f"MAIN\tGREEN\t{SHA_B}\t0"))
     out.append(("read main: every leg is printed by name with its conclusion",
-                all(re.search(rf"^    success +{re.escape(n)}$", text, re.M) for n in MAIN_LEGS + GUI)))
+                all(re.search(rf"^    success +{re.escape(n)}$", text, re.M) for n in MAIN_LEGS + UI_BUILDS)))
 
     # Main skipped its legs because the pull request's runs proved its tree. The runs
     # named are read, and the account says which they were.
@@ -1185,12 +1209,12 @@ def main() -> int:
     pr_no_label = json.dumps({"statusCheckRollup": full_run(heavy=False), "headRefOid": HEAD, **files})
     pr_cut_short = json.dumps({"statusCheckRollup": full_run(ui=False), "headRefOid": HEAD,
                                "files": [{"path": ".github/workflows/ci.yml"}], "changedFiles": 143})
-    run_green = json.dumps(dispatched([ui_job(UI_PLAN)] + [ui_job(n) for n in GUI]), indent=1)
+    run_green = json.dumps(dispatched([ui_job(UI_PLAN)] + [ui_job(n) for n in UI_BUILDS]), indent=1)
     for label, stdin, want, legs, missing in [
-            ("into main", pr_into_main, "LAND", 27, 0),
+            ("into main", pr_into_main, "LAND", 28, 0),
             ("stack top, Step 7 UI never ran", pr_stack_top, "UI", 23, 0),
-            ("stack top, then its dispatched run", pr_stack_top + "\n" + run_green + "\n", "LAND", 27, 0),
-            ("no full-ci label", pr_no_label, "HEAVY", 24, 2),
+            ("stack top, then its dispatched run", pr_stack_top + "\n" + run_green + "\n", "LAND", 28, 0),
+            ("no full-ci label", pr_no_label, "HEAVY", 25, 2),
             ("no Step 7 UI run and a file list cut short", pr_cut_short, "UI", 23, 0)]:
         out = subprocess.run([sys.executable, "-I", str(HERE / "land_checks.py")],
                              input=stdin.encode("utf-8"), capture_output=True)
@@ -1221,13 +1245,13 @@ def main() -> int:
 
     # Counted, so a run that silently checks less than it did is seen.
     if ran < CHECKS_AT_LEAST:
-        print(f"  FAIL  only {ran} checks ran; there were {CHECKS_AT_LEAST} on 24 December")
+        print(f"  FAIL  only {ran} checks ran; there were {CHECKS_AT_LEAST} on 2 January")
         fails += 1
     print(f"\n{'FAILED' if fails else 'PASS'} -- {ran} checks, {fails} problem(s)")
     return 1 if fails else 0
 
 
-CHECKS_AT_LEAST = 285
+CHECKS_AT_LEAST = 305
 # Cases whose point is that the file list is NOT known.
 NO_FILES = {
     "into main, no Step 7 UI run, files unknown: build it",

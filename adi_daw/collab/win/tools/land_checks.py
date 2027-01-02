@@ -35,8 +35,9 @@ each check that counted, so land_top.sh can name a leg and not only its URL:
     LAND       "gate" is SUCCESS, nothing runs, nothing failed, the heavy macOS
                legs passed (or the run built no code), and Step 7 UI shows its
                whole answer: all three "GUI shell / ..." checks SUCCESS or
-               SKIPPED, or the one skipped placeholder of a Markdown-only
-               change ("ui: which jobs run" SUCCESS beside it), or it never ran
+               SKIPPED plus a successful GUI memory check, or the skipped
+               placeholder of a Markdown-only change ("ui: which jobs run"
+               SUCCESS beside it), or it never ran
                and no changed file is one ui.yml watches
     LEGACY     the newest adi_daw run has no "gate" check (a run from before
                the gate existed): the old rule, nothing runs, nothing failed and
@@ -80,8 +81,9 @@ How the checks are read:
     after "ui: which jobs run" finishes there is a moment with no
     "GUI shell / ..." check at all, or one of the three. "Every GUI shell
     check passed" is true of none, so once any Step 7 UI check is present
-    LAND needs all GUI_SHELLS of them, or the single unexpanded
-    "GUI shell / ${{ matrix.os }}" SKIPPED that ui.yml leaves when its
+    LAND needs all GUI_SHELLS of them and a green GUI_MEMORY in that run,
+    or the single unexpanded "GUI shell / ${{ matrix.os }}" SKIPPED that
+    ui.yml leaves when its
     `changes` job (SUCCESS) answered code=false. A draft's run leaves that
     placeholder too, but with "ui: which jobs run" SKIPPED, and it is not
     accepted: it says nothing about the ready pull request's run, which may
@@ -165,6 +167,7 @@ GATE_WORKFLOW = "adi_daw"
 GUI_PREFIX = "GUI shell / "
 GUI_WORKFLOW = "Step 7 UI"
 GUI_PLAN = "ui: which jobs run"
+GUI_MEMORY = "GUI memory check"
 # ui.yml's shell matrix: windows-latest, macos-latest, ubuntu-latest.
 # test_land_checks.py reads ui.yml and fails if this and the matrix disagree.
 GUI_SHELLS = 3
@@ -348,7 +351,7 @@ def normalise(c: dict) -> dict:
 def ui_checks(rows: list[dict]) -> list[dict]:
     """Step 7 UI's checks among the rows."""
     return [c for c in rows if c["workflow"] == GUI_WORKFLOW
-            or c["name"].startswith(GUI_PREFIX) or c["name"] == GUI_PLAN]
+            or c["name"].startswith(GUI_PREFIX) or c["name"] in (GUI_PLAN, GUI_MEMORY)]
 
 
 def dispatched_checks(run: dict, workflow: str = GUI_WORKFLOW) -> list[dict]:
@@ -372,7 +375,9 @@ def gui_shell_ok(rows: list[dict]) -> bool:
     expanded = [c for c in shells if not placeholder(c["name"])]
     if expanded:
         return (len({c["name"] for c in expanded}) >= GUI_SHELLS
-                and all(c["conclusion"] in PASSED for c in expanded))
+                and all(c["conclusion"] in PASSED for c in expanded)
+                and any(c["name"] == GUI_MEMORY and c["workflow"] == GUI_WORKFLOW
+                        and c["conclusion"] == "SUCCESS" for c in ui))
     # No shell ran. Only ui.yml's Markdown-only answer may stand for it: its
     # `changes` job succeeded and the shell matrix was skipped unexpanded.
     plan = [c for c in ui if c["name"] == GUI_PLAN]
@@ -603,7 +608,7 @@ def not_everything(run: dict, workflow: str) -> list[str]:
         if (run.get("event") or "") == "push":
             owed += (PD_LEG,)
     elif workflow == GUI_WORKFLOW:
-        owed = (GUI_PLAN,)
+        owed = (GUI_PLAN, GUI_MEMORY)
         shells = [n for n in passed if n.startswith(GUI_PREFIX) and not placeholder(n)]
         if len(shells) < GUI_SHELLS:
             problems.append(f"{len(shells)} of {GUI_SHELLS} GUI shells passed")
@@ -691,8 +696,8 @@ def main_run_state(run: dict, workflow: str, proof: list[str] | None = None,
             shells = [c for c in rows if c["name"].startswith(GUI_PREFIX)
                       and not placeholder(c["name"])]
             if not shells or not gui_shell_ok(rows):
-                owed.append(f"the GUI shell's answer is not whole "
-                            f"({GUI_SHELLS} shells, each success)")
+                owed.append("Step 7 UI needs a whole run "
+                            f"({GUI_SHELLS} shells and a green {GUI_MEMORY})")
         excuse = recorded_proof(run)
         if owed and excuse:
             mode, run_id = excuse
