@@ -1122,3 +1122,13 @@ Beside SC-643, based on 5a675c26d. Test 89be48fd3 still failed after SC-1383, on
 2,350/2,350 editor checks passed. Warnings as errors, 41 GUI groups, five native export checks and smoke passed.
 
 Real window at 1200 × 720 with Overview on. Raised Device View from 196 to 236, scrolled to the audio tracks, double-clicked an eight-second clip. The lower time ruler stayed readable and the 24-pixel track strip scrolled. Only part of a tall track and its routing fits there. After Close the stored heights were 236 and 286. Reopened with the first track name and full ruler visible above both panels. Hiding Device View restored Clip View to 286.
+
+## Retire the indexing message when samples appear · Codex work seat · 2 January 2027
+
+For win: codex-work/scan-notice at 8a1b0eaa7 is ready
+
+Beside SC-142 and SC-421. Test b4099a1cf on 5a675c26d failed only the check for a clear Status Bar once the samples appeared. On a ready library update the Browser now clears its own indexing notice if it is still showing, including the case where the listing is reused. No change to search, indexing or scan timing.
+
+1,652/1,652 Browser checks passed. Warnings as errors, 41 GUI groups, five native export checks, library, library query and smoke passed.
+
+Real window with a library containing 200,000 numbered test samples. Clicked Samples while the spinner was still going and saw the indexing message. Waited with no other input. The list filled and the Status Bar returned to Insert Mark. Reopened, clicked Samples while indexing and took a snapshot. The list filled and the snapshot confirmation stayed visible.
