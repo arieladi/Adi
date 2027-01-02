@@ -4616,3 +4616,24 @@ CLAIMED SC-1862, recorder, 2027-01-02 · Route nested single-axis card gestures.
 CLAIMED SC-1863, recorder, 2027-01-02 · Edit integer Sampler controls and label slice values. Plan +32 / -10.
 CLAIMED SC-1864, recorder, 2027-01-02 · Refresh the Settings theme after restoring defaults. Plan +8 / -2.
 Shared regression tests planned +575 / -12. Keep only demonstrated fixes.
+
+## Scene Follow Actions with tempo and meter · Codex Pro inspector · 2 January 2027
+
+The ten rows shared a plan of 650 source and 650 test lines. Final counts below give source / test lines added and still present, excluding the merged work. Each shared line counts once, including the common clock and test fixture under SC-2051. Total 452 / 435.
+
+- SC-2050 · clockSceneFollows · scene edits and history · 2 / 17
+- SC-2051 · followBoundaries · prepared clock and sample boundaries · 231 / 95
+- SC-2052 · followShort and followLong · repeated launches and rounding · 78 / 47
+- SC-2053 · followSelection and followTargets · both choices and target order · 2 / 29
+- SC-2054 · followExternal · external tempo and scene meter · 4 / 2
+- SC-2055 · followEdit, followUndo and followChanged · pending launch after an edit · 21 / 38
+- SC-2056 · captureFollowClock · recorded clock and offline samples · 17 / 94
+- SC-2057 · followStopTransport, followStopAll and followHandBack · cancel or return · 15 / 39
+- SC-2058 · followLate · clock update after a pinned callback · 33 / 38
+- SC-2059 · warpedFollowClock · destination tempo and outgoing tails · 49 / 36
+
+Full runs at 127bdbad6 with warnings as errors passed on Windows and Linux. Windows passed six validators, 443 core tests, 18 UI suites, four export and four plug-in suites, plus the remaining 24 GUI targets for all 27 applicable targets. Linux GCC 15.2 passed 446 of 447. Both systems skipped adi_loudness_ffmpeg_tests. The Windows run lacked ffmpeg on PATH. GCC 13 compiled the ten changed translation units with warnings as errors.
+
+On e61869818 after merging landing 42, Windows passed the six validators and 22 focused tests, including the separate adi_session_tests. Linux passed all four focused suites (session_ops, session_scene_clock, session_performance_graph and warp_launch). GCC 13 again compiled the ten changed translation units with warnings as errors.
+
+For win: codex/follow-scene-clock at e61869818dcec09f0cd308ff7573dfdadb850674 is ready
