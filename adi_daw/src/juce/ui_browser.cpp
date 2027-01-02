@@ -30,6 +30,7 @@ constexpr auto kLastLabel = "browser.lastLabel";
 constexpr auto kAllLabel = "label:All";
 constexpr auto kFirstLabel = "label:Instruments";
 constexpr auto kSamplesLabel = "label:Samples";
+constexpr auto kIndexingNotice = "The library is still being indexed; its samples list when it is done.";
 constexpr auto kCurrentProjectLabel = "label:Current Project";
 constexpr std::string_view kSampleMarkPrefix = "sample:";
 constexpr auto kFavoriteSlot = 0u;
@@ -801,6 +802,8 @@ void BrowserPanel::showPendingPlaces(std::span<const LibraryFolder> pending) {
 void BrowserPanel::setLibrarySnapshot(std::shared_ptr<const BrowserLibrarySnapshot> library, bool ready,
                                       std::span<const LibraryFolder> pending) {
     ready_ = ready;
+    if (ready_ && root_.error() == kIndexingNotice)
+        root_.say({});
     if (library_ == library) {
         showPendingPlaces(pending);
         if (ready_) pendingLabel_.clear();
@@ -3608,7 +3611,7 @@ void BrowserPanel::choose(int i) {
             else // the Status Bar's own line (SC-651), so the scan's line goes on naming the plug-in
                 root_.say(pluginScanStatusLine(pluginScan_));
         } else if (library && !ready_)
-            root_.say("The library is still being indexed; its samples list when it is done.");
+            root_.say(kIndexingNotice);
         else if (library && rows_.empty()) {
             const bool audioOnly = entry.samples || entry.glyph == Drums;
             root_.say(entry.glyph != Drums && (listing().places.empty() || (!entry.samples && entry.place.empty()))
