@@ -5796,6 +5796,7 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
         });
         check(root.latchKey(AppCommands::SoloSelected, 's', true, 50000), "S down before intervening plug-in edit");
         root.frame();
+        const auto provisionalStep = submitter.nextUndo();
         injectPluginEdit = true;
         check(!root.latchKey(0, 's', false, 50600),
               "latch release refuses to undo when a plug-in edit settles on top of it");
@@ -5803,6 +5804,9 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
         check(submitter.nextUndo() && submitter.nextUndo()->label == "Plugin Edit" &&
                   soloed() == std::vector<std::int64_t>{1},
               "the settled plug-in edit is preserved instead of being undone by latch release");
+        check(provisionalStep && !submitter.undo(provisionalStep->txnId).ok &&
+                  submitter.nextUndo() && submitter.nextUndo()->label == "Plugin Edit",
+              "provisional Undo with Redo retained also rejects a superseded transaction");
         submitter.prepareProjectUndo({});
         root.command(AppCommands::Undo);
         root.command(AppCommands::Undo);

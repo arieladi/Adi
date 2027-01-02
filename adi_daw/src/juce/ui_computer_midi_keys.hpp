@@ -109,6 +109,18 @@ inline juce::KeyPress stripShiftForDigit(const juce::KeyPress &key) noexcept {
     return stripShiftForDigit(key, digitNeedsShiftOnActiveLayout(key.getKeyCode()));
 }
 
+// Honor an explicit mapping before trying the physical letter or a digit
+// for which the active layout requires Shift.
+inline juce::CommandID mappedEditorCommand(const juce::KeyPressMappingSet &mappings, const juce::KeyPress &key) {
+    if (const auto direct = mappings.findCommandForKeyPress(key); direct != 0)
+        return direct;
+    const auto latin = nonLatinShortcutFallback(key);
+    if (latin != key)
+        if (const auto mapped = mappings.findCommandForKeyPress(latin); mapped != 0)
+            return mapped;
+    return isShiftedDigitKey(key) ? mappings.findCommandForKeyPress(stripShiftForDigit(key)) : 0;
+}
+
 inline int computerMidiToggleKey(int physical, int keyCode) noexcept {
     // The input clock reports the held letter in the original layout.
     // shortcutKeyDown also checks the corresponding physical key on Windows.

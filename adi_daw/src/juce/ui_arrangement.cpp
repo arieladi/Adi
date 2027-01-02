@@ -12829,9 +12829,7 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
     if (automationShortcut(normalizedTake))
         return true;
     const auto *mappings = view.root.commands().manager.getKeyMappings();
-    auto command = mappings->findCommandForKeyPress(pressed);
-    if (command == 0 && normalizedTake != pressed)
-        command = mappings->findCommandForKeyPress(normalizedTake);
+    const auto command = mappedEditorCommand(*mappings, pressed);
     if (command == AppCommands::ShowTakeLanes || command == AppCommands::InsertTakeLane)
         return view.root.keyPressed(pressed);
     const auto takeKey = normalizedTake.getKeyCode();
@@ -12879,7 +12877,8 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
     }
     if (view.root.playComputerMidiKey(pressed))
         return true;
-    const auto k = nonLatinShortcutFallback(view.root.computerMidiShortcut(pressed));
+    const auto shortcut = view.root.computerMidiShortcut(pressed);
+    const auto k = nonLatinShortcutFallback(shortcut);
     const auto code = k.getKeyCode();
     const auto mods = k.getModifiers();
     if (rangeDrag_ && code == juce::KeyPress::escapeKey) {
@@ -12922,9 +12921,7 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
     }
     if (automationKeyPressed(k))
         return true;
-    auto mapped = mappings->findCommandForKeyPress(k);
-    if (mapped == 0 && isShiftedDigitKey(k))
-        mapped = mappings->findCommandForKeyPress(stripShiftForDigit(k));
+    const auto mapped = mappedEditorCommand(*mappings, shortcut);
     const bool isDelete = mapped == AppCommands::DeleteTrack;
     const bool isDeactivate = mapped == AppCommands::DeactivateSelected;
     if (isDelete && deleteSelectedHandle())
