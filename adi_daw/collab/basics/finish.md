@@ -4704,3 +4704,18 @@ CLAIMED SC-1941, inspector, 2027-01-02
 CLAIMED SC-1942, inspector, 2027-01-02
 CLAIMED SC-1943, inspector, 2027-01-02
 CLAIMED SC-1944, inspector, 2027-01-02
+
+## Controls, floating windows and plug-in scanning · core-2 · 2027-01-02
+
+CLAIMED SC-1945, core-2, 2027-01-02 (planned +27/-12 plus shared tests and register)
+CLAIMED SC-1946, core-2, 2027-01-02 (planned +3/-0 plus shared tests and register)
+CLAIMED SC-1947, core-2, 2027-01-02 (planned +9/-11 plus shared tests and register)
+CLAIMED SC-1948, core-2, 2027-01-02 (planned +24/-13 plus shared tests and register)
+CLAIMED SC-1949, core-2, 2027-01-02 (planned +4/-2 plus shared tests and register)
+CLAIMED SC-1950, core-2, 2027-01-02 (planned +22/-1 plus shared tests and register)
+CLAIMED SC-1951, core-2, 2027-01-02 (planned +30/-1 plus shared tests and register)
+CLAIMED SC-1952, core-2, 2027-01-02 (planned +25/-17 plus shared tests and register)
+CLAIMED SC-1953, core-2, 2027-01-02 (planned +25/-4 plus shared tests and register)
+CLAIMED SC-1954, core-2, 2027-01-02 (planned +9/-2 plus shared tests and register)
+CLAIMED SC-1955, core-2, 2027-01-02 (planned +1/-0 plus shared tests and register)
+CLAIMED SC-1956, core-2, 2027-01-02 (planned +12/-0 plus shared tests and register)
